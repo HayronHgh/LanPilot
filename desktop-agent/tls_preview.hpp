@@ -4,6 +4,7 @@
 #include "rwn/transport/tls_stream_io.hpp"
 #include "rwn/desktop/text_clipboard.hpp"
 #include "rwn/platform/macos/desktop_runtime.hpp"
+#include "rwn/platform/macos/audio_runtime.hpp"
 #include "shutdown.hpp"
 #include "run_audit.hpp"
 #include <charconv>
@@ -23,7 +24,8 @@ class TlsPreviewSession {
     using Bytes = std::vector<std::byte>;
     rwn::core::CancellationSource session_stop_;
     std::atomic_bool cancelled_{};
-    std::array<std::unique_ptr<transport::TlsByteChannel>, 2> channels_;
+    std::array<std::unique_ptr<transport::TlsByteChannel>, 3> channels_;
+    std::unique_ptr<rwn::agent::StopThread> audio_worker_;
     std::unique_ptr<transport::TcpChannelSession> admission_;
     platform::macos::MacosClipboardBackend clipboard_backend_;
     std::unique_ptr<desktop::TextClipboardPump> clipboard_;
@@ -97,7 +99,8 @@ public:
     }
     TlsPreviewSession(transport::AppleNetworkServerOptions options, std::string bind,
                       Bytes root, bool interactive, Bytes client_ocsp_response = {}, bool allow_clipboard = false,
-                      rwn::core::CancellationToken process_stop = {},std::function<Bytes()> native_client_status = {}) {
+                      rwn::core::CancellationToken process_stop = {},std::function<Bytes()> native_client_status = {},
+                      bool allow_audio = false) {
         if (process_stop.stop_requested()) throw std::runtime_error("desktop service stopping");
         platform::macos::DedicatedTlsListener listener(options, std::move(bind),
             std::move(root), std::move(client_ocsp_response),std::move(native_client_status));
@@ -117,7 +120,7 @@ public:
         const auto expires = Clock::now()+std::chrono::minutes(30);
         admission_ = std::make_unique<transport::TcpChannelSession>(id, 1,
             channels_[0]->peer().certificate_sha256,
-            transport::ChannelGrants{true,true,interactive,interactive && allow_clipboard}, expires);
+            transport::ChannelGrants{true,true,interactive,interactive && allow_clipboard,allow_audio}, expires);
         channels_[0]->write(transport::encode_channel_hello({transport::TcpChannel::visual,id,1}),
                             std::chrono::seconds(10));
         for (std::size_t i=0; i<2; ++i) {
@@ -135,8 +138,26 @@ public:
             throw std::runtime_error("desktop TLS input not authorized");
         channels_[1]->write(transport::encode_channel_admission({
             id, 1, {true,true,admission_->input_allowed(2,Clock::now()),
-                admission_->clipboard_allowed(2,Clock::now())}}),
+                admission_->clipboard_allowed(2,Clock::now()),allow_audio}}),
             std::chrono::seconds(10));
+        if (allow_audio) {
+            try {
+                channels_[2] = listener.accept(std::chrono::seconds(5), process_stop);
+                core::CancellationCallback interrupt_audio(process_stop, [&] { channels_[2]->cancel(); });
+                transport::TlsStreamIo io(*channels_[2]);
+                std::array<std::byte, transport::channel_hello_bytes> wire{};
+                io.read_exact(wire, std::chrono::seconds(2));
+                const auto hello = transport::decode_channel_hello(wire);
+                if (hello.channel != transport::TcpChannel::audio || io.buffered_bytes() ||
+                    !admission_->attach(hello, channels_[2]->peer(), 3, Clock::now()))
+                    throw std::runtime_error("desktop TLS audio admission rejected");
+                io.write_all(wire, std::chrono::seconds(2));
+            } catch (const std::exception& error) {
+                channels_[2].reset();
+                if (process_stop.stop_requested()) throw;
+                std::cerr << "LanPilot audio unavailable: " << error.what() << '\n';
+            }
+        }
         output_ = std::make_unique<Output>(*this,*channels_[0]);
         input_ = std::make_unique<Input>(*this,*channels_[1]);
         // Expiration actively interrupts both sockets, including idle reads.
@@ -155,6 +176,22 @@ public:
                     transport::TlsStreamIo io(*channels_[1]);
                     io.write_all(wire,std::chrono::seconds(5));
                 }});
+        }
+        if (channels_[2]) {
+            audio_worker_ = std::make_unique<rwn::agent::StopThread>([this](core::CancellationToken stop) {
+                using namespace std::chrono_literals;
+                try {
+                    platform::macos::MacosSystemAudioCapture capture;
+                    transport::TlsStreamIo io(*channels_[2]);
+                    while (!stop.stop_requested() && !cancelled_) {
+                        if (const auto frame = capture.capture(40ms))
+                            io.write_all(audio::encode_desktop_pcm(frame->frame), 100ms);
+                    }
+                } catch (const std::exception& error) {
+                    if (!cancelled_) std::cerr << "LanPilot audio stopped: " << error.what() << '\n';
+                }
+                channels_[2]->cancel();
+            });
         }
         // Last fallible initialization is complete before global stream buffers
         // reference this object. Failed setup cannot leave dangling stdio.
@@ -175,6 +212,7 @@ public:
     }
     ~TlsPreviewSession() {
         cancel();
+        audio_worker_.reset();
         clipboard_.reset();
         expiry_.reset();
         if (old_out_) std::cout.rdbuf(old_out_);

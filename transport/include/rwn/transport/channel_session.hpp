@@ -10,7 +10,7 @@
 
 namespace rwn::transport {
 
-enum class TcpChannel : std::uint8_t { visual = 1, control = 2 };
+enum class TcpChannel : std::uint8_t { visual = 1, control = 2, audio = 3 };
 using ChannelSessionId = std::array<std::uint8_t, 16>;
 
 // Sent only AFTER a mutually authenticated TLS 1.3 handshake. This header
@@ -32,6 +32,7 @@ struct ChannelGrants {
     // locally authorized capability and never implied by socket admission.
     bool desktop_input{};
     bool text_clipboard{}; // Independent server-local permission; default denied.
+    bool system_audio{};
 };
 
 // Server-to-client only, on authenticated control TLS after both role echoes.
@@ -77,7 +78,7 @@ private:
     CertificateSha256 peer_;
     ChannelGrants grants_;
     Clock::time_point expires_at_;
-    std::array<std::uint64_t, 2> connections_{};
+    std::array<std::uint64_t, 3> connections_{};
     bool revoked_{};
 };
 

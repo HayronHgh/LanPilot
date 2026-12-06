@@ -3,6 +3,7 @@
 #include "rwn/core/authorization.hpp"
 #include "rwn/transport/transport.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +59,11 @@ struct AudioPacket {
 
     [[nodiscard]] bool operator==(const AudioPacket&) const = default;
 };
+
+// Desktop TLS audio uses fixed 20 ms frames of stereo signed PCM16 LE.
+inline constexpr std::size_t desktop_pcm_bytes = opus_channels * opus_frame_samples * 2;
+[[nodiscard]] std::array<std::byte, desktop_pcm_bytes> encode_desktop_pcm(const PcmFrame& frame);
+[[nodiscard]] PcmFrame decode_desktop_pcm(std::span<const std::byte, desktop_pcm_bytes> bytes);
 
 void validate_pcm_frame(const PcmFrame& frame);
 [[nodiscard]] std::vector<std::byte> encode_packet(const AudioPacket& packet);

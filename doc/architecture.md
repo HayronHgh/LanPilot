@@ -30,6 +30,26 @@ SSH login works independently; a fully integrated, workspace-scoped Agent
 product must not be inferred from that capability. See the
 [engineering study guide](engineering-study-guide.zh-TW.md).
 
+## Optional system audio
+
+For a development session with matching Mac and Windows builds, append
+`--system-audio` to the Mac agent's existing `--stream-visual-tls` arguments,
+after the client OCSP response path. It can be used with `--clipboard-text`.
+The Mac host grants audio explicitly and the updated Viewer opens a third TLS
+socket to the same listener. Leave the option off for older Viewers.
+
+The audio socket uses the same verified peer and desktop session identity.
+ScreenCaptureKit captures Mac system output, and the Viewer plays it via
+WASAPI. The wire format is stereo PCM16 LE at 48 kHz, in fixed 20 ms frames
+(3,840 bytes each, 1.536 Mbit/s before transport overhead). Playback starts
+as frames arrive. This mode provides independent playback without clock
+synchronization to the visual stream.
+
+Audio is available to a paired viewer independently of keyboard/mouse and
+clipboard grants. Audio failure after connection stops audio without cancelling
+the desktop. Closing the desktop closes audio too. SSH remains the independent
+workspace connection. The personal installers do not enable the audio option.
+
 ## Why keep separate visual and control connections?
 
 A snapshot is a bulk transfer, while a mouse-button edge or exact commit ACK

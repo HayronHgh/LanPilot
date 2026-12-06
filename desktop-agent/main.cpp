@@ -2237,19 +2237,27 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
             throw std::invalid_argument("local TLS identity setup requires macOS");
 #endif
         }
-        if ((argc == 9 || argc == 10 || argc == 11) && std::string_view(argv[1]) == "--stream-visual-tls") {
+        if (argc >= 9 && argc <= 12 && std::string_view(argv[1]) == "--stream-visual-tls") {
 #if defined(__APPLE__)
             const std::string_view control = argv[7];
             const std::string_view mode = argv[8];
-            const bool clipboard=argc==11 && std::string_view(argv[10])=="--clipboard-text";
-            if(argc==11 && (!clipboard || control!="interactive"))
-                throw std::invalid_argument("clipboard requires explicit interactive local policy");
+            bool clipboard = false;
+            bool system_audio = false;
+            for (int i = 10; i < argc; ++i) {
+                const std::string_view option = argv[i];
+                if (option == "--clipboard-text" && !clipboard && control == "interactive")
+                    clipboard = true;
+                else if (option == "--system-audio" && !system_audio)
+                    system_audio = true;
+                else
+                    throw std::invalid_argument("invalid or duplicate TLS desktop option");
+            }
             if ((control != "view-only" && control != "interactive") ||
                 (mode != "h264-only" && mode != "exact-only"))
                 throw std::invalid_argument("invalid TLS desktop mode");
             rwn::transport::AppleNetworkServerOptions options;
             options.listen_port = static_cast<std::uint16_t>(parse_u32(argv[3],1,65535,"TLS port"));
-            options.maximum_pending_connections = 2;
+            options.maximum_pending_connections = system_audio ? 3 : 2;
             options.identity.keychain_persistent_reference = rwn::preview::TlsPreviewSession::identity(argv[4]);
             options.identity.allowed_peer_certificate_sha256 = {
                 rwn::transport::parse_apple_network_sha256_fingerprint(argv[5])};
@@ -2263,7 +2271,7 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
             rwn::preview::TlsPreviewSession network(options,argv[2],
                 native_root.empty()?rwn::preview::TlsPreviewSession::read_root(argv[6]):native_root,control == "interactive",
                 argc >= 10 ? rwn::preview::TlsPreviewSession::read_root(argv[9])
-                           : std::vector<std::byte>{},clipboard,process_stop.token(),native_client_status);
+                           : std::vector<std::byte>{},clipboard,process_stop.token(),native_client_status,system_audio);
             rwn::core::CancellationCallback interrupt(process_stop.token(), [&] { network.cancel(); });
             std::cerr << "RWN_TRANSPORT visual=tls control=tls agent=ssh session_ttl_s=1800 control_idle_timeout_s=30\n";
             stream_entered = true;

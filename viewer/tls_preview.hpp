@@ -6,11 +6,15 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <iostream>
+#include <thread>
+#include "rwn/platform/windows/audio_runtime.hpp"
 
 namespace rwn::viewer {
 class TlsPreviewConnection {
-    std::array<std::unique_ptr<transport::TlsByteChannel>,2> channels_;
-    std::array<std::unique_ptr<transport::TlsStreamIo>,2> io_;
+    std::array<std::unique_ptr<transport::TlsByteChannel>,3> channels_;
+    std::array<std::unique_ptr<transport::TlsStreamIo>,3> io_;
+    std::jthread audio_worker_;
     bool clipboard_allowed_{};
 public:
     static std::string ascii(std::wstring_view value) {
@@ -60,10 +64,48 @@ public:
         }
         std::array<std::byte,transport::channel_admission_bytes> admission{};
         io_[1]->read_exact(admission,10s);
-        transport::validate_channel_admission(
-            transport::decode_channel_admission(admission), issued, request_input);
-        clipboard_allowed_=request_input && transport::decode_channel_admission(admission).grants.text_clipboard;
+        const auto admitted = transport::decode_channel_admission(admission);
+        transport::validate_channel_admission(admitted, issued, request_input);
+        clipboard_allowed_ = request_input && admitted.grants.text_clipboard;
+        if (admitted.grants.system_audio) {
+            try {
+                check_stop();
+                auto audio_options = options;
+                audio_options.connect_timeout = 2s;
+                channels_[2] = platform::windows::connect_dedicated_tls_channel(audio_options, endpoint);
+                core::CancellationCallback interrupt_audio(options.establishment_stop,
+                    [&] { channels_[2]->cancel(); });
+                if (channels_[2]->peer().certificate_sha256 != channels_[0]->peer().certificate_sha256)
+                    throw std::runtime_error("TLS audio peer mismatch");
+                io_[2] = std::make_unique<transport::TlsStreamIo>(*channels_[2]);
+                const auto hello = transport::encode_channel_hello(
+                    {transport::TcpChannel::audio, issued.session_id, issued.generation});
+                io_[2]->write_all(hello, 2s);
+                io_[2]->read_exact(wire, 2s);
+                if (wire != hello) throw std::runtime_error("TLS audio admission rejected");
+            } catch (const std::exception& error) {
+                io_[2].reset();
+                channels_[2].reset();
+                std::cerr << "LanPilot audio unavailable: " << error.what() << '\n';
+            }
+        }
         check_stop();
+        if (io_[2]) {
+            audio_worker_ = std::jthread([this](std::stop_token stop) {
+                try {
+                    platform::windows::WindowsAudioPlayback playback;
+                    std::array<std::byte, audio::desktop_pcm_bytes> pcm{};
+                    while (!stop.stop_requested()) {
+                        if (!io_[2]->wait_message_start(100ms)) continue;
+                        io_[2]->read_exact(pcm, 100ms);
+                        playback.play(audio::decode_desktop_pcm(pcm), 100ms);
+                    }
+                } catch (const std::exception& error) {
+                    if (!stop.stop_requested()) std::cerr << "LanPilot audio stopped: " << error.what() << '\n';
+                }
+                channels_[2]->cancel();
+            });
+        }
     }
     bool clipboard_allowed()const noexcept{return clipboard_allowed_;}
     std::optional<desktop::TextClipboardMessage> read_clipboard(){
@@ -91,6 +133,6 @@ public:
         catch (...) { cancel(); throw; }
     }
     void cancel() noexcept { for (auto& channel : channels_) if (channel) channel->cancel(); }
-    ~TlsPreviewConnection() { cancel(); }
+    ~TlsPreviewConnection() { audio_worker_.request_stop(); cancel(); }
 };
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "rwn/transport/channel_session.hpp"
+#include "rwn/audio/audio.hpp"
 #include "rwn/transport/tls_stream_io.hpp"
 #include <stdexcept>
 
@@ -100,6 +101,33 @@ inline void workflow() {
         check(session.attach(decoded, peer(), i, now));
         check(session.active(hello.channel, i, now));
     }
+    const ChannelHello audio_hello{TcpChannel::audio,id(),9};
+    check(!session.attach(audio_hello, peer(), 3, now));
+    TcpChannelSession with_audio(id(),9,peer().certificate_sha256,
+        {true,true,false,false,true},expires);
+    check(!with_audio.attach(audio_hello, peer(), 3, now));
+    check(with_audio.attach({TcpChannel::visual,id(),9}, peer(), 1, now));
+    check(with_audio.attach({TcpChannel::control,id(),9}, peer(), 2, now));
+    auto wrong_audio = audio_hello;
+    ++wrong_audio.generation;
+    check(!with_audio.attach(wrong_audio, peer(), 3, now));
+    auto other_peer = peer();
+    other_peer.certificate_sha256[1] = 1;
+    check(!with_audio.attach(audio_hello, other_peer, 3, now));
+    check(with_audio.attach(audio_hello, peer(), 3, now));
+    check(!with_audio.attach(audio_hello, peer(), 4, now));
+    with_audio.disconnect(3);
+    check(!with_audio.active(TcpChannel::audio, 3, now));
+    check(with_audio.active(TcpChannel::visual, 1, now));
+    check(decode_channel_admission(encode_channel_admission(
+        {id(),9,{true,true,false,false,true}})).grants.system_audio);
+    rwn::audio::PcmFrame pcm;
+    pcm.interleaved_samples.resize(rwn::audio::desktop_pcm_bytes / 2);
+    pcm.interleaved_samples[0] = -32768;
+    pcm.interleaved_samples[1] = 32767;
+    const auto audio_wire = rwn::audio::encode_desktop_pcm(pcm);
+    check(audio_wire[0] == std::byte{0} && audio_wire[1] == std::byte{128});
+    check(rwn::audio::decode_desktop_pcm(audio_wire).interleaved_samples == pcm.interleaved_samples);
     session.disconnect(3); // An unrelated connection cannot revoke desktop.
     check(session.active(TcpChannel::visual, 1, now));
     check(!session.input_allowed(2, now)); // Control ACK is not input permission.
@@ -126,7 +154,7 @@ inline void security() {
         rejects([&]{static_cast<void>(decode_channel_admission(broken));});
     }
     for (unsigned flags=0;flags<256;++flags) {
-        if (flags==3 || flags==7 || flags==15) continue; // Explicit interactive clipboard policy.
+        if (flags==3 || flags==7 || flags==15 || flags==19 || flags==23 || flags==31) continue;
         auto broken=admission; broken[5]=std::byte{static_cast<unsigned char>(flags)};
         rejects([&]{static_cast<void>(decode_channel_admission(broken));});
     }
@@ -221,7 +249,7 @@ inline void security() {
     hello.channel = TcpChannel::control;
     check(!session.attach(hello, peer(), 1, now)); // Must be a distinct socket.
     check(session.attach(hello, peer(), 2, now));
-    hello.channel = static_cast<TcpChannel>(3); // Agent belongs to SSH, not TCP.
+    hello.channel = static_cast<TcpChannel>(4); // Agent belongs to SSH, not TCP.
     rejects([&] { (void)session.attach(hello, peer(), 3, now); });
     auto agent_wire = bytes; agent_wire[5] = std::byte{3};
     rejects([&] { (void)decode_channel_hello(agent_wire); });

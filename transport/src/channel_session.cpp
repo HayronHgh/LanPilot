@@ -10,7 +10,7 @@ template<class T> bool nonzero(const T& bytes) {
 }
 std::size_t index(TcpChannel channel) {
     const auto value = static_cast<unsigned>(channel);
-    if (value < 1 || value > 2) throw std::invalid_argument("unknown TCP channel");
+    if (value < 1 || value > 3) throw std::invalid_argument("unknown TCP channel");
     return value - 1;
 }
 void validate(const ChannelHello& hello) {
@@ -57,6 +57,7 @@ std::array<std::byte, channel_admission_bytes> encode_channel_admission(const Ch
     out[0]=std::byte{'L'}; out[1]=std::byte{'P'}; out[2]=std::byte{'A'}; out[3]=std::byte{'1'};
     out[4]=std::byte{1}; out[5]=admission.grants.desktop_input ? std::byte{7} : std::byte{3};
     if(admission.grants.text_clipboard)out[5]|=std::byte{8};
+    if(admission.grants.system_audio)out[5]|=std::byte{16};
     for (std::size_t i=0;i<16;++i) out[8+i]=std::byte{admission.session_id[i]};
     for (std::size_t i=0;i<8;++i)
         out[24+i]=std::byte{static_cast<std::uint8_t>(admission.generation >> ((7-i)*8))};
@@ -65,10 +66,12 @@ std::array<std::byte, channel_admission_bytes> encode_channel_admission(const Ch
 ChannelAdmission decode_channel_admission(std::span<const std::byte> bytes) {
     if (bytes.size()!=channel_admission_bytes || bytes[0]!=std::byte{'L'} || bytes[1]!=std::byte{'P'} ||
         bytes[2]!=std::byte{'A'} || bytes[3]!=std::byte{'1'} || bytes[4]!=std::byte{1} ||
-        (bytes[5]!=std::byte{3} && bytes[5]!=std::byte{7} && bytes[5]!=std::byte{15}) || bytes[6]!=std::byte{} || bytes[7]!=std::byte{})
+        ((bytes[5]&~std::byte{16})!=std::byte{3} && (bytes[5]&~std::byte{16})!=std::byte{7} &&
+         (bytes[5]&~std::byte{16})!=std::byte{15}) || bytes[6]!=std::byte{} || bytes[7]!=std::byte{})
         throw std::invalid_argument("invalid desktop admission framing");
     ChannelAdmission result;
-    result.grants={true,true,(bytes[5]&std::byte{4})!=std::byte{},(bytes[5]&std::byte{8})!=std::byte{}};
+    result.grants={true,true,(bytes[5]&std::byte{4})!=std::byte{},(bytes[5]&std::byte{8})!=std::byte{},
+        (bytes[5]&std::byte{16})!=std::byte{}};
     for (std::size_t i=0;i<16;++i) result.session_id[i]=std::to_integer<std::uint8_t>(bytes[8+i]);
     for (std::size_t i=0;i<8;++i) result.generation=(result.generation<<8)|std::to_integer<std::uint8_t>(bytes[24+i]);
     validate({TcpChannel::visual,result.session_id,result.generation});
@@ -100,7 +103,8 @@ bool TcpChannelSession::attach(const ChannelHello& hello,
     validate(hello);
     validate_authenticated_peer_evidence(verified_peer);
     const auto slot = index(hello.channel);
-    const std::array allowed{grants_.visual, grants_.control};
+    const std::array allowed{grants_.visual, grants_.control,
+        grants_.system_audio && connections_[0] != 0 && connections_[1] != 0};
     if (revoked_ || now >= expires_at_ || hello.session_id != id_ ||
         hello.generation != generation_ || verified_peer.certificate_sha256 != peer_ ||
         !allowed[slot] || connection_id == 0 || connections_[slot] != 0 ||
@@ -117,6 +121,7 @@ bool TcpChannelSession::active(TcpChannel channel, std::uint64_t connection_id,
 void TcpChannelSession::disconnect(std::uint64_t connection_id) {
     if (connection_id == 0) return;
     if (connections_[0] == connection_id || connections_[1] == connection_id) revoke();
+    else if (connections_[2] == connection_id) connections_[2] = 0;
 }
 bool TcpChannelSession::input_allowed(std::uint64_t connection_id, Clock::time_point now) const {
     return grants_.desktop_input && connections_[0] != 0 &&

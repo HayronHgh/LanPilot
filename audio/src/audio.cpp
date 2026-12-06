@@ -2,11 +2,38 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace rwn::audio {
+
+std::array<std::byte, desktop_pcm_bytes> encode_desktop_pcm(const PcmFrame& frame) {
+    validate_pcm_frame(frame);
+    if (frame.channels != opus_channels || frame.samples_per_channel != opus_frame_samples)
+        throw std::invalid_argument("unexpected desktop audio format");
+    std::array<std::byte, desktop_pcm_bytes> result{};
+    for (std::size_t i = 0; i < frame.interleaved_samples.size(); ++i) {
+        const auto sample = static_cast<std::uint16_t>(frame.interleaved_samples[i]);
+        result[2*i] = static_cast<std::byte>(sample & 0xffU);
+        result[2*i+1] = static_cast<std::byte>(sample >> 8U);
+    }
+    return result;
+}
+
+PcmFrame decode_desktop_pcm(std::span<const std::byte, desktop_pcm_bytes> bytes) {
+    PcmFrame frame;
+    frame.interleaved_samples.resize(desktop_pcm_bytes / 2);
+    for (std::size_t i = 0; i < frame.interleaved_samples.size(); ++i) {
+        const auto sample = static_cast<std::uint16_t>(
+            std::to_integer<unsigned>(bytes[2*i]) |
+            (std::to_integer<unsigned>(bytes[2*i+1]) << 8U));
+        frame.interleaved_samples[i] = std::bit_cast<std::int16_t>(sample);
+    }
+    return frame;
+}
+
 namespace {
 
 constexpr std::array<std::byte, 4> magic{
