@@ -251,7 +251,7 @@ inline void security() {
     check(session.attach(hello, peer(), 2, now));
     hello.channel = static_cast<TcpChannel>(4); // Agent belongs to SSH, not TCP.
     rejects([&] { (void)session.attach(hello, peer(), 3, now); });
-    auto agent_wire = bytes; agent_wire[5] = std::byte{3};
+    auto agent_wire = bytes; agent_wire[5] = std::byte{4};
     rejects([&] { (void)decode_channel_hello(agent_wire); });
     check(!session.active(TcpChannel::visual, 1, expires));
     session.disconnect(1);
