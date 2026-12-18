@@ -2288,18 +2288,22 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
 #endif
         }
 #if defined(_WIN32)
-        if (argc == 3 && std::string_view(argv[1]) == "--host-windows") {
+        if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--host-windows") {
             const std::string_view control = argv[2];
             if (control != "view-only" && control != "interactive")
                 throw std::invalid_argument("invalid Windows LAN control policy");
             static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
-            return rwn::preview::stream_paired_windows_lan(control == "interactive");
+            if (argc == 4 && std::string_view(argv[3]) != "--system-audio")
+                throw std::invalid_argument("unknown Windows LAN host option");
+            return rwn::preview::stream_paired_windows_lan(control == "interactive", argc == 4);
         }
-        if (argc == 9 && std::string_view(argv[1]) == "--stream-windows-lan") {
+        if ((argc == 9 || argc == 10) && std::string_view(argv[1]) == "--stream-windows-lan") {
             static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
             const std::string_view control = argv[8];
             if (control != "view-only" && control != "interactive")
                 throw std::invalid_argument("invalid Windows LAN control policy");
+            if (argc == 10 && std::string_view(argv[9]) != "--system-audio")
+                throw std::invalid_argument("unknown Windows LAN host option");
             using namespace rwn::platform::windows;
             return rwn::preview::stream_windows_lan({
                 .server_certificate_sha1 = parse_schannel_sha1_thumbprint(argv[4]),
@@ -2307,7 +2311,7 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
                 .root_der = rwn::preview::read_windows_host_der(argv[6]),
                 .crl_der = rwn::preview::read_windows_host_der(argv[7]),
             }, argv[2], static_cast<std::uint16_t>(parse_u32(argv[3], 1, 65535, "TLS port")),
-                control == "interactive");
+                control == "interactive", argc == 10);
         }
 #endif
         if (argc == 2 && std::string_view(argv[1]) == "--probe-desktop") {

@@ -92,6 +92,7 @@ public:
         check_stop();
         if (io_[2]) {
             audio_worker_ = std::jthread([this](std::stop_token stop) {
+                std::uint64_t played{};
                 try {
                     platform::windows::WindowsAudioPlayback playback;
                     std::array<std::byte, audio::desktop_pcm_bytes> pcm{};
@@ -99,11 +100,18 @@ public:
                         if (!io_[2]->wait_message_start(100ms)) continue;
                         io_[2]->read_exact(pcm, 100ms);
                         playback.play(audio::decode_desktop_pcm(pcm), 100ms);
+                        ++played;
                     }
+                } catch (const transport::TlsTransportInterrupted& error) {
+                    if (!stop.stop_requested() &&
+                        error.reason() != transport::TlsTransportInterrupted::Reason::cancelled &&
+                        error.reason() != transport::TlsTransportInterrupted::Reason::closed)
+                        std::cerr << "LanPilot audio stopped: " << error.what() << '\n';
                 } catch (const std::exception& error) {
                     if (!stop.stop_requested()) std::cerr << "LanPilot audio stopped: " << error.what() << '\n';
                 }
                 channels_[2]->cancel();
+                std::cerr << "LanPilot audio frames_played=" << played << '\n';
             });
         }
     }

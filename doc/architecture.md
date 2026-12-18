@@ -58,6 +58,13 @@ on the Viewer. Use `interactive` for explicitly authorized input.
 
 ## Optional system audio
 
+For Windows-to-Windows, check **Share this computer's system audio** on the
+host's Windows LAN panel before starting sharing, or append `--system-audio`
+to `--host-windows`. The default is off. WASAPI loopback captures the host's
+default system output, and the paired Viewer opens a separate authenticated
+audio socket. This also works with view-only connections. Stop sharing to
+change the host's audio permission for the next session.
+
 For a development session with matching Mac and Windows builds, append
 `--system-audio` to the Mac agent's existing `--stream-visual-tls` arguments,
 after the client OCSP response path. It can be used with `--clipboard-text`.

@@ -4,6 +4,7 @@
 #include "rwn/core/enrollment_credentials.hpp"
 #include "rwn/core/enrollment_status.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
+#include "rwn/platform/windows/audio_runtime.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/enrollment_identity.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
@@ -69,7 +70,8 @@ inline std::vector<std::byte> read_windows_host_der(const std::filesystem::path&
 
 inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener& listener,
                                     const bool interactive, core::CancellationToken host_stop,
-                                    const std::chrono::milliseconds accept_timeout) {
+                                    const std::chrono::milliseconds accept_timeout,
+                                    const bool allow_audio = false) {
     using namespace std::chrono_literals;
     using namespace desktop;
     using Clock = std::chrono::steady_clock;
@@ -85,26 +87,64 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
         throw std::runtime_error("desktop session random generation failed");
     constexpr std::uint64_t generation = 1;
     const auto expires = Clock::now() + 30min;
-    const transport::ChannelGrants grants{true, true, interactive};
+    const transport::ChannelGrants grants{
+        .visual = true, .control = true, .desktop_input = interactive, .system_audio = allow_audio,
+    };
     transport::TcpChannelSession admission(id, generation, visual->peer().certificate_sha256,
                                            grants, expires);
     visual_io.write_all(transport::encode_channel_hello(
         {transport::TcpChannel::visual, id, generation}), 5s);
     const auto admit = [&](transport::TlsStreamIo& io, transport::TlsByteChannel& channel,
-                           const transport::TcpChannel role, const std::uint64_t socket_id) {
+                           const transport::TcpChannel role, const std::uint64_t socket_id,
+                           const std::chrono::milliseconds timeout) {
         std::array<std::byte, transport::channel_hello_bytes> wire{};
-        io.read_exact(wire, 5s);
+        io.read_exact(wire, timeout);
         const auto hello = transport::decode_channel_hello(wire);
         if (hello.channel != role || io.buffered_bytes() != 0 ||
             !admission.attach(hello, channel.peer(), socket_id, Clock::now()))
             throw std::runtime_error("Windows desktop channel admission failed");
-        io.write_all(wire, 5s);
+        io.write_all(wire, timeout);
     };
-    admit(visual_io, *visual, transport::TcpChannel::visual, 1);
-    admit(control_io, *control, transport::TcpChannel::control, 2);
+    admit(visual_io, *visual, transport::TcpChannel::visual, 1, 5s);
+    admit(control_io, *control, transport::TcpChannel::control, 2, 5s);
     const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
     platform::windows::WindowsDesktopCaptureBackend capture;
     control_io.write_all(transport::encode_channel_admission({id, generation, grants}), 5s);
+
+    std::unique_ptr<transport::TlsByteChannel> audio_channel;
+    std::jthread audio_worker;
+    if (allow_audio) {
+        try {
+            audio_channel = listener.accept(3s, host_stop);
+            core::CancellationCallback stop_audio(host_stop, [&] { audio_channel->cancel(); });
+            transport::TlsStreamIo io(*audio_channel);
+            admit(io, *audio_channel, transport::TcpChannel::audio, 3, 2s);
+            audio_worker = std::jthread([&, channel = audio_channel.get()](std::stop_token stop) {
+                std::uint64_t written{};
+                try {
+                    core::CancellationCallback cancel_audio(host_stop, [channel] { channel->cancel(); });
+                    std::stop_callback interrupt(stop, [channel] { channel->cancel(); });
+                    platform::windows::WindowsAudioLoopbackCapture audio_capture;
+                    transport::TlsStreamIo audio_io(*channel);
+                    while (!stop.stop_requested() && !host_stop.stop_requested()) {
+                        if (const auto frame = audio_capture.capture(40ms)) {
+                            audio_io.write_all(audio::encode_desktop_pcm(frame->frame), 100ms);
+                            ++written;
+                        }
+                    }
+                } catch (const std::exception& error) {
+                    if (!stop.stop_requested() && !host_stop.stop_requested())
+                        std::cerr << "Windows system audio stopped: " << error.what() << '\n';
+                }
+                channel->cancel();
+                std::cerr << "Windows system audio frames_written=" << written << '\n';
+            });
+        } catch (const std::exception& error) {
+            audio_channel.reset();
+            if (host_stop.stop_requested()) throw;
+            std::cerr << "Windows system audio unavailable: " << error.what() << '\n';
+        }
+    }
 
     std::mutex mutex;
     std::condition_variable changed;
@@ -311,13 +351,13 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
 
 inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOptions& credentials,
                               const std::string_view bind, const std::uint16_t port,
-                              const bool interactive) {
+                              const bool interactive, const bool allow_audio) {
     platform::windows::SchannelDesktopListener listener(credentials, bind, port);
     std::cerr << "LanPilot Windows host is listening on " << bind << ':' << port << '\n';
-    return serve_windows_lan_session(listener, interactive, {}, std::chrono::minutes{2});
+    return serve_windows_lan_session(listener, interactive, {}, std::chrono::minutes{2}, allow_audio);
 }
 
-inline int stream_paired_windows_lan(const bool interactive,
+inline int stream_paired_windows_lan(const bool interactive, const bool allow_audio,
                                     core::CancellationToken host_stop = {},
                                     const std::function<void(std::string_view)>& ready = {}) {
     namespace win = platform::windows;
@@ -393,7 +433,7 @@ inline int stream_paired_windows_lan(const bool interactive,
         if (now() >= expires)
             throw std::runtime_error("Windows host credentials need refresh. Stop and start sharing again.");
         try {
-            static_cast<void>(serve_windows_lan_session(desktop_listener, interactive, host_stop, 5s));
+            static_cast<void>(serve_windows_lan_session(desktop_listener, interactive, host_stop, 5s, allow_audio));
         } catch (const transport::TlsTransportInterrupted& error) {
             if (host_stop.stop_requested()) break;
             if (error.reason() != transport::TlsTransportInterrupted::Reason::timeout &&

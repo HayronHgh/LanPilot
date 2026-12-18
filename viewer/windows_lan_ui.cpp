@@ -8,13 +8,13 @@
 
 namespace {
 
-enum ControlId { pair_host = 101, pair_client, start_host, stop_host, connect };
+enum ControlId { pair_host = 101, pair_client, start_host, stop_host, connect, system_audio };
 constexpr auto host_ready = WM_APP + 110;
 constexpr auto host_done = WM_APP + 111;
 
 struct State {
     HWND window{}, address{}, control{}, status{}, pair_host_button{}, pair_client_button{};
-    HWND start_button{}, stop_button{}, connect_button{};
+    HWND start_button{}, stop_button{}, connect_button{}, audio{};
     HFONT font{};
     std::thread worker;
     std::optional<rwn::core::CancellationSource> stop;
@@ -41,7 +41,7 @@ bool interactive(const State& state) {
 }
 
 void host_controls(const State& state, const bool sharing) {
-    for (auto handle : {state.address, state.control, state.pair_host_button,
+    for (auto handle : {state.address, state.control, state.audio, state.pair_host_button,
                         state.pair_client_button, state.start_button, state.connect_button})
         EnableWindow(handle, !sharing);
     EnableWindow(state.stop_button, sharing);
@@ -85,9 +85,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             try {
                 state->stop.emplace();
                 state->worker_error.clear();
-                state->worker = std::thread([state, allow_input=interactive(*state)] {
+                const bool allow_audio = SendMessageW(state->audio, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                state->worker = std::thread([state, allow_input=interactive(*state), allow_audio] {
                     try {
-                        rwn::preview::stream_paired_windows_lan(allow_input, state->stop->token(),
+                        rwn::preview::stream_paired_windows_lan(allow_input, allow_audio, state->stop->token(),
                             [state](std::string_view) { PostMessageW(state->window, host_ready, 0, 0); });
                     } catch (const std::exception& error) {
                         state->worker_error = widen(error.what());
@@ -152,7 +153,7 @@ void open_panel(State& state, const bool check_only) {
     if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         throw std::runtime_error("Could not register the Windows LAN window");
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT bounds{0, 0, 620, 300};
+    RECT bounds{0, 0, 620, 330};
     AdjustWindowRectEx(&bounds, style, FALSE, WS_EX_DLGMODALFRAME);
     if (!CreateWindowExW(WS_EX_DLGMODALFRAME, class_name, L"LanPilot - Windows LAN",
             style, CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top,
@@ -173,10 +174,11 @@ void open_panel(State& state, const bool check_only) {
     state.pair_host_button = control(L"BUTTON", L"Pair this computer as host", WS_TABSTOP, 24, 86, 276, 34, pair_host);
     state.pair_client_button = control(L"BUTTON", L"Pair with a Windows host", WS_TABSTOP, 318, 86, 276, 34, pair_client);
     state.control = control(L"BUTTON", L"Enable keyboard and mouse control", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 137, 570, 24);
-    state.start_button = control(L"BUTTON", L"Start sharing", WS_TABSTOP, 24, 177, 175, 34, start_host);
-    state.stop_button = control(L"BUTTON", L"Stop sharing", WS_TABSTOP, 220, 177, 175, 34, stop_host);
-    state.connect_button = control(L"BUTTON", L"Connect to saved Windows host", BS_MULTILINE | WS_TABSTOP, 416, 177, 178, 54, connect);
-    state.status = control(L"STATIC", L"The address is needed only the first time you pair.", 0, 24, 247, 570, 42);
+    state.audio = control(L"BUTTON", L"Share this computer's system audio", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 167, 570, 24, system_audio);
+    state.start_button = control(L"BUTTON", L"Start sharing", WS_TABSTOP, 24, 207, 175, 34, start_host);
+    state.stop_button = control(L"BUTTON", L"Stop sharing", WS_TABSTOP, 220, 207, 175, 34, stop_host);
+    state.connect_button = control(L"BUTTON", L"Connect to saved Windows host", BS_MULTILINE | WS_TABSTOP, 416, 207, 178, 54, connect);
+    state.status = control(L"STATIC", L"The address is needed only the first time you pair.", 0, 24, 277, 570, 42);
     host_controls(state, false);
     if (!check_only) {
         ShowWindow(state.window, SW_SHOW);
@@ -216,8 +218,9 @@ int check_windows_lan_layout() {
     RECT client{};
     GetClientRect(state.window, &client);
     bool okay = !IsWindowVisible(state.window) && !interactive(state) &&
+        SendMessageW(state.audio, BM_GETCHECK, 0, 0) == BST_UNCHECKED &&
         IsWindowEnabled(state.start_button) && !IsWindowEnabled(state.stop_button);
-    for (auto handle : {state.address, state.control, state.status, state.pair_host_button,
+    for (auto handle : {state.address, state.control, state.audio, state.status, state.pair_host_button,
                         state.pair_client_button, state.start_button, state.stop_button, state.connect_button}) {
         RECT child{};
         okay &= GetWindowRect(handle, &child) != FALSE;
@@ -226,9 +229,9 @@ int check_windows_lan_layout() {
     }
     host_controls(state, true);
     okay &= !IsWindowEnabled(state.start_button) && !IsWindowEnabled(state.connect_button) &&
-        IsWindowEnabled(state.stop_button) && !IsWindowEnabled(state.control);
+        IsWindowEnabled(state.stop_button) && !IsWindowEnabled(state.control) && !IsWindowEnabled(state.audio);
     DestroyWindow(state.window);
     if (state.font) DeleteObject(state.font);
-    std::printf("windows_lan_layout=%s window_shown=0 network=0 control_default_off=1\n", okay ? "PASS" : "FAIL");
+    std::printf("windows_lan_layout=%s window_shown=0 network=0 control_default_off=1 audio_default_off=1\n", okay ? "PASS" : "FAIL");
     return okay ? 0 : 1;
 }
