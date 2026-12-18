@@ -1,6 +1,7 @@
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/transport/tls_stream_io.hpp"
 #include "../viewer/tls_preview.hpp"
+#include "../desktop-agent/windows_lan_host.hpp"
 
 #include <array>
 #include <charconv>
@@ -30,6 +31,42 @@ std::uint16_t port(const std::string_view value) {
 }  // namespace
 
 int main(const int argc, const char* const argv[]) {
+    if (argc == 7 && std::string_view(argv[1]) == "--desktop-reopen") {
+        using namespace rwn;
+        using namespace rwn::platform::windows;
+        using namespace std::chrono_literals;
+        try {
+            static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+            SchannelDesktopListener listener({
+                parse_schannel_sha1_thumbprint(argv[3]),
+                parse_schannel_sha256_fingerprint(argv[4]),
+                viewer::TlsPreviewConnection::read_der(argv[5]),
+                viewer::TlsPreviewConnection::read_der(argv[6]),
+            }, "127.0.0.1", port(argv[2]));
+            std::cerr << "LanPilot Windows host is listening on loopback\n";
+            for (unsigned session = 0; session < 2; ++session) {
+                static_cast<void>(preview::serve_windows_lan_session(listener, false, {}, 15s));
+                std::cerr << "desktop_session_closed=" << (session + 1) << '\n';
+            }
+            core::CancellationSource stop;
+            std::jthread cancel([&] {
+                std::this_thread::sleep_for(100ms);
+                stop.request_stop();
+            });
+            bool stopped = false;
+            try { static_cast<void>(preview::serve_windows_lan_session(listener, false, stop.token(), 10s)); }
+            catch (const transport::TlsTransportInterrupted& error) {
+                stopped = error.reason() == transport::TlsTransportInterrupted::Reason::cancelled;
+                if (!stopped) throw;
+            }
+            if (!stopped) throw std::runtime_error("idle listener did not stop");
+            std::cerr << "desktop_reopen=PASS sessions=2 idle_cancelled=1\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "desktop_reopen=FAIL " << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 8 && std::string_view(argv[1]) == "--desktop-tls") {
         using namespace rwn;
         using namespace rwn::platform::windows;

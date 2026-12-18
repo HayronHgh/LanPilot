@@ -125,6 +125,18 @@ struct ViewerLaunchOptions {
     std::filesystem::path visual_trace_path;
 };
 
+ViewerLaunchOptions windows_lan_options(const bool interactive) {
+    auto connection = rwn::platform::windows::saved_windows_lan_connection();
+    ViewerLaunchOptions options;
+    options.tls = options.native_status = options.windows_lan = true;
+    options.exact_only = options.visual_protocol = options.raw_rect_experimental = true;
+    options.lan_quality = true;
+    options.interactive = interactive;
+    options.tls_endpoint = std::move(connection.endpoint);
+    options.tls_options = std::move(connection.options);
+    return options;
+}
+
 ViewerLaunchOptions parse_launch_options(
     const int argc, wchar_t** argv) {
     if (argc >= 2 && std::wstring_view(argv[1]) == L"--connect-windows") {
@@ -132,14 +144,7 @@ ViewerLaunchOptions parse_launch_options(
             (std::wstring_view(argv[2]) != L"view-only" && std::wstring_view(argv[2]) != L"interactive") ||
             (argc == 5 && std::wstring_view(argv[3]) != L"--probe-seconds"))
             throw std::invalid_argument("Windows Viewer requires a saved connection and a control mode");
-        auto connection = rwn::platform::windows::saved_windows_lan_connection();
-        ViewerLaunchOptions options;
-        options.tls = options.native_status = options.windows_lan = true;
-        options.exact_only = options.visual_protocol = options.raw_rect_experimental = true;
-        options.lan_quality = true;
-        options.interactive = std::wstring_view(argv[2]) == L"interactive";
-        options.tls_endpoint = std::move(connection.endpoint);
-        options.tls_options = std::move(connection.options);
+        auto options = windows_lan_options(std::wstring_view(argv[2]) == L"interactive");
         if (argc == 5) options.probe_seconds = parse_u32(argv[4], 1, 60, "probe seconds");
         return options;
     }
@@ -557,7 +562,7 @@ struct ViewerState {
             throw std::runtime_error("invalid compositor Present receipt");
         successful_present_receipts.fetch_add(1,std::memory_order_relaxed);
     }
-    std::wstring status{L"Connecting to Mac preview..."};
+    std::wstring status{L"Connecting to the paired computer..."};
     std::wstring title{L"Remote Workspace Viewer - View Only"};
     std::wstring remote_metrics;
     std::wstring snapshot_metrics;
@@ -2326,8 +2331,8 @@ void frame_reader_loop(
             });
         }
         if (!state.stopping) {
-            state.set_status(L"Mac preview stream ended");
-            if (state.tls) state.report_tls_failure(rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::closed,"Mac stream ended"));
+            state.set_status(L"Desktop stream ended");
+            if (state.tls) state.report_tls_failure(rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::closed,"desktop stream ended"));
         }
         if (state.tls) state.tls->cancel();
     } catch (const std::exception& error) {
@@ -2986,7 +2991,7 @@ LRESULT CALLBACK window_procedure(
 
 
 bool wait_for_reconnect(HWND window,std::chrono::milliseconds delay){
-    SetWindowTextW(window,L"LanPilot - Reconnecting to your paired Mac... Close this window to cancel.");
+    SetWindowTextW(window,L"LanPilot - Reconnecting to the paired computer. Close this window to cancel.");
     InvalidateRect(window,nullptr,TRUE);
     const auto deadline=std::chrono::steady_clock::now()+delay;
     while(IsWindow(window)){
@@ -3023,9 +3028,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
         state.video_liveness_enabled.store(
             !options.exact_only, std::memory_order_relaxed);
         state.verify_exact_pixels = options.verify_exact_pixels;
-        state.status = options.interactive
-            ? L"Connecting to Mac interactive preview..."
-            : L"Connecting to Mac preview...";
+        state.status = L"Connecting to the paired computer...";
         state.renderer =
             std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
         state.renderer->set_scale_mode(options.scale_mode);
@@ -3200,6 +3203,9 @@ int WINAPI wWinMain(
         int argc{};
         auto** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (argv == nullptr) throw std::runtime_error("parse command line failed");
+        if(argc==2 && std::wstring_view(argv[1])==L"--check-windows-lan-layout"){
+            hidden_probe=true;LocalFree(argv);return check_windows_lan_layout();
+        }
         if(argc==2 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             LocalFree(argv);return run_pairing_client_ui(L"127.0.0.1",true);
         }
@@ -3223,7 +3229,8 @@ int WINAPI wWinMain(
         }
         for (int index = 1; index < argc; ++index)
             if (std::wstring_view(argv[index]) == L"--probe-seconds") hidden_probe = true;
-        if (argc < 4 && !(argc >= 2 && std::wstring_view(argv[1]) == L"--connect-windows")) {
+        const bool windows_panel = argc==1 || (argc==2 && std::wstring_view(argv[1])==L"--windows-lan");
+        if (!windows_panel && argc < 4 && !(argc >= 2 && std::wstring_view(argv[1]) == L"--connect-windows")) {
             LocalFree(argv);
             if (hidden_probe) return 64;
             MessageBoxW(
@@ -3243,13 +3250,26 @@ int WINAPI wWinMain(
             return 64;
         }
         ViewerLaunchOptions options;
-        try {
-            options = parse_launch_options(argc, argv);
-        } catch (...) {
+        if(windows_panel){
             LocalFree(argv);
-            throw;
+            for(;;){
+                const auto choice=run_windows_lan_ui();
+                if(choice==WindowsLanChoice::closed)return 0;
+                try{options=windows_lan_options(choice==WindowsLanChoice::control);break;}
+                catch(const std::exception&){
+                    MessageBoxW(nullptr,L"Saved Windows pairing is unavailable. Pair with the Windows host and try again.",
+                                L"LanPilot Windows LAN",MB_OK|MB_ICONERROR);
+                }
+            }
+        }else{
+            try {
+                options = parse_launch_options(argc, argv);
+            } catch (...) {
+                LocalFree(argv);
+                throw;
+            }
+            LocalFree(argv);
         }
-        LocalFree(argv);
 
         launcher_managed_errors=options.launcher_managed_errors;
         const wchar_t class_name[] = L"RwnPreviewWindow";
@@ -3279,7 +3299,7 @@ int WINAPI wWinMain(
             if(result!=reconnect_session_exit)return result;
             if(connected_at)reconnect.connected(*connected_at);
             const auto delay=reconnect.interrupted(rwn::desktop::SessionReconnectPolicy::Clock::now());
-            if(!delay)throw std::runtime_error("Unable to reconnect to the paired Mac. Check its power and LAN connection, then open LanPilot again. Your saved pairing is unchanged.");
+            if(!delay)throw std::runtime_error("Unable to reconnect to the paired computer. Check that it is awake and sharing on the LAN, then open LanPilot again.");
             std::cerr<<"tls_reconnect attempt="<<reconnect.attempts()<<" delay_ms="<<delay->count()<<" fresh_session=1 input_replay=0\n";
             if(!wait_for_reconnect(window,*delay))return 0;
             resumed=true;

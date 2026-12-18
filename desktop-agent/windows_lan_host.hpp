@@ -67,16 +67,16 @@ inline std::vector<std::byte> read_windows_host_der(const std::filesystem::path&
     return bytes;
 }
 
-inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOptions& credentials,
-                              const std::string_view bind, const std::uint16_t port,
-                              const bool interactive) {
+inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener& listener,
+                                    const bool interactive, core::CancellationToken host_stop,
+                                    const std::chrono::milliseconds accept_timeout) {
     using namespace std::chrono_literals;
     using namespace desktop;
     using Clock = std::chrono::steady_clock;
-    platform::windows::SchannelDesktopListener listener(credentials, bind, port);
-    std::cerr << "LanPilot Windows host is listening on " << bind << ':' << port << '\n';
-    auto visual = listener.accept(2min);
-    auto control = listener.accept(10s);
+    auto visual = listener.accept(accept_timeout, host_stop);
+    core::CancellationCallback stop_visual(host_stop, [&]() noexcept { visual->cancel(); });
+    auto control = listener.accept(10s, host_stop);
+    core::CancellationCallback stop_control(host_stop, [&]() noexcept { control->cancel(); });
     transport::TlsStreamIo visual_io(*visual);
     transport::TlsStreamIo control_io(*control);
     transport::ChannelSessionId id{};
@@ -123,7 +123,7 @@ inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOpti
         };
         try {
             std::uint64_t sequence{};
-            while (!stop.stop_requested() && Clock::now() < expires) {
+            while (!stop.stop_requested() && !host_stop.stop_requested() && Clock::now() < expires) {
                 if (!control_io.wait_message_start(100ms)) continue;
                 std::array<std::byte, reverse_control_header_size> wire{};
                 control_io.read_exact(wire, 2s);
@@ -133,7 +133,7 @@ inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOpti
                 std::vector<std::byte> payload(header.payload_size);
                 control_io.read_exact(payload, 2s);
                 validate_reverse_control_payload(header, payload);
-                if (stop.stop_requested() || Clock::now() >= expires) break;
+                if (stop.stop_requested() || host_stop.stop_requested() || Clock::now() >= expires) break;
                 if (header.type == ReverseControlType::input_event ||
                     header.type == ReverseControlType::release_all_input) {
                     if (!interactive || MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) != primary)
@@ -209,7 +209,7 @@ inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOpti
         visual_io.write_all(payload, 2s);
     };
     try {
-        while (Clock::now() < expires) {
+        while (!host_stop.stop_requested() && Clock::now() < expires) {
             bool send_recovery{};
             {
                 std::unique_lock lock(mutex);
@@ -309,7 +309,17 @@ inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOpti
     return 0;
 }
 
-inline int stream_paired_windows_lan(const bool interactive) {
+inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOptions& credentials,
+                              const std::string_view bind, const std::uint16_t port,
+                              const bool interactive) {
+    platform::windows::SchannelDesktopListener listener(credentials, bind, port);
+    std::cerr << "LanPilot Windows host is listening on " << bind << ':' << port << '\n';
+    return serve_windows_lan_session(listener, interactive, {}, std::chrono::minutes{2});
+}
+
+inline int stream_paired_windows_lan(const bool interactive,
+                                    core::CancellationToken host_stop = {},
+                                    const std::function<void(std::string_view)>& ready = {}) {
     namespace win = platform::windows;
     namespace e = core::enrollment;
     namespace tcp = platform::enrollment;
@@ -319,6 +329,7 @@ inline int stream_paired_windows_lan(const bool interactive) {
     win::SchannelDesktopServerOptions credentials;
     std::array<std::byte, 4> address{};
     std::uint16_t port{};
+    e::Time expires{};
     {
         auto file = win::enrollment_journal(slot);
         auto keys = win::enrollment_key_store();
@@ -332,6 +343,7 @@ inline int stream_paired_windows_lan(const bool interactive) {
         port = saved->transcript.host.desktop_port;
         const auto time = now();
         const auto status = e::EnrollmentStatus::issue(*file, *keys, *identities, *verifier, time, true);
+        expires = status.expires;
         const auto local = e::CredentialInstaller::install(*file, *keys, *identities, *verifier, time);
         if (local.native_reference.size() != credentials.server_certificate_sha1.size())
             throw std::runtime_error("Saved Windows host identity is unavailable");
@@ -349,6 +361,7 @@ inline int stream_paired_windows_lan(const bool interactive) {
         ip += std::to_string(std::to_integer<unsigned>(octet));
     }
     auto status_listener = tcp::listen(address, tcp::pairing_port);
+    win::SchannelDesktopListener desktop_listener(credentials, ip, port);
     std::atomic_bool cancelled{};
     std::jthread status_worker([&](const std::stop_token stop) {
         std::stop_callback on_stop(stop, [&] { cancelled = true; });
@@ -374,7 +387,24 @@ inline int stream_paired_windows_lan(const bool interactive) {
             }
         }
     });
-    return stream_windows_lan(credentials, ip, port, interactive);
+    if (ready) ready(ip);
+    std::cerr << "LanPilot Windows host is listening on " << ip << ':' << port << '\n';
+    while (!host_stop.stop_requested()) {
+        if (now() >= expires)
+            throw std::runtime_error("Windows host credentials need refresh. Stop and start sharing again.");
+        try {
+            static_cast<void>(serve_windows_lan_session(desktop_listener, interactive, host_stop, 5s));
+        } catch (const transport::TlsTransportInterrupted& error) {
+            if (host_stop.stop_requested()) break;
+            if (error.reason() != transport::TlsTransportInterrupted::Reason::timeout &&
+                error.reason() != transport::TlsTransportInterrupted::Reason::closed)
+                std::cerr << "Windows desktop session ended: " << error.what() << '\n';
+        } catch (const std::exception& error) {
+            if (host_stop.stop_requested()) break;
+            std::cerr << "Windows desktop session ended: " << error.what() << '\n';
+        }
+    }
+    return 0;
 }
 
 } // namespace rwn::preview

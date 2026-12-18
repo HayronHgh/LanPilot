@@ -72,14 +72,17 @@ try {
         $tlsProfilePath=$layout.Profile
         if(-not (Test-Path -LiteralPath $tlsProfilePath -PathType Leaf)){$immediate=$false}
         $renewalProfile=Join-Path $DataRoot 'maintenance\trust-renewal.json'
+        $macMaintenanceRoot=''
         if(Test-Path -LiteralPath $renewalProfile -PathType Leaf){
-            $maintenanceScript=Join-Path $PSScriptRoot 'Invoke-LanPilotTrustMaintenance.ps1'
-            if(-not (Test-Path -LiteralPath $maintenanceScript -PathType Leaf)){
-                throw 'Trust maintenance component is missing. Reinstall the verified LanPilot package.'
-            }
-            $null=& $maintenanceScript -DataRoot $DataRoot -RequireReady
+            if($immediate){
+                $maintenanceScript=Join-Path $PSScriptRoot 'Invoke-LanPilotTrustMaintenance.ps1'
+                if(-not (Test-Path -LiteralPath $maintenanceScript -PathType Leaf)){
+                    throw 'Trust maintenance component is missing. Reinstall the verified LanPilot package.'
+                }
+                $null=& $maintenanceScript -DataRoot $DataRoot -RequireReady
+            }else{$macMaintenanceRoot=$DataRoot}
         }
-        & (Join-Path $PSScriptRoot 'Start-LanPilotTls.ps1') -ConfigPath $tlsProfilePath -ViewerPath (Join-Path $PSScriptRoot 'rwn-viewer.exe') -ConnectImmediately:$immediate -CheckLayout:$CheckLayout
+        & (Join-Path $PSScriptRoot 'Start-LanPilotTls.ps1') -ConfigPath $tlsProfilePath -ViewerPath (Join-Path $PSScriptRoot 'rwn-viewer.exe') -ConnectImmediately:$immediate -CheckLayout:$CheckLayout -MacMaintenanceRoot $macMaintenanceRoot
     }
 } catch {
     if($MigrateOnly){throw}

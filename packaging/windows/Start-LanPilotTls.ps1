@@ -2,7 +2,7 @@
 param([string]$ConfigPath='',[string]$ViewerPath='',
       [switch]$ConnectImmediately,[switch]$ValidateOnly,
       [switch]$CheckReadiness,[switch]$CheckLayout,[switch]$ExpectUnavailable,
-      [switch]$CheckEventLoop,[switch]$CheckViewerFailure)
+      [switch]$CheckEventLoop,[switch]$CheckViewerFailure,[string]$MacMaintenanceRoot='')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 if(-not $ViewerPath){$ViewerPath=Join-Path $PSScriptRoot 'rwn-viewer.exe'}
@@ -10,6 +10,7 @@ if(-not $ConfigPath){$ConfigPath=Join-Path ([Environment]::GetFolderPath('LocalA
 Import-Module (Join-Path $PSScriptRoot 'TlsConnectionSettings.psm1') -Force
 Assert-LanPilotLocalPath $ConfigPath
 Assert-LanPilotLocalPath $ViewerPath
+if($MacMaintenanceRoot){Assert-LanPilotLocalPath $MacMaintenanceRoot}
 if($ValidateOnly -and $CheckReadiness){throw 'Choose one diagnostic check.'}
 if($ValidateOnly -or $CheckReadiness){
     $saved=Read-LanPilotTlsSettings $ConfigPath
@@ -43,7 +44,8 @@ if((-not $ConnectImmediately) -or (-not $state.Ready) -or $CheckLayout -or $Chec
     $form.ClientSize=[Drawing.Size]::new(560,370)
     $form.StartPosition='CenterScreen'; $form.FormBorderStyle='FixedDialog'; $form.MaximizeBox=$false
     $form.AutoScaleMode='Dpi'; $form.Font=[Drawing.Font]::new('Segoe UI',10)
-    $label=[Windows.Forms.Label]::new(); $label.Text='Mac IP / hostname'; $label.SetBounds(24,28,500,22); $form.Controls.Add($label)
+    $label=[Windows.Forms.Label]::new(); $label.Text='Mac IP / hostname'; $label.SetBounds(24,28,310,22); $form.Controls.Add($label)
+    $windowsLan=[Windows.Forms.Button]::new(); $windowsLan.Text='Windows LAN'; $windowsLan.SetBounds(388,20,148,30); $form.Controls.Add($windowsLan)
     $address=[Windows.Forms.TextBox]::new(); $address.AccessibleName='Mac IP / hostname'; $address.MaxLength=253; $address.SetBounds(24,58,512,28); $form.Controls.Add($address)
     $control=[Windows.Forms.ComboBox]::new(); $control.AccessibleName='Connection permissions'; $control.DropDownStyle='DropDownList'
     $null=$control.Items.AddRange([object[]]@('View only','Control keyboard and mouse')); $control.SelectedIndex=0
@@ -67,11 +69,22 @@ if((-not $ConnectImmediately) -or (-not $state.Ready) -or $CheckLayout -or $Chec
         $connect.Text=if($state.Ready){'Connect'}else{'Pair with Mac'}
         $connect.Enabled=(-not $pairingBusy) -and ($state.Ready -or (Test-Path -LiteralPath $pairingPath -PathType Leaf))
         $address.Enabled=-not $pairingBusy
+        $windowsLan.Enabled=(-not $pairingBusy) -and ($null -eq $state.ViewerProcess)
         $clipboard.Enabled=$state.Ready -and $control.SelectedIndex -eq 1
         if(-not $clipboard.Enabled){$clipboard.Checked=$false}
         $retry.Text=if(-not $state.Ready -and (Test-Path -LiteralPath ($ConfigPath+'.recovery'))){'Repair connection'}else{'Check again'}
     }
     & $refresh
+    $windowsLan.Add_Click({
+        try {
+            $start=[Diagnostics.ProcessStartInfo]::new([IO.Path]::GetFullPath($ViewerPath))
+            $start.UseShellExecute=$false; $start.CreateNoWindow=$true
+            $start.Arguments='--windows-lan'
+            $panel=[Diagnostics.Process]::Start($start)
+            try {$form.Hide();$panel.WaitForExit()}
+            finally {$panel.Dispose();$form.Show()}
+        } catch {$status.Text='Cannot open Windows LAN: '+$_.Exception.Message;$status.ForeColor=[Drawing.Color]::Firebrick}
+    })
     $control.Add_SelectionChangeCommitted({$control.Tag='user-selected'; & $refresh})
     # Revalidate a failed startup without requiring an engineering repair step.
     # Stop polling once ready; preserve any IP/mode the user is editing.
@@ -110,6 +123,13 @@ if((-not $ConnectImmediately) -or (-not $state.Ready) -or $CheckLayout -or $Chec
                 $state.PairingProcess=[Diagnostics.Process]::Start($start); & $refresh
                 $status.Text='Compare the pairing information in the LanPilot pairing window and on your Mac.';return
             }
+            if($MacMaintenanceRoot){
+                $maintenanceScript=Join-Path $PSScriptRoot 'Invoke-LanPilotTrustMaintenance.ps1'
+                if(-not (Test-Path -LiteralPath $maintenanceScript -PathType Leaf)){
+                    throw 'Trust maintenance component is missing. Reinstall the verified LanPilot package.'
+                }
+                $null=& $maintenanceScript -DataRoot $MacMaintenanceRoot -RequireReady
+            }
             $candidate=$state.Settings | ConvertTo-Json | ConvertFrom-Json
             $candidate.host=$address.Text.Trim()
             $candidate.control=if($control.SelectedIndex -eq 1){'interactive'}else{'view-only'}
@@ -129,6 +149,7 @@ if((-not $ConnectImmediately) -or (-not $state.Ready) -or $CheckLayout -or $Chec
             $start.Arguments=(@($viewerArguments|ForEach-Object {'"'+$_+'"'}) -join ' ')
             $state.ViewerProcess=[Diagnostics.Process]::Start($start)
             $connect.Enabled=$false;$address.Enabled=$false;$control.Enabled=$false;$clipboard.Enabled=$false
+            $windowsLan.Enabled=$false
             $retry.Enabled=$false
             $status.ForeColor=[Drawing.Color]::DimGray
             $status.Text=('Connecting to '+$candidate.host+':'+$candidate.port+'...')
@@ -192,6 +213,7 @@ if((-not $ConnectImmediately) -or (-not $state.Ready) -or $CheckLayout -or $Chec
             return
         }
         if($CheckLayout){
+            if(-not $windowsLan.Enabled){throw 'The Windows LAN entry must be available independently of Mac pairing.'}
             if($ExpectUnavailable){
                 if($state.Ready -or $connect.Text -cne 'Pair with Mac'){throw 'Unavailable pairing allowed desktop connection'}
                 if(@($form.Controls | Where-Object {$_ -is [Windows.Forms.TextBox]}).Count -ne 1){throw 'Unavailable pairing exposes trust entry'}

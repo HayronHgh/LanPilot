@@ -39,18 +39,22 @@ byte-exact rectangular updates for changes within the rectangle budget.
 Larger updates use a fresh snapshot. Interactive control requires the host's
 explicit `interactive` setting and respects Windows session and input privileges.
 
-1. On the Windows host, run `rwn-viewer.exe --pair-windows-host <host-ip>`.
-2. On the Viewer device, run `rwn-viewer.exe --pair-windows-lan <host-ip>`.
-   Compare the displayed information and approve the pairing on both devices.
-   Only the first pairing needs an IP.
-3. In the host desktop session, run `rwn-desktop-agent.exe --host-windows view-only`.
-4. On the Viewer device, run `rwn-viewer.exe --connect-windows view-only`.
+1. Open **LanPilot → Windows LAN** on both computers. With the portable build,
+   open `rwn-viewer.exe`.
+2. Enter the host's private IPv4 address on both computers. Choose **Pair
+   this computer as host** on the host and **Pair with a Windows host** on the
+   Viewer. Approve after comparing the information on both screens.
+3. Click **Start sharing** on the host and **Connect to saved Windows host** on
+   the Viewer. Either device can select keyboard and mouse control before starting.
+   The host must allow it before the Viewer can use it.
+4. Close the Viewer when finished. The host keeps listening for the paired
+   computer until you click **Stop sharing** or close the host window.
 
 Both devices save native keys and pairing state for subsequent connections.
-Use `interactive` in both session commands when you want to share keyboard
-and mouse. The host preview handles one session per process. A development
-build with externally provisioned identities can still use `--stream-windows-lan`
-and `--tls`, with the original explicit certificate arguments.
+The host address is needed only for pairing. The CLI variants remain available:
+`--pair-windows-host <host-ip>`, `--pair-windows-lan <host-ip>`,
+`--host-windows view-only` on the agent, and `--connect-windows view-only`
+on the Viewer. Use `interactive` for explicitly authorized input.
 
 ## Optional system audio
 

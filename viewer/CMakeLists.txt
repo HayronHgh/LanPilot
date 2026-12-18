@@ -1,4 +1,5 @@
 if(WIN32)
+  set(_viewer_entry_sources pairing_client.cpp windows_lan_ui.cpp)
   add_executable(LanPilot WIN32 product_launcher.cpp)
   target_link_libraries(LanPilot PRIVATE shell32 ole32 user32 uuid rwn_project_options)
   if(MINGW)
@@ -9,7 +10,7 @@ if(WIN32)
   if(MINGW)
     target_link_options(rwn-maintenance-launcher PRIVATE -municode)
   endif()
-  add_executable(rwn-input-queue-probe input_queue_probe.cpp d3d11_renderer.cpp pairing_client.cpp)
+  add_executable(rwn-input-queue-probe input_queue_probe.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-input-queue-probe PRIVATE
     rwn::desktop rwn::platform_windows
     d3d11 dxgi gdi32 shell32 user32 rwn_project_options)
@@ -17,11 +18,11 @@ if(WIN32)
   target_link_libraries(rwn-color-gpu-probe PRIVATE
     rwn::desktop rwn::platform_windows
     d3d11 dxgi gdi32 shell32 user32 rwn_project_options)
-  add_executable(rwn-decoder-epoch-probe decoder_epoch_probe.cpp d3d11_renderer.cpp pairing_client.cpp)
+  add_executable(rwn-decoder-epoch-probe decoder_epoch_probe.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-decoder-epoch-probe PRIVATE
     rwn::desktop rwn::platform_windows
     d3d11 dxgi gdi32 shell32 user32 rwn_project_options)
-  add_executable(rwn-snapshot-receiver-probe snapshot_receiver_probe.cpp d3d11_renderer.cpp pairing_client.cpp)
+  add_executable(rwn-snapshot-receiver-probe snapshot_receiver_probe.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-snapshot-receiver-probe PRIVATE
     rwn::desktop rwn::platform_windows
     d3d11 dxgi gdi32 shell32 user32 rwn_project_options)
@@ -29,7 +30,7 @@ if(WIN32)
   target_link_libraries(rwn-snapshot-gpu-probe PRIVATE
     rwn::desktop rwn::platform_windows
     d3d11 dxgi gdi32 shell32 user32 rwn_project_options)
-  add_executable(rwn-viewer WIN32 main.cpp d3d11_renderer.cpp pairing_client.cpp)
+  add_executable(rwn-viewer WIN32 main.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-viewer PRIVATE
     rwn::desktop rwn::platform_windows
     d3d11 dxgi gdi32 shell32 user32 rwn_project_options)

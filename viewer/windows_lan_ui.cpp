@@ -1,0 +1,234 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "pairing_client.hpp"
+#include "../desktop-agent/windows_lan_host.hpp"
+
+#include <cstdio>
+#include <optional>
+
+namespace {
+
+enum ControlId { pair_host = 101, pair_client, start_host, stop_host, connect };
+constexpr auto host_ready = WM_APP + 110;
+constexpr auto host_done = WM_APP + 111;
+
+struct State {
+    HWND window{}, address{}, control{}, status{}, pair_host_button{}, pair_client_button{};
+    HWND start_button{}, stop_button{}, connect_button{};
+    HFONT font{};
+    std::thread worker;
+    std::optional<rwn::core::CancellationSource> stop;
+    std::wstring worker_error;
+    std::wstring pair_address;
+    std::optional<PairingTarget> pair_target;
+    WindowsLanChoice choice{WindowsLanChoice::closed};
+    bool close_pending{};
+};
+
+std::wstring widen(std::string_view text) {
+    if (text.empty()) return {};
+    const auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (count <= 0) return L"Could not start sharing.";
+    std::wstring result(static_cast<std::size_t>(count), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+        static_cast<int>(text.size()), result.data(), count);
+    return result;
+}
+
+bool interactive(const State& state) {
+    return SendMessageW(state.control, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+
+void host_controls(const State& state, const bool sharing) {
+    for (auto handle : {state.address, state.control, state.pair_host_button,
+                        state.pair_client_button, state.start_button, state.connect_button})
+        EnableWindow(handle, !sharing);
+    EnableWindow(state.stop_button, sharing);
+}
+
+void request_stop(State& state) {
+    if (!state.stop) return;
+    EnableWindow(state.stop_button, FALSE);
+    SetWindowTextW(state.status, L"Stopping screen sharing…");
+    state.stop->request_stop();
+}
+
+LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        state = static_cast<State*>(reinterpret_cast<CREATESTRUCTW*>(lparam)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+        state->window = window;
+    }
+    if (!state) return DefWindowProcW(window, message, wparam, lparam);
+    switch (message) {
+    case WM_COMMAND:
+        switch (LOWORD(wparam)) {
+        case pair_host:
+        case pair_client: {
+            if (state->stop) return 0;
+            wchar_t text[16]{};
+            if (!GetWindowTextW(state->address, text, static_cast<int>(std::size(text)))) {
+                SetWindowTextW(state->status, L"Enter the Windows host's private IPv4 address.");
+                SetFocus(state->address);
+                return 0;
+            }
+            state->pair_address = text;
+            state->pair_target = LOWORD(wparam) == pair_host ? PairingTarget::windows_host
+                                                            : PairingTarget::windows_client;
+            DestroyWindow(window);
+            return 0;
+        }
+        case start_host:
+            if (state->stop) return 0;
+            try {
+                state->stop.emplace();
+                state->worker_error.clear();
+                state->worker = std::thread([state, allow_input=interactive(*state)] {
+                    try {
+                        rwn::preview::stream_paired_windows_lan(allow_input, state->stop->token(),
+                            [state](std::string_view) { PostMessageW(state->window, host_ready, 0, 0); });
+                    } catch (const std::exception& error) {
+                        state->worker_error = widen(error.what());
+                    }
+                    PostMessageW(state->window, host_done, 0, 0);
+                });
+                host_controls(*state, true);
+                SetWindowTextW(state->status, L"Starting screen sharing…");
+            } catch (const std::exception&) {
+                state->stop.reset();
+                SetWindowTextW(state->status, L"Could not start screen sharing.");
+            }
+            return 0;
+        case stop_host:
+            request_stop(*state);
+            return 0;
+        case connect:
+            if (state->stop) return 0;
+            state->choice = interactive(*state) ? WindowsLanChoice::control : WindowsLanChoice::view;
+            DestroyWindow(window);
+            return 0;
+        default:
+            break;
+        }
+        break;
+    case host_ready:
+        if (state->stop && !state->stop->token().stop_requested())
+            SetWindowTextW(state->status, L"Screen sharing is on for the paired Windows computer.");
+        return 0;
+    case host_done:
+        if (state->worker.joinable()) state->worker.join();
+        state->stop.reset();
+        if (state->close_pending) DestroyWindow(window);
+        else {
+            host_controls(*state, false);
+            SetWindowTextW(state->status, state->worker_error.empty()
+                ? L"Screen sharing stopped." : state->worker_error.c_str());
+        }
+        return 0;
+    case WM_CLOSE:
+        if (state->stop) {
+            state->close_pending = true;
+            request_stop(*state);
+        } else DestroyWindow(window);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+void open_panel(State& state, const bool check_only) {
+    const auto instance = GetModuleHandleW(nullptr);
+    constexpr auto class_name = L"LanPilot.WindowsLan";
+    WNDCLASSW definition{};
+    definition.hInstance = instance;
+    definition.lpszClassName = class_name;
+    definition.lpfnWndProc = window_proc;
+    definition.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    definition.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        throw std::runtime_error("Could not register the Windows LAN window");
+    constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT bounds{0, 0, 620, 300};
+    AdjustWindowRectEx(&bounds, style, FALSE, WS_EX_DLGMODALFRAME);
+    if (!CreateWindowExW(WS_EX_DLGMODALFRAME, class_name, L"LanPilot - Windows LAN",
+            style, CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top,
+            nullptr, nullptr, instance, &state))
+        throw std::runtime_error("Could not open the Windows LAN window");
+    state.font = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    const auto control = [&](const wchar_t* type, const wchar_t* text, const DWORD flags,
+                             int x, int y, int width, int height, ControlId id = {}) {
+        auto handle = CreateWindowW(type, text, WS_CHILD | WS_VISIBLE | flags, x, y, width, height,
+            state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+        if (handle) SendMessageW(handle, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE);
+        return handle;
+    };
+    control(L"STATIC", L"Windows host IPv4 address", 0, 24, 22, 570, 24);
+    state.address = control(L"EDIT", state.pair_address.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 24, 49, 570, 26);
+    SendMessageW(state.address, EM_SETLIMITTEXT, 15, 0);
+    state.pair_host_button = control(L"BUTTON", L"Pair this computer as host", WS_TABSTOP, 24, 86, 276, 34, pair_host);
+    state.pair_client_button = control(L"BUTTON", L"Pair with a Windows host", WS_TABSTOP, 318, 86, 276, 34, pair_client);
+    state.control = control(L"BUTTON", L"Enable keyboard and mouse control", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 137, 570, 24);
+    state.start_button = control(L"BUTTON", L"Start sharing", WS_TABSTOP, 24, 177, 175, 34, start_host);
+    state.stop_button = control(L"BUTTON", L"Stop sharing", WS_TABSTOP, 220, 177, 175, 34, stop_host);
+    state.connect_button = control(L"BUTTON", L"Connect to saved Windows host", BS_MULTILINE | WS_TABSTOP, 416, 177, 178, 54, connect);
+    state.status = control(L"STATIC", L"The address is needed only the first time you pair.", 0, 24, 247, 570, 42);
+    host_controls(state, false);
+    if (!check_only) {
+        ShowWindow(state.window, SW_SHOW);
+        MSG message{};
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            if (!IsDialogMessageW(state.window, &message)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+    if (state.worker.joinable()) {
+        state.stop->request_stop();
+        state.worker.join();
+    }
+    if (!check_only && IsWindow(state.window)) DestroyWindow(state.window);
+    if (!check_only && state.font) DeleteObject(state.font);
+}
+
+} // namespace
+
+WindowsLanChoice run_windows_lan_ui() {
+    std::wstring address;
+    for (;;) {
+        State state;
+        state.pair_address = address;
+        open_panel(state, false);
+        if (!state.pair_target) return state.choice;
+        address = std::move(state.pair_address);
+        static_cast<void>(run_pairing_client_ui(address, false, *state.pair_target));
+    }
+}
+
+int check_windows_lan_layout() {
+    State state;
+    open_panel(state, true);
+    RECT client{};
+    GetClientRect(state.window, &client);
+    bool okay = !IsWindowVisible(state.window) && !interactive(state) &&
+        IsWindowEnabled(state.start_button) && !IsWindowEnabled(state.stop_button);
+    for (auto handle : {state.address, state.control, state.status, state.pair_host_button,
+                        state.pair_client_button, state.start_button, state.stop_button, state.connect_button}) {
+        RECT child{};
+        okay &= GetWindowRect(handle, &child) != FALSE;
+        MapWindowPoints(nullptr, state.window, reinterpret_cast<POINT*>(&child), 2);
+        okay &= child.left >= 0 && child.top >= 0 && child.right <= client.right && child.bottom <= client.bottom;
+    }
+    host_controls(state, true);
+    okay &= !IsWindowEnabled(state.start_button) && !IsWindowEnabled(state.connect_button) &&
+        IsWindowEnabled(state.stop_button) && !IsWindowEnabled(state.control);
+    DestroyWindow(state.window);
+    if (state.font) DeleteObject(state.font);
+    std::printf("windows_lan_layout=%s window_shown=0 network=0 control_default_off=1\n", okay ? "PASS" : "FAIL");
+    return okay ? 0 : 1;
+}
