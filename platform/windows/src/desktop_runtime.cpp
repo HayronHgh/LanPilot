@@ -279,19 +279,41 @@ std::vector<std::byte> repack_padded_nv12(
 class WindowsDesktopCaptureBackend::Impl {
 public:
     Impl() {
+        // The primary monitor may belong to an adapter other than the default.
+        const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        ComPtr<IDXGIFactory1> factory;
+        require_hresult(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "create DXGI factory");
+        ComPtr<IDXGIAdapter1> adapter;
+        ComPtr<IDXGIOutput> output;
+        for (UINT index = 0; !output; ++index) {
+            const auto adapter_status = factory->EnumAdapters1(index, &adapter);
+            if (adapter_status == DXGI_ERROR_NOT_FOUND) break;
+            require_hresult(adapter_status, "enumerate capture adapter");
+            for (UINT screen = 0;; ++screen) {
+                ComPtr<IDXGIOutput> candidate;
+                const auto output_status = adapter->EnumOutputs(screen, &candidate);
+                if (output_status == DXGI_ERROR_NOT_FOUND) break;
+                require_hresult(output_status, "enumerate capture output");
+                DXGI_OUTPUT_DESC description{};
+                require_hresult(candidate->GetDesc(&description), "query capture output");
+                if (description.AttachedToDesktop && description.Monitor == primary) {
+                    if (description.Rotation != DXGI_MODE_ROTATION_IDENTITY)
+                        throw std::runtime_error("Windows capture requires an unrotated primary display");
+                    initial_width_ = description.DesktopCoordinates.right - description.DesktopCoordinates.left;
+                    initial_height_ = description.DesktopCoordinates.bottom - description.DesktopCoordinates.top;
+                    output = std::move(candidate);
+                    break;
+                }
+            }
+        }
+        if (!output) throw std::runtime_error("Windows primary capture output not found");
         D3D_FEATURE_LEVEL feature_level{};
         require_hresult(
             D3D11CreateDevice(
-                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
                 D3D11_SDK_VERSION, &device_, &feature_level, &context_),
             "D3D11CreateDevice");
-        ComPtr<IDXGIDevice> dxgi_device;
-        require_hresult(device_.As(&dxgi_device), "query IDXGIDevice");
-        ComPtr<IDXGIAdapter> adapter;
-        require_hresult(dxgi_device->GetAdapter(&adapter), "get DXGI adapter");
-        ComPtr<IDXGIOutput> output;
-        require_hresult(adapter->EnumOutputs(0, &output), "enumerate primary output");
         ComPtr<IDXGIOutput1> output1;
         require_hresult(output.As(&output1), "query IDXGIOutput1");
         require_hresult(
@@ -310,6 +332,8 @@ public:
         const auto acquired = duplication_->AcquireNextFrame(
             static_cast<UINT>(timeout.count()), &frame_info, &resource);
         if (acquired == DXGI_ERROR_WAIT_TIMEOUT) {
+            // An idle display may have no duplication update after admission.
+            if (frame_id_ == 0) return capture_initial_desktop();
             return std::nullopt;
         }
         require_hresult(acquired, "acquire duplicated frame");
@@ -364,6 +388,48 @@ public:
     }
 
 private:
+    [[nodiscard]] desktop::RawFrame capture_initial_desktop() {
+        const auto width = initial_width_;
+        const auto height = initial_height_;
+        if (width <= 0 || height <= 0 || width > 7680 || height > 4320)
+            throw std::runtime_error("initial Windows desktop dimensions exceed limit");
+        struct ScreenDc {
+            HDC value{GetDC(nullptr)};
+            ~ScreenDc() { if (value) ReleaseDC(nullptr, value); }
+        } screen;
+        if (!screen.value) throw std::runtime_error("open Windows desktop DC failed");
+        struct MemoryDc {
+            HDC value;
+            ~MemoryDc() { if (value) DeleteDC(value); }
+        } memory{CreateCompatibleDC(screen.value)};
+        if (!memory.value) throw std::runtime_error("create Windows desktop capture DC failed");
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* pixels{};
+        struct Bitmap {
+            HBITMAP value;
+            ~Bitmap() { if (value) DeleteObject(value); }
+        } bitmap{CreateDIBSection(screen.value, &info, DIB_RGB_COLORS, &pixels, nullptr, 0)};
+        if (!bitmap.value || !pixels) throw std::runtime_error("create initial desktop bitmap failed");
+        auto old_bitmap = SelectObject(memory.value, bitmap.value);
+        if (!old_bitmap || old_bitmap == HGDI_ERROR)
+            throw std::runtime_error("select initial desktop bitmap failed");
+        const auto copied = BitBlt(memory.value, 0, 0, width, height, screen.value, 0, 0, SRCCOPY | CAPTUREBLT);
+        const auto flushed = GdiFlush();
+        SelectObject(memory.value, old_bitmap);
+        if (!copied || !flushed) throw std::runtime_error("copy initial Windows desktop failed");
+        const auto stride = static_cast<std::uint32_t>(width) * 4U;
+        const auto size = static_cast<std::size_t>(stride) * static_cast<std::uint32_t>(height);
+        const auto* begin = static_cast<const std::byte*>(pixels);
+        return {++frame_id_, timestamp_us(), static_cast<std::uint32_t>(width),
+                static_cast<std::uint32_t>(height), stride, {begin, begin + size}};
+    }
+
     static std::uint64_t timestamp_us() {
         LARGE_INTEGER counter{};
         LARGE_INTEGER frequency{};
@@ -377,6 +443,8 @@ private:
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<IDXGIOutputDuplication> duplication_;
     ComPtr<ID3D11Texture2D> staging_;
+    LONG initial_width_{};
+    LONG initial_height_{};
     std::uint32_t width_{};
     std::uint32_t height_{};
     std::uint64_t frame_id_{};
@@ -965,8 +1033,8 @@ void WindowsInputBackend::pointer_move(
     input.type = INPUT_MOUSE;
     input.mi.dx = normalized_x;
     input.mi.dy = normalized_y;
-    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE |
-                       MOUSEEVENTF_VIRTUALDESK;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+    if (virtual_desktop_) input.mi.dwFlags |= MOUSEEVENTF_VIRTUALDESK;
     send_input_or_throw(input);
 }
 

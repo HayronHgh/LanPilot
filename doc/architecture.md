@@ -30,6 +30,39 @@ SSH login works independently; a fully integrated, workspace-scoped Agent
 product must not be inferred from that capability. See the
 [engineering study guide](engineering-study-guide.zh-TW.md).
 
+## Windows LAN host preview
+
+The Windows agent can share the logged-in user's unrotated primary display
+with the existing Windows Viewer. It uses the same visual and control TLS
+channels. An idle desktop receives an initial snapshot, and the host sends
+byte-exact rectangular updates for changes within the rectangle budget.
+Larger updates use a fresh snapshot. Interactive control requires the host's
+explicit `interactive` setting and respects Windows session and input privileges.
+
+This development entry point uses pre-provisioned identities. Each computer
+needs its own certificate and private key in CurrentUser/My. The host certificate
+needs server authentication usage and a subject alternative name that matches
+the address used by the Viewer. The peer needs client authentication usage.
+Both sides need the pairing CA and its current signed CRL. Use the peer's
+SHA-256 fingerprint and the local certificate's SHA-1 store thumbprint.
+
+Run the host in the desktop user's session. Use a private IPv4 address that
+belongs to that computer. Keep the host process open for the connection.
+
+```powershell
+rwn-desktop-agent.exe --stream-windows-lan <host-ip> <port> <host-sha1> <viewer-sha256> <absolute-root.der> <absolute-crl.der> view-only
+```
+
+On the other computer, open a connection to that address and port.
+
+```powershell
+rwn-viewer.exe --tls <host-ip> <port> <viewer-sha1> <host-sha256> <absolute-root.der> <absolute-crl.der> view-only exact-only
+```
+
+Use `interactive` in both commands when you want to share keyboard and mouse.
+The host preview handles one session per process. The Windows host installer,
+first-time pairing UI and cross-machine acceptance are follow-up work.
+
 ## Optional system audio
 
 For a development session with matching Mac and Windows builds, append

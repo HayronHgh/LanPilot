@@ -15,6 +15,7 @@
 #if defined(_WIN32)
 #include "rwn/platform/windows/audio_runtime.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
+#include "windows_lan_host.hpp"
 #endif
 
 #include <chrono>
@@ -2286,6 +2287,22 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
             throw std::invalid_argument("TLS desktop server requires macOS");
 #endif
         }
+#if defined(_WIN32)
+        if (argc == 9 && std::string_view(argv[1]) == "--stream-windows-lan") {
+            static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+            const std::string_view control = argv[8];
+            if (control != "view-only" && control != "interactive")
+                throw std::invalid_argument("invalid Windows LAN control policy");
+            using namespace rwn::platform::windows;
+            return rwn::preview::stream_windows_lan({
+                .server_certificate_sha1 = parse_schannel_sha1_thumbprint(argv[4]),
+                .paired_client_sha256 = parse_schannel_sha256_fingerprint(argv[5]),
+                .root_der = rwn::preview::read_windows_host_der(argv[6]),
+                .crl_der = rwn::preview::read_windows_host_der(argv[7]),
+            }, argv[2], static_cast<std::uint16_t>(parse_u32(argv[3], 1, 65535, "TLS port")),
+                control == "interactive");
+        }
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--probe-desktop") {
             return probe_desktop_runtime();
         }

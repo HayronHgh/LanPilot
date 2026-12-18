@@ -1,0 +1,306 @@
+#pragma once
+
+#include "rwn/core/content_hash.hpp"
+#include "rwn/platform/windows/desktop_runtime.hpp"
+#include "rwn/platform/windows/schannel_transport.hpp"
+#include "rwn/transport/channel_session.hpp"
+#include "rwn/transport/tls_stream_io.hpp"
+
+#include <bcrypt.h>
+#include <algorithm>
+#include <condition_variable>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <thread>
+#include <utility>
+
+namespace rwn::preview {
+
+struct WindowsDirtyRegion {
+    std::uint32_t left, top, right, bottom;
+    [[nodiscard]] bool empty() const { return left == right || top == bottom; }
+};
+
+inline WindowsDirtyRegion windows_dirty_region(const desktop::RawFrame& base,
+                                                const desktop::RawFrame& source) {
+    WindowsDirtyRegion region{source.width, source.height, source.width, source.height};
+    bool changed = false;
+    for (std::uint32_t y = 0; y < source.height; ++y) {
+        const auto offset = static_cast<std::size_t>(y) * source.row_stride;
+        const auto* previous = base.bgra.data() + offset;
+        const auto* current = source.bgra.data() + offset;
+        if (std::memcmp(previous, current, source.row_stride) == 0) continue;
+        if (!changed) {
+            region = {source.width, y, 0, y + 1};
+            changed = true;
+        }
+        region.bottom = y + 1;
+        std::uint32_t left = 0;
+        while (std::memcmp(previous + 4U * left, current + 4U * left, 4) == 0) ++left;
+        std::uint32_t right = source.width;
+        while (std::memcmp(previous + 4U * (right - 1), current + 4U * (right - 1), 4) == 0) --right;
+        region.left = std::min(region.left, left);
+        region.right = std::max(region.right, right);
+    }
+    return region;
+}
+
+inline std::vector<std::byte> read_windows_host_der(const std::filesystem::path& path) {
+    if (!path.is_absolute() || !std::filesystem::is_regular_file(path))
+        throw std::invalid_argument("Windows host trust resource must be an absolute regular file");
+    const auto size = std::filesystem::file_size(path);
+    if (size == 0 || size > 65536)
+        throw std::invalid_argument("Windows host trust resource exceeds bounds");
+    std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+    std::ifstream file(path, std::ios::binary);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)) ||
+        file.peek() != std::char_traits<char>::eof())
+        throw std::runtime_error("Windows host trust resource read failed");
+    return bytes;
+}
+
+inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOptions& credentials,
+                              const std::string_view bind, const std::uint16_t port,
+                              const bool interactive) {
+    using namespace std::chrono_literals;
+    using namespace desktop;
+    using Clock = std::chrono::steady_clock;
+    platform::windows::SchannelDesktopListener listener(credentials, bind, port);
+    std::cerr << "LanPilot Windows host is listening on " << bind << ':' << port << '\n';
+    auto visual = listener.accept(2min);
+    auto control = listener.accept(10s);
+    transport::TlsStreamIo visual_io(*visual);
+    transport::TlsStreamIo control_io(*control);
+    transport::ChannelSessionId id{};
+    if (BCryptGenRandom(nullptr, id.data(), static_cast<ULONG>(id.size()),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        throw std::runtime_error("desktop session random generation failed");
+    constexpr std::uint64_t generation = 1;
+    const auto expires = Clock::now() + 30min;
+    const transport::ChannelGrants grants{true, true, interactive};
+    transport::TcpChannelSession admission(id, generation, visual->peer().certificate_sha256,
+                                           grants, expires);
+    visual_io.write_all(transport::encode_channel_hello(
+        {transport::TcpChannel::visual, id, generation}), 5s);
+    const auto admit = [&](transport::TlsStreamIo& io, transport::TlsByteChannel& channel,
+                           const transport::TcpChannel role, const std::uint64_t socket_id) {
+        std::array<std::byte, transport::channel_hello_bytes> wire{};
+        io.read_exact(wire, 5s);
+        const auto hello = transport::decode_channel_hello(wire);
+        if (hello.channel != role || io.buffered_bytes() != 0 ||
+            !admission.attach(hello, channel.peer(), socket_id, Clock::now()))
+            throw std::runtime_error("Windows desktop channel admission failed");
+        io.write_all(wire, 5s);
+    };
+    admit(visual_io, *visual, transport::TcpChannel::visual, 1);
+    admit(control_io, *control, transport::TcpChannel::control, 2);
+    const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    platform::windows::WindowsDesktopCaptureBackend capture;
+    control_io.write_all(transport::encode_channel_admission({id, generation, grants}), 5s);
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::optional<FrameCommitAck> expected_ack;
+    bool recover = true;
+    bool closed = false;
+    std::exception_ptr control_error;
+    std::jthread reader([&](const std::stop_token stop) {
+        platform::windows::WindowsInputBackend backend(false);
+        InputReceiver input(backend);
+        const core::AuthorizationResult authorization{
+            .principal_matched = true, .workspace_allowed = true,
+            .granted = interactive ? std::set{core::Capability::desktop_control}
+                                   : std::set<core::Capability>{},
+            .denied = {},
+        };
+        try {
+            std::uint64_t sequence{};
+            while (!stop.stop_requested() && Clock::now() < expires) {
+                if (!control_io.wait_message_start(100ms)) continue;
+                std::array<std::byte, reverse_control_header_size> wire{};
+                control_io.read_exact(wire, 2s);
+                const auto header = decode_reverse_control_header(wire);
+                if (header.sequence != ++sequence)
+                    throw std::invalid_argument("Windows reverse control out of sequence");
+                std::vector<std::byte> payload(header.payload_size);
+                control_io.read_exact(payload, 2s);
+                validate_reverse_control_payload(header, payload);
+                if (stop.stop_requested() || Clock::now() >= expires) break;
+                if (header.type == ReverseControlType::input_event ||
+                    header.type == ReverseControlType::release_all_input) {
+                    if (!interactive || MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) != primary)
+                        throw std::invalid_argument("Windows desktop input unavailable");
+                    const bool release = header.type == ReverseControlType::release_all_input;
+                    if (!input.accept_input_epoch(header.input_epoch, release)) continue;
+                    if (release) {
+                        static_cast<void>(input.release_all_input());
+                    } else {
+                        const auto event = decode_input_event(payload);
+                        static_cast<void>(input.receive(event, event.kind != InputKind::pointer_move,
+                                                        authorization));
+                    }
+                    continue;
+                }
+                if (header.type == ReverseControlType::text_clipboard)
+                    throw std::invalid_argument("Windows host clipboard was not granted");
+                {
+                    std::lock_guard lock(mutex);
+                    if (header.type == ReverseControlType::request_full_snapshot) {
+                        recover = true;
+                        expected_ack.reset();
+                    } else if (header.type == ReverseControlType::frame_commit_ack) {
+                        const auto ack = decode_frame_commit_ack(payload);
+                        if (ack.session_generation != generation)
+                            throw std::invalid_argument("cross-session Windows framebuffer ACK");
+                        if (expected_ack && ack.frame_id == expected_ack->frame_id &&
+                            ack.representation_epoch == expected_ack->representation_epoch) {
+                            recover |= (ack != *expected_ack);
+                            expected_ack.reset();
+                        }
+                    }
+                }
+                changed.notify_one();
+            }
+        } catch (const transport::TlsTransportInterrupted& error) {
+            if (!stop.stop_requested() &&
+                error.reason() != transport::TlsTransportInterrupted::Reason::closed)
+                control_error = std::current_exception();
+        } catch (...) {
+            if (!stop.stop_requested()) control_error = std::current_exception();
+        }
+        auto release = input.close();
+        for (unsigned retry = 0; release.remaining != 0 && retry < 2; ++retry)
+            release = input.close();
+        if (release.remaining != 0)
+            std::cerr << "Windows desktop input cleanup retained " << release.remaining << " held events\n";
+        visual->cancel();
+        {
+            std::lock_guard lock(mutex);
+            closed = true;
+        }
+        changed.notify_one();
+    });
+    const auto stop_reader = [&] {
+        reader.request_stop();
+        control->cancel();
+        reader.join();
+    };
+
+    std::uint64_t sequence{}, epoch{}, frame_id{};
+    std::uint64_t snapshots{}, rectangles{};
+    std::optional<RawFrame> latest;
+    std::array<std::byte, 32> digest{};
+    bool rect_epoch = false;
+    const auto send = [&](VisualMessageType type, std::uint8_t flags,
+                          std::span<const std::byte> payload) {
+        const auto header = encode_visual_message_header({
+            type, flags, static_cast<std::uint32_t>(payload.size()), generation,
+            epoch, ++sequence, frame_id, latest->captured_at_us,
+        });
+        visual_io.write_all(header, 2s);
+        visual_io.write_all(payload, 2s);
+    };
+    try {
+        while (Clock::now() < expires) {
+            bool send_recovery{};
+            {
+                std::unique_lock lock(mutex);
+                if (!changed.wait_for(lock, 4s, [&] { return closed || !expected_ack; }))
+                    throw std::runtime_error("Windows framebuffer ACK timed out");
+                if (closed) break;
+                send_recovery = std::exchange(recover, false);
+            }
+            auto source = capture.capture(50ms);
+            std::optional<VisualRawRect> rectangle;
+            if (source) {
+                if (source->bgra.size() > maximum_snapshot_total_bytes)
+                    throw std::runtime_error("Windows capture exceeds snapshot size limit");
+                for (std::size_t i = 3; i < source->bgra.size(); i += 4)
+                    source->bgra[i] = std::byte{255};
+                if (!send_recovery && latest && latest->width == source->width &&
+                    latest->height == source->height && latest->row_stride == source->row_stride) {
+                    const auto region = windows_dirty_region(*latest, *source);
+                    if (region.empty()) continue;
+                    const auto width = region.right - region.left;
+                    const auto height = region.bottom - region.top;
+                    const auto stride = width * 4U;
+                    const auto size = static_cast<std::size_t>(stride) * height;
+                    if (size <= maximum_raw_rect_protocol_bytes) {
+                        rectangle = VisualRawRect{
+                            .base_frame_id = frame_id,
+                            .surface_width = source->width,
+                            .surface_height = source->height,
+                            .x = region.left, .y = region.top, .width = width, .height = height,
+                            .row_stride = stride,
+                            .bgra = std::vector<std::byte>(size),
+                        };
+                        for (std::uint32_t y = 0; y < height; ++y) {
+                            const auto offset = static_cast<std::size_t>(region.top + y) *
+                                source->row_stride + region.left * 4U;
+                            std::memcpy(rectangle->bgra.data() + static_cast<std::size_t>(y) * stride,
+                                        source->bgra.data() + offset, stride);
+                        }
+                    }
+                }
+                latest = std::move(source);
+            } else if (!latest) {
+                std::lock_guard lock(mutex);
+                recover |= send_recovery;
+                continue;
+            } else if (!send_recovery) {
+                continue;
+            }
+            const bool send_reset = !rectangle || !rect_epoch;
+            if (send_reset) ++epoch;
+            rect_epoch = rectangle.has_value();
+            ++frame_id;
+            digest = rectangle
+                ? advance_canonical_rect_digest(digest, frame_id, std::span(&*rectangle, 1))
+                : core::sha256(latest->bgra);
+            {
+                std::lock_guard lock(mutex);
+                if (closed) break;
+                expected_ack = FrameCommitAck{generation, epoch, frame_id, digest};
+            }
+            if (send_reset)
+                send(VisualMessageType::state_reset, 0, encode_visual_state_reset(
+                    {rectangle ? VisualStateResetReason::representation_transition
+                               : VisualStateResetReason::snapshot_required}));
+            if (rectangle) {
+                send(VisualMessageType::raw_rect, 0, encode_visual_raw_rect(*rectangle));
+                send(VisualMessageType::frame_commit, visual_flag_frame_final,
+                     encode_visual_frame_commit({rectangle->base_frame_id}));
+                ++rectangles;
+                continue;
+            }
+            const auto count = latest->bgra.size();
+            for (std::size_t offset = 0; offset < count;) {
+                const auto size = std::min(count - offset, maximum_snapshot_wire_chunk_bytes);
+                const auto bytes = std::span(latest->bgra).subspan(offset, size);
+                const auto chunk = encode_visual_full_snapshot_chunk({
+                    .surface_width = latest->width,
+                    .surface_height = latest->height,
+                    .row_stride = latest->row_stride,
+                    .total_bytes = static_cast<std::uint32_t>(count),
+                    .chunk_offset = static_cast<std::uint32_t>(offset),
+                    .chunk = {bytes.begin(), bytes.end()},
+                });
+                offset += size;
+                send(VisualMessageType::full_snapshot, offset == count ? visual_flag_frame_final : 0, chunk);
+            }
+            send(VisualMessageType::frame_commit, visual_flag_frame_final, encode_visual_frame_commit({0}));
+            ++snapshots;
+        }
+    } catch (...) {
+        stop_reader();
+        throw;
+    }
+    stop_reader();
+    std::cerr << "Windows desktop session snapshots=" << snapshots << " rects=" << rectangles << '\n';
+    if (control_error) std::rethrow_exception(control_error);
+    return 0;
+}
+
+} // namespace rwn::preview

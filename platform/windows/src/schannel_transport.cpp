@@ -504,9 +504,9 @@ template <std::size_t Size>
     return result;
 }
 
-class NativeClientChannel {
+class NativeSchannelChannel {
 public:
-    NativeClientChannel(
+    NativeSchannelChannel(
         const SchannelFallbackClientOptions& options,
         const TransportEndpoint& endpoint,
         const QuicTransportSettings& settings,
@@ -527,6 +527,20 @@ public:
         validate_context();
         query_sizes();
         if(options_.establishment_stop.stop_requested())throw rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::cancelled,"TLS handshake cancelled");
+    }
+
+    NativeSchannelChannel(const SchannelFallbackClientOptions& credentials,
+                          SocketHandle socket)
+        : options_(credentials), inbound_(true), socket_(std::move(socket)) {
+        settings_.alpn = std::string(transport::desktop_tcp_alpn);
+        core::CancellationCallback cancellation(options_.establishment_stop,
+            [this]() noexcept { cancel_io(); });
+        configure_dedicated_tcp();
+        open_certificate();
+        acquire_credentials();
+        handshake();
+        validate_context();
+        query_sizes();
     }
 
     [[nodiscard]] const EncryptedPlaneEvidence& evidence() const noexcept {
@@ -707,16 +721,16 @@ private:
             0, CERT_FIND_SHA1_HASH, &hash, nullptr);
         if (certificate_.value_ == nullptr) {
             throw std::runtime_error(
-                "Schannel client certificate was not found; win32=" +
+                "Schannel local certificate was not found; win32=" +
                 std::to_string(GetLastError()));
         }
     }
 
     void acquire_credentials() {
         TLS_PARAMETERS parameters{};
-        const DWORD protocol = datagram_
+        const DWORD protocol = inbound_ ? SP_PROT_TLS1_3_SERVER : datagram_
             ? SP_PROT_DTLS1_2_CLIENT : SP_PROT_TLS1_3_CLIENT;
-        parameters.grbitDisabledProtocols = SP_PROT_X_CLIENTS & ~protocol;
+        parameters.grbitDisabledProtocols = (inbound_ ? SP_PROT_X_SERVERS : SP_PROT_X_CLIENTS) & ~protocol;
         auto* certificate = certificate_.value_;
         SCH_CREDENTIALS credentials{};
         credentials.dwVersion = SCH_CREDENTIALS_VERSION;
@@ -728,13 +742,14 @@ private:
             SCH_CRED_NO_DEFAULT_CREDS |
             SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT |
             SCH_USE_STRONG_CRYPTO;
+        if (inbound_) credentials.dwFlags |= SCH_CRED_NO_SYSTEM_MAPPER | SCH_CRED_DISABLE_RECONNECTS;
         if (datagram_) credentials.dwFlags |= SCH_USE_DTLS_ONLY;
         credentials.cTlsParameters = 1;
         credentials.pTlsParameters = &parameters;
         TimeStamp expiry{};
         const auto status = AcquireCredentialsHandleW(
             nullptr, const_cast<wchar_t*>(SCHANNEL_NAME_W),
-            SECPKG_CRED_OUTBOUND, nullptr, &credentials,
+            inbound_ ? SECPKG_CRED_INBOUND : SECPKG_CRED_OUTBOUND, nullptr, &credentials,
             nullptr, nullptr, credential_.output(), &expiry);
         if (status != SEC_E_OK) {
             fail_status("Schannel credential acquisition", status);
@@ -763,20 +778,22 @@ private:
             ISC_REQ_USE_SUPPLIED_CREDS |
             (datagram_ ? ISC_REQ_DATAGRAM : ISC_REQ_STREAM);
         const auto deadline = deadline_after(options_.connect_timeout);
+        if (inbound_) incoming = receive_tcp(socket_.get(), deadline, io_stop_.token());
         for (std::size_t leg = 0; leg < maximum_handshake_legs; ++leg) {
-            SecBuffer input_buffers[2]{};
+            SecBuffer input_buffers[3]{};
             SecBufferDesc input_descriptor{};
             SecBufferDesc* input{};
-            if (first) {
+            if (first && !inbound_) {
                 input = &first_descriptor;
             } else {
                 input_buffers[0] = {
                     static_cast<unsigned long>(incoming.size()),
                     SECBUFFER_TOKEN, incoming.data()};
                 input_buffers[1] = {0, SECBUFFER_EMPTY, nullptr};
+                if (first && inbound_) input_buffers[2] = first_input;
                 input_descriptor = {
                     SECBUFFER_VERSION,
-                    static_cast<unsigned long>(std::size(input_buffers)),
+                    first && inbound_ ? 3UL : 2UL,
                     input_buffers};
                 input = &input_descriptor;
             }
@@ -785,7 +802,13 @@ private:
                 SECBUFFER_VERSION, 1, &output_buffer};
             ULONG attributes{};
             TimeStamp expiry{};
-            auto status = InitializeSecurityContextW(
+            constexpr ULONG server_required = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT |
+                ASC_REQ_CONFIDENTIALITY | ASC_REQ_STREAM | ASC_REQ_MUTUAL_AUTH |
+                ASC_REQ_EXTENDED_ERROR | ASC_REQ_ALLOCATE_MEMORY;
+            auto status = inbound_ ? AcceptSecurityContext(
+                credential_.get(), context_.active() ? context_.get() : nullptr,
+                input, server_required, SECURITY_NETWORK_DREP, context_.output(),
+                &output_descriptor, &attributes, &expiry) : InitializeSecurityContextW(
                 credential_.get(),
                 context_.active() ? context_.get() : nullptr,
                 target_name_.data(), required, 0, SECURITY_NETWORK_DREP,
@@ -821,7 +844,7 @@ private:
             }
             if (status == SEC_E_OK || status == SEC_I_COMPLETE_NEEDED) {
                 returned_attributes_ = attributes;
-                preserve_handshake_extra(incoming, input_buffers, first);
+                preserve_handshake_extra(incoming, input_buffers, first && !inbound_);
                 return;
             }
             if (status == SEC_E_INCOMPLETE_MESSAGE && !datagram_) {
@@ -831,7 +854,7 @@ private:
                         "Schannel handshake exceeded bounds");
                 }
                 incoming.insert(incoming.end(), more.begin(), more.end());
-                first = false;
+                if (!inbound_) first = false;
                 continue;
             }
             if (status != SEC_I_CONTINUE_NEEDED &&
@@ -841,7 +864,7 @@ private:
                     std::to_string(incoming.size()) + "; status=" +
                     std::to_string(status));
             }
-            preserve_handshake_extra(incoming, input_buffers, first);
+            preserve_handshake_extra(incoming, input_buffers, first && !inbound_);
             // Only SECBUFFER_EXTRA belongs to the next handshake leg. Replaying
             // consumed records feeds Schannel the previous flight twice.
             incoming = std::move(encrypted_pending_);
@@ -860,7 +883,7 @@ private:
 
     void preserve_handshake_extra(
         const std::vector<std::uint8_t>& incoming,
-        const SecBuffer (&buffers)[2], const bool first) {
+        std::span<const SecBuffer> buffers, const bool first) {
         if (first || datagram_) {
             encrypted_pending_.clear();
             return;
@@ -901,7 +924,7 @@ private:
     }
 
     void validate_context() {
-        const ULONG required =
+        const ULONG required = inbound_ ? ASC_RET_CONFIDENTIALITY | ASC_RET_STREAM :
             ISC_RET_CONFIDENTIALITY |
             (datagram_ ? ISC_RET_INTEGRITY : 0UL) |
             // With application-owned roots Schannel cannot assert its automatic
@@ -921,7 +944,7 @@ private:
         if (status != SEC_E_OK) {
             fail_status("Schannel connection info", status);
         }
-        const DWORD expected_protocol = datagram_
+        const DWORD expected_protocol = inbound_ ? SP_PROT_TLS1_3_SERVER : datagram_
             ? SP_PROT_DTLS1_2_CLIENT : SP_PROT_TLS1_3_CLIENT;
         if (connection.dwProtocol != expected_protocol ||
             connection.dwCipherStrength < 128) {
@@ -977,7 +1000,7 @@ private:
         const CertificateHandle local_guard{local};
         if (certificate_sha1(local) != options_.client_certificate_sha1) {
             throw std::runtime_error(
-                "Schannel substituted the client certificate");
+                "Schannel substituted the local certificate");
         }
 
         PCCERT_CONTEXT remote{};
@@ -994,7 +1017,7 @@ private:
                 fingerprint) ==
             options_.allowed_server_certificate_sha256.end()) {
             throw std::runtime_error(
-                "Schannel server certificate is not paired");
+                "Schannel peer certificate is not paired");
         }
         validate_chain(remote);
         evidence_ = {
@@ -1039,6 +1062,11 @@ private:
         }
         CERT_CHAIN_PARA chain_parameters{};
         chain_parameters.cbSize = sizeof(chain_parameters);
+        auto* client_auth = const_cast<char*>(szOID_PKIX_KP_CLIENT_AUTH);
+        if (inbound_) {
+            chain_parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
+            chain_parameters.RequestedUsage.Usage.rgpszUsageIdentifier = &client_auth;
+        }
         PCCERT_CHAIN_CONTEXT chain{};
         if (!CertGetCertificateChain(
                 engine.value, remote, nullptr, remote->hCertStore,
@@ -1056,8 +1084,8 @@ private:
         static_cast<void>(release_chain);
         SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl{};
         ssl.cbSize = sizeof(ssl);
-        ssl.dwAuthType = AUTHTYPE_SERVER;
-        ssl.pwszServerName = target_name_.data();
+        ssl.dwAuthType = inbound_ ? AUTHTYPE_CLIENT : AUTHTYPE_SERVER;
+        ssl.pwszServerName = inbound_ ? nullptr : target_name_.data();
         CERT_CHAIN_POLICY_PARA policy{};
         policy.cbSize = sizeof(policy);
         policy.pvExtraPolicyPara = &ssl;
@@ -1143,6 +1171,7 @@ private:
     TransportEndpoint endpoint_;
     QuicTransportSettings settings_;
     bool datagram_{};
+    bool inbound_{};
     bool dtls_mtu_configured_{};
     unsigned short requested_dtls_mtu_{};
     std::wstring target_name_;
@@ -1185,7 +1214,7 @@ class TlsConnection final
     : public std::enable_shared_from_this<TlsConnection> {
 public:
     TlsConnection(
-        std::unique_ptr<NativeClientChannel> native,
+        std::unique_ptr<NativeSchannelChannel> native,
         const SchannelFallbackClientOptions& options)
         : native_(std::move(native)), options_(options) {}
 
@@ -1411,7 +1440,7 @@ private:
         found->second->messages.push_back(std::move(message));
     }
 
-    std::unique_ptr<NativeClientChannel> native_;
+    std::unique_ptr<NativeSchannelChannel> native_;
     SchannelFallbackClientOptions options_;
     std::mutex state_mutex_;
     std::mutex send_mutex_;
@@ -1462,7 +1491,7 @@ private:
 class SchannelDtlsPlane final : public FallbackDatagramPlane {
 public:
     SchannelDtlsPlane(
-        std::unique_ptr<NativeClientChannel> native,
+        std::unique_ptr<NativeSchannelChannel> native,
         EncryptedPlaneEvidence evidence,
         const std::size_t maximum_datagram_bytes,
         const std::chrono::milliseconds io_timeout)
@@ -1507,7 +1536,7 @@ public:
     }
 
 private:
-    std::unique_ptr<NativeClientChannel> native_;
+    std::unique_ptr<NativeSchannelChannel> native_;
     EncryptedPlaneEvidence evidence_;
     std::size_t maximum_datagram_bytes_{};
     std::chrono::milliseconds io_timeout_{};
@@ -1603,7 +1632,7 @@ public:
                     "Schannel fallback already has a pending TLS plane");
             }
         }
-        auto native = std::make_unique<NativeClientChannel>(
+        auto native = std::make_unique<NativeSchannelChannel>(
             options_, endpoint, settings, false);
         auto evidence = native->evidence();
         evidence.channel_binding = native->export_binding();
@@ -1636,7 +1665,7 @@ public:
             pending_binding_.reset();
             pending_peer_.reset();
         }
-        auto native = std::make_unique<NativeClientChannel>(
+        auto native = std::make_unique<NativeSchannelChannel>(
             options_, endpoint, settings, true);
         if (native->evidence().peer_certificate_sha256 != peer) {
             throw std::runtime_error(
@@ -1699,10 +1728,12 @@ namespace {
 class DedicatedSchannelChannel final : public rwn::transport::TlsByteChannel {
 public:
     DedicatedSchannelChannel(const SchannelFallbackClientOptions& options,
-                            const TransportEndpoint& endpoint) {
-        QuicTransportSettings settings;
-        settings.alpn = std::string(rwn::transport::desktop_tcp_alpn);
-        native_ = std::make_unique<NativeClientChannel>(options, endpoint, settings, false, true);
+                             const TransportEndpoint& endpoint)
+        : DedicatedSchannelChannel(std::make_unique<NativeSchannelChannel>(
+              options, endpoint, settings(), false, true)) {}
+
+    explicit DedicatedSchannelChannel(std::unique_ptr<NativeSchannelChannel> native)
+        : native_(std::move(native)) {
         const auto& verified = native_->evidence();
         peer_ = {verified.peer_certificate_sha256,
                  verified.protocol == EncryptedPlaneProtocol::tls13,
@@ -1754,6 +1785,12 @@ public:
         if (!cancelled_.exchange(true) && native_) native_->cancel_io();
     }
 private:
+    static QuicTransportSettings settings() {
+        QuicTransportSettings result;
+        result.alpn = std::string(transport::desktop_tcp_alpn);
+        return result;
+    }
+
     [[noreturn]] void rethrow_io_failure(){
         const auto cause=std::current_exception();const auto sibling_cancelled=cancelled_.load();cancel();
         if(sibling_cancelled)throw rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::cancelled,"dedicated TLS channel cancelled");
@@ -1766,7 +1803,7 @@ private:
     void require_open() const {
         if (cancelled_.load()) throw rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::cancelled,"dedicated TLS channel cancelled");
     }
-    std::unique_ptr<NativeClientChannel> native_;
+    std::unique_ptr<NativeSchannelChannel> native_;
     rwn::transport::AuthenticatedPeerEvidence peer_{};
     std::mutex read_mutex_, write_mutex_;
     std::atomic<bool> cancelled_{};
@@ -1778,6 +1815,96 @@ std::unique_ptr<rwn::transport::TlsByteChannel> connect_dedicated_tls_channel(
     validate_schannel_fallback_client_options(options);
     rwn::transport::validate_transport_endpoint(endpoint);
     return std::make_unique<DedicatedSchannelChannel>(options, endpoint);
+}
+
+class SchannelDesktopListener::Impl {
+public:
+    Impl(const SchannelDesktopServerOptions& options,
+         std::string_view bind_ipv4, const std::uint16_t port) {
+        credentials_.client_certificate_sha1 = options.server_certificate_sha1;
+        credentials_.allowed_server_certificate_sha256 = {options.paired_client_sha256};
+        credentials_.exclusive_root_der = options.root_der;
+        credentials_.exclusive_crl_der = options.crl_der;
+        if (options.root_der.empty() || options.crl_der.empty())
+            throw std::invalid_argument("desktop TLS listener requires a root and CRL");
+        validate_schannel_fallback_client_options(credentials_);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(port);
+        const auto host = std::string(bind_ipv4);
+        require_winsock();
+        if (bind_ipv4.find('\0') != std::string_view::npos ||
+            InetPtonA(AF_INET, host.c_str(), &address.sin_addr) != 1)
+            throw std::invalid_argument("desktop TLS listener requires an explicit LAN IPv4 address");
+        const auto ip = ntohl(address.sin_addr.s_addr);
+        if ((ip >> 24) != 10U && (ip >> 24) != 127U &&
+            (ip >> 20) != 0xAC1U && (ip >> 16) != 0xC0A8U &&
+            (ip >> 16) != 0xA9FEU)
+            throw std::invalid_argument("desktop TLS listener requires a private or loopback address");
+        if (port == 0 && (ip >> 24) != 127U)
+            throw std::invalid_argument("automatic desktop TLS port is limited to loopback");
+        listener_ = SocketHandle(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        if (listener_.get() == INVALID_SOCKET) fail_winsock("desktop TLS listener socket");
+        const BOOL exclusive = TRUE;
+        if (setsockopt(listener_.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0)
+            fail_winsock("desktop TLS exclusive address");
+        u_long nonblocking = 1;
+        if (ioctlsocket(listener_.get(), FIONBIO, &nonblocking) != 0 ||
+            bind(listener_.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+            listen(listener_.get(), 3) != 0)
+            fail_winsock("desktop TLS bind/listen");
+        int length = sizeof(address);
+        if (getsockname(listener_.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0)
+            fail_winsock("desktop TLS listener endpoint");
+        port_ = ntohs(address.sin_port);
+    }
+
+    [[nodiscard]] std::unique_ptr<transport::TlsByteChannel> accept(
+        const std::chrono::milliseconds timeout, const core::CancellationToken stop) {
+        const auto deadline = deadline_after(timeout);
+        for (;;) {
+            wait_socket(listener_.get(), false, deadline, false, stop);
+            SocketHandle accepted(::accept(listener_.get(), nullptr, nullptr));
+            if (accepted.get() == INVALID_SOCKET) {
+                const auto error = WSAGetLastError();
+                if (error == WSAEWOULDBLOCK || error == WSAEINTR) continue;
+                fail_winsock("desktop TLS accept");
+            }
+            auto credentials = credentials_;
+            credentials.establishment_stop = stop;
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (remaining <= std::chrono::milliseconds::zero())
+                throw transport::TlsTransportInterrupted(
+                    transport::TlsTransportInterrupted::Reason::timeout, "desktop TLS accept timed out");
+            credentials.connect_timeout = std::min(credentials.connect_timeout, remaining);
+            return std::make_unique<DedicatedSchannelChannel>(
+                std::make_unique<NativeSchannelChannel>(credentials, std::move(accepted)));
+        }
+    }
+
+    [[nodiscard]] std::uint16_t listen_port() const noexcept { return port_; }
+
+private:
+    SchannelFallbackClientOptions credentials_;
+    SocketHandle listener_;
+    std::uint16_t port_{};
+};
+
+SchannelDesktopListener::SchannelDesktopListener(const SchannelDesktopServerOptions& options,
+                                                const std::string_view bind_ipv4,
+                                                const std::uint16_t port)
+    : impl_(std::make_unique<Impl>(options, bind_ipv4, port)) {}
+SchannelDesktopListener::~SchannelDesktopListener() = default;
+
+std::unique_ptr<transport::TlsByteChannel> SchannelDesktopListener::accept(
+    const std::chrono::milliseconds timeout, core::CancellationToken stop) {
+    return impl_->accept(timeout, std::move(stop));
+}
+
+std::uint16_t SchannelDesktopListener::listen_port() const noexcept {
+    return impl_->listen_port();
 }
 
 void detail::probe_connection_cancellation(core::CancellationToken stop,const std::function<void()>& on_wait){

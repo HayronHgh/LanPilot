@@ -95,11 +95,14 @@ private:
 
 class WindowsInputBackend final : public desktop::InputBackend {
 public:
+    explicit WindowsInputBackend(bool virtual_desktop = true) : virtual_desktop_(virtual_desktop) {}
     void raw_key(std::uint32_t hid_usage, bool pressed) override;
     void text_commit(std::string_view utf8) override;
     void pointer_move(std::uint16_t normalized_x, std::uint16_t normalized_y) override;
     void pointer_button(std::uint8_t button, bool pressed) override;
     void pointer_wheel(std::int32_t delta, bool horizontal) override;
+private:
+    bool virtual_desktop_;
 };
 
 class WindowsClipboardBackend final : public desktop::ClipboardBackend {

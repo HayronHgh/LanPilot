@@ -1,4 +1,6 @@
 #include "rwn/platform/windows/schannel_transport.hpp"
+#include "rwn/transport/tls_stream_io.hpp"
+#include "../viewer/tls_preview.hpp"
 
 #include <array>
 #include <charconv>
@@ -6,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <future>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -27,6 +30,44 @@ std::uint16_t port(const std::string_view value) {
 }  // namespace
 
 int main(const int argc, const char* const argv[]) {
+    if (argc == 8 && std::string_view(argv[1]) == "--desktop-tls") {
+        using namespace rwn;
+        using namespace rwn::platform::windows;
+        using namespace std::chrono_literals;
+        try {
+            const auto root = viewer::TlsPreviewConnection::read_der(argv[6]);
+            const auto crl = viewer::TlsPreviewConnection::read_der(argv[7]);
+            SchannelDesktopListener listener({
+                parse_schannel_sha1_thumbprint(argv[2]),
+                parse_schannel_sha256_fingerprint(argv[3]), root, crl},
+                "127.0.0.1", 0);
+            constexpr std::array ping{std::byte{0x12}, std::byte{0x34}};
+            auto server = std::async(std::launch::async, [&] {
+                auto channel = listener.accept(10s);
+                transport::TlsStreamIo io(*channel);
+                std::array<std::byte, ping.size()> bytes{};
+                io.read_exact(bytes, 2s);
+                if (bytes != ping) throw std::runtime_error("desktop TLS request mismatch");
+                io.write_all(bytes, 2s);
+            });
+            auto client = connect_dedicated_tls_channel({
+                .client_certificate_sha1 = parse_schannel_sha1_thumbprint(argv[4]),
+                .allowed_server_certificate_sha256 = {parse_schannel_sha256_fingerprint(argv[5])},
+                .exclusive_root_der = root, .exclusive_crl_der = crl,
+            }, {"127.0.0.1", listener.listen_port(), transport::NetworkPath::lan});
+            transport::TlsStreamIo io(*client);
+            io.write_all(ping, 2s);
+            std::array<std::byte, ping.size()> bytes{};
+            io.read_exact(bytes, 2s);
+            server.get();
+            if (bytes != ping) throw std::runtime_error("desktop TLS echo mismatch");
+            std::cout << "desktop_tls_loopback=PASS tls=1.3 mutual_certificate_validation=1\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "desktop_tls_loopback=FAIL " << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc != 5) {
         std::cerr << "usage: rwn-schannel-fallback-loopback-probe "
                      "<host> <port> <client-cert-sha1> "

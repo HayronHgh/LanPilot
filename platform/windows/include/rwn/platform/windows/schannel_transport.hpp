@@ -44,6 +44,30 @@ void validate_schannel_fallback_client_options(
 connect_dedicated_tls_channel(const SchannelFallbackClientOptions& options,
     const rwn::transport::TransportEndpoint& endpoint);
 
+struct SchannelDesktopServerOptions {
+    std::array<std::uint8_t, 20> server_certificate_sha1{};
+    std::array<std::uint8_t, 32> paired_client_sha256{};
+    std::vector<std::byte> root_der;
+    std::vector<std::byte> crl_der;
+};
+
+class SchannelDesktopListener final {
+public:
+    SchannelDesktopListener(const SchannelDesktopServerOptions& options,
+                            std::string_view bind_ipv4, std::uint16_t port);
+    ~SchannelDesktopListener();
+    SchannelDesktopListener(const SchannelDesktopListener&) = delete;
+    SchannelDesktopListener& operator=(const SchannelDesktopListener&) = delete;
+
+    [[nodiscard]] std::unique_ptr<transport::TlsByteChannel> accept(
+        std::chrono::milliseconds timeout, core::CancellationToken stop = {});
+    [[nodiscard]] std::uint16_t listen_port() const noexcept;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 [[nodiscard]] std::array<std::uint8_t, 20>
 parse_schannel_sha1_thumbprint(std::string_view value);
 [[nodiscard]] std::array<std::uint8_t, 32>
