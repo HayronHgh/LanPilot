@@ -1,7 +1,13 @@
 #pragma once
 
 #include "rwn/core/content_hash.hpp"
+#include "rwn/core/enrollment_credentials.hpp"
+#include "rwn/core/enrollment_status.hpp"
+#include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
+#include "rwn/platform/windows/enrollment_identity.hpp"
+#include "rwn/platform/windows/enrollment_journal.hpp"
+#include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/transport/channel_session.hpp"
 #include "rwn/transport/tls_stream_io.hpp"
@@ -301,6 +307,74 @@ inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOpti
     std::cerr << "Windows desktop session snapshots=" << snapshots << " rects=" << rectangles << '\n';
     if (control_error) std::rethrow_exception(control_error);
     return 0;
+}
+
+inline int stream_paired_windows_lan(const bool interactive) {
+    namespace win = platform::windows;
+    namespace e = core::enrollment;
+    namespace tcp = platform::enrollment;
+    using namespace std::chrono_literals;
+    constexpr auto slot = win::EnrollmentSlot::windows_host;
+    const auto now = [] { return std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()); };
+    win::SchannelDesktopServerOptions credentials;
+    std::array<std::byte, 4> address{};
+    std::uint16_t port{};
+    {
+        auto file = win::enrollment_journal(slot);
+        auto keys = win::enrollment_key_store();
+        auto identities = win::enrollment_identity_store();
+        auto verifier = win::enrollment_pairing_verifier();
+        const auto saved = e::DurablePairing::inspect(*file, *verifier);
+        if (!saved || saved->staged.role != e::PairRole::host ||
+            saved->receipts[4].empty() || !saved->receipts[5].empty())
+            throw std::runtime_error("Pair this Windows host first");
+        address = saved->transcript.host.desktop_ipv4;
+        port = saved->transcript.host.desktop_port;
+        const auto time = now();
+        const auto status = e::EnrollmentStatus::issue(*file, *keys, *identities, *verifier, time, true);
+        const auto local = e::CredentialInstaller::install(*file, *keys, *identities, *verifier, time);
+        if (local.native_reference.size() != credentials.server_certificate_sha1.size())
+            throw std::runtime_error("Saved Windows host identity is unavailable");
+        for (std::size_t i = 0; i < local.native_reference.size(); ++i)
+            credentials.server_certificate_sha1[i] = std::to_integer<std::uint8_t>(local.native_reference[i]);
+        const auto hash = core::sha256(status.bundle.client);
+        for (std::size_t i = 0; i < hash.size(); ++i)
+            credentials.paired_client_sha256[i] = std::to_integer<std::uint8_t>(hash[i]);
+        credentials.root_der = status.bundle.root;
+        credentials.crl_der = status.bundle.crl;
+    }
+    std::string ip;
+    for (const auto octet : address) {
+        if (!ip.empty()) ip += '.';
+        ip += std::to_string(std::to_integer<unsigned>(octet));
+    }
+    auto status_listener = tcp::listen(address, tcp::pairing_port);
+    std::atomic_bool cancelled{};
+    std::jthread status_worker([&](const std::stop_token stop) {
+        std::stop_callback on_stop(stop, [&] { cancelled = true; });
+        while (!cancelled) {
+            std::unique_ptr<e::EnrollmentChannel> channel;
+            try {
+                channel = status_listener->accept(50ms);
+                if (!channel || cancelled) continue;
+            } catch (const std::exception& error) {
+                if (!cancelled) std::cerr << "Windows status listener stopped: " << error.what() << '\n';
+                return;
+            }
+            try {
+                auto file = win::enrollment_journal(slot);
+                auto keys = win::enrollment_key_store();
+                auto identities = win::enrollment_identity_store();
+                auto verifier = win::enrollment_pairing_verifier();
+                e::serve_status(*channel, *file, *keys, *identities, *verifier, now(), cancelled);
+            } catch (const std::exception&) {
+                // A failed status request closes its own socket. The desktop
+                // transport keeps its previously verified certificate policy.
+                channel->close();
+            }
+        }
+    });
+    return stream_windows_lan(credentials, ip, port, interactive);
 }
 
 } // namespace rwn::preview

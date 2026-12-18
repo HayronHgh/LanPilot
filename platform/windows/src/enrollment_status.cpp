@@ -7,12 +7,12 @@
 #include "rwn/core/enrollment_credentials.hpp"
 
 namespace rwn::platform::windows {
-SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackClientOptions& options,const transport::TransportEndpoint& endpoint,core::CancellationToken stop){
+SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackClientOptions& options,const transport::TransportEndpoint& endpoint,core::CancellationToken stop,EnrollmentSlot slot){
     namespace e=core::enrollment;namespace tcp=platform::enrollment;
     auto check_stop=[&]{if(stop.stop_requested())throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,"credential refresh cancelled");};
     check_stop();std::atomic_bool cancelled{stop.stop_requested()};
     core::CancellationCallback cancellation(stop,[&]()noexcept{cancelled.store(true);});
-    auto file=enrollment_journal();auto keys=enrollment_key_store();auto ids=enrollment_identity_store();auto verifier=enrollment_pairing_verifier();
+    auto file=enrollment_journal(slot);auto keys=enrollment_key_store();auto ids=enrollment_identity_store();auto verifier=enrollment_pairing_verifier();
     const auto saved=e::DurablePairing::inspect(*file,*verifier);const auto address=tcp::parse_private_ipv4(endpoint.host);
     if(!saved || saved->transcript.host.desktop_ipv4!=address || saved->transcript.host.desktop_port!=endpoint.port || options.allowed_server_certificate_sha256.size()!=1)
         throw std::runtime_error("saved native connection does not match this endpoint");
@@ -28,5 +28,38 @@ SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackC
     auto active=options;active.exclusive_root_der=snapshot.bundle.root;active.exclusive_crl_der=snapshot.bundle.crl;
     for(std::size_t i=0;i<20;++i)active.client_certificate_sha1[i]=std::to_integer<std::uint8_t>(local.native_reference[i]);
     const auto peer=core::sha256(snapshot.bundle.server);for(std::size_t i=0;i<32;++i)active.allowed_server_certificate_sha256.front()[i]=std::to_integer<std::uint8_t>(peer[i]);return active;
+}
+
+WindowsLanConnection saved_windows_lan_connection() {
+    namespace e = core::enrollment;
+    auto file = enrollment_journal(EnrollmentSlot::windows_client);
+    auto ids = enrollment_identity_store();
+    auto verifier = enrollment_pairing_verifier();
+    const auto saved = e::DurablePairing::inspect(*file, *verifier);
+    if (!saved || saved->staged.role != e::PairRole::client ||
+        saved->receipts[4].empty() || !saved->receipts[5].empty())
+        throw std::runtime_error("Pair with a Windows computer first");
+    const auto& address = saved->transcript.host.desktop_ipv4;
+    std::string ip;
+    for (const auto octet : address) {
+        if (!ip.empty()) ip += '.';
+        ip += std::to_string(std::to_integer<unsigned>(octet));
+    }
+    const auto& evidence = saved->staged.bundle;
+    const auto local = ids->describe(saved->staged.keys.back().reference, evidence.client, address);
+    WindowsLanConnection result;
+    result.endpoint = {ip, saved->transcript.host.desktop_port, transport::NetworkPath::lan};
+    if (local.size() != result.options.client_certificate_sha1.size())
+        throw std::runtime_error("Saved Windows client identity is unavailable");
+    for (std::size_t i = 0; i < local.size(); ++i)
+        result.options.client_certificate_sha1[i] = std::to_integer<std::uint8_t>(local[i]);
+    const auto hash = core::sha256(evidence.server);
+    transport::CertificateSha256 pin{};
+    for (std::size_t i = 0; i < hash.size(); ++i)
+        pin[i] = std::to_integer<std::uint8_t>(hash[i]);
+    result.options.allowed_server_certificate_sha256 = {pin};
+    result.options.exclusive_root_der = evidence.root;
+    result.options.exclusive_crl_der = evidence.crl;
+    return result;
 }
 }

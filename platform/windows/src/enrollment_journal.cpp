@@ -58,7 +58,9 @@ std::string utf8(const std::filesystem::path& path){const auto& w=path.native();
     return text;}
 class Journal final:public e::FileEnrollmentJournal {
 public:
-    Journal(std::filesystem::path root,std::filesystem::path operation={},std::filesystem::path product={}):root_(std::move(root)),product_(product.empty()?root_:std::move(product)){
+    Journal(std::filesystem::path root,std::filesystem::path operation={},std::filesystem::path product={},
+            EnrollmentSlot slot=EnrollmentSlot::mac_client)
+        :root_(std::move(root)),product_(product.empty()?root_:std::move(product)),slot_(slot){
         if(!root_.is_absolute() || root_!=root_.lexically_normal() || root_.wstring().starts_with(L"\\\\"))fail();
         if(product_!=root_ && product_!=root_.parent_path())fail();
         // Pin all ancestors against rename; reject every junction/symlink.
@@ -101,16 +103,35 @@ private:
             if(!WriteFile(h.value,bytes.data(),static_cast<DWORD>(bytes.size()),&n,nullptr) || n!=bytes.size() || !FlushFileBuffers(h.value))fail();}
         if(!MoveFileExW(staging.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH))fail();
     }
+    std::filesystem::path profile_path()const{
+        if(slot_==EnrollmentSlot::windows_client)return root_/L"connection.json";
+        if(slot_==EnrollmentSlot::windows_host)return root_/L"host.json";
+        return product_/L"connections"/L"default.json";
+    }
+    std::filesystem::path trust_root()const{
+        if(slot_!=EnrollmentSlot::mac_client)return root_/L"trust";
+        return product_/L"identity"/L"enrolled-v1";
+    }
     e::EnrollmentConfigurationLayout configuration_layout(const core::Sha256Digest& g)override{
-        return {e::EnrollmentConfigurationLayout::Kind::windows_client,utf8(product_/L"connections"/L"default.json"),utf8(product_/L"identity"/L"enrolled-v1"/hex(g))};
+        using Kind=e::EnrollmentConfigurationLayout::Kind;
+        const auto kind=slot_==EnrollmentSlot::windows_host?Kind::windows_lan_host:
+                        slot_==EnrollmentSlot::windows_client?Kind::windows_lan_client:Kind::windows_client;
+        return {kind,utf8(profile_path()),utf8(trust_root()/hex(g))};
     }
     bool publish_configuration(const core::Sha256Digest& g,const std::array<e::Bytes,6>& objects,std::span<const std::byte> profile)override{
         if(profile.empty() || profile.size()>16384)fail();
-        auto connections=directory(product_/L"connections",false);const auto profile_path=product_/L"connections"/L"default.json";
-        const auto old=read_file(profile_path,16384);if(old && !std::ranges::equal(*old,profile))fail();
-        auto identity=directory(product_/L"identity",false),enrolled=directory(product_/L"identity"/L"enrolled-v1",true),target=directory(product_/L"identity"/L"enrolled-v1"/hex(g),true);
-        for(std::size_t i=0;i<objects.size();++i)create_file(product_/L"identity"/L"enrolled-v1"/hex(g)/e::enrollment_resource_names[i],objects[i],65536);
-        create_file(profile_path,profile,16384);return !old.has_value();
+        std::optional<Handle> connections,identity;
+        if(slot_==EnrollmentSlot::mac_client){
+            connections.emplace(directory(product_/L"connections",false));
+            identity.emplace(directory(product_/L"identity",false));
+        }
+        const auto config=profile_path();
+        const auto old=read_file(config,16384);if(old && !std::ranges::equal(*old,profile))fail();
+        const auto trust=trust_root();
+        const auto resources=trust/hex(g);
+        auto enrolled=directory(trust,true),target=directory(resources,true);
+        for(std::size_t i=0;i<objects.size();++i)create_file(resources/e::enrollment_resource_names[i],objects[i],65536);
+        create_file(config,profile,16384);return !old.has_value();
     }
     Handle open(const std::filesystem::path& p,DWORD access,DWORD disposition,DWORD flags){auto sa=user_.attributes();
         return Handle(CreateFileW(p.c_str(),access|READ_CONTROL,0,&sa,disposition,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT|flags,nullptr));}
@@ -172,15 +193,28 @@ private:
         const auto target=path/(hex(round)+L".lpj");if(!exists_local(target) && count>=e::enrollment_abort_history_cap)fail();
         create_file(target,bytes,e::enrollment_storage_cap);
     }
-    User user_;std::filesystem::path root_,product_;std::vector<Handle> parents_,leases_;
+    User user_;std::filesystem::path root_,product_;EnrollmentSlot slot_;std::vector<Handle> parents_,leases_;
 };
 }
-std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal_fixture(const std::filesystem::path& root){return std::make_unique<Journal>(root);}
-std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal(){
+std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal_fixture(
+    const std::filesystem::path& root,EnrollmentSlot slot){
+    return std::make_unique<Journal>(root,std::filesystem::path{},std::filesystem::path{},slot);
+}
+std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal(EnrollmentSlot slot){
     PWSTR raw{};if(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&raw)!=S_OK || !raw)fail();const std::filesystem::path local(raw);CoTaskMemFree(raw);
     // Installer supplies the product/maintenance parents. Reuse its operation
     // lease; activation must borrow this lease rather than recursively acquire.
     const auto product=local/L"LanPilot",maintenance=product/L"maintenance";
+    if(slot!=EnrollmentSlot::mac_client){
+        User user;
+        auto sa=user.attributes();
+        if(!CreateDirectoryW(product.c_str(),&sa) && GetLastError()!=ERROR_ALREADY_EXISTS)fail();
+        Handle pinned(CreateFileW(product.c_str(),READ_CONTROL|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+        user.check(pinned.value,true,false);
+        const auto directory=slot==EnrollmentSlot::windows_host?L"windows-lan-host":L"windows-lan-client";
+        return std::make_unique<Journal>(product/directory,std::filesystem::path{},product,slot);
+    }
     User user;for(const auto& path:{product,maintenance}){Handle h(CreateFileW(path.c_str(),READ_CONTROL|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));user.check(h.value,true,false);}
     return std::make_unique<Journal>(product/L"enrollment",maintenance/L"program-update.lock",product);
 }

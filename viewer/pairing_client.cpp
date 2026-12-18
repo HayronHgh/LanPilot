@@ -32,10 +32,10 @@ LRESULT CALLBACK procedure(HWND w,UINT m,WPARAM a,LPARAM b){
         if(s->cancelled){s->model->cancel(rwn::core::PairingConsent::Clock::now());return 0;}
         std::wstring text;constexpr wchar_t digits[]=L"0123456789ABCDEF";const auto binding=s->model->binding();
         for(std::size_t i=0;i<binding.size();++i){if(i && i%8==0)text+=L"\r\n";else if(i && i%2==0)text+=L' ';text+=digits[binding[i]>>4];text+=digits[binding[i]&15];}
-        SetWindowTextW(s->comparison,text.c_str());SetWindowTextW(s->status,L"Compare ALL pairing information with the Mac. Allow only if both match.");EnableWindow(s->allow,TRUE);return 0;
+        SetWindowTextW(s->comparison,text.c_str());SetWindowTextW(s->status,L"Compare all pairing information on both devices. Allow pairing when it matches.");EnableWindow(s->allow,TRUE);return 0;
     }
     if(m==WM_COMMAND && LOWORD(a)==1 && s->model && !s->cancelled && !s->done){
-        if(s->model->local_decision(s->model->binding(),true,rwn::core::PairingConsent::Clock::now())){EnableWindow(s->allow,FALSE);SetWindowTextW(s->status,L"Your approval is saved for this attempt. Waiting for the Mac…");}return 0;
+        if(s->model->local_decision(s->model->binding(),true,rwn::core::PairingConsent::Clock::now())){EnableWindow(s->allow,FALSE);SetWindowTextW(s->status,L"Waiting for approval on the other device…");}return 0;
     }
     if(m==WM_COMMAND && LOWORD(a)==2){if(s->done)DestroyWindow(w);else stop(*s);return 0;}
     if(m==WM_KEYDOWN && (a==VK_ESCAPE || a==VK_RETURN)){if(s->done)DestroyWindow(w);else stop(*s);return 0;}
@@ -46,20 +46,26 @@ LRESULT CALLBACK procedure(HWND w,UINT m,WPARAM a,LPARAM b){
     return DefWindowProcW(w,m,a,b);
 }
 }
-int run_pairing_client_ui(std::wstring_view address_text,bool check_layout){
+int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,PairingTarget target){
     try {
         const auto instance=GetModuleHandleW(nullptr);std::string ip;for(auto c:address_text){if(c>127)return ERROR_INVALID_PARAMETER;ip+=static_cast<char>(c);}
         const auto address=rwn::platform::enrollment::parse_private_ipv4(ip);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         WNDCLASSW type{};type.hInstance=instance;type.lpfnWndProc=procedure;type.lpszClassName=L"LanPilot.NativePairing.v1";type.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));type.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);
         if(!RegisterClassW(&type) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return ERROR_INVALID_PARAMETER;
-        State s;const auto window=CreateWindowExW(WS_EX_DLGMODALFRAME,type.lpszClassName,L"LanPilot - Pair with your Mac",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        const bool host=target==PairingTarget::windows_host;
+        const auto title=target==PairingTarget::mac?L"LanPilot - Pair with your Mac":
+            host?L"LanPilot - Pair this Windows host":L"LanPilot - Pair with a Windows host";
+        const auto initial=target==PairingTarget::mac?L"Connecting to the Mac. Open LanPilot there and choose Pair a Windows computer.":
+            host?L"Opening pairing for two minutes. Enter this computer's IP on the other device.":
+                 L"Connecting to the Windows host. Open pairing on that computer.";
+        State s;const auto window=CreateWindowExW(WS_EX_DLGMODALFRAME,type.lpszClassName,title,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
             CW_USEDEFAULT,CW_USEDEFAULT,670,480,nullptr,nullptr,instance,&s);if(!window)return ERROR_INVALID_WINDOW_HANDLE;
         s.font=CreateFontW(-17,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
         s.mono=CreateFontW(-24,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
-        s.status=CreateWindowW(L"STATIC",L"Connecting to the Mac. Open LanPilot there and choose Pair a Windows computer.",WS_CHILD|WS_VISIBLE,24,24,610,72,window,nullptr,instance,nullptr);
+        s.status=CreateWindowW(L"STATIC",initial,WS_CHILD|WS_VISIBLE,24,24,610,72,window,nullptr,instance,nullptr);
         s.comparison=CreateWindowW(L"STATIC",L"Waiting for authenticated pairing information…",WS_CHILD|WS_VISIBLE,24,115,610,145,window,nullptr,instance,nullptr);
-        const auto note=CreateWindowW(L"STATIC",L"This pairs protected local identities. Screen Recording, keyboard/mouse control, clipboard and SSH permission remain separate. Enter and Escape decline.",WS_CHILD|WS_VISIBLE,24,285,610,76,window,nullptr,instance,nullptr);
+        const auto note=CreateWindowW(L"STATIC",L"Pairing saves the connection. The host controls whether a session allows keyboard and mouse. Enter and Escape decline.",WS_CHILD|WS_VISIBLE,24,285,610,76,window,nullptr,instance,nullptr);
         s.allow=CreateWindowW(L"BUTTON",L"Both match - Allow pairing",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,286,380,345,36,window,reinterpret_cast<HMENU>(1),instance,nullptr);
         s.cancel=CreateWindowW(L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,24,380,150,36,window,reinterpret_cast<HMENU>(2),instance,nullptr);
         for(auto control:{s.status,note,s.allow,s.cancel}){
@@ -87,22 +93,41 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout){
             return okay?0:1;
         }
         ShowWindow(window,SW_SHOW);UpdateWindow(window);
-        s.worker=std::thread([&s,address]{int result=1;try{
-            auto file=rwn::platform::windows::enrollment_journal();auto keys=rwn::platform::windows::enrollment_key_store();auto identities=rwn::platform::windows::enrollment_identity_store();auto verifier=rwn::platform::windows::enrollment_pairing_verifier();
-            if(e::EnrollmentConfigurationHandoff::recover(*file,*keys,*identities,*verifier)){result=0;}
+        s.worker=std::thread([&s,address,target,host]{int result=1;try{
+            namespace win=rwn::platform::windows;
+            namespace tcp=rwn::platform::enrollment;
+            const auto slot=host?win::EnrollmentSlot::windows_host:
+                target==PairingTarget::windows_client?win::EnrollmentSlot::windows_client:win::EnrollmentSlot::mac_client;
+            const auto role=host?e::PairRole::host:e::PairRole::client;
+            auto file=win::enrollment_journal(slot);auto keys=win::enrollment_key_store();
+            auto identities=win::enrollment_identity_store();auto verifier=win::enrollment_pairing_verifier();
+            if(!host && e::EnrollmentConfigurationHandoff::recover(*file,*keys,*identities,*verifier)){result=0;}
             else {
-                e::prepare_enrollment_retry(*file,*keys,*identities,*verifier,e::PairRole::client);
-                auto channel=rwn::platform::enrollment::connect(address,rwn::platform::enrollment::pairing_port,std::chrono::seconds{10},s.cancelled);
-                e::EnrollmentSetupCallbacks callbacks;callbacks.random=rwn::platform::enrollment::secure_random;
+                e::prepare_enrollment_retry(*file,*keys,*identities,*verifier,role);
+                std::unique_ptr<e::EnrollmentChannel> channel;
+                if(host){
+                    auto listener=tcp::listen(address,tcp::pairing_port);
+                    const auto until=rwn::core::PairingConsent::Clock::now()+std::chrono::seconds{120};
+                    while(!s.cancelled && !channel && rwn::core::PairingConsent::Clock::now()<until)
+                        channel=listener->accept(std::chrono::milliseconds{50});
+                    if(!channel || s.cancelled)throw std::runtime_error("Windows pairing window closed");
+                }else{
+                    channel=tcp::connect(address,tcp::pairing_port,std::chrono::seconds{10},s.cancelled);
+                }
+                e::EnrollmentSetupCallbacks callbacks;callbacks.random=tcp::secure_random;
                 callbacks.progress=[window=s.window](std::string_view text){post_status(window,text);};
                 callbacks.show_comparison=[window=s.window](auto model){auto* owned=new std::shared_ptr<rwn::core::PairingConsent>(std::move(model));if(!PostMessageW(window,comparison_message,0,reinterpret_cast<LPARAM>(owned))){(*owned)->cancel(rwn::core::PairingConsent::Clock::now());delete owned;}};
                 if(const auto pending=e::DurablePairing::inspect(*file,*verifier)){
-                    if(pending->staged.role!=e::PairRole::client)throw std::runtime_error("invalid local pairing role");
-                    auto proof=e::recover_enrollment(*channel,*file,*keys,*identities,*verifier,address,callbacks,s.cancelled,true);
+                    if(pending->staged.role!=role)throw std::runtime_error("invalid local pairing role");
+                    auto proof=e::recover_enrollment(*channel,*file,*keys,*identities,*verifier,address,callbacks,s.cancelled,!host);
                     if(proof){(void)e::EnrollmentConfigurationHandoff::persist(*file,*proof,*identities,*verifier);result=0;}
-                    else{e::prepare_enrollment_retry(*file,*keys,*identities,*verifier,e::PairRole::client);
+                    else if(!host){e::prepare_enrollment_retry(*file,*keys,*identities,*verifier,role);
                         (void)e::enroll_client(*channel,*file,*keys,*identities,*verifier,address,callbacks,s.cancelled);result=0;}
-                }else{(void)e::enroll_client(*channel,*file,*keys,*identities,*verifier,address,callbacks,s.cancelled);result=0;}
+                }else{
+                    if(host)(void)e::enroll_host(*channel,*file,*keys,*identities,*verifier,{address,45443},callbacks,s.cancelled);
+                    else (void)e::enroll_client(*channel,*file,*keys,*identities,*verifier,address,callbacks,s.cancelled);
+                    result=0;
+                }
             }
         }catch(...){result=1;}PostMessageW(s.window,done_message,static_cast<WPARAM>(result),0);});
         MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){
@@ -111,5 +136,5 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout){
             }TranslateMessage(&message);DispatchMessageW(&message);
         }
         s.cancelled=true;if(s.worker.joinable())s.worker.join();if(s.font)DeleteObject(s.font);if(s.mono)DeleteObject(s.mono);return s.result;
-    }catch(...){MessageBoxW(nullptr,L"Enter a private LAN IPv4 address, then open LanPilot on the Mac to begin pairing.",L"LanPilot pairing",MB_OK|MB_ICONERROR);return ERROR_INVALID_PARAMETER;}
+    }catch(...){MessageBoxW(nullptr,L"Enter the host computer's private LAN IPv4 address and open pairing on both devices.",L"LanPilot pairing",MB_OK|MB_ICONERROR);return ERROR_INVALID_PARAMETER;}
 }

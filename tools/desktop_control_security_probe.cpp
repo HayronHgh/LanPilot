@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
             try { viewer::TlsPreviewConnection connection(options,endpoint,true); }
             catch (const std::invalid_argument& error) {
                 if (std::string_view(error.what()) !=
-                    "Mac grants view-only; interactive control was not authorized") throw;
+                    "This host has granted view-only access") throw;
                 denied = true;
             }
             if (!denied) throw std::runtime_error("interactive request unexpectedly admitted");

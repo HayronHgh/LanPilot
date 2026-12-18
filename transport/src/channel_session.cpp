@@ -84,7 +84,7 @@ void validate_channel_admission(const ChannelAdmission& admission, const Channel
         admission.generation!=issued.generation)
         throw std::invalid_argument("desktop admission session mismatch");
     if (request_input && !admission.grants.desktop_input)
-        throw std::invalid_argument("Mac grants view-only; interactive control was not authorized");
+        throw std::invalid_argument("This host has granted view-only access");
 }
 
 TcpChannelSession::TcpChannelSession(ChannelSessionId id, std::uint64_t generation,

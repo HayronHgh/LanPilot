@@ -7,6 +7,7 @@
 #include "enrollment_credential_fixture.hpp"
 #include <iostream>
 #include <fstream>
+#include <future>
 #include <thread>
 #include <algorithm>
 #include <charconv>
@@ -73,6 +74,70 @@ void cleanup(const std::filesystem::path& root,e::KeyStore& keys,e::IdentityStor
         if(auto identity=identities.locate(r.keys.back().reference,cert,r.server_ipv4)){identity->created=!r.certificate_existed;check(identities.remove_created(*identity));}}
     for(const auto& key:r.keys)if(!key.existed){auto actual=keys.open(key.reference);if(actual){const auto point=actual->public_key();actual.reset();check(keys.remove_if_matches(key.reference,point));}}
 }
+#if defined(_WIN32)
+int windows_pairing_test() {
+    using namespace std::chrono_literals;
+    using Slot=rwn::platform::windows::EnrollmentSlot;
+    struct Peer {
+        rwn::fixture::JournalDirectory directory;
+        NativeStores native;
+        std::unique_ptr<e::FileEnrollmentJournal> file;
+        std::unique_ptr<e::KeyStore> keys=native.keys();
+        std::unique_ptr<e::IdentityStore> ids=native.identities();
+        std::unique_ptr<e::PairProofVerifier> verifier=native.verifier();
+        explicit Peer(Slot slot) {directory.slot=slot;file=directory.open();}
+        ~Peer() {if(file)try{cleanup(directory.root,*keys,*ids,*verifier);}catch(...){}}
+        void finish() {cleanup(directory.root,*keys,*ids,*verifier);file.reset();}
+    } host(Slot::windows_host),client(Slot::windows_client);
+    const auto ip=tcp::parse_private_ipv4("127.0.0.1");
+    auto listener=tcp::listen(ip,0);
+    const auto time=std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    std::atomic_bool stop{};
+    e::EnrollmentSetupCallbacks cb;
+    cb.random=tcp::secure_random;
+    cb.show_comparison=[](auto model){
+        check(model->local_decision(model->binding(),true,e::PairingSession::Clock::now()));
+    };
+    auto accept=[&] {
+        const auto deadline=std::chrono::steady_clock::now()+10s;
+        while(!stop && std::chrono::steady_clock::now()<deadline){
+            if(auto channel=listener->accept(50ms))return channel;
+        }
+        throw std::runtime_error("isolated Windows pairing accept timed out");
+    };
+    auto worker=std::async(std::launch::async,[&]{
+        auto channel=accept();
+        (void)e::enroll_host(*channel,*host.file,*host.keys,*host.ids,*host.verifier,{ip,45443},cb,stop);
+        channel=accept();
+        e::serve_status(*channel,*host.file,*host.keys,*host.ids,*host.verifier,time,stop);
+    });
+    try {
+        auto channel=tcp::connect(ip,listener->port(),3s,stop);
+        (void)e::enroll_client(*channel,*client.file,*client.keys,*client.ids,*client.verifier,ip,cb,stop);
+        channel=tcp::connect(ip,listener->port(),3s,stop);
+        const auto status=e::fetch_status(*channel,*client.file,*client.ids,*client.verifier,time,stop);
+        check(!status.bundle.crl.empty());
+        worker.get();
+        for(auto* peer:{&host,&client}){
+            const bool is_host=peer==&host;
+            peer->file.reset();
+            peer->file=peer->directory.open();
+            const auto persisted=e::EnrollmentConfigurationHandoff::recover(
+                *peer->file,*peer->keys,*peer->ids,*peer->verifier);
+            check(persisted && !persisted->created);
+            const auto bytes=rwn::fixture::status_bytes(peer->directory.root/(is_host?"host.json":"connection.json"));
+            check(rwn::core::sha256(bytes)==persisted->profile_sha256);
+            const std::string text(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+            check(text.find(is_host?"\"clientFingerprint\"":"\"visual\":\"exact-only\"")!=std::string::npos);
+            check(!std::filesystem::exists(peer->directory.root/"connections"/"default.json"));
+        }
+        host.finish();
+        client.finish();
+        std::cout<<"windows_lan_pairing=PASS native_keys=1 saved_both=1 signed_status=1 installed_changes=0\n";
+        return 0;
+    }catch(...){stop=true;throw;}
+}
+#endif
 int socket_test(){
     for(const auto* bad:{"8.8.8.8","0.0.0.0","192.168.00.1","192.168.1.1x","::1","example.test","192.168.1"})reject([&]{tcp::parse_private_ipv4(bad);});
     const auto ip=tcp::parse_private_ipv4("127.0.0.1");auto listener=tcp::listen(ip,0);std::atomic_bool stop{};
@@ -102,6 +167,9 @@ void same_identity(const e::EnrollmentCommitRecord& before,const e::EnrollmentCo
 }
 int main(int argc,char** argv){try{
     if(argc==1)return socket_test();
+#if defined(_WIN32)
+    if(argc==2 && std::string_view(argv[1])=="--windows-lan")return windows_pairing_test();
+#endif
     check(argc>=4);const std::string mode(argv[1]);const auto ip=tcp::parse_private_ipv4(argv[2]);unsigned port{};const auto number=std::string_view(argv[3]);
     const auto parsed=std::from_chars(number.data(),number.data()+number.size(),port);check(parsed.ec==std::errc{} && parsed.ptr==number.data()+number.size() && port<=65535);
     rwn::fixture::JournalDirectory directory;NativeStores native;auto file=directory.open();auto keys=native.keys();auto identities=native.identities();auto verifier=native.verifier();

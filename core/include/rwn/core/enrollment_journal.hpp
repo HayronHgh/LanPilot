@@ -39,7 +39,7 @@ public:
     virtual void clear(const std::array<std::byte,32>& transaction)=0;
 };
 struct EnrollmentConfigurationLayout {
-    enum class Kind { windows_client,macos_host } kind;
+    enum class Kind { windows_client, macos_host, windows_lan_client, windows_lan_host } kind;
     std::string profile_path,trust_directory;
 };
 

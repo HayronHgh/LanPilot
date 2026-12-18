@@ -11,6 +11,9 @@
 namespace rwn::fixture {
 struct JournalDirectory {
     std::filesystem::path root;
+#if defined(_WIN32)
+    platform::windows::EnrollmentSlot slot{platform::windows::EnrollmentSlot::mac_client};
+#endif
     JournalDirectory(){root=std::filesystem::canonical(std::filesystem::temp_directory_path())/
         ("lanpilot-stage-fixture-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
 #if !defined(_WIN32)
@@ -19,7 +22,7 @@ struct JournalDirectory {
     }
     auto open(){
 #if defined(_WIN32)
-        return platform::windows::enrollment_journal_fixture(root);
+        return platform::windows::enrollment_journal_fixture(root,slot);
 #else
         return platform::macos::enrollment_journal_fixture(root);
 #endif
@@ -27,7 +30,12 @@ struct JournalDirectory {
     ~JournalDirectory(){
         // Only known files in this unique local fixture namespace, no recursive
         // deletion and no traversal through unknown/symlinked generation dirs.
-        const auto generations=root/"identity"/"enrolled-v1";std::error_code error;
+        const auto generations=
+#if defined(_WIN32)
+            slot!=platform::windows::EnrollmentSlot::mac_client ? root/"trust" :
+#endif
+            root/"identity"/"enrolled-v1";
+        std::error_code error;
         if(std::filesystem::is_directory(std::filesystem::symlink_status(root/"aborted",error))){
             for(const auto& entry:std::filesystem::directory_iterator(root/"aborted",error)){
                 const auto name=entry.path().filename().string();
@@ -35,7 +43,8 @@ struct JournalDirectory {
                     std::filesystem::remove(entry.path(),error);
             }std::filesystem::remove(root/"aborted",error);
         }
-        if(std::filesystem::is_directory(std::filesystem::symlink_status(root/"identity",error)) &&
+        if((generations.parent_path()==root ||
+            std::filesystem::is_directory(std::filesystem::symlink_status(root/"identity",error))) &&
             std::filesystem::is_directory(std::filesystem::symlink_status(generations,error))){
             for(const auto& entry:std::filesystem::directory_iterator(generations,error)){
                 const auto name=entry.path().filename().string();
@@ -52,7 +61,7 @@ struct JournalDirectory {
             std::filesystem::remove(root/"connections"/"default.json",error);std::filesystem::remove(root/"connections"/"default.json.enrollment-next",error);
         }
         std::filesystem::remove(root/"connections",error);
-        for(const auto* name:{"enrollment.pending",".enrollment.next","revocation.current",".revocation.next","credential.current","credential.retired","credential.current.next","credential.retired.next","owner.lock","runtime.lock","service.conf",".service.conf.enrollment-next","alias.fixture"}){
+        for(const auto* name:{"enrollment.pending",".enrollment.next","revocation.current",".revocation.next","credential.current","credential.retired","credential.current.next","credential.retired.next","owner.lock","runtime.lock","service.conf",".service.conf.enrollment-next","alias.fixture","host.json","host.json.enrollment-next","connection.json","connection.json.enrollment-next"}){
         std::error_code ec;std::filesystem::remove(root/name,ec);}std::error_code ec;std::filesystem::remove(root,ec);}
 };
 struct InterruptedJournal:core::enrollment::EnrollmentJournal {

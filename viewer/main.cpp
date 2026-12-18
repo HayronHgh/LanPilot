@@ -95,6 +95,7 @@ std::uint32_t parse_u32(
 struct ViewerLaunchOptions {
     bool tls{};
     bool native_status{};
+    bool windows_lan{};
     bool launcher_managed_errors{};
     rwn::platform::windows::SchannelFallbackClientOptions tls_options;
     rwn::transport::TransportEndpoint tls_endpoint;
@@ -126,6 +127,22 @@ struct ViewerLaunchOptions {
 
 ViewerLaunchOptions parse_launch_options(
     const int argc, wchar_t** argv) {
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--connect-windows") {
+        if ((argc != 3 && argc != 5) ||
+            (std::wstring_view(argv[2]) != L"view-only" && std::wstring_view(argv[2]) != L"interactive") ||
+            (argc == 5 && std::wstring_view(argv[3]) != L"--probe-seconds"))
+            throw std::invalid_argument("Windows Viewer requires a saved connection and a control mode");
+        auto connection = rwn::platform::windows::saved_windows_lan_connection();
+        ViewerLaunchOptions options;
+        options.tls = options.native_status = options.windows_lan = true;
+        options.exact_only = options.visual_protocol = options.raw_rect_experimental = true;
+        options.lan_quality = true;
+        options.interactive = std::wstring_view(argv[2]) == L"interactive";
+        options.tls_endpoint = std::move(connection.endpoint);
+        options.tls_options = std::move(connection.options);
+        if (argc == 5) options.probe_seconds = parse_u32(argv[4], 1, 60, "probe seconds");
+        return options;
+    }
     if (argc < 4) {
         throw std::invalid_argument("viewer requires host, key and agent");
     }
@@ -3083,7 +3100,12 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
             rwn::viewer::ConnectionStartup<std::unique_ptr<rwn::viewer::TlsPreviewConnection>> startup(
                 [options](rwn::core::CancellationToken stop)mutable{
                     options.tls_options.establishment_stop=stop;
-                    if(options.native_status)options.tls_options=rwn::platform::windows::refresh_native_credentials(options.tls_options,options.tls_endpoint,stop);
+                    if(options.native_status){
+                        using Slot=rwn::platform::windows::EnrollmentSlot;
+                        options.tls_options=rwn::platform::windows::refresh_native_credentials(
+                            options.tls_options,options.tls_endpoint,stop,
+                            options.windows_lan?Slot::windows_client:Slot::mac_client);
+                    }
                     return std::make_unique<rwn::viewer::TlsPreviewConnection>(options.tls_options,options.tls_endpoint,options.interactive);
                 });
             if(!rwn::viewer::wait_for_connection(window,startup,[&]{return !state.stopping && !state.retry_forbidden;})){
@@ -3181,12 +3203,27 @@ int WINAPI wWinMain(
         if(argc==2 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             LocalFree(argv);return run_pairing_client_ui(L"127.0.0.1",true);
         }
+        if(argc==3 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
+            const auto role=std::wstring_view(argv[2]);
+            if(role!=L"windows-host" && role!=L"windows-client"){
+                LocalFree(argv);return 64;
+            }
+            const auto target=role==L"windows-host"?PairingTarget::windows_host:PairingTarget::windows_client;
+            LocalFree(argv);return run_pairing_client_ui(L"127.0.0.1",true,target);
+        }
         if(argc==3 && std::wstring_view(argv[1])==L"--pair"){
             const std::wstring address(argv[2]);LocalFree(argv);return run_pairing_client_ui(address);
         }
+        if(argc==3 && (std::wstring_view(argv[1])==L"--pair-windows-lan" ||
+                       std::wstring_view(argv[1])==L"--pair-windows-host")){
+            const auto target=std::wstring_view(argv[1])==L"--pair-windows-host"?
+                PairingTarget::windows_host:PairingTarget::windows_client;
+            const std::wstring address(argv[2]);LocalFree(argv);
+            return run_pairing_client_ui(address,false,target);
+        }
         for (int index = 1; index < argc; ++index)
             if (std::wstring_view(argv[index]) == L"--probe-seconds") hidden_probe = true;
-        if (argc < 4) {
+        if (argc < 4 && !(argc >= 2 && std::wstring_view(argv[1]) == L"--connect-windows")) {
             LocalFree(argv);
             if (hidden_probe) return 64;
             MessageBoxW(

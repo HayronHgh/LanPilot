@@ -2288,6 +2288,13 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
 #endif
         }
 #if defined(_WIN32)
+        if (argc == 3 && std::string_view(argv[1]) == "--host-windows") {
+            const std::string_view control = argv[2];
+            if (control != "view-only" && control != "interactive")
+                throw std::invalid_argument("invalid Windows LAN control policy");
+            static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+            return rwn::preview::stream_paired_windows_lan(control == "interactive");
+        }
         if (argc == 9 && std::string_view(argv[1]) == "--stream-windows-lan") {
             static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
             const std::string_view control = argv[8];

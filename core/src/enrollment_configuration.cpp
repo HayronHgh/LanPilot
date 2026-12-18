@@ -30,13 +30,21 @@ EnrollmentConfigurationReceipt EnrollmentConfigurationHandoff::persist(FileEnrol
     const auto g=generation(objects);const auto layout=file.configuration_layout(g);require(!layout.profile_path.empty() && !layout.trust_directory.empty());
     std::string address;for(auto x:r.server_ipv4){if(!address.empty())address+='.';address+=std::to_string(std::to_integer<unsigned>(x));}
     const auto port=std::to_string(current.transcript.host.desktop_port);std::string profile;
-    if(layout.kind==EnrollmentConfigurationLayout::Kind::windows_client){
+    using Kind = EnrollmentConfigurationLayout::Kind;
+    if(layout.kind==Kind::windows_client || layout.kind==Kind::windows_lan_client){
         require(r.role==PairRole::client && anchor.size()==20);
         const auto base=layout.trust_directory+"/";
         profile="{\"schema\":2,\"transport\":\"tls\",\"host\":"+json(address)+",\"port\":"+port+
             ",\"clientCertificate\":"+json(hex(anchor))+",\"serverFingerprint\":"+json(hex(sha256(r.bundle.server)))+
             ",\"rootDer\":"+json(base+"root.der")+",\"crlDer\":"+json(base+"revocation.der")+
-            ",\"control\":\"view-only\",\"visual\":\"h264-only\",\"status\":\"native\"}\n";
+            ",\"control\":\"view-only\",\"visual\":"+
+            json(layout.kind==Kind::windows_lan_client ? "exact-only" : "h264-only")+
+            ",\"status\":\"native\"}\n";
+    }else if(layout.kind==Kind::windows_lan_host){
+        require(r.role==PairRole::host && anchor.size()==20);
+        profile="{\"schema\":1,\"bind\":"+json(address)+",\"port\":"+port+
+            ",\"serverCertificate\":"+json(hex(anchor))+
+            ",\"clientFingerprint\":"+json(hex(sha256(r.bundle.client)))+"}\n";
     }else{
         require(layout.kind==EnrollmentConfigurationLayout::Kind::macos_host && r.role==PairRole::host && !anchor.empty() && anchor.size()<=4096);
         require(layout.trust_directory.size()<=1024 && layout.trust_directory.front()=='/' && layout.trust_directory.find_first_of("\r\n\\\"")==std::string::npos);

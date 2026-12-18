@@ -27,6 +27,10 @@ endif()
 if(TARGET rwn-enrollment-journal-probe)
   add_test(NAME lanpilot-enrollment-socket-workflow COMMAND rwn-enrollment-setup-probe)
   set_tests_properties(lanpilot-enrollment-socket-workflow PROPERTIES LABELS "workflow;security" TIMEOUT 10)
+  if(WIN32)
+    add_test(NAME lanpilot-windows-lan-pairing COMMAND rwn-enrollment-setup-probe --windows-lan)
+    set_tests_properties(lanpilot-windows-lan-pairing PROPERTIES LABELS "workflow;security" TIMEOUT 45)
+  endif()
   add_test(NAME lanpilot-native-enrollment-journal COMMAND rwn-enrollment-journal-probe)
   set_tests_properties(lanpilot-native-enrollment-journal PROPERTIES LABELS "workflow;security" TIMEOUT 20)
 endif()
@@ -187,6 +191,12 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-pairing-layout)
   set_tests_properties(lanpilot-pairing-layout-workflow PROPERTIES
     LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "pairing_layout=PASS")
+  foreach(role IN ITEMS windows-host windows-client)
+    add_test(NAME lanpilot-pairing-layout-${role}
+      COMMAND "$<TARGET_FILE:rwn-viewer>" --check-pairing-layout ${role})
+    set_tests_properties(lanpilot-pairing-layout-${role} PROPERTIES
+      LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "pairing_layout=PASS")
+  endforeach()
   add_test(NAME lanpilot-source-export-workflow
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/source_export_workflow.ps1"
