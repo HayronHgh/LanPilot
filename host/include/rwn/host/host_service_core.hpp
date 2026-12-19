@@ -212,7 +212,13 @@ public:
     // is an unexpected drop (its grace is kept) and an in-flight pairing
     // ends without a cooldown.
     void on_helper_lost(time_point now);
-
+    // m4, at service start (no helper running): of the pairing directory
+    // names given, each pairing id (24 lowercase hex) whose device is not in
+    // the registry is forgotten through forget_pairing, and one event says
+    // how many. Other names (pending) and listed devices are left alone, and
+    // nothing is forgotten when the registry is missing or unreadable.
+    // Returns how many were forgotten (fully or not). Never throws.
+    std::size_t forget_unlisted_pairings(std::span<const std::string> directory_names) noexcept;
     // One decoded helper request. Never throws: failures become error.
     [[nodiscard]] HelperReply handle(const HelperRequest& request, time_point now) noexcept;
 

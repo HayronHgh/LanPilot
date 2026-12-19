@@ -715,4 +715,51 @@ inline void helper_failures_report_once_per_run() {
               "the desktop helper stopped within a minute of starting (exit code 3); retrying");
 }
 
+// m4: at service start, a pairing directory whose device is not in the
+// registry (a removal whose forget failed, a helper stopped between moving
+// a pairing into place and listing it) is forgotten with its certificate and
+// keys, and logged once. Only pairing ids are touched (not pending), never
+// a listed device, and nothing when the registry is missing or unreadable.
+inline void service_start_forgets_unlisted_pairings() {
+    const Directory directory("sweep");
+    std::vector<rwn::transport::PairingTag> forgotten;
+    bool fail_one = false;
+    Events events;
+    HostServiceCore core(directory.file(),
+                         {.events = events.sink(),
+                          .send_secure_attention = {},
+                          .forget_pairing = [&](const rwn::transport::PairingTag& removed) {
+                              forgotten.push_back(removed);
+                              return !(fail_one && removed == tag(3));
+                          }});
+    const auto id = [](const unsigned seed) { return rwn::transport::pairing_id(tag(seed)); };
+    const std::vector<std::string> names{id(1), id(2), id(3), "pending", "PENDING", id(4).substr(1), "..",
+                                         std::string(24, 'G')};
+    // No registry file yet: nothing is known to be unlisted.
+    RWN_CHECK(core.forget_unlisted_pairings(names) == 0U && forgotten.empty() && events.list.empty());
+    // Unreadable: nothing either.
+    {
+        std::ofstream corrupt(directory.file(), std::ios::binary | std::ios::trunc);
+        corrupt << "{";
+    }
+    RWN_CHECK(core.forget_unlisted_pairings(names) == 0U && forgotten.empty() && events.list.empty());
+    save(directory.file(), {device(1, "Laptop")});
+    RWN_CHECK(core.forget_unlisted_pairings(names) == 2U);
+    RWN_CHECK((forgotten == std::vector<rwn::transport::PairingTag>{tag(2), tag(3)}));
+    RWN_CHECK(events.list.size() == 1U && events.list.back().event == HostEvent::trust_changed &&
+              events.list.back().device.empty() &&
+              events.list.back().detail == "forgot 2 pairings that are not in the trusted devices");
+    // One left behind: still logged once, as a warning.
+    forgotten.clear();
+    fail_one = true;
+    RWN_CHECK(core.forget_unlisted_pairings(names) == 2U && forgotten.size() == 2U);
+    RWN_CHECK(events.list.size() == 2U && events.list.back().event == HostEvent::service_warning &&
+              events.list.back().detail == "forgot 2 pairings that are not in the trusted devices; the files, "
+                                           "certificate or keys of some could not all be deleted");
+    // Nothing unlisted: nothing logged.
+    forgotten.clear();
+    RWN_CHECK(core.forget_unlisted_pairings(std::vector<std::string>{id(1), "pending"}) == 0U && forgotten.empty());
+    RWN_CHECK(events.list.size() == 2U);
+}
+
 }  // namespace host_service_tests

@@ -19,11 +19,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 namespace rwn::platform::windows {
 namespace {
@@ -503,6 +505,7 @@ public:
     }
 
     void run() {
+        forget_unlisted_pairings();
         std::jthread helper_pipe([this] { serve_helper_pipe(); });
         std::jthread management_pipe([this] { serve_management_pipe(); });
         // Runs first on every exit, so the pipe threads above can end.
@@ -525,6 +528,34 @@ private:
         DWORD session{};
         Clock::time_point started;
     };
+
+    // m4: before any helper runs, a pairing directory whose device is not in
+    // the registry (its removal could not delete it, or a helper stopped
+    // between moving it into place and listing it) goes, with its
+    // certificate and keys. Best effort: a failure leaves it for next time.
+    void forget_unlisted_pairings() noexcept {
+        try {
+            std::vector<std::string> names;
+            std::error_code error;
+            for (std::filesystem::directory_iterator entry(data_root_ / L"pairings", error), end;
+                 !error && entry != end; entry.increment(error)) {
+                std::error_code kind;
+                // Directories only, never a link or junction (reparse point).
+                const auto attributes = GetFileAttributesW(entry->path().c_str());
+                if (!entry->is_directory(kind) || attributes == INVALID_FILE_ATTRIBUTES ||
+                    (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                    continue;
+                const auto name = entry->path().filename().wstring();
+                // Pairing ids are ASCII; anything else is not one.
+                if (name.size() > 64 || std::ranges::any_of(name, [](const wchar_t c) { return c > 0x7f; }))
+                    continue;
+                names.emplace_back(name.begin(), name.end());
+            }
+            static_cast<void>(core_.forget_unlisted_pairings(names));
+        } catch (const std::exception&) {
+            // Out of memory: the next start tries again.
+        }
+    }
 
     void refresh_firewall() noexcept {
         try {

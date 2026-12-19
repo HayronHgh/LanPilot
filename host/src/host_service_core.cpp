@@ -483,6 +483,36 @@ void HostServiceCore::renewal_failed(const transport::PairingTag& tag) {
     emit(HostEvent::service_warning, device->name, "its pairing credentials could not be renewed; retrying");
 }
 
+std::size_t HostServiceCore::forget_unlisted_pairings(const std::span<const std::string> directory_names) noexcept {
+    try {
+        std::lock_guard lock(mutex_);
+        // A registry that is missing or cannot be read confirms nothing.
+        std::error_code missing;
+        if (!std::filesystem::is_regular_file(registry_path_, missing)) return 0;
+        const auto registry = load();
+        std::size_t forgotten{};
+        bool all = true;
+        for (const auto& name : directory_names) {
+            const auto tag = parse_id(name);
+            if (!tag || registry.find_by_tag(*tag)) continue;
+            ++forgotten;
+            try {
+                all = (hooks_.forget_pairing && hooks_.forget_pairing(*tag)) && all;
+            } catch (const std::exception&) {
+                all = false;
+            }
+        }
+        if (forgotten == 0) return 0;
+        std::string detail = "forgot " + std::to_string(forgotten) +
+                             (forgotten == 1 ? " pairing that is" : " pairings that are") + " not in the trusted devices";
+        if (!all) detail += "; the files, certificate or keys of some could not all be deleted";
+        emit(all ? HostEvent::trust_changed : HostEvent::service_warning, "", detail);
+        return forgotten;
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
 void HostServiceCore::on_helper_lost(const time_point now) {
     std::lock_guard lock(mutex_);
     policy_.on_session_lost(now);
