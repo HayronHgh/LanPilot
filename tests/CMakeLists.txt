@@ -192,6 +192,8 @@ if(WIN32)
   add_test(NAME lanpilot-viewer-startup-workflow COMMAND "$<TARGET_FILE:rwn-input-queue-probe>" --check-startup)
   set_tests_properties(lanpilot-viewer-startup-workflow PROPERTIES
     LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "viewer_startup=PASS")
+  add_test(NAME lanpilot-viewer-pointer-routing-workflow COMMAND "$<TARGET_FILE:rwn-input-queue-probe>" --check-pointer-routing)
+  set_tests_properties(lanpilot-viewer-pointer-routing-workflow PROPERTIES LABELS "workflow;security" TIMEOUT 10)
   add_test(NAME lanpilot-pairing-layout-workflow
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-pairing-layout)
   set_tests_properties(lanpilot-pairing-layout-workflow PROPERTIES

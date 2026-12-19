@@ -539,6 +539,7 @@ struct ViewerState {
     std::atomic_bool connection_usable{true};
     std::atomic_bool resume_control_required{};
     bool consume_resume_button_up{};
+    unsigned forwarded_pointer_buttons{};
     void report_tls_failure(const std::exception& error){
         connection_usable=false;
         const auto* interrupted=dynamic_cast<const rwn::transport::TlsTransportInterrupted*>(&error);
@@ -752,9 +753,8 @@ struct ViewerState {
         if(resume_control_required || !connection_usable)return;
         const auto pointer_latest =
             event.kind == rwn::desktop::InputKind::pointer_move;
-        event.sequence = pointer_latest
-            ? ++next_pointer_input_sequence
-            : ++next_reliable_input_sequence;
+        auto& last_sequence = pointer_latest ? next_pointer_input_sequence : next_reliable_input_sequence;
+        event.sequence = last_sequence + 1U;
         event.occurred_at_us = steady_timestamp_us();
         const auto input_class = pointer_latest
             ? rwn::desktop::VisualInputTraceClass::pointer_latest
@@ -776,6 +776,7 @@ struct ViewerState {
             .input_sequence = event.sequence,
             .input_trace_class = input_class,
         }, pointer_latest);
+        last_sequence = event.sequence;
     }
 
     void enqueue_release_all() {
@@ -795,7 +796,11 @@ struct ViewerState {
     }
 
     void release_input_for_focus_loss() {
-        if (interactive && input_focus.focus_lost()) enqueue_release_all();
+        if (!interactive) return;
+        const auto captured_buttons = std::exchange(forwarded_pointer_buttons, 0U);
+        consume_resume_button_up = false;
+        if (captured_buttons && GetCapture() == window) ReleaseCapture();
+        if (input_focus.focus_lost()) enqueue_release_all();
     }
 
     void install_cursor_shape(
@@ -2582,7 +2587,7 @@ void start_ssh(
 std::optional<std::pair<std::uint16_t, std::uint16_t>>
 map_client_pointer_to_surface(
     ViewerState& state, const HWND window,
-    const LONG client_x, const LONG client_y) {
+    const LONG client_x, const LONG client_y, const bool clamp_to_image = false) {
     std::uint32_t surface_width{};
     std::uint32_t surface_height{};
     {
@@ -2618,9 +2623,9 @@ map_client_pointer_to_surface(
         (static_cast<double>(client_width) - content_width) / 2.0;
     const auto offset_y =
         (static_cast<double>(client_height) - content_height) / 2.0;
-    if (client_x < offset_x || client_y < offset_y ||
+    if (!clamp_to_image && (client_x < offset_x || client_y < offset_y ||
         client_x >= offset_x + content_width ||
-        client_y >= offset_y + content_height) {
+        client_y >= offset_y + content_height)) {
         return std::nullopt;
     }
     const auto source_x = std::clamp(
@@ -2639,13 +2644,31 @@ map_client_pointer_to_surface(
     };
 }
 
-void enqueue_input_safely(
+bool enqueue_input_safely(
     ViewerState& state, rwn::desktop::InputEvent event) {
     try {
         state.enqueue_input(std::move(event));
+        return true;
     } catch (const std::exception& error) {
         state.set_status(utf8_to_utf16(error.what()));
+        return false;
     }
+}
+
+bool enqueue_pointer_position(ViewerState& state,
+    const std::pair<std::uint16_t, std::uint16_t>& position) {
+    return enqueue_input_safely(state, {
+        .kind = rwn::desktop::InputKind::pointer_move,
+        .value_a = position.first,
+        .value_b = position.second,
+        .text = {},
+    });
+}
+
+void cancel_forwarded_pointer(ViewerState& state) {
+    if (std::exchange(state.forwarded_pointer_buttons, 0U) == 0) return;
+    try { state.enqueue_release_all(); }
+    catch (const std::exception& error) { state.set_status(utf8_to_utf16(error.what())); }
 }
 
 class FocusedKeyboardCapture final {
@@ -2814,14 +2837,8 @@ LRESULT CALLBACK window_procedure(
             if (state != nullptr && state->interactive) {
                 if (const auto mapped = map_client_pointer_to_surface(
                         *state, window, GET_X_LPARAM(lparam),
-                        GET_Y_LPARAM(lparam))) {
-                    enqueue_input_safely(*state, {
-                        .kind = rwn::desktop::InputKind::pointer_move,
-                        .value_a = mapped->first,
-                        .value_b = mapped->second,
-                        .text = {},
-                    });
-                }
+                        GET_Y_LPARAM(lparam), state->forwarded_pointer_buttons != 0))
+                    enqueue_pointer_position(*state, *mapped);
                 return 0;
             }
             break;
@@ -2834,7 +2851,8 @@ LRESULT CALLBACK window_procedure(
             if (state != nullptr && state->interactive) {
                 if(!state->connection_usable)return 0;
                 if(state->resume_control_required){
-                    if(message==WM_LBUTTONDOWN){
+                    if(message==WM_LBUTTONDOWN && map_client_pointer_to_surface(*state, window,
+                            GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))){
                         state->resume_control_required=false;state->consume_resume_button_up=true;
                         SetFocus(window);state->focus_acquired();state->set_status(L"Connected. Control resumed.");
                     }
@@ -2850,20 +2868,47 @@ LRESULT CALLBACK window_procedure(
                     message == WM_LBUTTONDOWN ||
                     message == WM_RBUTTONDOWN ||
                     message == WM_MBUTTONDOWN;
-                if (pressed) SetCapture(window);
-                enqueue_input_safely(*state, {
+                const auto mask = 1U << (button - 1U);
+                const bool was_pressed = (state->forwarded_pointer_buttons & mask) != 0;
+                if (pressed == was_pressed) return 0;
+                const auto position = map_client_pointer_to_surface(*state, window,
+                    GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), !pressed);
+                if (pressed && !position) return 0;
+                const bool positioned = !position || enqueue_pointer_position(*state, *position);
+                const bool queued = (positioned || !pressed) && enqueue_input_safely(*state, {
                     .kind = rwn::desktop::InputKind::pointer_button,
                     .value_a = button,
                     .pressed = pressed,
                     .text = {},
                 });
-                if (!pressed) ReleaseCapture();
+                if (pressed && queued) {
+                    state->forwarded_pointer_buttons |= mask;
+                    if (GetCapture() != window) SetCapture(window);
+                }
+                if (!pressed) {
+                    if (queued) state->forwarded_pointer_buttons &= ~mask;
+                    else cancel_forwarded_pointer(*state);
+                    if (state->forwarded_pointer_buttons == 0 && GetCapture() == window)
+                        ReleaseCapture();
+                }
+                return 0;
+            }
+            break;
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            if (state != nullptr && state->interactive) {
+                cancel_forwarded_pointer(*state);
+                if (message == WM_CANCELMODE && GetCapture() == window) ReleaseCapture();
                 return 0;
             }
             break;
         case WM_MOUSEWHEEL:
         case WM_MOUSEHWHEEL:
             if (state != nullptr && state->interactive) {
+                POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                if (!ScreenToClient(window, &point)) return 0;
+                const auto position = map_client_pointer_to_surface(*state, window, point.x, point.y);
+                if (!position || !enqueue_pointer_position(*state, *position)) return 0;
                 const auto delta = static_cast<std::int32_t>(
                     GET_WHEEL_DELTA_WPARAM(wparam));
                 enqueue_input_safely(*state, {

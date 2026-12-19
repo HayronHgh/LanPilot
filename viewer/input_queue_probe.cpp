@@ -91,6 +91,87 @@ static int reconnect_workflow(){
     return 0;
 }
 
+static int pointer_routing_workflow() {
+    using namespace rwn::desktop;
+    const auto require = [](bool okay, const char* detail) {
+        if (!okay) throw std::runtime_error(detail);
+    };
+    const auto instance = GetModuleHandleW(nullptr);
+    constexpr wchar_t name[] = L"LanPilotHiddenPointerFixture";
+    WNDCLASSW definition{};
+    definition.hInstance = instance;
+    definition.lpfnWndProc = window_procedure;
+    definition.lpszClassName = name;
+    require(RegisterClassW(&definition) != 0, "pointer fixture class failed");
+    ViewerState state;
+    state.interactive = true;
+    const auto window = CreateWindowExW(0, name, L"Hidden pointer fixture", WS_POPUP,
+        0, 0, 640, 480, nullptr, nullptr, instance, &state);
+    require(window != nullptr, "pointer fixture window failed");
+    struct Cleanup {
+        HWND window;
+        HANDLE reader{};
+        ~Cleanup() {
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            DestroyWindow(window);
+            if (reader) CloseHandle(reader);
+        }
+    } cleanup{window};
+    require(CreatePipe(&cleanup.reader, &state.input_write, nullptr, 0) != FALSE, "pointer fixture pipe failed");
+    state.exact_surface_width = 1920;
+    state.exact_surface_height = 1080;
+    SendMessageW(window, WM_LBUTTONDOWN, 0, MAKELPARAM(320, 20));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(320, 20));
+    require(state.reliable_control.empty() && !state.pointer_control, "letterbox click reached control queue");
+    const auto click_at = map_client_pointer_to_surface(state, window, 320, 240);
+    require(click_at.has_value(), "fixture click is outside image");
+    SendMessageW(window, WM_LBUTTONDOWN, 0, MAKELPARAM(320, 240));
+    SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(630, 349));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(700, 460));
+    require(state.reliable_control.size() == 4, "missing press/release positions");
+    const auto down_position = decode_input_event(state.reliable_control[0].payload);
+    const auto down = decode_input_event(state.reliable_control[1].payload);
+    const auto up_position = decode_input_event(state.reliable_control[2].payload);
+    const auto up = decode_input_event(state.reliable_control[3].payload);
+    require(down_position.kind == InputKind::pointer_move &&
+        down_position.value_a == click_at->first && down_position.value_b == click_at->second &&
+        down.kind == InputKind::pointer_button && down.pressed &&
+        up_position.kind == InputKind::pointer_move && up_position.value_a == 65535 &&
+        up_position.value_b == 65535 && up.kind == InputKind::pointer_button && !up.pressed,
+        "button positions were stale or out of order");
+    require(!state.pointer_control, "stale drag move survived release");
+    SendMessageW(window, WM_RBUTTONDOWN, 0, MAKELPARAM(250, 210));
+    SendMessageW(window, WM_CAPTURECHANGED, 0, 0);
+    require(state.reliable_control.back().type == ReverseControlType::release_all_input,
+        "capture loss did not release remote input");
+    const auto released = state.reliable_control.size();
+    SendMessageW(window, WM_RBUTTONUP, 0, MAKELPARAM(250, 210));
+    require(state.reliable_control.size() == released, "stray release followed capture loss");
+    const auto wheel_at = [&](const int x, const int y) {
+        POINT point{x, y};
+        require(ClientToScreen(window, &point) != FALSE, "wheel coordinate conversion failed");
+        SendMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(point.x, point.y));
+    };
+    wheel_at(320, 20);
+    require(state.reliable_control.size() == released, "letterbox scroll reached control queue");
+    wheel_at(320, 240);
+    require(state.reliable_control.size() == released + 2 &&
+        decode_input_event(state.reliable_control[released].payload).kind == InputKind::pointer_move &&
+        decode_input_event(state.reliable_control.back().payload).kind == InputKind::vertical_wheel,
+        "wheel position did not precede the scroll");
+    SendMessageW(window, WM_SETFOCUS, 0, 0);
+    SendMessageW(window, WM_LBUTTONDOWN, 0, MAKELPARAM(250, 210));
+    SendMessageW(window, WM_KILLFOCUS, 0, 0);
+    require(state.reliable_control.back().type == ReverseControlType::release_all_input,
+        "focus loss did not release remote input");
+    const auto focus_release = state.reliable_control.size();
+    SendMessageW(window, WM_ACTIVATEAPP, FALSE, 0);
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(250, 210));
+    require(state.reliable_control.size() == focus_release, "focus loss queued input twice");
+    std::cout << "viewer_pointer_routing=PASS letterbox_ignored=1 drag_edge_release=1 capture_loss_release=1 focus_loss_release=1 input_injected=0\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     using namespace rwn::desktop;
     ViewerState state;
@@ -98,6 +179,7 @@ int main(int argc, char** argv) {
     try {
         if(argc==2 && std::string_view(argv[1])=="--check-startup")return startup_workflow();
         if(argc==2 && std::string_view(argv[1])=="--check-reconnect")return reconnect_workflow();
+        if(argc==2 && std::string_view(argv[1])=="--check-pointer-routing")return pointer_routing_workflow();
         // Exercise the real heartbeat producer, scheduler and wire encoder.
         // A default PendingControlMessage had timestamp=0 and disconnected
         // both TLS sockets when the first five-second heartbeat was sent.
@@ -155,7 +237,8 @@ int main(int argc, char** argv) {
             try { state.enqueue_input({.kind = InputKind::pointer_button,
                 .value_a = 1, .pressed = false, .text = {}}); }
             catch (const std::runtime_error&) { rejected = true; }
-            if (!rejected || state.reliable_control.size() != 255 || !state.pointer_control)
+            if (!rejected || state.reliable_control.size() != 255 || !state.pointer_control ||
+                state.next_reliable_input_sequence != 255)
                 throw std::runtime_error("barrier capacity admission was not atomic");
             state.enqueue_release_all();
             if (state.input_epoch != 2 || state.pointer_control ||
