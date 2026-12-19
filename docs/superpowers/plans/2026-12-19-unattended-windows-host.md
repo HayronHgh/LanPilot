@@ -2,6 +2,12 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Execution (user's choice):**
+> - Each task is done by a fresh implementer subagent and then checked by a fresh reviewer subagent before the next task starts.
+> - The implementer receives the task's **Review criteria** and the **Review gate** below *before* writing any code.
+> - The reviewer checks exactly those items, plus correctness against the spec. It reports pass or fail per item, with file:line evidence.
+> - A failed item goes back to the same implementer; the task is not done until every item passes.
+
 **Goal:** A Windows PC runs a LocalSystem service that keeps a SYSTEM helper listening in the console session. Several paired controllers can reach it over LAN or Tailscale by any address, with consent, always-accept, per-device permissions, activity-based expiry, LAN discovery and lock-screen control.
 
 **Architecture:**
@@ -11,7 +17,7 @@
   - A 16-byte pre-TLS selector (`LPH1` + 12-byte root tag) lets one listener choose that pairing's credentials.
 - A new `rwn_host` library holds the platform-free policy (trust registry, session policy, consent wire format).
 - Windows-only code lives in `platform/windows` (stores, pipes, service, desktop following) and `desktop-agent` (helper orchestration).
-- Plan 2 (unified LanPilot window, restyled setup, installer elevation, Mac import) is written after this plan lands. This plan ships a minimal Win32 consent prompt and a CLI for testing.
+- Plan 2 (`docs/superpowers/plans/2026-12-19-unified-lanpilot-app.md`: unified LanPilot window, restyled setup, installer elevation, Mac import) runs after this plan is merged. This plan ships a minimal Win32 consent prompt and a CLI for testing.
 
 **Tech Stack:** C++23, CMake/Ninja, MSYS2 UCRT64 GCC. Win32: Schannel, CNG, WTS, SCM, DnsServiceRegister/Browse/Resolve, named pipes, ReportEventW, INetFwPolicy2. Existing test runners: `tests/flow_unit_tests.cpp` (`runner.run`) and the probe executables in `tools/` registered in `tests/CMakeLists.txt`.
 
@@ -52,6 +58,18 @@
 - **Mac host:** never send the selector to it, and do not change Mac code paths.
 - **Commits:** author `HayronHgh <92578582+HayronHgh@users.noreply.github.com>`, with the `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` trailer. Work on branch `feat/unattended-host`, fast-forward into `main` and push when the plan is done. No PR.
 
+## Review Gate (applies to every task)
+
+The reviewer fails the task if any of these is not true:
+
+- **G1 Tests:** the task's new tests exist, failed before the change (the implementer shows the failing run), and pass after it. Full `ctest` on Windows passes with output shown, and no existing test was weakened or deleted.
+- **G2 Fail closed:** every parse, verify, pipe, store or policy error ends in "reject / no session / no trust". No path turns an error into admission, and no `catch (...)` swallows an error and continues serving a peer.
+- **G3 Bounds:** every length, count or size that comes from the network, a pipe or a file is checked against a fixed cap before allocation or use.
+- **G4 Privilege:** no window, message box or other UI is created by a SYSTEM process. No secret, key, PIN, token or private path is printed or logged.
+- **G5 Scope:** only the task's listed files change, unless there is a stated reason. No new third-party dependency. The Mac code paths are byte-for-byte unchanged unless the task says otherwise.
+- **G6 Style:** follows the surrounding code. Line endings match each file's existing ones, and new files use LF.
+- **G7 Commit:** one commit with the task's message, the author from Global Constraints, the Co-Authored-By trailer, and nothing unrelated staged.
+
 ## Review Focus
 
 1. **Host IP changes after pairing** (DHCP renew, or paired on LAN and reached over Tailscale). The connection must still succeed with the same pins. Test in Task 1: connect by a different address with `expected_server_name` set to the label.
@@ -70,6 +88,12 @@
 
 **Interfaces:**
 - Produces: `SchannelFallbackClientOptions::expected_server_name` (`std::wstring`, empty means use `endpoint.host`). It feeds both `InitializeSecurityContextW`'s target name and `SSL_EXTRA_CERT_CHAIN_POLICY_PARA::pwszServerName`. The socket still connects to `endpoint.host`.
+
+**Review criteria:**
+- R1.1 The server certificate SHA-256 pin and the exclusive-root chain check still run on every connect, whatever `expected_server_name` is.
+- R1.2 The probe shows both outcomes: a matching label passes, and a mismatched name with no override fails.
+- R1.3 With the field empty, behaviour is identical to before (all existing Schannel tests unchanged and passing).
+- R1.4 Names over 253 characters, and names with embedded NUL, are rejected by validation.
 
 - [ ] **Step 1: Write the failing probe case.** Use the probe's existing loopback certificate (IP SAN 127.0.0.1).
   - Connect to endpoint `localhost` with `expected_server_name=L"127.0.0.1"`: expect success.
@@ -105,6 +129,14 @@
   - An unknown tag, bad magic or timeout closes the socket and continues the accept loop. It is not returned and not thrown to the caller.
   - With exactly one options entry whose `legacy_no_selector` is true, the listener keeps today's behaviour (no selector read). The existing `--host-windows` path uses this until Task 9 replaces it.
 
+**Review criteria:**
+- R2.1 The listener reads exactly 16 bytes before the handshake, never more, so no TLS byte is consumed. A slow sender is cut at 5 s.
+- R2.2 An unknown tag, bad magic, short read or timeout closes only that socket. Accept continues, and nothing about which tags exist is revealed (same close behaviour for every failure).
+- R2.3 The chosen credentials come only from the tag; the client pin in that credential set is still enforced (the probe shows client B cannot complete with A's pin).
+- R2.4 `update_credentials` swaps the whole set atomically for later accepts, and in-flight handshakes keep their set.
+- R2.5 The client writes the selector only when `pairing_tag` is set. Every Mac and legacy call site leaves it unset.
+- R2.6 `legacy_no_selector` works only with exactly one credential set, and the constructor rejects any other combination.
+
 - [ ] **Step 1: Write failing tests.**
   - `pairing_selector_round_trips_and_rejects_bad_magic`: `decode(encode(t))==t`; flipping byte 0 gives `nullopt`; `pairing_id` of tag `00 01 … 0b` is `"000102030405060708090a0b"`.
   - Probe `--selector`: the listener has two credential sets A and B. A client with tag B connects and pins B's server cert. A client with an unknown tag gets a connection reset, and the listener still accepts the next valid client.
@@ -132,6 +164,14 @@
     - `std::string host_device_id();` creates the value on first call.
   - `bool admissible_source_ipv4(std::array<std::byte,4>) noexcept;` in `platform/common/include/rwn/platform/enrollment_tcp.hpp`. It uses the Global Constraints list.
 - Machine scope: try `MS_PLATFORM_CRYPTO_PROVIDER` (TPM) first. If opening it or creating a P-256 key fails, use `MS_KEY_STORAGE_PROVIDER`. Either way, `NCryptCreatePersistedKey(..., NCRYPT_MACHINE_KEY_FLAG)` with the `LanPilot.` key-name prefix and `CERT_SYSTEM_STORE_LOCAL_MACHINE`. The listener applies `admissible_source_ipv4` to the peer address before reading the selector.
+
+**Review criteria:**
+- R3.1 Machine-scope keys are created with `NCRYPT_MACHINE_KEY_FLAG`, and the export policy is never set to allow export. The TPM-to-software fallback is logged once, without key names.
+- R3.2 Directories are created with a protected DACL (inheritance off) holding exactly SYSTEM and Administrators. An existing directory with a wider DACL is a hard error, not silently fixed. Reparse points anywhere in the path are rejected.
+- R3.3 `admissible_source_ipv4` matches the Global Constraints list exactly, including the edges 172.15/172.32 and 100.63/100.128 in the test.
+- R3.4 The source filter runs before any byte is read from the socket.
+- R3.5 User-scope behaviour and paths are unchanged for existing callers.
+- R3.6 `host_device_id()` uses `BCryptGenRandom`, is created once, and a malformed file is an error (no silent regeneration).
 
 - [ ] **Step 1: Write failing tests.**
   - `admissible_source_accepts_private_and_tailscale_only`: accept 10.1.2.3, 172.31.0.1, 192.168.0.15, 169.254.9.9, 100.96.8.10, 127.0.0.1. Reject 172.32.0.1, 100.128.0.1, 8.8.8.8, 0.0.0.0.
@@ -173,6 +213,15 @@ public:
 - JSON format: `{"version":1,"devices":[{"id":"<24hex>","name":"…","always_accept":false,"allow_input":true,"allow_audio":false,"paired_at":1766140800}]}`.
 - Write the small JSON reader and writer in this file. There is no JSON library in the tree.
 - Load rejects: an unknown version, more than 64 devices, duplicate ids, a non-hex id, a bad name.
+
+**Review criteria:**
+- R4.1 The JSON reader is strict:
+  - It rejects trailing data, duplicate keys, unknown keys, non-boolean flags, numbers out of range, files over 64 KiB, nesting beyond the schema, and invalid UTF-8.
+  - There is a test for at least three of these.
+- R4.2 `save` writes a temp file in the same directory, flushes it (`FlushFileBuffers`), then `MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH)`. A crash at any point leaves the old file or the new one, never a partial one.
+- R4.3 Defaults for a new device are `always_accept=false`, `allow_input=true`, `allow_audio=false`.
+- R4.4 Names are validated on load and on upsert: 1–64 bytes, no control characters.
+- R4.5 There is no Windows include in `rwn_host`; it builds on macOS CI.
 
 - [ ] **Step 1: Write failing tests.**
   - `trust_registry_round_trips_devices`: save two devices, load them back, and compare equal.
@@ -222,6 +271,14 @@ public:
   5. Otherwise `ask`.
 - The grace window survives a helper restart: the service owns the `SessionPolicy` and the helper asks it over `LanPilot.Helper` (Task 8).
 
+**Review criteria:**
+- R5.1 The decision order matches the list exactly. The tests cover each branch, including the boundaries 10 s, 2 min and 15 min, each at ±1 s.
+- R5.2 Grace is per device tag. Device A's grace never admits device B.
+- R5.3 Grace is created only by an accepted consent or an admitted always-accept session, and only for an unexpected drop. Idle, viewer_closed and host_disconnect clear it.
+- R5.4 Only steady_clock is used, with no wall clock, so clock changes cannot extend sessions or grace.
+- R5.5 `counts_as_activity` is an explicit allow-list (input_event, release_all_input, text_clipboard). Unknown or new types default to false.
+- R5.6 `PairingGate` allows one in-flight pairing globally. The cooldown is per source IPv4 and is applied on reject or timeout, not on approval. The map of cooldowns is bounded: entries older than 60 s are pruned and there are at most 256 entries.
+
 - [ ] **Step 1: Write failing tests** (values from Global Constraints):
   - `policy_rejects_second_session_as_busy`.
   - `policy_rejected_device_cools_down_10s`: `reject_cooldown` at 9 s, `ask` at 10 s.
@@ -253,6 +310,13 @@ public:
   - On `rejected`, show the message for "the remote computer declined the connection".
   - None of these auto-reconnect. Any other drop keeps today's reconnect.
 
+**Review criteria:**
+- R6.1 The host sends `session_end` before closing, for idle, busy, revoked and rejected, then closes. The viewer handles the close-before-message race (treats an abrupt close as an ordinary drop).
+- R6.2 Activity resets the deadline only through `on_activity` from messages that pass `counts_as_activity`. keyboard_state (sent every 250 ms) does not keep a session alive. There is a test or probe assertion.
+- R6.3 The grants come from the device (`allow_input`, `allow_audio`). View-only devices still get `Windows desktop input unavailable` for input messages.
+- R6.4 The viewer does not auto-reconnect after idle, busy or rejected, and does auto-reconnect after other drops (as before).
+- R6.5 The Mac viewer path is unchanged; an old Mac host never sends `session_end`.
+
 - [ ] **Step 1: Write the failing test** `visual_session_end_round_trips_and_rejects_unknown_reason`: reasons 1–6 round-trip; 0 and 7 throw.
 - [ ] **Step 2: Run it.** Expected: FAIL.
 - [ ] **Step 3: Implement** the codec, host wiring and viewer handling.
@@ -283,6 +347,15 @@ public:
   - Shows the top-center bar for the device being controlled, with the session time and a Disconnect button that sends `ConsentReply{id=0, accept=false}`.
   - Plain Win32 controls are acceptable; Plan 2 restyles them.
 
+**Review criteria:**
+- R7.1 Pipes are created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and an explicit DACL from the allowed SIDs only (no Everyone, no Authenticated Users).
+- R7.2 The consent pipe's allowed SIDs are SYSTEM plus the console session's logged-on user SID (from `WTSQueryUserToken` in the helper's context).
+- R7.3 The tray verifies the pipe server process is `rwn-desktop-agent.exe`, from the install directory and running as SYSTEM, before showing a prompt. Otherwise it ignores the pipe.
+- R7.4 The prompt never takes focus or keyboard default from the current app: `WS_EX_NOACTIVATE`, and no default button, so a key press while typing cannot accept. Accept needs a click.
+- R7.5 After a 30 s timeout the window closes and sends a reject.
+- R7.6 The tray is single-instance per session (named mutex `Local\LanPilot.Tray`).
+- R7.7 The Run key value is exactly `"<install>\LanPilot.exe" --tray` (Plan 2 points the launcher here) or the viewer path during development. Only HKCU is written, never HKLM.
+
 - [ ] **Step 1: Write failing tests.**
   - `consent_wire_round_trips_and_bounds`: a name of 65 bytes, a frame over 512 bytes and an unknown kind all throw.
   - `secure_pipe_probe`: a pipe created with only the current user's SID accepts its own connection; `client_session_id()` equals `ProcessIdToSessionId` of self.
@@ -308,6 +381,15 @@ public:
   4. On 45444, peek 4 bytes. `LPP1` means pairing: run `enroll_host` with machine stores, with `PairingGate` and the comparison shown via `ConsentRequest{pairing=true}`. On success, write the pairing directory and add a registry entry. Pairing carries no device name, so name it from `GetNameInfoW` on the source address (NetBIOS or DNS name), falling back to `Device <first 4 hex of the pairing id>`. The management pipe gains `rename <id> <name>`. Anything else is status: match the request against each pairing's `status_request` and serve that pairing.
   5. Re-run step 2 when the registry file's last-write time changes, or every hour.
 - The old `--host-windows` remains for one release and prints that it is deprecated.
+
+**Review criteria:**
+- R8.1 No session data (visual, input or audio) flows before both the selector lookup and the policy decision are complete. The consent wait happens after TLS and before channel admission, with the 30 s cap.
+- R8.2 A pairing on 45444 requires `PairingGate::try_begin` and an available tray. The comparison is shown only via the tray, and pairing never completes with no human approval at the host (asserted in the probe with an auto-reject tray).
+- R8.3 Status requests are served only for a matching pairing. An unknown status request closes without revealing which pairings exist.
+- R8.4 A registry load failure means no devices are served and an error is logged once (no crash loop). Credential renewal failure for one device does not stop the others.
+- R8.5 The `LANPILOT_HOST_DATA_ROOT` override is compiled only into fixture builds (`#if defined(LANPILOT_TEST_FIXTURES)`), never into release.
+- R8.6 Exactly one session is served at a time. The probe proves the second device gets `busy` and the first is unaffected.
+- R8.7 Removing a device stops new connections from it within one registry reload (hot reload by last-write time).
 
 - [ ] **Step 1: Write the failing probe** `--host-session-loopback`, using fixture directories via env `LANPILOT_HOST_DATA_ROOT`, honoured only in fixture builds.
   - Pair two controllers.
@@ -354,6 +436,16 @@ public:
   - `rwn-desktop-agent --host-admin list`
   - `rwn-desktop-agent --host-admin set <id> always_accept 1`
 
+**Review criteria:**
+- R9.1 The helper is launched only into the active console session. Its command line is fixed (`--host-session`, with no peer-controlled arguments). The token is a duplicate of the service's own; no user token is used for the helper.
+- R9.2 Management pipe writes are accepted only from the active console session's interactive user. The probe shows that a caller from another session (or a service account) is refused.
+- R9.3 `SendSAS` is reachable only through an active, interactive, admitted session's `secure_attention` message. There is no other entry point.
+- R9.4 The firewall rules are scoped exactly as Global Constraints say (Private profile, plus the Tailscale interface; TCP 45443/45444 only). Uninstall removes them. The probe or checklist lists the rules with `netsh advfirewall firewall show rule name=all`.
+- R9.5 Install and uninstall are idempotent. A failed install rolls back what it created (service, rules, event source).
+- R9.6 DNS-SD TXT holds only `v`, `id` and `os`. Advertising stops when hosting is turned off or the service stops.
+- R9.7 Desktop following recovers from `Default → Winlogon → Default` without restarting the session. This is shown in the manual checklist, with timestamps.
+- R9.8 Every request, accept, reject, session start and end, and trust change writes exactly one event with the device name and no secrets.
+
 - [ ] **Step 1: Write the failing probe** `host_service_probe`: install as `LanPilotHostTest`, it reaches `SERVICE_RUNNING` within 10 s, `--host-admin list` returns `[]`, stop, uninstall, and the service no longer exists.
 - [ ] **Step 2: Run it elevated.** Expected: FAIL.
 - [ ] **Step 3: Implement.**
@@ -386,6 +478,13 @@ public:
     - `--list-hosts` prints JSON for Plan 2's UI.
   - Viewer menu: add "Send Ctrl+Alt+Del", which sends `secure_attention`.
 
+**Review criteria:**
+- R10.1 Candidate addresses (discovered or stored) are only routes. Every attempt still pins that pairing's server certificate and root, with `expected_server_name=label_ipv4`. A discovered entry can never change the stored pins, label or name.
+- R10.2 Discovered addresses must pass `admissible_source_ipv4`, and anything else is ignored. At most 8 attempts, each with a 3 s connect timeout.
+- R10.3 The import of the old single `windows_client` slot is one-time and non-destructive: the original stays until the new record verifies on a connect.
+- R10.4 `hosts.json` uses the same strict-reader and atomic-write rules as R4.1 and R4.2.
+- R10.5 Send Ctrl+Alt+Del is shown only in interactive sessions to Windows hosts, and is hidden for Mac.
+
 - [ ] **Step 1: Write failing tests.**
   - `host_directory_orders_candidates_discovered_then_lan_then_tailscale`: given stored `["100.96.8.10","192.168.0.15"]` and a discovered `192.168.0.20` for the matching device id, the result is `["192.168.0.20","192.168.0.15","100.96.8.10"]`.
   - `host_directory_caps_addresses_at_8_most_recent_first`.
@@ -396,6 +495,13 @@ public:
 - [ ] **Step 5: Commit** `feat(viewer): remember several Windows hosts and connect by discovery or Tailscale`.
 
 ### Task 11: Integrate, verify on two PCs, fast-forward main
+
+**Review criteria (whole-branch review, run before Step 3):**
+- R11.1 Every requirement in spec §5.2, §5.3 and §5.5 to §5.8 maps to code and a test or checklist line. The reviewer lists any gaps.
+- R11.2 GitHub CI is green on Windows and macOS for the branch head.
+- R11.3 The two-PC checklist is filled in with real timestamps and results, and no line is left blank.
+- R11.4 No fixture-only switch (`LANPILOT_HOST_DATA_ROOT`, `LANPILOT_IDLE_MINUTES`) is reachable in a release build. The reviewer checks the release-build symbols or strings.
+- R11.5 The rebase onto `origin/main` is a fast-forward push, with no force push.
 
 - [ ] **Step 1:** Run full `ctest` on Windows. Expected: all pass. Push the branch so GitHub CI runs (`gh run watch`). Expected: Windows and macOS jobs green.
 - [ ] **Step 2:** Two-PC run (this PC as controller, the second PC as host over Tailscale). Record the results in `doc/verification/unattended-host-checklist.md`:
