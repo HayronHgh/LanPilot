@@ -1006,8 +1006,9 @@ private:
     }
 
     // Loads the registry and renews every device's credentials. A registry
-    // that cannot be read serves no device (logged once per failure); a
-    // device that cannot be renewed is left out, the others are served.
+    // that cannot be read serves no device (logged once per failure). A
+    // device whose renewal fails keeps what it was served with, or is left
+    // out if it never was; the others are served either way.
     void reload() {
         std::lock_guard serial(reload_mutex_);
         std::vector<host::TrustedDevice> devices;
@@ -1024,17 +1025,40 @@ private:
                 std::cerr << "LanPilot host: trusted devices readable again\n";
             registry_failure_ = failure;
         }
+        std::vector<ServedPairing> previous;
+        {
+            std::lock_guard lock(state_mutex_);
+            previous = served_;
+        }
         std::vector<ServedPairing> served;
         std::vector<platform::windows::SchannelDesktopServerOptions> credentials;
+        std::map<transport::PairingTag, std::string> failures;
         for (const auto& device : devices) {
             try {
                 served.push_back(renew(device));
                 credentials.push_back(served.back().credentials);
             } catch (const std::exception& error) {
-                std::cerr << "LanPilot host: pairing " << transport::pairing_id(device.tag)
-                          << " not served: " << error.what() << '\n';
+                // Logged when the failure first appears or changes, not on
+                // every reload.
+                const std::string reason = error.what();
+                if (const auto logged = renewal_failures_.find(device.tag);
+                    logged == renewal_failures_.end() || logged->second != reason)
+                    std::cerr << "LanPilot host: pairing " << transport::pairing_id(device.tag)
+                              << " not renewed: " << reason << '\n';
+                failures.emplace(device.tag, reason);
+                // Still trusted: a failed renewal (a store or file briefly
+                // unavailable) keeps the credentials it was served with, so a
+                // running session is not ended as revoked. Only removal from
+                // the registry revokes a device.
+                const auto kept = std::ranges::find(previous, device.tag,
+                                                    [](const ServedPairing& entry) { return entry.device.tag; });
+                if (kept == previous.end()) continue;
+                served.push_back(*kept);
+                served.back().device = device;  // the registry's current name and grants
+                credentials.push_back(served.back().credentials);
             }
         }
+        renewal_failures_ = std::move(failures);
         try {
             listener_->update_credentials(std::move(credentials));
         } catch (const std::exception& error) {
@@ -1514,6 +1538,7 @@ private:
 
     std::mutex reload_mutex_;
     std::string registry_failure_;
+    std::map<transport::PairingTag, std::string> renewal_failures_;  // under reload_mutex_
     std::mutex reload_signal_mutex_;
     std::condition_variable reload_signal_;
     bool reload_requested_{};

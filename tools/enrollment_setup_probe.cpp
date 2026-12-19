@@ -900,6 +900,7 @@ int host_session_loopback(const bool capture) {
         const auto set_always_accept = [&](HostSessionController& controller, const bool always) {
             auto registry = rwn::host::TrustRegistry::load(registry_path);
             auto device = *registry.find_by_tag(controller.tag());
+            if (device.always_accept == always) return;  // no change, no reload
             device.always_accept = always;
             registry.upsert(device);
             const auto before = reload_count();
@@ -1117,6 +1118,24 @@ int host_session_loopback(const bool capture) {
             check(tray2->count() == before + 2);
         }
 
+        // Fix M5: a device still in the registry whose renewal fails keeps
+        // its previous credentials (and a running session is not revoked);
+        // only removal from the registry revokes it.
+        {
+            set_always_accept(*a, false);
+            const auto directory = root / "pairings" / rwn::transport::pairing_id(a->tag());
+            auto parked = directory;
+            parked += ".parked";
+            std::filesystem::rename(directory, parked);
+            set_always_accept(*b, true);  // a reload in which a's renewal fails
+            tray2->answer = ScriptedTray::Answer::reject;
+            const auto before = tray2->count();
+            expect_end(*a, visual_session_end_rejected);  // still selected, and asked
+            check(tray2->count() == before + 1 && !tray2->last().pairing);
+            std::filesystem::rename(parked, directory);
+            set_always_accept(*b, false);
+        }
+
         // R8.7: removing a device stops its next connection at the selector,
         // with no prompt, after one registry reload.
         {
@@ -1139,7 +1158,7 @@ int host_session_loopback(const bool capture) {
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
-                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1" << '\n';
+                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1" << '\n';
     } catch (...) {
         stop = true;
         host_stop.request_stop();
