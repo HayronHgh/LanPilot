@@ -30,6 +30,10 @@ struct SchannelFallbackClientOptions {
     // Empty preserves existing system-chain validation.
     std::vector<std::byte> exclusive_root_der{};
     std::vector<std::byte> exclusive_crl_der{};
+    // Paired verification label (the address the host was paired with).
+    // Empty verifies endpoint.host. The socket always connects to
+    // endpoint.host; the pin and exclusive root apply in every case.
+    std::wstring expected_server_name{};
     // Connection establishment only. Every new session gets its own source;
     // ongoing session shutdown is still owned by TlsByteChannel::cancel().
     core::CancellationToken establishment_stop{};

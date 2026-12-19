@@ -513,7 +513,11 @@ public:
         const QuicTransportSettings& settings,
         const bool datagram, const bool dedicated_tcp = false)
         : options_(options), endpoint_(endpoint), settings_(settings),
-          datagram_(datagram), target_name_(utf8_to_wide(endpoint.host)) {
+          datagram_(datagram),
+          // The paired label names the certificate; endpoint.host is only
+          // where the socket connects. Pin and root checks are unchanged.
+          target_name_(options.expected_server_name.empty()
+              ? utf8_to_wide(endpoint.host) : options.expected_server_name) {
         if(options_.establishment_stop.stop_requested())throw rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::cancelled,"TLS establishment cancelled");
         open_certificate();
         acquire_credentials();
@@ -1569,6 +1573,9 @@ void validate_schannel_fallback_client_options(
             static_cast<DWORD>(options.exclusive_root_der.size()))};
         if (!parsed.value_) throw std::invalid_argument("invalid application TLS trust root DER");
     }
+    if (options.expected_server_name.size() > 253U ||
+        options.expected_server_name.find(L'\0') != std::wstring::npos)
+        throw std::invalid_argument("Schannel expected server name is invalid");
     if (all_zero(options.client_certificate_sha1) ||
         options.allowed_server_certificate_sha256.empty() ||
         options.allowed_server_certificate_sha256.size() > 64U ||
