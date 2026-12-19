@@ -20,6 +20,12 @@ public:
         awaiting_both, awaiting_local, awaiting_peer, ready_to_persist,
         persisting, paired, denied, cancelled, expired, failed
     };
+    // Callers read the clock before they take the lock, so two threads can
+    // arrive out of order. A timestamp at most this much older than the
+    // latest one seen is that race, not a clock that went backwards: it is
+    // applied at the latest time seen (so it can never extend the window).
+    // Anything older fails the attempt.
+    static constexpr std::chrono::milliseconds stale_timestamp_tolerance{500};
 
     PairingConsent(Binding binding, Clock::time_point now,
                    std::chrono::seconds lifetime = std::chrono::seconds{120})
@@ -94,8 +100,18 @@ private:
     }
     void refresh(Clock::time_point now) {
         if (terminal()) return;
-        if (now < last_now_) state_ = State::failed;
-        else if (now >= deadline_) state_ = State::expired;
+        if (now < last_now_) {
+            // A real step back fails closed. A slightly older timestamp (a
+            // caller that read the clock before another took the lock) is
+            // judged at the latest time seen: time never moves backwards
+            // here, so the deadline is never extended.
+            if (last_now_ - now > stale_timestamp_tolerance) {
+                state_ = State::failed;
+                return;
+            }
+            now = last_now_;
+        }
+        if (now >= deadline_) state_ = State::expired;
         last_now_ = now;
     }
     bool check(const Binding& binding, Clock::time_point now) {

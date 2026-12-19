@@ -7236,6 +7236,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     }
 #endif
     runner.run("pairing requires both confirmations and durable completion", pairing_consent_tests::workflow);
+    runner.run("pairing consent takes interleaved callers out of order",
+               pairing_consent_tests::interleaved_callers);
     runner.run("independent TCP channels bind and revoke together", channel_tests::workflow);
     runner.run("text clipboard epoch and concurrent copy convergence",text_clipboard_tests::workflow);
     runner.run("bidirectional clipboard sidecars require opt in and suppress echoes",text_clipboard_tests::pump_workflow);
