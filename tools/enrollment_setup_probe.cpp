@@ -159,7 +159,7 @@ void receive_first_windows_snapshot(rwn::viewer::TlsPreviewConnection& client) {
     throw std::runtime_error("paired Windows snapshot exceeded the chunk budget");
 }
 
-int windows_pairing_test(bool stream) {
+int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
     using namespace std::chrono_literals;
     using Slot=rwn::platform::windows::EnrollmentSlot;
     struct Peer {
@@ -182,8 +182,10 @@ int windows_pairing_test(bool stream) {
             finished=true;
         }
     } host(Slot::windows_host,stream),client(Slot::windows_client,stream);
-    const auto ip=tcp::parse_private_ipv4("127.0.0.1");
-    auto listener=tcp::listen(ip,0);
+    // The CI pairing fixture binds to loopback while signing an overlay
+    // endpoint; the stream probe binds all sockets to the supplied address.
+    const auto socket_ip = stream ? ip : tcp::parse_private_ipv4("127.0.0.1");
+    auto listener=tcp::listen(socket_ip,0);
     const auto desktop_port = stream ? tcp::listen(ip,0)->port() : static_cast<std::uint16_t>(45443);
     const auto time=std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
     std::atomic_bool stop{};
@@ -208,10 +210,10 @@ int windows_pairing_test(bool stream) {
         }
     });
     try {
-        auto channel=tcp::connect(ip,listener->port(),3s,stop);
+        auto channel=tcp::connect(socket_ip,listener->port(),3s,stop);
         (void)e::enroll_client(*channel,*client.file,*client.keys,*client.ids,*client.verifier,ip,cb,stop);
         if (!stream) {
-            channel=tcp::connect(ip,listener->port(),3s,stop);
+            channel=tcp::connect(socket_ip,listener->port(),3s,stop);
             const auto status=e::fetch_status(*channel,*client.file,*client.ids,*client.verifier,time,stop);
             check(!status.bundle.crl.empty());
         }
@@ -303,7 +305,10 @@ int windows_pairing_test(bool stream) {
 }
 #endif
 int socket_test(){
-    for(const auto* bad:{"8.8.8.8","0.0.0.0","192.168.00.1","192.168.1.1x","::1","example.test","192.168.1"})reject([&]{tcp::parse_private_ipv4(bad);});
+    for(const auto* bad:{"8.8.8.8","0.0.0.0","192.168.00.1","192.168.1.1x","::1","example.test","192.168.1",
+                        "100.63.255.255","100.128.0.0","100.096.8.10"})reject([&]{tcp::parse_private_ipv4(bad);});
+    for(const auto* good:{"100.64.0.0","100.96.8.10","100.127.255.255"})
+        check(e::is_shared_ipv4(tcp::parse_private_ipv4(good)));
     const auto ip=tcp::parse_private_ipv4("127.0.0.1");auto listener=tcp::listen(ip,0);std::atomic_bool stop{};
     auto client=tcp::connect(ip,listener->port(),std::chrono::seconds{1},stop);auto server=listener->accept(std::chrono::seconds{1});check(server!=nullptr);
     const std::array data{std::byte{'L'},std::byte{'P'},std::byte{'P'},std::byte{'1'}};client->write(data,e::PairingSession::Clock::now()+std::chrono::seconds{1},stop);
@@ -332,8 +337,10 @@ void same_identity(const e::EnrollmentCommitRecord& before,const e::EnrollmentCo
 int main(int argc,char** argv){try{
     if(argc==1)return socket_test();
 #if defined(_WIN32)
-    if(argc==2 && std::string_view(argv[1])=="--windows-lan")return windows_pairing_test(false);
-    if(argc==2 && std::string_view(argv[1])=="--windows-lan-stream")return windows_pairing_test(true);
+    if(argc==2 && std::string_view(argv[1])=="--windows-lan")
+        return windows_pairing_test(false,tcp::parse_private_ipv4("100.96.8.10"));
+    if((argc==2 || argc==3) && std::string_view(argv[1])=="--windows-lan-stream")
+        return windows_pairing_test(true,tcp::parse_private_ipv4(argc==3 ? argv[2] : "127.0.0.1"));
 #endif
     check(argc>=4);const std::string mode(argv[1]);const auto ip=tcp::parse_private_ipv4(argv[2]);unsigned port{};const auto number=std::string_view(argv[3]);
     const auto parsed=std::from_chars(number.data(),number.data()+number.size(),port);check(parsed.ec==std::errc{} && parsed.ptr==number.data()+number.size() && port<=65535);

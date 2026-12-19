@@ -40,21 +40,21 @@ if((-not $ConnectImmediately) -or (-not $state.Ready) -or $CheckLayout -or $Chec
     Add-Type -AssemblyName System.Drawing
     [Windows.Forms.Application]::EnableVisualStyles()
     $form=[Windows.Forms.Form]::new()
-    $form.Text='LanPilot - Connect to Mac [2026.09.19.2]'
-    $form.ClientSize=[Drawing.Size]::new(560,370)
+    $form.Text='LanPilot - Connect to a computer'
+    $form.ClientSize=[Drawing.Size]::new(560,440)
     $form.StartPosition='CenterScreen'; $form.FormBorderStyle='FixedDialog'; $form.MaximizeBox=$false
     $form.AutoScaleMode='Dpi'; $form.Font=[Drawing.Font]::new('Segoe UI',10)
-    $label=[Windows.Forms.Label]::new(); $label.Text='Mac IP / hostname'; $label.SetBounds(24,28,310,22); $form.Controls.Add($label)
-    $windowsLan=[Windows.Forms.Button]::new(); $windowsLan.Text='Windows LAN'; $windowsLan.SetBounds(388,20,148,30); $form.Controls.Add($windowsLan)
-    $address=[Windows.Forms.TextBox]::new(); $address.AccessibleName='Mac IP / hostname'; $address.MaxLength=253; $address.SetBounds(24,58,512,28); $form.Controls.Add($address)
+    $windowsLan=[Windows.Forms.Button]::new(); $windowsLan.Text='Windows to Windows'; $windowsLan.SetBounds(24,20,512,38); $form.Controls.Add($windowsLan)
+    $label=[Windows.Forms.Label]::new(); $label.Text='Connect to a Mac by IP or hostname'; $label.SetBounds(24,98,512,22); $form.Controls.Add($label)
+    $address=[Windows.Forms.TextBox]::new(); $address.AccessibleName='Mac IP / hostname'; $address.MaxLength=253; $address.SetBounds(24,128,512,28); $form.Controls.Add($address)
     $control=[Windows.Forms.ComboBox]::new(); $control.AccessibleName='Connection permissions'; $control.DropDownStyle='DropDownList'
     $null=$control.Items.AddRange([object[]]@('View only','Control keyboard and mouse')); $control.SelectedIndex=0
-    $control.SetBounds(24,108,512,30); $form.Controls.Add($control)
-    $clipboard=[Windows.Forms.CheckBox]::new(); $clipboard.Text='Sync new text copies while connected (32 KiB max)'; $clipboard.AccessibleName='Share text clipboard for this connection'; $clipboard.SetBounds(24,152,512,30); $clipboard.Checked=$false; $form.Controls.Add($clipboard)
-    $status=[Windows.Forms.Label]::new(); $status.SetBounds(24,200,512,94); $form.Controls.Add($status)
-    $retry=[Windows.Forms.Button]::new(); $retry.Text='Check again'; $retry.SetBounds(24,316,130,32); $form.Controls.Add($retry)
-    $details=[Windows.Forms.Button]::new(); $details.Text='Diagnostics'; $details.SetBounds(166,316,130,32); $form.Controls.Add($details)
-    $connect=[Windows.Forms.Button]::new(); $connect.Text='Connect'; $connect.SetBounds(366,316,170,32); $form.Controls.Add($connect); $form.AcceptButton=$connect
+    $control.SetBounds(24,178,512,30); $form.Controls.Add($control)
+    $clipboard=[Windows.Forms.CheckBox]::new(); $clipboard.Text='Sync new text copies while connected (32 KiB max)'; $clipboard.AccessibleName='Share text clipboard for this connection'; $clipboard.SetBounds(24,222,512,30); $clipboard.Checked=$false; $form.Controls.Add($clipboard)
+    $status=[Windows.Forms.Label]::new(); $status.SetBounds(24,270,512,94); $form.Controls.Add($status)
+    $retry=[Windows.Forms.Button]::new(); $retry.Text='Check again'; $retry.SetBounds(24,386,130,32); $form.Controls.Add($retry)
+    $details=[Windows.Forms.Button]::new(); $details.Text='Diagnostics'; $details.SetBounds(166,386,130,32); $form.Controls.Add($details)
+    $connect=[Windows.Forms.Button]::new(); $connect.Text='Connect to Mac'; $connect.SetBounds(366,386,170,32); $form.Controls.Add($connect); $form.AcceptButton=$connect
     $refresh={
         if($state.Ready){
             if(-not $address.Modified){$address.Text=$state.Settings.host}
@@ -66,7 +66,7 @@ if((-not $ConnectImmediately) -or (-not $state.Ready) -or $CheckLayout -or $Chec
             $status.ForeColor=[Drawing.Color]::Firebrick
         }
         $pairingBusy=$null -ne $state.PairingProcess -and -not $state.PairingProcess.HasExited
-        $connect.Text=if($state.Ready){'Connect'}else{'Pair with Mac'}
+        $connect.Text=if($state.Ready){'Connect to Mac'}else{'Pair with Mac'}
         $connect.Enabled=(-not $pairingBusy) -and ($state.Ready -or (Test-Path -LiteralPath $pairingPath -PathType Leaf))
         $address.Enabled=-not $pairingBusy
         $windowsLan.Enabled=(-not $pairingBusy) -and ($null -eq $state.ViewerProcess)
@@ -83,7 +83,7 @@ if((-not $ConnectImmediately) -or (-not $state.Ready) -or $CheckLayout -or $Chec
             $panel=[Diagnostics.Process]::Start($start)
             try {$form.Hide();$panel.WaitForExit()}
             finally {$panel.Dispose();$form.Show()}
-        } catch {$status.Text='Cannot open Windows LAN: '+$_.Exception.Message;$status.ForeColor=[Drawing.Color]::Firebrick}
+        } catch {$status.Text='Cannot open Windows to Windows: '+$_.Exception.Message;$status.ForeColor=[Drawing.Color]::Firebrick}
     })
     $control.Add_SelectionChangeCommitted({$control.Tag='user-selected'; & $refresh})
     # Revalidate a failed startup without requiring an engineering repair step.
@@ -213,7 +213,9 @@ if((-not $ConnectImmediately) -or (-not $state.Ready) -or $CheckLayout -or $Chec
             return
         }
         if($CheckLayout){
-            if(-not $windowsLan.Enabled){throw 'The Windows LAN entry must be available independently of Mac pairing.'}
+            if(-not $windowsLan.Enabled -or $windowsLan.Text -cne 'Windows to Windows' -or $windowsLan.Bottom -gt $label.Top){
+                throw 'The Windows connection entry must be identifiable above the Mac settings and available independently of Mac pairing.'
+            }
             if($ExpectUnavailable){
                 if($state.Ready -or $connect.Text -cne 'Pair with Mac'){throw 'Unavailable pairing allowed desktop connection'}
                 if(@($form.Controls | Where-Object {$_ -is [Windows.Forms.TextBox]}).Count -ne 1){throw 'Unavailable pairing exposes trust entry'}

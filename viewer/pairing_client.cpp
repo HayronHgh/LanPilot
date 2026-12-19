@@ -139,5 +139,5 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
             }TranslateMessage(&message);DispatchMessageW(&message);
         }
         s.cancelled=true;if(s.worker.joinable())s.worker.join();if(s.font)DeleteObject(s.font);if(s.mono)DeleteObject(s.mono);return s.result;
-    }catch(...){MessageBoxW(nullptr,L"Enter the host computer's private LAN IPv4 address and open pairing on both devices.",L"LanPilot pairing",MB_OK|MB_ICONERROR);return ERROR_INVALID_PARAMETER;}
+    }catch(...){MessageBoxW(nullptr,L"Enter the host computer's LAN or Tailscale IPv4 address and open pairing on both devices.",L"LanPilot pairing",MB_OK|MB_ICONERROR);return ERROR_INVALID_PARAMETER;}
 }

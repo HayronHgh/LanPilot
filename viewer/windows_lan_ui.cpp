@@ -33,7 +33,7 @@ std::vector<LocalAddress> local_lan_addresses() {
         if (entry.DadState != IpDadStatePreferred) continue;
         std::array<std::byte,4> ip{};
         std::memcpy(ip.data(), &entry.Address.Ipv4.sin_addr, ip.size());
-        if (!rwn::platform::enrollment::is_private_lan_ipv4(ip)) continue;
+        if (ip[0] == std::byte{127} || !rwn::core::enrollment::is_enrollment_ipv4(ip)) continue;
         MIB_IF_ROW2 interface_row{};
         interface_row.InterfaceLuid = entry.InterfaceLuid;
         const auto status = GetIfEntry2(&interface_row);
@@ -114,7 +114,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             if (state->stop) return 0;
             const auto selected = SendMessageW(state->local_address, CB_GETCURSEL, 0, 0);
             if (selected < 0 || static_cast<std::size_t>(selected) >= state->local_addresses.size()) {
-                SetWindowTextW(state->status, L"Choose the Wi-Fi or Ethernet address shared with the Viewer.");
+                SetWindowTextW(state->status, L"Choose the LAN or Tailscale address the Viewer can reach.");
                 SetFocus(state->local_address);
                 return 0;
             }
@@ -128,7 +128,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             if (state->stop) return 0;
             wchar_t text[16]{};
             if (!GetWindowTextW(state->remote_address, text, static_cast<int>(std::size(text)))) {
-                SetWindowTextW(state->status, L"Enter the Windows host's private IPv4 address.");
+                SetWindowTextW(state->status, L"Enter the Windows host's LAN or Tailscale IPv4 address.");
                 SetFocus(state->remote_address);
                 return 0;
             }
@@ -226,7 +226,7 @@ void open_panel(State& state, const bool check_only) {
         if (handle) SendMessageW(handle, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE);
         return handle;
     };
-    control(L"STATIC", L"This computer's LAN address", 0, 24, 22, 276, 24);
+    control(L"STATIC", L"This computer's LAN / Tailscale IP", 0, 24, 22, 276, 24);
     control(L"STATIC", L"Host address (for the Viewer)", 0, 318, 22, 276, 24);
     state.local_address = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 24, 49, 276, 180);
     state.remote_address = control(L"EDIT", state.viewer_address.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 318, 49, 276, 26);
@@ -248,8 +248,8 @@ void open_panel(State& state, const bool check_only) {
     state.stop_button = control(L"BUTTON", L"Stop sharing", WS_TABSTOP, 220, 207, 175, 34, stop_host);
     state.connect_button = control(L"BUTTON", L"Connect to saved Windows host", BS_MULTILINE | WS_TABSTOP, 416, 207, 178, 54, connect);
     const auto guidance = state.address_lookup_failed ? L"Could not read this computer's LAN addresses. Reopen this panel to try again." :
-        state.local_addresses.empty() ? L"No private IPv4 address on this computer. Connect to Wi-Fi or Ethernet to host." :
-        L"Give the Viewer your LAN address for first-time pairing.";
+        state.local_addresses.empty() ? L"Connect to your LAN or Tailscale to find an address for sharing." :
+        L"Give the Viewer the selected address for first-time pairing.";
     state.status = control(L"STATIC", guidance, 0, 24, 277, 570, 42);
     host_controls(state, false);
     if (!check_only) {
@@ -294,7 +294,7 @@ int check_windows_lan_layout(bool probe_local_adapters) {
         std::printf("windows_lan_adapter_lookup=PASS private_ipv4_count=%zu network=0\n", addresses.size());
     }
     State state;
-    state.local_addresses = {{L"192.168.1.2", L"Wi-Fi"}, {L"10.0.0.2", L"Ethernet"}};
+    state.local_addresses = {{L"192.168.1.2", L"Wi-Fi"}, {L"100.96.8.10", L"Tailscale"}};
     state.viewer_address = L"192.168.1.5";
     open_panel(state, true);
     RECT client{};
@@ -320,7 +320,7 @@ int check_windows_lan_layout(bool probe_local_adapters) {
     SendMessageW(state.local_address, CB_SETCURSEL, 1, 0);
     SendMessageW(state.window, WM_COMMAND, pair_host, 0);
     okay &= !IsWindow(state.window) && state.pair_target == PairingTarget::windows_host &&
-        state.pair_address == L"10.0.0.2" && state.viewer_address == L"192.168.1.5";
+        state.pair_address == L"100.96.8.10" && state.viewer_address == L"192.168.1.5";
     if (IsWindow(state.window)) DestroyWindow(state.window);
     if (state.font) DeleteObject(state.font);
     State viewer;

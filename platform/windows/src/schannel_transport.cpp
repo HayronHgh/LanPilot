@@ -1,5 +1,6 @@
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/platform/windows/socket_io_retry.hpp"
+#include "rwn/core/enrollment_pairing.hpp"
 
 #ifndef SECURITY_WIN32
 #define SECURITY_WIN32
@@ -1830,12 +1831,11 @@ public:
         if (bind_ipv4.find('\0') != std::string_view::npos ||
             InetPtonA(AF_INET, host.c_str(), &address.sin_addr) != 1)
             throw std::invalid_argument("desktop TLS listener requires an explicit LAN IPv4 address");
-        const auto ip = ntohl(address.sin_addr.s_addr);
-        if ((ip >> 24) != 10U && (ip >> 24) != 127U &&
-            (ip >> 20) != 0xAC1U && (ip >> 16) != 0xC0A8U &&
-            (ip >> 16) != 0xA9FEU)
+        const auto ip = std::bit_cast<std::array<std::byte, 4>>(address.sin_addr);
+        const bool link_local = ip[0] == std::byte{169} && ip[1] == std::byte{254};
+        if (!core::enrollment::is_enrollment_ipv4(ip) && !link_local)
             throw std::invalid_argument("desktop TLS listener requires a private or loopback address");
-        if (port == 0 && (ip >> 24) != 127U)
+        if (port == 0 && ip[0] != std::byte{127})
             throw std::invalid_argument("automatic desktop TLS port is limited to loopback");
         listener_ = SocketHandle(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         if (listener_.get() == INVALID_SOCKET) fail_winsock("desktop TLS listener socket");

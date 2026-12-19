@@ -46,7 +46,7 @@ DXGI reports a separate visible pointer on the host display. When the pointer
 is captured in the desktop image or hidden, the Viewer suppresses that arrow.
 Windows pointer shapes and a separate view-only pointer overlay are pending.
 
-1. Open **LanPilot → Windows LAN** on both computers. With the portable build,
+1. Open **LanPilot → Windows to Windows** on both computers. With the portable build,
    open `rwn-viewer.exe`.
 2. On the host, choose its detected Wi-Fi or Ethernet IPv4 address and click
    **Pair this computer as host**. Enter the address shown in the host's
@@ -64,6 +64,13 @@ credentials. The status endpoint advertises the credentials installed on the
 listener.
 
 Both devices save native keys and pairing state for subsequent connections.
+On Windows, this also works over an existing Tailscale network. Select the
+host's Tailscale IPv4 address in the Windows LAN panel and enter that address
+on the Viewer. The pairing and TLS certificates bind to the selected host
+address. A pairing saved for a different address still uses its original
+address. The Tailscale policy and the host firewall must permit the Viewer to
+reach TCP 45444 for pairing and signed status, and TCP 45443 for the desktop.
+
 The host address is needed only for pairing. The CLI variants remain available:
 `--pair-windows-host <host-ip>`, `--pair-windows-lan <host-ip>`,
 `--host-windows view-only` on the agent, and `--connect-windows view-only`

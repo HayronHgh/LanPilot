@@ -27,9 +27,8 @@ PairHello parse_hello(std::span<const std::byte> bytes){
 void validate(const PairHello& h,Signer& signer){
     if(zero(h.nonce) || !signer.accepts_public_key(h.identity_key))invalid();
     if(host(h.role)){
-        const auto a=std::to_integer<unsigned>(h.desktop_ipv4[0]),b=std::to_integer<unsigned>(h.desktop_ipv4[1]);
         if(h.authority_key==h.identity_key || !signer.accepts_public_key(h.authority_key) || zero(h.root_sha256) || h.desktop_port<1024 ||
-           !(a==10 || a==127 || (a==172 && b>=16 && b<=31) || (a==192 && b==168)))invalid();
+           !is_enrollment_ipv4(h.desktop_ipv4))invalid();
     }else if(!zero(h.authority_key) || !zero(h.root_sha256) || !zero(h.desktop_ipv4) || h.desktop_port!=0)invalid();
 }
 PairTranscript transcript(const PairHello& local,const PairHello& peer){

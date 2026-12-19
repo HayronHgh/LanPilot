@@ -55,8 +55,7 @@ void validate(const EnrollmentCommitRecord& r){
     const auto& h=r.transcript.host;const auto& c=r.transcript.client;
     require(h.role==PairRole::host && c.role==PairRole::client && nonzero(h.nonce) && nonzero(c.nonce) && h.nonce!=c.nonce && h.identity_key!=c.identity_key);
     require(!nonzero(c.authority_key) && !nonzero(c.root_sha256) && !nonzero(c.desktop_ipv4) && c.desktop_port==0);
-    const auto a=std::to_integer<unsigned>(h.desktop_ipv4[0]),b=std::to_integer<unsigned>(h.desktop_ipv4[1]);
-    require(h.desktop_port>=1024 && (a==10 || a==127 || (a==172 && b>=16 && b<=31) || (a==192 && b==168)));
+    require(h.desktop_port>=1024 && is_enrollment_ipv4(h.desktop_ipv4));
     require(h.root_sha256==sha256(r.staged.bundle.root) && r.staged.server_ipv4==h.desktop_ipv4 && r.staged.approval_binding==r.transcript.binding);
     constexpr std::string_view domain="LanPilot first-contact transcript v1";
     Bytes transcript(std::as_bytes(std::span{domain}).begin(),std::as_bytes(std::span{domain}).end());transcript.push_back(std::byte{});append(transcript,hello(h));append(transcript,hello(c));

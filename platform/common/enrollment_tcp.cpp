@@ -57,7 +57,7 @@ bool wait(Socket s,bool writing,std::chrono::milliseconds timeout){
     require(n>=0);return n>0;
 }
 sockaddr_in address(std::array<std::byte,4> ip,std::uint16_t port){
-    std::string text;for(auto b:ip){if(!text.empty())text+='.';text+=std::to_string(std::to_integer<unsigned>(b));}(void)parse_private_ipv4(text);
+    require(e::is_enrollment_ipv4(ip));
     sockaddr_in a{};a.sin_family=AF_INET;a.sin_port=htons(port);std::memcpy(&a.sin_addr,ip.data(),4);return a;
 }
 class Channel final:public e::EnrollmentChannel {
@@ -117,7 +117,7 @@ std::array<std::byte,4> parse_private_ipv4(std::string_view s){
         const auto part=s.substr(start,end==std::string_view::npos?end:end-start);unsigned n{};const auto parsed=std::from_chars(part.data(),part.data()+part.size(),n);
         require(!part.empty() && (part.size()==1 || part.front()!='0') && parsed.ec==std::errc{} && parsed.ptr==part.data()+part.size() && n<=255);result[i]=static_cast<std::byte>(n);start=end+1;
     }
-    require(result[0]==std::byte{127} || is_private_lan_ipv4(result));return result;
+    require(e::is_enrollment_ipv4(result));return result;
 }
 void secure_random(std::span<std::byte> bytes){require(!bytes.empty() && bytes.size()<=4096);
 #if defined(_WIN32)
