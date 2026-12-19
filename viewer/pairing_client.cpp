@@ -4,11 +4,14 @@
 #include <windows.h>
 #include <shellapi.h>
 #include "pairing_client.hpp"
+#include "host_directory.hpp"
 #include "rwn/host/consent_wire.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
 #include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/windows/enrollment_identity.hpp"
+#include <filesystem>
+#include <optional>
 #include <thread>
 #include <cstdio>
 
@@ -62,6 +65,8 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
     try {
         const auto instance=GetModuleHandleW(nullptr);std::string ip;for(auto c:address_text){if(c>127)return ERROR_INVALID_PARAMETER;ip+=static_cast<char>(c);}
         const auto address=rwn::platform::enrollment::parse_private_ipv4(ip);
+        if(target==PairingTarget::unattended_host && !rwn::platform::enrollment::admissible_source_ipv4(address))
+            return ERROR_INVALID_PARAMETER;
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         WNDCLASSW type{};type.hInstance=instance;type.lpfnWndProc=procedure;type.lpszClassName=L"LanPilot.NativePairing.v1";type.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));type.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);
         if(!RegisterClassW(&type) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return ERROR_INVALID_PARAMETER;
@@ -70,6 +75,7 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
             host?L"LanPilot - Pair this Windows host":L"LanPilot - Pair with a Windows host";
         const auto initial=target==PairingTarget::mac?L"Connecting to the Mac. Open LanPilot there and choose Pair a Windows computer.":
             host?L"Opening pairing for two minutes. Enter this computer's IP on the other device.":
+                 target==PairingTarget::unattended_host?L"Connecting to the Windows host. Its signed-in user compares the pairing information there.":
                  L"Connecting to the Windows host. Open pairing on that computer.";
         State s;s.target=target;const auto window=CreateWindowExW(WS_EX_DLGMODALFRAME,type.lpszClassName,title,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
             CW_USEDEFAULT,CW_USEDEFAULT,670,480,nullptr,nullptr,instance,&s);if(!window)return ERROR_INVALID_WINDOW_HANDLE;
@@ -125,7 +131,20 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
             const auto slot=host?win::EnrollmentSlot::windows_host:
                 target==PairingTarget::windows_client?win::EnrollmentSlot::windows_client:win::EnrollmentSlot::mac_client;
             const auto role=host?e::PairRole::host:e::PairRole::client;
-            auto file=win::enrollment_journal(slot);auto keys=win::enrollment_key_store();
+            // A Windows computer running LanPilotHost gets a record of its
+            // own: paired in hosts\pending, then moved to hosts\<pairing-id>.
+            const bool unattended=target==PairingTarget::unattended_host;
+            std::filesystem::path staging;
+            std::optional<win::DnsSdDiscovery> discovery;
+            if(unattended){
+                staging=rwn::viewer::hosts_root()/L"pending";
+                // A pairing that completed but was not moved into place.
+                if(std::filesystem::exists(staging))static_cast<void>(rwn::viewer::promote_paired_host(staging,{}));
+                // Discovery only names the new record and gives its device id.
+                try{discovery.emplace();discovery->start();}catch(const std::exception&){discovery.reset();}
+            }
+            auto file=unattended?win::enrollment_journal_at(staging,win::EnrollmentScope::user):win::enrollment_journal(slot);
+            auto keys=win::enrollment_key_store();
             auto identities=win::enrollment_identity_store();auto verifier=win::enrollment_pairing_verifier();
             if(!host && e::EnrollmentConfigurationHandoff::recover(*file,*keys,*identities,*verifier)){result=0;}
             else {
@@ -154,6 +173,12 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
                     else (void)e::enroll_client(*channel,*file,*keys,*identities,*verifier,address,callbacks,s.cancelled);
                     result=0;
                 }
+            }
+            if(unattended && result==0){
+                file.reset();
+                std::vector<win::DiscoveredHost> found;
+                if(discovery){found=discovery->hosts();discovery->stop();}
+                if(!rwn::viewer::promote_paired_host(staging,found))throw std::runtime_error("pairing did not complete");
             }
         }catch(...){result=1;}PostMessageW(s.window,done_message,static_cast<WPARAM>(result),0);});
         MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){

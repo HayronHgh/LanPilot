@@ -881,7 +881,7 @@ int host_session_loopback(const bool capture) {
     });
     std::optional<HostSessionController> a, b, c, retry, d, g;
     std::atomic_bool stop{};
-    std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{};
+    std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
     try {
         check(ports_ready.wait_for(15s) == std::future_status::ready);
         const auto [desktop_port, pairing_port] = ports_ready.get();
@@ -1282,6 +1282,47 @@ int host_session_loopback(const bool capture) {
             set_always_accept(*b, false);
         }
 
+        // Task 10: connect by device. Candidate addresses are only routes:
+        // a dead one is skipped, and the host is then reached through
+        // "localhost" while its certificate is verified by the paired label
+        // 127.0.0.1, with the pairing's pins and selector. The same address
+        // without the label fails.
+        {
+            const auto connection = win::saved_windows_lan_connection(*a->file, *a->ids, *a->verifier);
+            check(connection.endpoint.host == "127.0.0.1");
+            auto pinned = connection.options;
+            pinned.expected_server_name = L"127.0.0.1";
+            pinned.pairing_tag = a->tag();
+            pinned.establishment_stop = session.token();
+            std::vector<std::string> routes;
+            const auto refresh = [&](const win::SchannelFallbackClientOptions& options,
+                                     const rwn::transport::TransportEndpoint& route) {
+                routes.push_back(route.host);
+                const auto status = route.host == "localhost" ? loopback : tcp::parse_private_ipv4(route.host);
+                a->ids = win::enrollment_identity_store();
+                return win::refresh_native_credentials(options, connection.endpoint, *a->file, *a->keys, *a->ids,
+                                                       *a->verifier, pairing_port, session.token(), status);
+            };
+            tray2->answer = ScriptedTray::Answer::reject;
+            const auto before = tray2->count();
+            auto routed = rwn::viewer::connect_paired_windows_host(pinned, connection.endpoint,
+                                                                   {"127.0.0.9", "localhost"}, true, refresh);
+            check(routed.address == "localhost" &&
+                  routes == std::vector<std::string>{"127.0.0.9", "localhost"});
+            ProbeStream wire;
+            check(pump_windows_stream(*routed.connection, wire, false) == visual_session_end_rejected);
+            check(tray2->count() <= before + 1);  // asked, or within the 10 s reject cooldown
+            routed.connection.reset();
+            auto unlabelled = refresh(pinned, {"localhost", connection.endpoint.port, connection.endpoint.path});
+            unlabelled.expected_server_name.clear();
+            unlabelled.pairing_tag = a->tag();
+            reject([&] {
+                static_cast<void>(rwn::viewer::TlsPreviewConnection(
+                    unlabelled, {"localhost", connection.endpoint.port, connection.endpoint.path}, true));
+            });
+            ++connected_by_device;
+        }
+
         // Task 8 fix C: an integrity failure is not transient. Here a's and
         // b's pairing directories are swapped, so neither matches its trust
         // entry: both stop being served (closed at the selector, unasked)
@@ -1338,6 +1379,7 @@ int host_session_loopback(const bool capture) {
         std::cout << "host_session_loopback=PASS paired=2 pairing_comparison_via_tray=1"
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
+                  << " connect_by_device_label=" << connected_by_device
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
                   << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1 integrity_failure_not_served=1" << '\n';
     } catch (...) {

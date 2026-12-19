@@ -102,6 +102,9 @@ if(WIN32)
   target_compile_definitions(rwn_security_tests PRIVATE
     RWN_GIT_EXECUTABLE="${RWN_GIT_EXECUTABLE}"
   )
+  # The controller's paired-hosts directory (viewer/host_directory.cpp) has
+  # headless unit tests here; the Viewer itself is Windows-only.
+  target_sources(rwn_flow_unit_tests PRIVATE ../viewer/host_directory.cpp)
   target_link_libraries(rwn_flow_unit_tests PRIVATE rwn::platform_windows ncrypt)
   target_compile_definitions(rwn_flow_unit_tests PRIVATE RWN_TEST_WINDOWS_PLATFORM=1)
   # Machine-scope CNG keys and the SYSTEM/Administrators DACL need an

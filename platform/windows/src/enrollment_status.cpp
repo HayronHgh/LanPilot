@@ -17,7 +17,7 @@ SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackC
     const transport::TransportEndpoint& endpoint, core::enrollment::FileEnrollmentJournal& file,
     core::enrollment::KeyStore& keys, core::enrollment::IdentityStore& ids,
     const core::enrollment::PairProofVerifier& verifier, const std::uint16_t status_port,
-    core::CancellationToken stop) {
+    core::CancellationToken stop, const std::optional<std::array<std::byte,4>> route) {
     namespace e=core::enrollment;namespace tcp=platform::enrollment;
     auto check_stop=[&]{if(stop.stop_requested())throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,"credential refresh cancelled");};
     check_stop();std::atomic_bool cancelled{stop.stop_requested()};
@@ -25,10 +25,14 @@ SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackC
     const auto saved=e::DurablePairing::inspect(file,verifier);const auto address=tcp::parse_private_ipv4(endpoint.host);
     if(!saved || saved->transcript.host.desktop_ipv4!=address || saved->transcript.host.desktop_port!=endpoint.port || options.allowed_server_certificate_sha256.size()!=1)
         throw std::runtime_error("saved native connection does not match this endpoint");
+    // Only where the status port is reached changes; the record above must
+    // still be this pairing at its paired address.
+    const auto reach=route.value_or(address);
+    if(route && !tcp::admissible_source_ipv4(*route))throw std::runtime_error("status route is not an admissible address");
     const auto now=std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
     const auto snapshot=e::EnrollmentStatus::connection_credentials(file,keys,ids,verifier,options.exclusive_root_der,
         std::as_bytes(std::span{options.allowed_server_certificate_sha256.front()}),std::as_bytes(std::span{options.client_certificate_sha1}),now,[&]{
-            check_stop();auto channel=tcp::connect(address,status_port,std::chrono::seconds{1},cancelled);
+            check_stop();auto channel=tcp::connect(reach,status_port,std::chrono::seconds{1},cancelled);
             return e::exchange_status(*channel,e::status_request(*saved),cancelled);
         });
     check_stop();

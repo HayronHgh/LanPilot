@@ -1,0 +1,138 @@
+#pragma once
+// The controller's paired Windows hosts: one record per pairing in
+// %LOCALAPPDATA%\LanPilot\hosts\hosts.json, each pairing's journal in
+// %LOCALAPPDATA%\LanPilot\hosts\<pairing-id>\ (user scope).
+//
+// A record's addresses, and every address discovery reports, are only
+// routes: where to try to reach the host. Trust stays with the pairing's
+// journal (its root, pinned server certificate and client identity) and the
+// label it was paired with. Nothing discovered ever changes a record's
+// pairing id, label, name or device id.
+#include "rwn/platform/windows/dns_sd_discovery.hpp"
+#include "rwn/platform/windows/enrollment_journal.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace rwn::viewer {
+
+using platform::windows::DiscoveredHost;
+
+// Fixed caps for hosts.json; every value read from it is checked against
+// them before it is used or stored.
+inline constexpr std::size_t maximum_paired_hosts = 64;
+inline constexpr std::size_t maximum_host_addresses = 8;
+inline constexpr std::size_t maximum_hosts_file_bytes = 64U * 1024U;
+// At most this many candidates are tried per connect.
+inline constexpr std::size_t maximum_connect_candidates = 8;
+
+struct PairedHost {
+    std::string pairing_id;      // 24 lowercase hex = pairing_id(tag of the journal's root)
+    std::string name;            // 1..64 bytes, rwn::host::valid_device_name
+    std::string host_device_id;  // "" (unknown) or the host's DNS-SD id: 32 lowercase hex
+    std::string label_ipv4;      // the address paired with: the certificate's verification label
+    std::vector<std::string> addresses;  // admissible IPv4, most recent first, at most 8
+    std::chrono::sys_seconds paired_at{};
+    // False only for the record imported from the old windows_client slot:
+    // that host is a v1 Windows LAN host, which does not read a pairing
+    // selector, so none is sent to it.
+    bool selector{true};
+
+    friend bool operator==(const PairedHost&, const PairedHost&) = default;
+};
+
+// True for an admissible_source_ipv4 address in strict dotted form
+// ("192.168.0.15": no leading zeros, no spaces, four parts).
+[[nodiscard]] bool valid_route_ipv4(std::string_view address) noexcept;
+[[nodiscard]] std::string ipv4_text(const std::array<std::byte, 4>& address);
+
+// hosts.json:
+// {"version":1,"legacy_imported":true,["legacy_pending":"<id>",]"hosts":[
+//  {"pairing_id":"<24 hex>","name":"...","host_device_id":"",
+//   "label_ipv4":"192.168.0.15","addresses":["192.168.0.15"],
+//   "paired_at":1766140800,"selector":true}]}
+// Loading fails closed: anything but a missing file or a complete,
+// schema-exact document throws, with the reader of trusted-devices.json.
+class HostDirectory {
+public:
+    HostDirectory() = default;
+
+    // Missing file -> empty directory. Anything else that is not a regular
+    // file of at most 64 KiB holding a schema-exact document throws
+    // std::runtime_error.
+    [[nodiscard]] static HostDirectory load(const std::filesystem::path& path);
+    // Temp file in the same directory, flushed, then atomically replaces
+    // `path`. A crash leaves the old file or the new one.
+    void save(const std::filesystem::path& path) const;
+
+    // A new pairing. Throws std::invalid_argument for an invalid record and
+    // when its pairing id is already listed, std::length_error past 64.
+    void add(PairedHost host);
+    [[nodiscard]] const PairedHost* find(std::string_view pairing_id) const;
+    [[nodiscard]] const std::vector<PairedHost>& hosts() const;
+
+    // A connect through `address` verified this pairing: it becomes the
+    // most recent address (at most 8 kept). Only the address list changes.
+    // Throws std::invalid_argument for an unknown pairing or an address
+    // that is not an admissible IPv4.
+    void record_success(const std::string& pairing_id, std::string address);
+
+    // Addresses to try, in order, at most 8: the discovered address of this
+    // host's device id (by stored address when the id is unknown), then the
+    // stored addresses with private LAN before 100.64/10 (each most recent
+    // first). Discovered addresses that are not admissible are ignored.
+    // Throws std::invalid_argument for an unknown pairing.
+    [[nodiscard]] std::vector<std::string> candidates(const std::string& pairing_id,
+                                                      const std::vector<DiscoveredHost>& discovered) const;
+
+    // The one-time import of the old single windows_client slot.
+    [[nodiscard]] bool legacy_imported() const noexcept { return legacy_imported_; }
+    void set_legacy_imported() noexcept { legacy_imported_ = true; }
+    // The imported record whose journal still lives in the old slot: it
+    // moves under hosts\ only after a connect through it verified.
+    [[nodiscard]] const std::optional<std::string>& legacy_pending() const noexcept { return legacy_pending_; }
+    void set_legacy_pending(std::optional<std::string> pairing_id);
+
+    // {"version":1,"hosts":[...]}: the records only, for --list-hosts.
+    [[nodiscard]] std::string list_json() const;
+
+private:
+    std::vector<PairedHost> hosts_;
+    bool legacy_imported_{};
+    std::optional<std::string> legacy_pending_;
+};
+
+// ---- the current user's directory (Windows) ----
+
+// %LOCALAPPDATA%\LanPilot\hosts, created on first use as a protected
+// directory of the current user and SYSTEM.
+[[nodiscard]] std::filesystem::path hosts_root();
+// hosts_root() / "hosts.json".
+[[nodiscard]] std::filesystem::path hosts_file();
+// Loads hosts.json and, once, imports the old windows_client slot as the
+// first record (non-destructively: the old slot stays where it is).
+[[nodiscard]] HostDirectory open_host_directory();
+// Where `pairing_id`'s journal lives: hosts_root()/<id>, or the old slot
+// while its import is pending.
+[[nodiscard]] std::filesystem::path host_journal_directory(const HostDirectory&, const std::string& pairing_id);
+// After a verified connect: remembers `address` for `pairing_id` and, for a
+// pending import, moves the old slot's journal under hosts\.
+void remember_host_route(const std::string& pairing_id, const std::string& address);
+// Moves a completed pairing from `staging` to hosts_root()/<id> and adds its
+// record; returns the id, or nullopt when `staging` holds no completed
+// pairing. Throws when a completed pairing cannot be moved into place.
+// `discovered` may show the host at the paired address: that one entry's
+// device id and instance name are stored with the new record.
+std::optional<std::string> promote_paired_host(const std::filesystem::path& staging,
+                                               const std::vector<DiscoveredHost>& discovered);
+// Browses DNS-SD for `duration`; empty when discovery is unavailable.
+[[nodiscard]] std::vector<DiscoveredHost> discover_hosts(std::chrono::milliseconds duration);
+
+}  // namespace rwn::viewer

@@ -4,6 +4,7 @@
 add_library(rwn_host
   src/consent_wire.cpp
   src/host_service_core.cpp
+  src/json_file.cpp
   src/session_policy.cpp
   src/trust_registry.cpp
 )

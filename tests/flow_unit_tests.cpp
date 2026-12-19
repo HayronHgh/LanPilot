@@ -77,6 +77,8 @@
 #include "rwn/platform/windows/host_paths.hpp"
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/platform/windows/update_signature.hpp"
+#include "rwn/platform/windows/dns_sd_discovery.hpp"
+#include "../viewer/host_directory.hpp"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -2249,6 +2251,213 @@ void admissible_source_accepts_private_and_tailscale_only() {
              ipv4(169, 255, 0, 0), ipv4(192, 167, 255, 255), ipv4(192, 169, 0, 0),
              ipv4(224, 0, 0, 251), ipv4(255, 255, 255, 255)})
         RWN_CHECK(!admissible_source_ipv4(address));
+}
+
+// ---- Task 10: the controller's paired hosts and discovery ----
+
+constexpr std::string_view paired_host_id = "0123456789abcdef01234567";
+constexpr std::string_view paired_host_device = "00112233445566778899aabbccddeeff";
+
+[[nodiscard]] rwn::viewer::PairedHost paired_host(std::vector<std::string> addresses,
+                                                  std::string device_id = std::string(paired_host_device),
+                                                  std::string id = std::string(paired_host_id)) {
+    rwn::viewer::PairedHost host;
+    host.pairing_id = std::move(id);
+    host.name = "Office-PC";
+    host.host_device_id = std::move(device_id);
+    host.label_ipv4 = "192.168.0.15";
+    host.addresses = std::move(addresses);
+    host.paired_at = std::chrono::sys_seconds{std::chrono::seconds{1766140800}};
+    return host;
+}
+
+[[nodiscard]] rwn::viewer::DiscoveredHost discovered(const std::string_view device_id,
+                                                     const std::array<std::byte, 4> address) {
+    return {.instance = "Office-PC", .device_id = std::string(device_id), .ipv4 = address, .port = 45443};
+}
+
+void host_directory_orders_candidates_discovered_then_lan_then_tailscale() {
+    rwn::viewer::HostDirectory directory;
+    directory.add(paired_host({"100.96.8.10", "192.168.0.15"}));
+    const std::string id(paired_host_id);
+    // Discovered for the matching device id first, then the stored LAN
+    // address, then Tailscale.
+    RWN_CHECK((directory.candidates(id, {discovered(paired_host_device, ipv4(192, 168, 0, 20))}) ==
+               std::vector<std::string>{"192.168.0.20", "192.168.0.15", "100.96.8.10"}));
+    // Without discovery: stored LAN before Tailscale, each most recent first.
+    RWN_CHECK((directory.candidates(id, {}) == std::vector<std::string>{"192.168.0.15", "100.96.8.10"}));
+    // Another device id, and an address that is not admissible, are ignored
+    // (R10.2); a discovered address already stored is tried once.
+    RWN_CHECK((directory.candidates(id, {discovered("ffeeddccbbaa99887766554433221100", ipv4(192, 168, 0, 99)),
+                                         discovered(paired_host_device, ipv4(8, 8, 8, 8)),
+                                         discovered(paired_host_device, ipv4(100, 96, 8, 10))}) ==
+               std::vector<std::string>{"100.96.8.10", "192.168.0.15"}));
+    // A host whose device id is unknown matches discovery by stored address.
+    rwn::viewer::HostDirectory unknown;
+    unknown.add(paired_host({"192.168.0.15", "192.168.0.16"}, ""));
+    RWN_CHECK((unknown.candidates(id, {discovered(paired_host_device, ipv4(192, 168, 0, 16)),
+                                       discovered(paired_host_device, ipv4(192, 168, 0, 30))}) ==
+               std::vector<std::string>{"192.168.0.16", "192.168.0.15"}));
+    // Discovery never changes the record (R10.1).
+    RWN_CHECK(*directory.find(id) == paired_host({"100.96.8.10", "192.168.0.15"}));
+    bool unknown_rejected = false;
+    try {
+        static_cast<void>(directory.candidates("ffffffffffffffffffffffff", {}));
+    } catch (const std::invalid_argument&) {
+        unknown_rejected = true;
+    }
+    RWN_CHECK(unknown_rejected);
+}
+
+void host_directory_caps_addresses_at_8_most_recent_first() {
+    rwn::viewer::HostDirectory directory;
+    directory.add(paired_host({"192.168.0.15"}));
+    const std::string id(paired_host_id);
+    for (unsigned last = 1; last <= 10; ++last) directory.record_success(id, "10.0.0." + std::to_string(last));
+    const std::vector<std::string> expected{"10.0.0.10", "10.0.0.9", "10.0.0.8", "10.0.0.7",
+                                            "10.0.0.6",  "10.0.0.5", "10.0.0.4", "10.0.0.3"};
+    RWN_CHECK(directory.find(id)->addresses == expected);
+    // A repeated address moves to the front instead of being kept twice.
+    directory.record_success(id, "10.0.0.5");
+    RWN_CHECK((directory.find(id)->addresses ==
+               std::vector<std::string>{"10.0.0.5", "10.0.0.10", "10.0.0.9", "10.0.0.8", "10.0.0.7", "10.0.0.6",
+                                        "10.0.0.4", "10.0.0.3"}));
+    // Only the address list changes.
+    auto unchanged = paired_host(directory.find(id)->addresses);
+    RWN_CHECK(*directory.find(id) == unchanged);
+    // At most 8 candidates, however much discovery reports.
+    std::vector<rwn::viewer::DiscoveredHost> many;
+    for (unsigned last = 1; last <= 20; ++last)
+        many.push_back(discovered(paired_host_device, ipv4(192, 168, 1, last)));
+    RWN_CHECK(directory.candidates(id, many).size() == rwn::viewer::maximum_connect_candidates);
+    for (const auto* bad : {"8.8.8.8", "192.168.01.1", "localhost", "", "192.168.0.256", " 10.0.0.1"}) {
+        bool rejected = false;
+        try {
+            directory.record_success(id, bad);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        RWN_CHECK(rejected);
+    }
+    bool too_many = false;
+    try {
+        rwn::viewer::HostDirectory nine;
+        nine.add(paired_host({"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6", "10.0.0.7",
+                              "10.0.0.8", "10.0.0.9"}));
+    } catch (const std::invalid_argument&) {
+        too_many = true;
+    }
+    RWN_CHECK(too_many);
+}
+
+[[nodiscard]] bool hosts_load_rejects(const std::filesystem::path& path) {
+    try {
+        static_cast<void>(rwn::viewer::HostDirectory::load(path));
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] std::string hosts_document(const std::string_view hosts, const std::string_view extra = {}) {
+    return std::string(R"({"version":1,"legacy_imported":true)") + std::string(extra) + R"(,"hosts":[)" +
+           std::string(hosts) + "]}";
+}
+
+[[nodiscard]] std::string host_json(const std::string_view addresses = R"(["192.168.0.15"])",
+                                    const std::string_view extra = {}) {
+    return std::string(R"({"pairing_id":")") + std::string(paired_host_id) +
+           R"(","name":"Office-PC","host_device_id":"","label_ipv4":"192.168.0.15","addresses":)" +
+           std::string(addresses) + R"(,"paired_at":1766140800,"selector":true)" + std::string(extra) + "}";
+}
+
+// R10.4: the reader and writer of trusted-devices.json.
+void host_directory_file_is_strict_and_round_trips() {
+    const TrustRegistryDirectory directory("hosts-json");
+    const auto path = directory.root() / "hosts.json";
+    RWN_CHECK(rwn::viewer::HostDirectory::load(path).hosts().empty());
+    RWN_CHECK(!rwn::viewer::HostDirectory::load(path).legacy_imported());
+    rwn::viewer::HostDirectory hosts;
+    hosts.add(paired_host({"100.96.8.10", "192.168.0.15"}));
+    auto legacy = paired_host({"10.0.0.2"}, "", "abcdefabcdefabcdefabcdef");
+    legacy.name = "Desk \"2\" \xe2\x9c\x93";
+    legacy.selector = false;
+    hosts.add(legacy);
+    hosts.set_legacy_imported();
+    hosts.set_legacy_pending(legacy.pairing_id);
+    hosts.save(path);
+    const auto loaded = rwn::viewer::HostDirectory::load(path);
+    RWN_CHECK(loaded.hosts() == hosts.hosts());
+    RWN_CHECK(loaded.legacy_imported() && loaded.legacy_pending() == legacy.pairing_id);
+    RWN_CHECK(directory.entry_count() == 1);  // no temporary file left behind
+    // Truncation anywhere leaves a file that does not load.
+    const auto saved = read_trust_file(path);
+    for (std::size_t size = 0; size < saved.size(); ++size) {
+        write_trust_file(path, saved.substr(0, size));
+        RWN_CHECK(hosts_load_rejects(path));
+    }
+    write_trust_file(path, hosts_document(host_json()));
+    RWN_CHECK(rwn::viewer::HostDirectory::load(path).hosts().size() == 1);
+    for (const auto& bad : {
+             hosts_document(host_json()) + "x",                                     // trailing data
+             hosts_document(host_json(R"(["192.168.0.15"])", R"(,"name":"x")")),   // duplicate key
+             hosts_document(host_json(R"(["192.168.0.15"])", R"(,"pin":"x")")),    // unknown key
+             hosts_document(host_json(R"(["8.8.8.8"])")),                          // not admissible
+             hosts_document(host_json(R"(["192.168.0.15","192.168.0.15"])")),      // duplicate address
+             hosts_document(host_json(R"(["10.0.0.1","10.0.0.2","10.0.0.3","10.0.0.4","10.0.0.5",)"
+                                      R"("10.0.0.6","10.0.0.7","10.0.0.8","10.0.0.9"])")),  // > 8
+             hosts_document(host_json(R"([])")),                                   // no address
+             hosts_document(host_json() + "," + host_json()),                      // duplicate id
+             hosts_document(host_json(), R"(,"legacy_pending":"ffffffffffffffffffffffff")"),  // unknown
+             hosts_document(host_json(), std::string(R"(,"legacy_pending":")") + std::string(paired_host_id) +
+                                             "\""),  // a selector host
+             std::string(R"({"version":2,"legacy_imported":true,"hosts":[]})"),
+             std::string(R"({"version":1,"legacy_imported":1,"hosts":[]})"),
+             std::string("{\"version\":1,\"legacy_imported\":true,\"hosts\":[") +
+                 "{\"pairing_id\":\"" + std::string(paired_host_id) + "\",\"name\":\"\xff\"}]}",  // bad UTF-8
+         }) {
+        write_trust_file(path, bad);
+        RWN_CHECK(hosts_load_rejects(path));
+    }
+    write_trust_file(path, std::string(rwn::viewer::maximum_hosts_file_bytes + 1U, ' '));
+    RWN_CHECK(hosts_load_rejects(path));
+    std::filesystem::remove(path);
+    std::filesystem::create_directory(path);
+    RWN_CHECK(hosts_load_rejects(path));  // not a regular file
+}
+
+void dns_sd_discovery_accepts_only_the_host_shape() {
+    using rwn::platform::windows::detail::discovered_host;
+    constexpr std::wstring_view service = L"_lanpilot._tcp.local";
+    const auto address = [](const unsigned a, const unsigned b, const unsigned c, const unsigned d) {
+        const auto bytes = ipv4(a, b, c, d);
+        IP4_ADDRESS value{};
+        std::memcpy(&value, bytes.data(), sizeof(value));
+        return value;
+    };
+    const std::wstring id(paired_host_device.begin(), paired_host_device.end());
+    const std::vector<std::pair<std::wstring, std::wstring>> txt{{L"v", L"2"}, {L"id", id}, {L"os", L"windows"}};
+    const auto lan = address(192, 168, 0, 20);
+    const auto found = discovered_host(L"Office-PC._lanpilot._tcp.local", service, &lan, 45443, txt);
+    RWN_CHECK(found.has_value());
+    RWN_CHECK(*found == discovered(paired_host_device, ipv4(192, 168, 0, 20)));
+    const auto public_address = address(8, 8, 8, 8);
+    RWN_CHECK(!discovered_host(L"Office-PC._lanpilot._tcp.local", service, &public_address, 45443, txt));
+    RWN_CHECK(!discovered_host(L"Office-PC._lanpilot._tcp.local", service, nullptr, 45443, txt));
+    RWN_CHECK(!discovered_host(L"Office-PC._lanpilot._tcp.local", service, &lan, 0, txt));
+    RWN_CHECK(!discovered_host(L"Office-PC._rwn._tcp.local", service, &lan, 45443, txt));
+    RWN_CHECK(!discovered_host(L"._lanpilot._tcp.local", service, &lan, 45443, txt));
+    RWN_CHECK(!discovered_host(L"Office\x01PC._lanpilot._tcp.local", service, &lan, 45443, txt));
+    for (const auto& bad : std::vector<std::vector<std::pair<std::wstring, std::wstring>>>{
+             {{L"v", L"1"}, {L"id", id}, {L"os", L"windows"}},
+             {{L"v", L"2"}, {L"id", id}, {L"os", L"macos"}},
+             {{L"v", L"2"}, {L"id", id.substr(1)}, {L"os", L"windows"}},
+             {{L"v", L"2"}, {L"id", L"00112233445566778899AABBCCDDEEFF"}, {L"os", L"windows"}},
+             {{L"v", L"2"}, {L"id", id}},
+             {{L"v", L"2"}, {L"id", id}, {L"os", L"windows"}, {L"x", L"1"}},
+             {{L"v", L"2"}, {L"id", id}, {L"id", id}},
+         })
+        RWN_CHECK(!discovered_host(L"Office-PC._lanpilot._tcp.local", service, &lan, 45443, bad));
 }
 
 [[nodiscard]] bool process_is_elevated() {
@@ -6653,6 +6862,12 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("Windows Raw Input maps full standard keyboard", windows_raw_keyboard_maps_full_standard_layout);
     runner.run("Windows CNG verifies P-256 update signatures", windows_cng_verifies_rfc6979_p256_signature);
     runner.run("admissible source accepts private and Tailscale only", admissible_source_accepts_private_and_tailscale_only);
+    runner.run("host directory orders candidates discovered then LAN then Tailscale",
+               host_directory_orders_candidates_discovered_then_lan_then_tailscale);
+    runner.run("host directory caps addresses at 8 most recent first",
+               host_directory_caps_addresses_at_8_most_recent_first);
+    runner.run("host directory file is strict and round-trips", host_directory_file_is_strict_and_round_trips);
+    runner.run("DNS-SD discovery accepts only the host shape", dns_sd_discovery_accepts_only_the_host_shape);
     runner.run("host storage rejects wider access, foreign owner and reparse points",
                host_storage_rejects_wider_access_foreign_owner_and_reparse_points);
     runner.run("trust registry save survives a briefly open target",

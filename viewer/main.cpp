@@ -10,6 +10,12 @@
 #include "host_tray.hpp"
 #include "pairing_client.hpp"
 #include "rwn/platform/windows/enrollment_status.hpp"
+#include "rwn/platform/windows/enrollment_identity.hpp"
+#include "rwn/platform/windows/enrollment_journal.hpp"
+#include "rwn/platform/windows/enrollment_key.hpp"
+#include "rwn/platform/enrollment_tcp.hpp"
+#include "rwn/transport/pairing_selector.hpp"
+#include "host_directory.hpp"
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -51,6 +57,7 @@ constexpr UINT session_ended_message = WM_APP + 5U;
 constexpr int reconnect_session_exit = 75;
 constexpr int session_ended_exit = 76;
 constexpr UINT text_clipboard_menu = 0x1fb0U;
+constexpr UINT secure_attention_menu = 0x1fc0U;
 constexpr UINT_PTR keyboard_state_timer = 0x4b53U;
 constexpr std::size_t snapshot_gpu_upload_batch_bytes = 1024U * 1024U;
 
@@ -155,6 +162,14 @@ struct ViewerLaunchOptions {
     rwn::viewer::D3D11ScaleMode scale_mode{
         rwn::viewer::D3D11ScaleMode::fit};
     std::filesystem::path visual_trace_path;
+    // --connect-host: a paired Windows host reached by any of its candidate
+    // addresses. tls_endpoint is then its paired label and desktop port.
+    struct PairedHostRoute {
+        std::string pairing_id;
+        std::filesystem::path journal;
+        std::vector<std::string> candidates;
+    };
+    std::optional<PairedHostRoute> paired_host;
 };
 
 ViewerLaunchOptions windows_lan_options(const bool interactive) {
@@ -169,8 +184,56 @@ ViewerLaunchOptions windows_lan_options(const bool interactive) {
     return options;
 }
 
+// --connect-host <pairing-id>: that pairing's journal gives the pins, root,
+// client identity and label; the directory and DNS-SD give only routes.
+ViewerLaunchOptions paired_host_options(const std::wstring_view pairing_id, const bool interactive) {
+    namespace win = rwn::platform::windows;
+    if (pairing_id.size() != 24 || !std::ranges::all_of(pairing_id, [](const wchar_t c) {
+            return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+        }))
+        throw std::invalid_argument("invalid pairing id");
+    const std::string id(pairing_id.begin(), pairing_id.end());
+    const auto directory = rwn::viewer::open_host_directory();
+    const auto* host = directory.find(id);
+    if (!host) throw std::runtime_error("This Windows host is not paired. Pair with it first.");
+    ViewerLaunchOptions::PairedHostRoute route{id, rwn::viewer::host_journal_directory(directory, id), {}};
+    win::WindowsLanConnection connection;
+    {
+        auto file = win::enrollment_journal_at(route.journal, win::EnrollmentScope::user);
+        auto ids = win::enrollment_identity_store();
+        auto verifier = win::enrollment_pairing_verifier();
+        connection = win::saved_windows_lan_connection(*file, *ids, *verifier);
+    }
+    // The journal must be this record's pairing at this record's label;
+    // anything else is not this host (fail closed, re-pair).
+    const auto tag = rwn::transport::pairing_tag(connection.options.exclusive_root_der);
+    if (rwn::transport::pairing_id(tag) != id || connection.endpoint.host != host->label_ipv4)
+        throw std::runtime_error("The saved pairing for this Windows host is damaged. Pair with it again.");
+    route.candidates = directory.candidates(id, rwn::viewer::discover_hosts(std::chrono::milliseconds{1500}));
+    ViewerLaunchOptions options;
+    options.tls = options.native_status = options.windows_lan = true;
+    options.exact_only = options.visual_protocol = options.raw_rect_experimental = true;
+    options.lan_quality = true;
+    options.interactive = interactive;
+    options.tls_endpoint = std::move(connection.endpoint);
+    options.tls_options = std::move(connection.options);
+    options.tls_options.expected_server_name.assign(host->label_ipv4.begin(), host->label_ipv4.end());
+    // The record imported from the old slot is a v1 Windows LAN host, which
+    // does not read a selector.
+    if (host->selector) options.tls_options.pairing_tag = tag;
+    options.tls_options.connect_timeout = rwn::viewer::route_connect_timeout;
+    options.paired_host = std::move(route);
+    return options;
+}
+
 ViewerLaunchOptions parse_launch_options(
     const int argc, wchar_t** argv) {
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--connect-host") {
+        if ((argc != 3 && argc != 4) ||
+            (argc == 4 && std::wstring_view(argv[3]) != L"view-only" && std::wstring_view(argv[3]) != L"interactive"))
+            throw std::invalid_argument("usage: --connect-host <pairing-id> [view-only|interactive]");
+        return paired_host_options(argv[2], argc == 4 && std::wstring_view(argv[3]) == L"interactive");
+    }
     if (argc >= 2 && std::wstring_view(argv[1]) == L"--connect-windows") {
         if ((argc != 3 && argc != 5) ||
             (std::wstring_view(argv[2]) != L"view-only" && std::wstring_view(argv[2]) != L"interactive") ||
@@ -572,6 +635,10 @@ struct ViewerState {
     // A Windows host chosen by selector: closing the window on purpose sends
     // session_close, so the host ends the session instead of keeping a grace.
     bool send_session_close{};
+    // An interactive session with a Windows host chosen by selector (a
+    // LanPilotHost): the menu offers Ctrl+Alt+Del. Never for a Mac host,
+    // a v1 Windows LAN host or a view-only session.
+    bool offer_secure_attention{};
     // A session_end reason that forbids reconnecting; 0 while none arrived.
     std::atomic<std::uint8_t> final_session_end{};
     std::atomic_bool retry_forbidden{};
@@ -3161,6 +3228,19 @@ LRESULT CALLBACK window_procedure(
                     MF_BYCOMMAND|(state->clipboard_enabled?MF_CHECKED:MF_UNCHECKED));
                 return 0;
             }
+            if((wparam&0xfff0U)==secure_attention_menu){
+                // The host serves it only in a session granted input.
+                if(state && state->offer_secure_attention && state->connection_usable){
+                    // As the keyboard-state timer: a full queue drops this one
+                    // request; the session itself is unaffected.
+                    try{state->enqueue_control({
+                        .type = rwn::desktop::ReverseControlType::secure_attention,
+                        .payload = {},
+                        .occurred_at_us = steady_timestamp_us(),
+                    }, false);}catch(const std::exception&){}
+                }
+                return 0;
+            }
             break;
         case WM_TIMER:
             if(wparam==0x4350U){PostMessageW(window,status_changed_message,0,0);return 0;}
@@ -3220,6 +3300,8 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
         state.interactive = options.interactive;
         state.windows_lan_pointer = options.windows_lan;
         state.windows_host = options.windows_lan;
+        state.offer_secure_attention = options.tls && options.windows_lan && options.interactive &&
+                                       options.tls_options.pairing_tag.has_value();
         state.send_session_close = options.tls && options.windows_lan &&
                                    options.tls_options.pairing_tag.has_value();
         state.video_liveness_enabled.store(
@@ -3279,6 +3361,10 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
             AppendMenuW(GetSystemMenu(window,FALSE),MF_SEPARATOR,0,nullptr);
             AppendMenuW(GetSystemMenu(window,FALSE),MF_STRING|MF_GRAYED,text_clipboard_menu,
                 L"Sync text clipboard (this connection)");
+            // U+50B3 U+9001: "Send" (Traditional Chinese), Send Ctrl+Alt+Del.
+            if(state.offer_secure_attention)
+                AppendMenuW(GetSystemMenu(window,FALSE),MF_STRING,secure_attention_menu,
+                    L"\u50b3\u9001 Ctrl+Alt+Del");
         }else EnableMenuItem(GetSystemMenu(window,FALSE),text_clipboard_menu,MF_BYCOMMAND|MF_GRAYED);
         std::optional<FocusedKeyboardCapture> keyboard_capture;
         if (!options.tls && options.interactive && options.probe_seconds == 0)
@@ -3300,6 +3386,28 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
             rwn::viewer::ConnectionStartup<std::unique_ptr<rwn::viewer::TlsPreviewConnection>> startup(
                 [options](rwn::core::CancellationToken stop)mutable{
                     options.tls_options.establishment_stop=stop;
+                    if(options.paired_host){
+                        namespace win=rwn::platform::windows;
+                        const auto& route=*options.paired_host;
+                        auto routed=rwn::viewer::connect_paired_windows_host(options.tls_options,options.tls_endpoint,
+                            route.candidates,options.interactive,
+                            [&](const win::SchannelFallbackClientOptions& attempt,const rwn::transport::TransportEndpoint& via){
+                                // The status port is reached through the same
+                                // address; the record checked is the label's.
+                                const auto status=rwn::platform::enrollment::parse_private_ipv4(via.host);
+                                auto file=win::enrollment_journal_at(route.journal,win::EnrollmentScope::user);
+                                auto keys=win::enrollment_key_store();auto ids=win::enrollment_identity_store();
+                                auto verifier=win::enrollment_pairing_verifier();
+                                return win::refresh_native_credentials(attempt,options.tls_endpoint,*file,*keys,*ids,
+                                    *verifier,rwn::platform::enrollment::pairing_port,stop,status);
+                            });
+                        // A verified connect: remember the address that worked.
+                        try{rwn::viewer::remember_host_route(route.pairing_id,routed.address);}
+                        catch(const std::exception& error){
+                            std::cerr<<"LanPilot: the address that worked was not saved: "<<error.what()<<'\n';
+                        }
+                        return std::move(routed.connection);
+                    }
                     if(options.native_status){
                         using Slot=rwn::platform::windows::EnrollmentSlot;
                         options.tls_options=rwn::platform::windows::refresh_native_credentials(
@@ -3432,17 +3540,27 @@ int WINAPI wWinMain(
         if(argc==3 && std::wstring_view(argv[1])==L"--pair"){
             const std::wstring address(argv[2]);LocalFree(argv);return run_pairing_client_ui(address);
         }
-        if(argc==3 && (std::wstring_view(argv[1])==L"--pair-windows-lan" ||
-                       std::wstring_view(argv[1])==L"--pair-windows-host")){
-            const auto target=std::wstring_view(argv[1])==L"--pair-windows-host"?
-                PairingTarget::windows_host:PairingTarget::windows_client;
+        if(argc==3 && std::wstring_view(argv[1])==L"--pair-windows-lan"){
             const std::wstring address(argv[2]);LocalFree(argv);
-            return run_pairing_client_ui(address,false,target);
+            return run_pairing_client_ui(address,false,PairingTarget::windows_client);
+        }
+        // A Windows host running LanPilotHost: a new paired-host record.
+        if(argc==3 && std::wstring_view(argv[1])==L"--pair-windows-host"){
+            const std::wstring address(argv[2]);LocalFree(argv);
+            return run_pairing_client_ui(address,false,PairingTarget::unattended_host);
+        }
+        // The paired Windows hosts as JSON on stdout (no pins, keys or paths).
+        if(argc==2 && std::wstring_view(argv[1])==L"--list-hosts"){
+            LocalFree(argv);hidden_probe=true;
+            std::cout<<rwn::viewer::open_host_directory().list_json()<<'\n'<<std::flush;
+            return std::cout.good()?0:1;
         }
         for (int index = 1; index < argc; ++index)
             if (std::wstring_view(argv[index]) == L"--probe-seconds") hidden_probe = true;
         const bool windows_panel = argc==1 || (argc==2 && std::wstring_view(argv[1])==L"--windows-lan");
-        if (!windows_panel && argc < 4 && !(argc >= 2 && std::wstring_view(argv[1]) == L"--connect-windows")) {
+        const bool saved_connection = argc >= 2 && (std::wstring_view(argv[1]) == L"--connect-windows" ||
+                                                   std::wstring_view(argv[1]) == L"--connect-host");
+        if (!windows_panel && argc < 4 && !saved_connection) {
             LocalFree(argv);
             if (hidden_probe) return 64;
             MessageBoxW(
