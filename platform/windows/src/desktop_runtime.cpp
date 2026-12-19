@@ -302,6 +302,15 @@ public:
         }
         require_hresult(acquired, "acquire duplicated frame");
         try {
+            if (frame_info.LastMouseUpdateTime.QuadPart != 0) {
+                pointer_ = pointer_position(frame_info.PointerPosition.Position,
+                    frame_info.PointerPosition.Visible != FALSE);
+            }
+            // A pointer-only acquisition does not change the exact BGRA base.
+            if (width_ != 0 && frame_info.LastPresentTime.QuadPart == 0) {
+                duplication_->ReleaseFrame();
+                return std::nullopt;
+            }
             ComPtr<ID3D11Texture2D> texture;
             require_hresult(resource.As(&texture), "query captured texture");
             D3D11_TEXTURE2D_DESC description{};
@@ -351,7 +360,17 @@ public:
         }
     }
 
+    std::optional<desktop::VisualCursorPosition> separate_pointer() const noexcept { return pointer_; }
+
 private:
+    desktop::VisualCursorPosition pointer_position(const POINT position, const bool visible) const noexcept {
+        return {
+            .x = static_cast<std::uint32_t>(std::clamp(position.x, 0L, std::max(0L, initial_width_ - 1))),
+            .y = static_cast<std::uint32_t>(std::clamp(position.y, 0L, std::max(0L, initial_height_ - 1))),
+            .visible = visible,
+        };
+    }
+
     [[nodiscard]] desktop::RawFrame capture_initial_desktop() {
         const auto width = initial_width_;
         const auto height = initial_height_;
@@ -387,6 +406,14 @@ private:
         const auto flushed = GdiFlush();
         SelectObject(memory.value, old_bitmap);
         if (!copied || !flushed) throw std::runtime_error("copy initial Windows desktop failed");
+        // BitBlt captures pixels only. The primary display starts at (0, 0).
+        CURSORINFO cursor{};
+        cursor.cbSize = sizeof(cursor);
+        if (GetCursorInfo(&cursor)) {
+            const auto point = cursor.ptScreenPos;
+            const bool on_primary = point.x >= 0 && point.x < width && point.y >= 0 && point.y < height;
+            pointer_ = pointer_position(point, on_primary && (cursor.flags & CURSOR_SHOWING) != 0);
+        }
         const auto stride = static_cast<std::uint32_t>(width) * 4U;
         const auto size = static_cast<std::size_t>(stride) * static_cast<std::uint32_t>(height);
         const auto* begin = static_cast<const std::byte*>(pixels);
@@ -412,6 +439,7 @@ private:
     std::uint32_t width_{};
     std::uint32_t height_{};
     std::uint64_t frame_id_{};
+    std::optional<desktop::VisualCursorPosition> pointer_;
 };
 
 WindowsDesktopCaptureBackend::WindowsDesktopCaptureBackend()
@@ -422,6 +450,11 @@ WindowsDesktopCaptureBackend::~WindowsDesktopCaptureBackend() = default;
 std::optional<desktop::RawFrame> WindowsDesktopCaptureBackend::capture(
     const std::chrono::milliseconds timeout) {
     return impl_->capture(timeout);
+}
+
+std::optional<desktop::VisualCursorPosition>
+WindowsDesktopCaptureBackend::separate_pointer() const noexcept {
+    return impl_->separate_pointer();
 }
 
 class WindowsMediaFoundationH264Decoder::Impl {

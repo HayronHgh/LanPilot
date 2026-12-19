@@ -207,18 +207,30 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
     };
 
     std::uint64_t sequence{}, epoch{}, frame_id{};
-    std::uint64_t snapshots{}, rectangles{};
+    std::uint64_t snapshots{}, rectangles{}, cursor_messages{};
     std::optional<RawFrame> latest;
+    std::optional<VisualCursorPosition> previous_pointer;
     std::array<std::byte, 32> digest{};
     bool rect_epoch = false;
     const auto send = [&](VisualMessageType type, std::uint8_t flags,
                           std::span<const std::byte> payload) {
+        const bool cursor = type == VisualMessageType::cursor_position;
+        const auto sampled = cursor ? static_cast<std::uint64_t>(std::chrono::duration_cast<
+            std::chrono::microseconds>(Clock::now().time_since_epoch()).count()) : latest->captured_at_us;
         const auto header = encode_visual_message_header({
             type, flags, static_cast<std::uint32_t>(payload.size()), generation,
-            epoch, ++sequence, frame_id, latest->captured_at_us,
+            epoch, ++sequence, cursor ? 0 : frame_id, sampled,
         });
         visual_io.write_all(header, 2s);
         visual_io.write_all(payload, 2s);
+    };
+    const auto send_pointer = [&] {
+        if (!interactive || epoch == 0) return;
+        const auto pointer = capture.separate_pointer();
+        if (!pointer || pointer == previous_pointer) return;
+        send(VisualMessageType::cursor_position, 0, encode_visual_cursor_position(*pointer));
+        previous_pointer = pointer;
+        ++cursor_messages;
     };
     try {
         while (!host_stop.stop_requested() && Clock::now() < expires) {
@@ -231,6 +243,7 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                 send_recovery = std::exchange(recover, false);
             }
             auto source = capture.capture(50ms);
+            send_pointer();
             std::optional<std::vector<VisualRawRect>> patches;
             if (source) {
                 if (source->bgra.size() > maximum_snapshot_total_bytes)
@@ -266,6 +279,7 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                 send(VisualMessageType::state_reset, 0, encode_visual_state_reset(
                     {patches ? VisualStateResetReason::representation_transition
                                : VisualStateResetReason::snapshot_required}));
+            if (frame_id == 1) send_pointer();
             if (patches) {
                 for (const auto& rectangle : *patches)
                     send(VisualMessageType::raw_rect, 0, encode_visual_raw_rect(rectangle));
@@ -297,7 +311,8 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
         throw;
     }
     stop_reader();
-    std::cerr << "Windows desktop session snapshots=" << snapshots << " rects=" << rectangles << '\n';
+    std::cerr << "Windows desktop session snapshots=" << snapshots << " rects=" << rectangles
+              << " cursor_messages=" << cursor_messages << '\n';
     if (control_error) std::rethrow_exception(control_error);
     return 0;
 }

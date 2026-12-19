@@ -41,6 +41,11 @@ Changes that exceed the rectangle budget use a fresh snapshot. Interactive
 control requires the host's explicit `interactive` setting and respects Windows
 session and input privileges.
 
+In a Windows control session, the Viewer shows a local hardware arrow when
+DXGI reports a separate visible pointer on the host display. When the pointer
+is captured in the desktop image or hidden, the Viewer suppresses that arrow.
+Windows pointer shapes and a separate view-only pointer overlay are pending.
+
 1. Open **LanPilot → Windows LAN** on both computers. With the portable build,
    open `rwn-viewer.exe`.
 2. On the host, choose its detected Wi-Fi or Ethernet IPv4 address and click

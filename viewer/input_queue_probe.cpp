@@ -16,6 +16,19 @@ static int startup_workflow(){
     struct Cleanup{HWND w;~Cleanup(){if(IsWindow(w)){SetWindowLongPtrW(w,GWLP_USERDATA,0);DestroyWindow(w);}MSG m{};while(PeekMessageW(&m,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE)){};}} cleanup{window};
     state.enqueue_input({.kind=rwn::desktop::InputKind::raw_key,.value_a=4,.pressed=true,.text={}});
     check(state.next_reliable_input_sequence==0 && state.reliable_control.empty());
+    // Cursor policy checks the production selector without changing the cursor.
+    state.windows_lan_pointer = true;
+    check(state.interactive_cursor() == nullptr);
+    state.remote_cursor_received = true;
+    check(state.interactive_cursor() == LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+    state.remote_cursor.visible = false;
+    check(state.interactive_cursor() == nullptr);
+    state.remote_cursor.visible = true;
+    state.remote_cursor.shape_id = 1;
+    check(state.interactive_cursor() == nullptr);
+    state.windows_lan_pointer = false;
+    state.remote_cursor.shape_id = 0;
+    check(state.interactive_cursor() == nullptr);
     {Startup ready([](rwn::core::CancellationToken){return std::make_unique<int>(42);});
         check(rwn::viewer::wait_for_connection(window,ready));check(*ready.take()==42);}
     {Startup failed([](rwn::core::CancellationToken)->std::unique_ptr<int>{throw std::runtime_error("fixture trust rejected");});

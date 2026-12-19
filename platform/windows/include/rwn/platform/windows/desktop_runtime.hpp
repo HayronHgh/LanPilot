@@ -63,6 +63,8 @@ public:
 
     [[nodiscard]] std::optional<desktop::RawFrame> capture(
         std::chrono::milliseconds timeout) override;
+    // The latest separate DXGI pointer on the captured primary output.
+    [[nodiscard]] std::optional<desktop::VisualCursorPosition> separate_pointer() const noexcept;
 
 private:
     class Impl;

@@ -610,6 +610,8 @@ struct ViewerState {
     std::atomic_uint32_t exact_surface_height{};
     std::vector<double> decoded_ready_to_present_ms;
     rwn::desktop::VisualCursorPosition remote_cursor{};
+    bool windows_lan_pointer{};
+    bool remote_cursor_received{};
     std::map<std::uint64_t, HCURSOR> cursor_cache;
     HCURSOR current_cursor{};
     std::uint64_t remote_cursor_messages{};
@@ -818,6 +820,14 @@ struct ViewerState {
         }
         cursor_cache.emplace(shape.shape_id, created);
         current_cursor = created;
+    }
+
+    HCURSOR interactive_cursor() {
+        std::lock_guard lock(mutex);
+        if (!remote_cursor.visible) return nullptr;
+        if (windows_lan_pointer && remote_cursor_received && remote_cursor.shape_id == 0)
+            return LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        return current_cursor;
     }
 
     void initialize_visual_trace(const std::filesystem::path& path) {
@@ -1750,6 +1760,7 @@ void frame_reader_loop(
                     {
                         std::lock_guard lock(state.mutex);
                         state.remote_cursor = cursor;
+                        state.remote_cursor_received = true;
                         ++state.remote_cursor_messages;
                         if (received_at_us >= header.captured_at_us) {
                             state.remote_cursor_age_ms.push_back(
@@ -2891,14 +2902,12 @@ LRESULT CALLBACK window_procedure(
         case cursor_changed_message:
             if (state != nullptr && state->interactive) {
                 if(state->resume_control_required || !state->connection_usable)return 0;
-                HCURSOR cursor{};
-                bool visible{};
-                {
-                    std::lock_guard lock(state->mutex);
-                    cursor = state->current_cursor;
-                    visible = state->remote_cursor.visible;
-                }
-                SetCursor(visible ? cursor : nullptr);
+                POINT point{};
+                RECT client{};
+                if (GetCursorPos(&point) && WindowFromPoint(point) == window &&
+                    ScreenToClient(window, &point) && GetClientRect(window, &client) &&
+                    PtInRect(&client, point))
+                    SetCursor(state->interactive_cursor());
             }
             return 0;
         case WM_SETCURSOR:
@@ -2907,14 +2916,7 @@ LRESULT CALLBACK window_procedure(
                 if(state->resume_control_required || !state->connection_usable){
                     SetCursor(LoadCursorW(nullptr,MAKEINTRESOURCEW(32512)));return TRUE;
                 }
-                HCURSOR cursor{};
-                bool visible{};
-                {
-                    std::lock_guard lock(state->mutex);
-                    cursor = state->current_cursor;
-                    visible = state->remote_cursor.visible;
-                }
-                SetCursor(visible ? cursor : nullptr);
+                SetCursor(state->interactive_cursor());
                 return TRUE;
             }
             break;
@@ -3025,6 +3027,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
         state.resume_control_required=resumed && options.interactive;
         state.visual_protocol = options.visual_protocol;
         state.interactive = options.interactive;
+        state.windows_lan_pointer = options.windows_lan;
         state.video_liveness_enabled.store(
             !options.exact_only, std::memory_order_relaxed);
         state.verify_exact_pixels = options.verify_exact_pixels;
@@ -3183,9 +3186,15 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
             DispatchMessageW(&message);
         }
         if (options.tls && options.probe_seconds) {
+            std::uint64_t cursor_messages{};
+            {
+                std::lock_guard lock(state.mutex);
+                cursor_messages = state.remote_cursor_messages;
+            }
             std::cerr << "tls_viewer_probe present_receipts=" << state.successful_present_receipts.load()
                       << " runtime_failed=" << state.tls_runtime_failed.load()
-                      << " snapshot_commits=" << state.snapshot_commits << '\n';
+                      << " snapshot_commits=" << state.snapshot_commits
+                      << " cursor_messages=" << cursor_messages << '\n';
             return state.successful_present_receipts.load() > 0 &&
                 !state.tls_runtime_failed.load() ? 0 : 3;
         }

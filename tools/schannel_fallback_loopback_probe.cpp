@@ -31,14 +31,18 @@ std::uint16_t port(const std::string_view value) {
 }  // namespace
 
 int main(const int argc, const char* const argv[]) {
-    if ((argc == 7 || argc == 8) && std::string_view(argv[1]) == "--desktop-reopen") {
+    if (argc >= 7 && argc <= 9 && std::string_view(argv[1]) == "--desktop-reopen") {
         using namespace rwn;
         using namespace rwn::platform::windows;
         using namespace std::chrono_literals;
         try {
-            const bool audio_first_session = argc == 8;
-            if (audio_first_session && std::string_view(argv[7]) != "--system-audio")
-                throw std::invalid_argument("unknown desktop reopen probe option");
+            bool audio_first_session{}, pointer_preview{};
+            for (int i = 7; i < argc; ++i) {
+                const std::string_view option = argv[i];
+                if (option == "--system-audio" && !audio_first_session) audio_first_session = true;
+                else if (option == "--pointer-preview" && !pointer_preview) pointer_preview = true;
+                else throw std::invalid_argument("unknown desktop reopen probe option");
+            }
             static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
             SchannelDesktopListener listener({
                 parse_schannel_sha1_thumbprint(argv[3]),
@@ -49,7 +53,7 @@ int main(const int argc, const char* const argv[]) {
             std::cerr << "LanPilot Windows host is listening on loopback\n";
             for (unsigned session = 0; session < 2; ++session) {
                 static_cast<void>(preview::serve_windows_lan_session(
-                    listener, false, {}, 15s, audio_first_session && session == 0));
+                    listener, pointer_preview && session == 0, {}, 15s, audio_first_session && session == 0));
                 std::cerr << "desktop_session_closed=" << (session + 1) << '\n';
             }
             core::CancellationSource stop;
