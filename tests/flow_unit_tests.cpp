@@ -3059,6 +3059,38 @@ void following_input_never_leaves_input_held() {
     RWN_CHECK(input.held() == 0U);
 }
 
+// Task 9 fix N3: an uninstall whose files were in use marks them (and the
+// program folder) for deletion at the next restart. A reinstall before that
+// restart would be deleted then, so install refuses while any pending
+// rename or delete touches the folder. Detection over the registry's
+// PendingFileRenameOperations format: source/destination pairs, "\??\"
+// prefixes, an empty destination for a delete, "!" for replace.
+void pending_reboot_deletes_of_the_program_folder_are_detected() {
+    namespace win = rwn::platform::windows;
+    using namespace std::string_literals;
+    const std::filesystem::path folder = LR"(C:\Program Files\LanPilot\host)";
+    const auto touches = [&](const std::wstring& operations) {
+        return win::detail::pending_reboot_operations_touch(operations, folder);
+    };
+    RWN_CHECK(!touches(L""s));
+    RWN_CHECK(!touches(L"\0\0"s));
+    // Deletes of the folder and of a file in it (any case).
+    RWN_CHECK(touches(LR"(\??\C:\Program Files\LanPilot\host)"s + L"\0\0\0"s));
+    RWN_CHECK(touches(LR"(\??\c:\program files\lanpilot\HOST\rwn-desktop-agent.exe)"s + L"\0\0\0"s));
+    // Behind another operation, and as a rename's destination.
+    RWN_CHECK(touches(LR"(\??\C:\Temp\a.tmp)"s + L"\0\0"s + LR"(\??\C:\Program Files\LanPilot\host\x.dll)"s +
+                      L"\0\0\0"s));
+    RWN_CHECK(touches(LR"(\??\C:\Temp\b.dll)"s + L"\0"s + LR"(!\??\C:\Program Files\LanPilot\host\b.dll)"s +
+                      L"\0\0"s));
+    // Neighbours do not count: another leaf, a sibling with the same prefix,
+    // the parent folder's other files.
+    RWN_CHECK(!touches(LR"(\??\C:\Program Files\LanPilot\host-test\rwn-desktop-agent.exe)"s + L"\0\0"s +
+                       LR"(\??\C:\Program Files\LanPilot\hostile)"s + L"\0\0"s +
+                       LR"(\??\C:\Program Files\LanPilot\readme.txt)"s + L"\0\0\0"s));
+    // The machine's own list can be read unelevated (usually empty here).
+    static_cast<void>(win::detail::pending_reboot_operations());
+}
+
 // Task 9 fix I2: the LocalSystem service's image directory may be written by
 // no one outside its trusted owners, and no ancestor may let anyone else
 // delete, rename or re-ACL it. Unelevated, this user stands in for the
@@ -7297,6 +7329,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("input desktop follower rate-limits and budgets failures",
                input_desktop_follower_rate_limits_and_budgets_failures);
     runner.run("following input never leaves input held", following_input_never_leaves_input_held);
+    runner.run("pending reboot deletes of the program folder are detected",
+               pending_reboot_deletes_of_the_program_folder_are_detected);
     runner.run("host device id is 32 lowercase hex and malformed is an error",
                host_device_id_is_32_lowercase_hex_and_malformed_is_an_error);
     runner.run("enrollment scopes keep user paths and fail closed unelevated",

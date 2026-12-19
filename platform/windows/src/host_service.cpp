@@ -1142,7 +1142,8 @@ void uninstall_host_service(const HostServiceNames& names) {
         firewall.remove(names.firewall_tailscale_rule);
     }
     unregister_event_source(names);
-    // The protected runtime copy (in use: deleted at the next restart).
+    // The protected runtime copy (in use: deleted at the next restart, and
+    // install refuses until then: N3).
     remove_program_files(host_program_directory(names.program_directory));
 }
 

@@ -345,8 +345,60 @@ std::vector<std::wstring> local_imports(const std::filesystem::path& image) {
     return found;
 }
 
+std::wstring pending_reboot_operations() {
+    constexpr DWORD maximum_bytes = 16U * 1024U * 1024U;
+    std::wstring all;
+    for (const wchar_t* name : {L"PendingFileRenameOperations", L"PendingFileRenameOperations2"}) {
+        std::wstring value;
+        LSTATUS status = ERROR_MORE_DATA;
+        for (int attempt = 0; attempt < 4 && status == ERROR_MORE_DATA; ++attempt) {
+            DWORD bytes{};
+            status = RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager", name,
+                                  RRF_RT_REG_MULTI_SZ, nullptr, nullptr, &bytes);
+            if (status != ERROR_SUCCESS) break;
+            if (bytes > maximum_bytes) throw std::runtime_error("pending restart operations are too large");
+            value.assign(bytes / sizeof(wchar_t) + 1U, L'\0');
+            bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+            status = RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager", name,
+                                  RRF_RT_REG_MULTI_SZ, nullptr, value.data(), &bytes);
+            if (status == ERROR_SUCCESS) value.resize(bytes / sizeof(wchar_t));
+        }
+        if (status == ERROR_FILE_NOT_FOUND) continue;
+        if (status != ERROR_SUCCESS)
+            throw std::system_error(static_cast<int>(status), std::system_category(), "pending restart operations");
+        all += value;
+        all.push_back(L'\0');
+    }
+    return all;
+}
+
+bool pending_reboot_operations_touch(const std::wstring_view operations, const std::filesystem::path& directory) {
+    std::wstring_view folder = directory.native();
+    while (!folder.empty() && (folder.back() == L'\\' || folder.back() == L'/')) folder.remove_suffix(1);
+    if (folder.empty()) throw std::invalid_argument("pending restart folder");
+    std::size_t start = 0;
+    while (start < operations.size()) {
+        const auto end = std::min(operations.find(L'\0', start), operations.size());
+        auto entry = operations.substr(start, end - start);
+        start = end + 1U;
+        if (entry.starts_with(L'!')) entry.remove_prefix(1);  // replace an existing file
+        if (entry.starts_with(LR"(\??\)")) entry.remove_prefix(4);
+        if (entry.size() < folder.size()) continue;
+        if (entry.size() > folder.size() && entry[folder.size()] != L'\\') continue;
+        if (CompareStringOrdinal(entry.data(), static_cast<int>(folder.size()), folder.data(),
+                                 static_cast<int>(folder.size()), TRUE) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
+}
+
 bool install_program_files(const std::filesystem::path& agent_exe, const std::filesystem::path& destination) {
     if (!local_path(agent_exe) || !local_path(destination)) throw std::invalid_argument("program files path");
+    // N3: a restart would delete what this installs.
+    if (pending_reboot_operations_touch(pending_reboot_operations(), destination))
+        throw std::runtime_error(
+            "an earlier uninstall left the program folder to be deleted at the next restart; restart Windows, "
+            "then install again");
     const auto owners = program_directory_owners();
     const Security directory_security(true);
     const Security file_security(false);

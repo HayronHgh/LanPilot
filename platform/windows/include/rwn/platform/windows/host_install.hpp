@@ -61,9 +61,18 @@ namespace detail {
 // (created if missing; its parent must exist), each with
 // program_object_sddl, then verifies the result with
 // program_directory_failure / program_file_failure and
-// program_directory_owners(). Copying onto itself only verifies. Throws on
-// any failure. Returns whether it created `destination`.
+// program_directory_owners(). Copying onto itself only verifies. Refuses
+// while an earlier uninstall's deletes of `destination` wait for a restart
+// (N3). Throws on any failure. Returns whether it created `destination`.
 bool install_program_files(const std::filesystem::path& agent_exe, const std::filesystem::path& destination);
+// N3: the renames and deletes Windows will do at the next restart: both
+// PendingFileRenameOperations values, concatenated as stored (NUL-separated
+// source/destination pairs). Empty when there are none.
+[[nodiscard]] std::wstring pending_reboot_operations();
+// Whether any of `operations` (as above) renames or deletes `directory` or
+// anything in it, compared without case.
+[[nodiscard]] bool pending_reboot_operations_touch(std::wstring_view operations,
+                                                   const std::filesystem::path& directory);
 // Deletes `destination` and everything in it; files still in use are
 // deleted at the next restart. Throws when neither is possible.
 void remove_program_files(const std::filesystem::path& destination);
