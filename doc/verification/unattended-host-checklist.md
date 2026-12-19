@@ -234,7 +234,7 @@ dns-sd -L "<COMPUTERNAME>" _lanpilot._tcp local
 | Step | Action | Pass when | Result | Time |
 | --- | --- | --- | --- | --- |
 | 1 | Browse and look up | the host appears as `<COMPUTERNAME>._lanpilot._tcp.local`, port `45443`, with TXT exactly `v=2`, `id=<32 hex>`, `os=windows` and nothing else | | |
-| 2 | Connect from the controller (`.\rwn-viewer.exe --connect-host <id> interactive`, accept on the host), then run `.\rwn-desktop-agent.exe --host-admin hosting 0` on the host | the Viewer's session ends at once (fix M1: as a disconnect on this computer, so the Viewer shows the message of section 12 step 3 and does not reconnect); within 30 s the entry disappears from the second PC | | |
+| 2 | Connect from the controller (`.\rwn-viewer.exe --connect-host <id> interactive`, accept on the host), then run `.\rwn-desktop-agent.exe --host-admin hosting 0` on the host | the session ends; the Viewer can't reconnect while hosting is off (either the reconnect-failed or the idle message is acceptable: the service ends the session in its own policy and stops the helper, so the Viewer sees a drop, not the Disconnect message of section 12 step 3); within 30 s the entry disappears from the second PC | | |
 | 3 | `.\rwn-desktop-agent.exe --host-admin hosting 1` | the entry comes back | | |
 | 4 | More than 10 s after step 2 (a disconnect on this computer refuses the device for 10 s) and within 2 min, connect again from the controller | the host shows the consent prompt (no grace survives `hosting 0`) | | |
 | 5 | `Stop-Service LanPilotHost` | the entry disappears | | |
