@@ -648,8 +648,9 @@ public:
     }
 
     // One prompt, at most the consent or the pairing timeout. no_tray when
-    // no tray could be sent the prompt; once shown: the reply, or timeout
-    // (no answer in time), or dropped (the tray went away).
+    // no tray could be sent the prompt; busy when another prompt is open, or
+    // when a session started meanwhile (cancel_prompts); once shown: the
+    // reply, or timeout (no answer in time), or dropped (the tray went away).
     [[nodiscard]] ConsentAnswer ask(host::ConsentRequest request, const core::CancellationToken stop) {
         using namespace std::chrono_literals;
         std::shared_ptr<platform::windows::SecurePipe> pipe;
@@ -665,7 +666,7 @@ public:
                 return ConsentAnswer::no_tray;
             }
             request.id = ++next_id_;
-            pending_.emplace(Pending{request.id, {}, false});
+            pending_.emplace(Pending{request.id, {}, false, false});
             pipe = pipe_;
         }
         struct Clear {
@@ -689,6 +690,7 @@ public:
             std::chrono::steady_clock::now() + (request.pairing ? pairing_timeout_ : consent_timeout_);
         std::unique_lock lock(mutex_);
         for (;;) {
+            if (pending_->cancelled) return ConsentAnswer::busy;
             if (pending_->reply)
                 return !pending_->reply->accept ? ConsentAnswer::reject
                      : pending_->reply->always_accept ? ConsentAnswer::accept_always : ConsentAnswer::accept;
@@ -696,6 +698,18 @@ public:
             if (stop.stop_requested()) return ConsentAnswer::cancelled;
             if (std::chrono::steady_clock::now() >= deadline) return ConsentAnswer::timeout;
             changed_.wait_for(lock, 100ms);
+        }
+    }
+
+    // A session started: the prompt still open (another device's) answers
+    // nothing any more. Its ask() returns busy at once (no cooldown: not the
+    // user's answer); a late reply is ignored. The tray closes it on the
+    // session's notice.
+    void cancel_prompts() noexcept {
+        std::lock_guard lock(mutex_);
+        if (pending_ && !pending_->reply && !pending_->dropped) {
+            pending_->cancelled = true;
+            changed_.notify_all();
         }
     }
 
@@ -722,6 +736,7 @@ private:
         std::uint64_t id{};
         std::optional<host::ConsentReply> reply;
         bool dropped{};
+        bool cancelled{};  // cancel_prompts: a session started
     };
 
     void send_notice(const std::shared_ptr<platform::windows::SecurePipe>& pipe,
@@ -770,7 +785,8 @@ private:
         }
         std::lock_guard lock(mutex_);
         // A late or unknown id is ignored: it answers nothing pending.
-        if (pending_ && pending_->id == reply.id && !pending_->reply && !pending_->dropped) {
+        if (pending_ && pending_->id == reply.id && !pending_->reply && !pending_->dropped &&
+            !pending_->cancelled) {
             pending_->reply = reply;
             changed_.notify_all();
         }
@@ -1162,10 +1178,17 @@ private:
         std::lock_guard serial(reload_mutex_);
         std::vector<host::TrustedDevice> devices;
         std::string failure;
-        try {
-            devices = host::TrustRegistry::load(registry_path()).devices();
-        } catch (const std::exception& error) {
-            failure = error.what();
+        // Read twice, 250 ms apart, before serving none (m5): a save in
+        // progress or a briefly locked file is not an empty trust list.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            try {
+                devices = host::TrustRegistry::load(registry_path()).devices();
+                failure.clear();
+                break;
+            } catch (const std::exception& error) {
+                failure = error.what();
+                if (attempt == 0) std::this_thread::sleep_for(std::chrono::milliseconds{250});
+            }
         }
         if (failure != registry_failure_) {
             if (!failure.empty())
@@ -1242,6 +1265,31 @@ private:
         return found->device;
     }
 
+    // Final review m5: a device that is no longer served is revoked only
+    // when the registry, read now, no longer lists it. A registry that
+    // cannot be read (twice, 250 ms apart: a save in progress, a file
+    // briefly locked) confirms nothing, and neither does a device still
+    // listed but not served (its pairing failed a check): the caller then
+    // ends the session as an unexpected drop, never as revoked.
+    [[nodiscard]] bool device_confirmed_absent(const transport::PairingTag& tag) const noexcept {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            try {
+                return !host::TrustRegistry::load(registry_path()).find_by_tag(tag);
+            } catch (const std::exception&) {
+                if (attempt == 0) std::this_thread::sleep_for(std::chrono::milliseconds{250});
+            }
+        }
+        return false;
+    }
+
+    // A served device that is gone: revoked when confirmed absent, else an
+    // unexpected drop (thrown, so no session_end is sent and the device
+    // keeps its grace).
+    [[nodiscard]] host::EndReason revoked_or_drop(const transport::PairingTag& tag) const {
+        if (device_confirmed_absent(tag)) return host::EndReason::revoked;
+        throw std::runtime_error("trusted devices unconfirmed: session dropped");
+    }
+
     // ---- desktop sessions ----
 
     void accept_desktop() noexcept {
@@ -1316,8 +1364,9 @@ private:
                     [this, tag]() -> std::optional<host::EndReason> {
                         // The person at this computer pressed Disconnect.
                         if (disconnect_requested()) return host::EndReason::host_disconnect;
-                        // Removed from the trust list while connected.
-                        if (!served_device(tag)) return host::EndReason::revoked;
+                        // Removed from the trust list while connected; a
+                        // registry that cannot be read is not a removal.
+                        if (!served_device(tag)) return revoked_or_drop(tag);
                         if (policy_->expired()) return host::EndReason::idle;
                         return std::nullopt;
                     });
@@ -1360,13 +1409,14 @@ private:
     [[nodiscard]] WindowsLanAdmission admit(const transport::PairingTag& tag, core::CancellationSource& session_stop,
                                             std::optional<host::TrustedDevice>& admitted) {
         auto device = served_device(tag);
-        if (!device) return host::EndReason::revoked;
+        if (!device) return revoked_or_drop(tag);
         // Ruling 3, the other way round: while a pairing is in progress no
         // session starts, on any path (always-accept and grace included), so
         // a controller's input can never reach the pairing comparison.
         if (pairing_running_) return host::EndReason::busy;
         const bool tray = broker_ && broker_->available();
         auto admission = policy_->decide(*device, tray);
+        bool remember_always = false;
         if (admission == host::Admission::ask) {
             const auto answer = broker_
                 ? broker_->ask({.id = 0, .device_name = device->name, .wants_input = device->allow_input,
@@ -1376,7 +1426,8 @@ private:
             if (answer == ConsentAnswer::cancelled)
                 throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,
                                                          "host session stopping");
-            // Another prompt is open: not this user's answer, so no cooldown.
+            // Another prompt is open, or another device's session started
+            // while this one was open: not this user's answer, so no cooldown.
             if (answer == ConsentAnswer::busy) return host::EndReason::busy;
             // The tray went away before the prompt was sent: no tray (logged,
             // no cooldown).
@@ -1392,8 +1443,9 @@ private:
             }
             // Removed while the prompt was open.
             device = served_device(tag);
-            if (!device) return host::EndReason::revoked;
-            if (answer == ConsentAnswer::accept_always) remember_always_accept(tag);
+            if (!device) return revoked_or_drop(tag);
+            // Saved only once the session has started (below).
+            remember_always = answer == ConsentAnswer::accept_always;
             admission = host::Admission::admit;
         }
         if (admission == host::Admission::reject_busy) return host::EndReason::busy;
@@ -1408,11 +1460,22 @@ private:
                 policy_->on_session_start(tag);
             } catch (const std::logic_error&) {
                 return host::EndReason::busy;  // another device started meanwhile
+            } catch (const std::runtime_error&) {
+                // The service refused the start: the device was removed
+                // (during the prompt, before this helper's next reload) ends
+                // as revoked; anything else is no session, with no reason.
+                if (device_confirmed_absent(tag)) return host::EndReason::revoked;
+                throw;
             }
             admitted = *device;
             std::lock_guard lock(state_mutex_);
             active_ = ActiveSession{tag, false};
         }
+        // Another device's prompt still open answers nothing now.
+        if (broker_) broker_->cancel_prompts();
+        // Only an admitted session saves the prompt's Always accept: a start
+        // refused (busy, or the device removed meanwhile) saves nothing.
+        if (remember_always) remember_always_accept(tag);
         if (broker_) broker_->notice({.device_name = device->name, .started = true});
         std::cerr << "LanPilot host: session started for " << device->name << '\n';
         SessionGrants grants{.input = device->allow_input, .audio = device->allow_audio,

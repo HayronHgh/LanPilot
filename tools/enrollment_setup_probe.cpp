@@ -885,6 +885,22 @@ int host_session_loopback(const bool capture) {
             ScriptedTray idle;
             idle.start(bar.consent_pipe);
             check(idle.notices_seen().empty());
+            // Final review m1: a session that starts cancels the open
+            // prompt; the waiting connection gets busy (not the user's
+            // answer, so no cooldown), well before the prompt's timeout.
+            idle.answer = ScriptedTray::Answer::hold;
+            auto asked = std::async(std::launch::async, [&] {
+                return broker.ask({.id = 0, .device_name = "Probe asked", .wants_input = true, .pairing = false,
+                                   .comparison = {}},
+                                  broker_stop.token());
+            });
+            idle.wait_count(0);
+            const auto cancelled_at = std::chrono::steady_clock::now();
+            broker.cancel_prompts();
+            check(asked.wait_for(5s) == std::future_status::ready);
+            check(asked.get() == rwn::preview::detail::ConsentAnswer::busy);
+            check(std::chrono::steady_clock::now() - cancelled_at < 2s);
+            idle.answer = ScriptedTray::Answer::accept;  // the late answer is ignored
             idle.stop();
         }
         ++bar_replayed;
@@ -962,7 +978,7 @@ int host_session_loopback(const bool capture) {
     std::optional<HostSessionController> a, b, c, retry, d, g;
     std::atomic_bool stop{};
     std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
-    std::size_t forgotten{}, tray_disconnect_final{};
+    std::size_t forgotten{}, tray_disconnect_final{}, prompt_cancelled_by_session{}, unreadable_registry_dropped{};
     try {
         check(ports_ready.wait_for(15s) == std::future_status::ready);
         const auto [desktop_port, pairing_port] = ports_ready.get();
@@ -1169,6 +1185,65 @@ int host_session_loopback(const bool capture) {
                 send_windows_control(*again, again_wire, ReverseControlType::session_close);
                 reject([&] { static_cast<void>(pump_windows_stream(*again, again_wire, false)); });
                 ++tray_disconnect_final;
+            }
+            // Final review m1: a session that starts while another device's
+            // prompt is open cancels that prompt: the other device gets busy
+            // at once (no cooldown), and its late answer changes nothing.
+            {
+                scripted.answer = ScriptedTray::Answer::hold;
+                const auto before = scripted.count();
+                auto waiting = std::async(std::launch::async, [&] { expect_end(*b, visual_session_end_busy); });
+                scripted.wait_count(before);
+                check(!scripted.last().pairing);
+                auto viewer = connect(*a, true);
+                ProbeStream wire;
+                check(!pump_windows_stream(*viewer, wire, true));
+                ++snapshots;
+                check(waiting.wait_for(5s) == std::future_status::ready);
+                waiting.get();
+                scripted.answer = ScriptedTray::Answer::accept_always;  // the late answer: ignored
+                send_windows_control(*viewer, wire, ReverseControlType::session_close);
+                reject([&] { static_cast<void>(pump_windows_stream(*viewer, wire, false)); });
+                check(!rwn::host::TrustRegistry::load(registry_path).find_by_tag(b->tag())->always_accept);
+                scripted.answer = ScriptedTray::Answer::accept;
+                ++prompt_cancelled_by_session;
+            }
+            // Final review m5: the registry briefly unreadable during a
+            // session is not a revocation. The session ends as an unexpected
+            // drop (no session_end), and the device keeps its grace: once
+            // the registry is readable again it reconnects unasked.
+            {
+                const auto before = scripted.count();
+                auto viewer = connect(*b, true);
+                ProbeStream wire;
+                check(!pump_windows_stream(*viewer, wire, true));
+                ++snapshots;
+                check(scripted.count() == before + 1);
+                const auto good = rwn::host::TrustRegistry::load(registry_path);
+                {
+                    std::ofstream corrupt(registry_path, std::ios::binary | std::ios::trunc);
+                    corrupt << "{\"version\":1,\"devices\":[";
+                }
+                wait_served(0);
+                std::optional<std::uint8_t> ended;
+                bool dropped = false;
+                try {
+                    ended = pump_windows_stream(*viewer, wire, false);
+                } catch (const std::exception&) {
+                    dropped = true;
+                }
+                check(dropped && !ended);
+                viewer.reset();
+                good.save(registry_path);
+                wait_served(devices);
+                auto again = connect(*b, true);
+                ProbeStream again_wire;
+                check(!pump_windows_stream(*again, again_wire, true));
+                ++snapshots;
+                check(scripted.count() == before + 1);  // the grace: not asked
+                send_windows_control(*again, again_wire, ReverseControlType::session_close);
+                reject([&] { static_cast<void>(pump_windows_stream(*again, again_wire, false)); });
+                ++unreadable_registry_dropped;
             }
             // Fix M4, end to end: the device is removed while its prompt is
             // open and the user then ticks Always accept. The removal wins:
@@ -1560,6 +1635,8 @@ int host_session_loopback(const bool capture) {
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
                   << " tray_disconnect_final=" << tray_disconnect_final
                   << " bar_replayed_to_late_tray=" << bar_replayed
+                  << " prompt_cancelled_by_session=" << prompt_cancelled_by_session
+                  << " unreadable_registry_dropped=" << unreadable_registry_dropped
                   << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1 integrity_failure_not_served=1" << '\n';
     } catch (...) {
         stop = true;

@@ -391,6 +391,13 @@ private:
         if (auto* request = std::get_if<host::ConsentRequest>(&message)) {
             show_prompt(std::move(*request), generation);
         } else if (const auto* notice = std::get_if<host::SessionNotice>(&message)) {
+            // A session started: another device's prompt still open answers
+            // nothing any more (the helper cancelled it), so it closes
+            // without an answer.
+            if (notice->started && prompt_ && prompt_->generation == generation && !prompt_->request.pairing) {
+                prompt_->answered = true;
+                DestroyWindow(prompt_->window);
+            }
             if (notice->started)
                 show_bar(notice->device_name, generation);
             else if (bar_ && bar_->generation == generation)
