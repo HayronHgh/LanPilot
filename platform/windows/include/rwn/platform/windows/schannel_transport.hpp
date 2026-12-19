@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rwn/transport/encrypted_fallback.hpp"
+#include "rwn/transport/pairing_selector.hpp"
 #include "rwn/transport/tls_byte_channel.hpp"
 #include "rwn/core/cancellation.hpp"
 
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,6 +36,11 @@ struct SchannelFallbackClientOptions {
     // Empty verifies endpoint.host. The socket always connects to
     // endpoint.host; the pin and exclusive root apply in every case.
     std::wstring expected_server_name{};
+    // Pairing selector for a Windows host listener that serves several
+    // pairings. Set only for such hosts: it is written right after TCP
+    // connect, before TLS. Unset (Mac hosts and legacy Windows hosts) sends
+    // nothing extra. Dedicated desktop TLS channels only.
+    std::optional<transport::PairingTag> pairing_tag{};
     // Connection establishment only. Every new session gets its own source;
     // ongoing session shutdown is still owned by TlsByteChannel::cancel().
     core::CancellationToken establishment_stop{};
@@ -53,21 +60,45 @@ struct SchannelDesktopServerOptions {
     std::array<std::uint8_t, 32> paired_client_sha256{};
     std::vector<std::byte> root_der;
     std::vector<std::byte> crl_der;
+    bool certificate_in_machine_store{};
+    // Today's single-pairing host: no selector is read before the handshake.
+    // Valid only as the one and only credential set of a listener.
+    bool legacy_no_selector{};
+};
+
+// A desktop TLS channel accepted by SchannelDesktopListener. pairing_tag()
+// names the credential set whose server certificate and client pin completed
+// the handshake.
+class SchannelDesktopChannel : public transport::TlsByteChannel {
+public:
+    [[nodiscard]] virtual transport::PairingTag pairing_tag() const noexcept = 0;
 };
 
 class SchannelDesktopListener final {
 public:
+    // Each set is chosen only by the 16-byte selector that precedes TLS,
+    // matched against pairing_tag(root_der). Tags must be distinct. A
+    // legacy_no_selector set must be the only one; other combinations are
+    // rejected with std::invalid_argument.
+    SchannelDesktopListener(std::vector<SchannelDesktopServerOptions> options,
+                            std::string_view bind_ipv4, std::uint16_t port);
     SchannelDesktopListener(const SchannelDesktopServerOptions& options,
                             std::string_view bind_ipv4, std::uint16_t port);
     ~SchannelDesktopListener();
     SchannelDesktopListener(const SchannelDesktopListener&) = delete;
     SchannelDesktopListener& operator=(const SchannelDesktopListener&) = delete;
 
-    [[nodiscard]] std::unique_ptr<transport::TlsByteChannel> accept(
+    // An unknown tag, bad magic, short read or a selector not complete within
+    // 5 s resets that socket and keeps accepting; it is never returned or
+    // thrown. Handshake and verification failures still throw.
+    [[nodiscard]] std::unique_ptr<SchannelDesktopChannel> accept(
         std::chrono::milliseconds timeout, core::CancellationToken stop = {});
-    // Call between accepts on the listener owner thread. Accepted channels
-    // retain the credentials with which they completed their handshake.
-    void update_credentials(const SchannelDesktopServerOptions&);
+    // Replaces the whole credential set atomically for later selections; the
+    // listener mode (selector or legacy) cannot change. Handshakes that have
+    // already selected a set, and accepted channels, keep that set. On error
+    // the previous set stays in place.
+    void update_credentials(std::vector<SchannelDesktopServerOptions> options);
+    void update_credentials(const SchannelDesktopServerOptions& options);
     [[nodiscard]] std::uint16_t listen_port() const noexcept;
 
 private:

@@ -339,7 +339,10 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
 inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOptions& credentials,
                               const std::string_view bind, const std::uint16_t port,
                               const bool interactive, const bool allow_audio) {
-    platform::windows::SchannelDesktopListener listener(credentials, bind, port);
+    // One pairing and controllers that send no selector: legacy listener.
+    auto legacy = credentials;
+    legacy.legacy_no_selector = true;
+    platform::windows::SchannelDesktopListener listener(legacy, bind, port);
     std::cerr << "LanPilot Windows host is listening on " << bind << ':' << port << '\n';
     return serve_windows_lan_session(listener, interactive, {}, std::chrono::minutes{2}, allow_audio);
 }
@@ -387,6 +390,9 @@ int stream_windows_lan_with_pairing(const bool interactive, const bool allow_aud
             credentials.paired_client_sha256[i] = std::to_integer<std::uint8_t>(hash[i]);
         credentials.root_der = std::move(status.bundle.root);
         credentials.crl_der = std::move(status.bundle.crl);
+        // The --host-windows path serves its one pairing without a selector
+        // until the host service replaces it.
+        credentials.legacy_no_selector = true;
         return std::pair{std::move(credentials), std::move(status)};
     };
     auto [credentials, installed] = renew();

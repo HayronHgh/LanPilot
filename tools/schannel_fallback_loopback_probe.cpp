@@ -1,7 +1,13 @@
+// Winsock 2 must precede every header that can include <windows.h>. The
+// --selector case drives raw loopback sockets and a holding relay with it.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/core/content_hash.hpp"
+#include "rwn/transport/pairing_selector.hpp"
 #include "rwn/transport/tls_stream_io.hpp"
 #include "../viewer/tls_preview.hpp"
 #include "../desktop-agent/windows_lan_host.hpp"
@@ -17,9 +23,14 @@
 #include <cstdint>
 #include <iostream>
 #include <future>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -36,10 +47,10 @@ std::uint16_t port(const std::string_view value) {
     return static_cast<std::uint16_t>(parsed);
 }
 
-// Loopback-only paired identities for --label-mismatch: an application root,
-// a server leaf whose only name is IP 127.0.0.1, and a client leaf. Fresh
-// nonexportable CurrentUser CNG keys back the leaves. Every key and
-// certificate added here is removed again before the probe exits.
+// Loopback-only paired identities for --label-mismatch and --selector: an
+// application root, a server leaf whose only name is IP 127.0.0.1, and a
+// client leaf. Fresh nonexportable CurrentUser CNG keys back the leaves. Every
+// key and certificate added here is removed again before the probe exits.
 class LoopbackPairing final {
 public:
     LoopbackPairing() {
@@ -172,8 +183,10 @@ int label_address_probe() {
     using namespace std::chrono_literals;
     try {
         const LoopbackPairing pairing;
-        SchannelDesktopListener listener({pairing.server_sha1,
-            pairing.client_sha256, pairing.root, pairing.crl}, "127.0.0.1", 0);
+        // Today's single-pairing host: no selector precedes the handshake.
+        SchannelDesktopListener listener({.server_certificate_sha1 = pairing.server_sha1,
+            .paired_client_sha256 = pairing.client_sha256, .root_der = pairing.root,
+            .crl_der = pairing.crl, .legacy_no_selector = true}, "127.0.0.1", 0);
         const transport::TransportEndpoint by_name{
             "localhost", listener.listen_port(), transport::NetworkPath::lan};
         const transport::TransportEndpoint by_address{
@@ -264,11 +277,439 @@ int label_address_probe() {
     }
 }
 
+class WinsockSession final {
+public:
+    WinsockSession() {
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+            throw std::runtime_error("selector probe Winsock unavailable");
+    }
+    ~WinsockSession() { WSACleanup(); }
+    WinsockSession(const WinsockSession&) = delete;
+    WinsockSession& operator=(const WinsockSession&) = delete;
+};
+
+class RawSocket final {
+public:
+    RawSocket() = default;
+    explicit RawSocket(const SOCKET value) : value_(value) {}
+    ~RawSocket() { reset(); }
+    RawSocket(RawSocket&& other) noexcept
+        : value_(std::exchange(other.value_, INVALID_SOCKET)) {}
+    RawSocket& operator=(RawSocket&& other) noexcept {
+        if (this != &other) {
+            reset();
+            value_ = std::exchange(other.value_, INVALID_SOCKET);
+        }
+        return *this;
+    }
+    RawSocket(const RawSocket&) = delete;
+    RawSocket& operator=(const RawSocket&) = delete;
+
+    [[nodiscard]] SOCKET get() const noexcept { return value_; }
+    void reset() noexcept {
+        if (value_ != INVALID_SOCKET) closesocket(value_);
+        value_ = INVALID_SOCKET;
+    }
+
+private:
+    SOCKET value_{INVALID_SOCKET};
+};
+
+sockaddr_in loopback(const std::uint16_t port) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return address;
+}
+
+RawSocket connect_loopback(const std::uint16_t port) {
+    RawSocket socket_value(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    const auto address = loopback(port);
+    if (socket_value.get() == INVALID_SOCKET ||
+        ::connect(socket_value.get(), reinterpret_cast<const sockaddr*>(&address),
+                  sizeof(address)) != 0)
+        throw std::runtime_error("selector probe connect failed");
+    return socket_value;
+}
+
+void send_raw(const SOCKET socket_value, std::span<const std::byte> bytes) {
+    while (!bytes.empty()) {
+        const auto sent = ::send(socket_value, reinterpret_cast<const char*>(bytes.data()),
+                                 static_cast<int>(bytes.size()), 0);
+        if (sent <= 0) throw std::runtime_error("selector probe send failed");
+        bytes = bytes.subspan(static_cast<std::size_t>(sent));
+    }
+}
+
+// True only when the socket becomes readable within the timeout.
+bool readable(const SOCKET socket_value, const std::chrono::milliseconds timeout) {
+    fd_set reads;
+    FD_ZERO(&reads);
+    FD_SET(socket_value, &reads);
+    timeval interval{static_cast<long>(timeout.count() / 1000),
+                     static_cast<long>((timeout.count() % 1000) * 1000)};
+    const auto status = select(0, &reads, nullptr, nullptr, &interval);
+    if (status == SOCKET_ERROR) throw std::runtime_error("selector probe select failed");
+    return status != 0;
+}
+
+enum class PeerClose { reset, orderly, data, none };
+
+// How the listener ended this raw connection. Every selector failure must
+// end the same way, so callers compare the result against one value.
+PeerClose await_close(const SOCKET socket_value, const std::chrono::milliseconds timeout) {
+    if (!readable(socket_value, timeout)) return PeerClose::none;
+    char byte{};
+    const auto received = ::recv(socket_value, &byte, 1, 0);
+    if (received == 0) return PeerClose::orderly;
+    if (received > 0) return PeerClose::data;
+    return WSAGetLastError() == WSAECONNRESET ? PeerClose::reset : PeerClose::none;
+}
+
+// One-connection TCP relay in front of the listener. It forwards the 16-byte
+// selector at once and holds every later byte until release(), so the listener
+// has chosen its credentials before the TLS handshake can progress.
+class HoldingRelay final {
+public:
+    explicit HoldingRelay(const std::uint16_t upstream_port)
+        : upstream_port_(upstream_port) {
+        listener_ = RawSocket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        auto address = loopback(0);
+        int length = sizeof(address);
+        if (listener_.get() == INVALID_SOCKET ||
+            ::bind(listener_.get(), reinterpret_cast<const sockaddr*>(&address),
+                   sizeof(address)) != 0 ||
+            ::listen(listener_.get(), 1) != 0 ||
+            getsockname(listener_.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0)
+            throw std::runtime_error("selector probe relay listen failed");
+        port_ = ntohs(address.sin_port);
+        forwarded_ = selector_forwarded_.get_future();
+        worker_ = std::jthread([this](const std::stop_token stop) { run(stop); });
+    }
+    ~HoldingRelay() {
+        release();
+        worker_.request_stop();
+    }
+    HoldingRelay(const HoldingRelay&) = delete;
+    HoldingRelay& operator=(const HoldingRelay&) = delete;
+
+    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+    void wait_selector_forwarded() {
+        if (forwarded_.wait_for(std::chrono::seconds{10}) != std::future_status::ready)
+            throw std::runtime_error("selector probe relay did not forward the selector");
+        forwarded_.get();
+    }
+    void release() {
+        if (!released_) {
+            released_ = true;
+            gate_.set_value();
+        }
+    }
+
+private:
+    void run(const std::stop_token stop) {
+        bool notified = false;
+        try {
+            if (!readable(listener_.get(), std::chrono::seconds{10}))
+                throw std::runtime_error("selector probe relay accept timed out");
+            RawSocket client(::accept(listener_.get(), nullptr, nullptr));
+            if (client.get() == INVALID_SOCKET)
+                throw std::runtime_error("selector probe relay accept failed");
+            auto upstream = connect_loopback(upstream_port_);
+            std::array<std::byte, rwn::transport::pairing_selector_bytes> selector{};
+            for (std::size_t received = 0; received < selector.size();) {
+                if (!readable(client.get(), std::chrono::seconds{10}))
+                    throw std::runtime_error("selector probe relay selector timed out");
+                const auto amount = ::recv(client.get(),
+                    reinterpret_cast<char*>(selector.data() + received),
+                    static_cast<int>(selector.size() - received), 0);
+                if (amount <= 0) throw std::runtime_error("selector probe relay selector failed");
+                received += static_cast<std::size_t>(amount);
+            }
+            send_raw(upstream.get(), selector);
+            selector_forwarded_.set_value();
+            notified = true;
+            if (gate_.get_future().wait_for(std::chrono::seconds{10}) != std::future_status::ready)
+                return;
+            pump(client.get(), upstream.get(), stop);
+        } catch (...) {
+            if (!notified) selector_forwarded_.set_exception(std::current_exception());
+        }
+    }
+
+    static void pump(const SOCKET client, const SOCKET upstream, const std::stop_token stop) {
+        std::array<char, 16U * 1024U> buffer{};
+        bool client_open = true, upstream_open = true;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+        while ((client_open || upstream_open) && !stop.stop_requested() &&
+               std::chrono::steady_clock::now() < deadline) {
+            fd_set reads;
+            FD_ZERO(&reads);
+            if (client_open) FD_SET(client, &reads);
+            if (upstream_open) FD_SET(upstream, &reads);
+            timeval interval{0, 100'000};
+            const auto status = select(0, &reads, nullptr, nullptr, &interval);
+            if (status == SOCKET_ERROR) return;
+            for (const auto& [from, to, open] : {std::tuple{client, upstream, &client_open},
+                                                std::tuple{upstream, client, &upstream_open}}) {
+                if (!*open || !FD_ISSET(from, &reads)) continue;
+                const auto amount = ::recv(from, buffer.data(), static_cast<int>(buffer.size()), 0);
+                if (amount <= 0) {
+                    *open = false;
+                    shutdown(to, SD_SEND);
+                    continue;
+                }
+                try {
+                    send_raw(to, std::as_bytes(std::span(buffer.data(), static_cast<std::size_t>(amount))));
+                } catch (const std::exception&) {
+                    return;
+                }
+            }
+        }
+    }
+
+    std::uint16_t upstream_port_{};
+    std::uint16_t port_{};
+    RawSocket listener_;
+    std::promise<void> selector_forwarded_;
+    std::future<void> forwarded_;
+    std::promise<void> gate_;
+    bool released_{};
+    std::jthread worker_;
+};
+
+// One listener serves two pairings. The 16-byte selector alone picks the
+// credential set; pins still decide trust, and every selector failure closes
+// only that socket while the same accept call goes on to the next client.
+int pairing_selector_probe() {
+    using namespace rwn;
+    using namespace rwn::platform::windows;
+    using namespace std::chrono_literals;
+    using transport::PairingTag;
+    try {
+        const WinsockSession winsock;
+        const LoopbackPairing a, b;
+        const auto credentials = [](const LoopbackPairing& pairing, const bool legacy = false) {
+            return SchannelDesktopServerOptions{
+                .server_certificate_sha1 = pairing.server_sha1,
+                .paired_client_sha256 = pairing.client_sha256,
+                .root_der = pairing.root,
+                .crl_der = pairing.crl,
+                .legacy_no_selector = legacy,
+            };
+        };
+        const auto tag_a = transport::pairing_tag(a.root);
+        const auto tag_b = transport::pairing_tag(b.root);
+        PairingTag unknown{};
+        do rwn::platform::enrollment::secure_random(unknown);
+        while (unknown == tag_a || unknown == tag_b);
+        // identity: whose client certificate; server: whose server pin and root.
+        const auto client = [](const LoopbackPairing& identity, const LoopbackPairing& server,
+                               const std::optional<PairingTag> tag) {
+            return SchannelFallbackClientOptions{
+                .client_certificate_sha1 = identity.client_sha1,
+                .allowed_server_certificate_sha256 = {server.server_sha256},
+                .exclusive_root_der = server.root,
+                .exclusive_crl_der = server.crl,
+                .pairing_tag = tag,
+            };
+        };
+        SchannelDesktopListener listener(
+            std::vector{credentials(a), credentials(b)}, "127.0.0.1", 0);
+        const transport::TransportEndpoint endpoint{
+            "127.0.0.1", listener.listen_port(), transport::NetworkPath::lan};
+
+        constexpr std::array ping{std::byte{0x53}, std::byte{0x45}};
+        // One accept call; it must skip every failed selector and return the
+        // next valid client with the tag that chose its credentials.
+        const auto serve = [&](SchannelDesktopListener& on, const std::chrono::milliseconds timeout) {
+            return std::async(std::launch::async, [&on, &ping, timeout] {
+                auto channel = on.accept(timeout);
+                transport::TlsStreamIo io(*channel);
+                std::array<std::byte, ping.size()> bytes{};
+                io.read_exact(bytes, 2s);
+                if (bytes != ping) throw std::runtime_error("selector probe request mismatch");
+                io.write_all(bytes, 2s);
+                return channel->pairing_tag();
+            });
+        };
+        const auto echo = [&](const SchannelFallbackClientOptions& options,
+                              const transport::TransportEndpoint& to) {
+            auto channel = connect_dedicated_tls_channel(options, to);
+            transport::TlsStreamIo io(*channel);
+            io.write_all(ping, 2s);
+            std::array<std::byte, ping.size()> bytes{};
+            io.read_exact(bytes, 2s);
+            if (bytes != ping) throw std::runtime_error("selector probe echo mismatch");
+        };
+        const auto expect_tag = [](std::future<PairingTag>& server, const PairingTag& expected,
+                                   const char* what) {
+            if (server.get() != expected) throw std::runtime_error(what);
+        };
+        // The listener's selector failure is an abortive close of that socket.
+        const auto client_reset = [&](const SchannelFallbackClientOptions& options) {
+            try { static_cast<void>(connect_dedicated_tls_channel(options, endpoint)); }
+            catch (const std::exception& error) {
+                return std::string_view(error.what()).find("wsa=10054") != std::string_view::npos;
+            }
+            return false;
+        };
+        const auto refused = [&](const SchannelFallbackClientOptions& options) {
+            auto server = std::async(std::launch::async, [&] {
+                try { static_cast<void>(listener.accept(10s)); }
+                catch (const std::exception& error) { return std::string(error.what()); }
+                return std::string{};
+            });
+            std::string reason;
+            try { echo(options, endpoint); }
+            catch (const std::exception& error) { reason = error.what(); }
+            return std::pair{reason, server.get()};
+        };
+        constexpr std::string_view not_paired = "Schannel peer certificate is not paired";
+
+        // Each tag selects its own server certificate and client pin.
+        auto server = serve(listener, 10s);
+        echo(client(a, a, tag_a), endpoint);
+        expect_tag(server, tag_a, "tag A did not select credential set A");
+        server = serve(listener, 10s);
+        echo(client(b, b, tag_b), endpoint);
+        expect_tag(server, tag_b, "tag B did not select credential set B");
+
+        // Client B selecting B but pinning A's server certificate cannot finish.
+        if (refused(client(b, a, tag_b)).first != not_paired)
+            throw std::runtime_error("client pin did not reject the selected set");
+        // Tag A with B's client certificate: set A's client pin still applies.
+        if (refused(client(b, a, tag_a)).second != not_paired)
+            throw std::runtime_error("selected set did not enforce its client pin");
+
+        unsigned accept_continued = 0;
+        // Unknown tag from a real TLS client: reset, and accept goes on.
+        server = serve(listener, 15s);
+        if (!client_reset(client(a, a, unknown)))
+            throw std::runtime_error("unknown tag was not reset");
+        echo(client(a, a, tag_a), endpoint);
+        expect_tag(server, tag_a, "accept did not continue after an unknown tag");
+        ++accept_continued;
+
+        // Bad magic in front of a known tag.
+        server = serve(listener, 15s);
+        {
+            auto selector = transport::encode_pairing_selector(tag_a);
+            selector[0] ^= std::byte{0x01};
+            auto raw = connect_loopback(listener.listen_port());
+            send_raw(raw.get(), selector);
+            if (await_close(raw.get(), 3s) != PeerClose::reset)
+                throw std::runtime_error("bad magic was not reset");
+        }
+        echo(client(b, b, tag_b), endpoint);
+        expect_tag(server, tag_b, "accept did not continue after bad magic");
+        ++accept_continued;
+
+        // Short read: the sender stops after 10 bytes.
+        server = serve(listener, 15s);
+        {
+            const auto selector = transport::encode_pairing_selector(tag_a);
+            auto raw = connect_loopback(listener.listen_port());
+            send_raw(raw.get(), std::span(selector).first(10));
+            shutdown(raw.get(), SD_SEND);
+            if (await_close(raw.get(), 3s) != PeerClose::reset)
+                throw std::runtime_error("short selector was not reset");
+        }
+        echo(client(a, a, tag_a), endpoint);
+        expect_tag(server, tag_a, "accept did not continue after a short selector");
+        ++accept_continued;
+
+        // Slow sender: 15 of 16 bytes, then silence. Cut at 5 s.
+        server = serve(listener, 20s);
+        std::chrono::milliseconds slow_cut{};
+        {
+            const auto selector = transport::encode_pairing_selector(tag_b);
+            auto raw = connect_loopback(listener.listen_port());
+            const auto started = std::chrono::steady_clock::now();
+            send_raw(raw.get(), std::span(selector).first(15));
+            if (await_close(raw.get(), 10s) != PeerClose::reset)
+                throw std::runtime_error("slow selector was not reset");
+            slow_cut = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started);
+            if (slow_cut < 4500ms || slow_cut > 7000ms)
+                throw std::runtime_error("slow selector was not cut at 5 s");
+        }
+        echo(client(b, b, tag_b), endpoint);
+        expect_tag(server, tag_b, "accept did not continue after a slow selector");
+        ++accept_continued;
+
+        // An in-flight handshake keeps the set it selected while the whole set
+        // is replaced; the relay holds the ClientHello until after the swap.
+        server = serve(listener, 15s);
+        {
+            HoldingRelay relay(listener.listen_port());
+            const transport::TransportEndpoint relayed{
+                "127.0.0.1", relay.port(), transport::NetworkPath::lan};
+            auto in_flight = std::async(std::launch::async, [&] { echo(client(a, a, tag_a), relayed); });
+            relay.wait_selector_forwarded();
+            std::this_thread::sleep_for(300ms);
+            listener.update_credentials(std::vector{credentials(b)});
+            relay.release();
+            in_flight.get();
+        }
+        expect_tag(server, tag_a, "in-flight handshake lost its credential set");
+        // Later accepts see only the new set: A is now unknown, B still works.
+        server = serve(listener, 15s);
+        if (!client_reset(client(a, a, tag_a)))
+            throw std::runtime_error("replaced set still served tag A");
+        echo(client(b, b, tag_b), endpoint);
+        expect_tag(server, tag_b, "replaced set did not serve tag B");
+
+        // Legacy mode only with exactly one set; the mode cannot change later.
+        unsigned invalid = 0;
+        const auto rejected = [&](auto&& construct) {
+            try { construct(); }
+            catch (const std::invalid_argument&) { ++invalid; }
+        };
+        rejected([&] { SchannelDesktopListener l(std::vector<SchannelDesktopServerOptions>{}, "127.0.0.1", 0); });
+        rejected([&] { SchannelDesktopListener l(std::vector{credentials(a, true), credentials(b)}, "127.0.0.1", 0); });
+        rejected([&] { SchannelDesktopListener l(std::vector{credentials(a), credentials(b, true)}, "127.0.0.1", 0); });
+        rejected([&] { SchannelDesktopListener l(std::vector{credentials(a, true), credentials(b, true)}, "127.0.0.1", 0); });
+        rejected([&] { SchannelDesktopListener l(std::vector{credentials(a), credentials(a)}, "127.0.0.1", 0); });
+        rejected([&] { listener.update_credentials(std::vector{credentials(b, true)}); });
+        rejected([&] { listener.update_credentials(std::vector{credentials(a, true), credentials(b)}); });
+        if (invalid != 7) throw std::runtime_error("invalid credential combination was accepted");
+        // A rejected update leaves the previous set in place.
+        server = serve(listener, 10s);
+        echo(client(b, b, tag_b), endpoint);
+        expect_tag(server, tag_b, "rejected update changed the credential set");
+
+        SchannelDesktopListener legacy(std::vector{credentials(a, true)}, "127.0.0.1", 0);
+        const transport::TransportEndpoint legacy_endpoint{
+            "127.0.0.1", legacy.listen_port(), transport::NetworkPath::lan};
+        server = serve(legacy, 10s);
+        echo(client(a, a, std::nullopt), legacy_endpoint);
+        expect_tag(server, tag_a, "legacy listener did not serve its only set");
+        rejected([&] { legacy.update_credentials(std::vector{credentials(a)}); });
+        rejected([&] { legacy.update_credentials(std::vector{credentials(a, true), credentials(b, true)}); });
+        if (invalid != 9) throw std::runtime_error("legacy mode change was accepted");
+
+        std::cout << "schannel_pairing_selector=PASS selected_a=1 selected_b=1 "
+                     "client_pin_enforced=1 server_pin_enforced=1 unknown_tag_reset=1 "
+                     "bad_magic_reset=1 short_read_reset=1 slow_cut_ms=" << slow_cut.count()
+                  << " accept_continued=" << accept_continued
+                  << " in_flight_kept=1 replaced=1 legacy=1 invalid_rejected=" << invalid << '\n';
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "schannel_pairing_selector=FAIL " << error.what() << '\n';
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(const int argc, const char* const argv[]) {
     if (argc == 2 && std::string_view(argv[1]) == "--label-mismatch")
         return label_address_probe();
+    if (argc == 2 && std::string_view(argv[1]) == "--selector")
+        return pairing_selector_probe();
     if (argc >= 7 && argc <= 9 && std::string_view(argv[1]) == "--desktop-reopen") {
         using namespace rwn;
         using namespace rwn::platform::windows;
@@ -282,11 +723,13 @@ int main(const int argc, const char* const argv[]) {
                 else throw std::invalid_argument("unknown desktop reopen probe option");
             }
             static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+            // The Viewer sends no selector: today's single-pairing listener.
             SchannelDesktopListener listener({
-                parse_schannel_sha1_thumbprint(argv[3]),
-                parse_schannel_sha256_fingerprint(argv[4]),
-                viewer::TlsPreviewConnection::read_der(argv[5]),
-                viewer::TlsPreviewConnection::read_der(argv[6]),
+                .server_certificate_sha1 = parse_schannel_sha1_thumbprint(argv[3]),
+                .paired_client_sha256 = parse_schannel_sha256_fingerprint(argv[4]),
+                .root_der = viewer::TlsPreviewConnection::read_der(argv[5]),
+                .crl_der = viewer::TlsPreviewConnection::read_der(argv[6]),
+                .legacy_no_selector = true,
             }, "127.0.0.1", port(argv[2]));
             std::cerr << "LanPilot Windows host is listening on loopback\n";
             for (unsigned session = 0; session < 2; ++session) {
@@ -320,9 +763,11 @@ int main(const int argc, const char* const argv[]) {
         try {
             const auto root = viewer::TlsPreviewConnection::read_der(argv[6]);
             const auto crl = viewer::TlsPreviewConnection::read_der(argv[7]);
+            // Clients below send no selector: today's single-pairing listener.
             SchannelDesktopListener listener({
-                parse_schannel_sha1_thumbprint(argv[2]),
-                parse_schannel_sha256_fingerprint(argv[3]), root, crl},
+                .server_certificate_sha1 = parse_schannel_sha1_thumbprint(argv[2]),
+                .paired_client_sha256 = parse_schannel_sha256_fingerprint(argv[3]),
+                .root_der = root, .crl_der = crl, .legacy_no_selector = true},
                 "127.0.0.1", 0);
             const transport::TransportEndpoint endpoint{
                 "127.0.0.1", listener.listen_port(), transport::NetworkPath::lan};
@@ -354,8 +799,9 @@ int main(const int argc, const char* const argv[]) {
             echo(options(argv[4], argv[5]));
             if (argc == 12) {
                 listener.update_credentials({
-                    parse_schannel_sha1_thumbprint(argv[8]),
-                    parse_schannel_sha256_fingerprint(argv[9]), root, crl,
+                    .server_certificate_sha1 = parse_schannel_sha1_thumbprint(argv[8]),
+                    .paired_client_sha256 = parse_schannel_sha256_fingerprint(argv[9]),
+                    .root_der = root, .crl_der = crl, .legacy_no_selector = true,
                 });
                 auto rejected = std::async(std::launch::async, [&] {
                     try { static_cast<void>(listener.accept(5s)); }

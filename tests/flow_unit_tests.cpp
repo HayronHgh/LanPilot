@@ -51,6 +51,7 @@
 #include "rwn/protocol/workspace_control.hpp"
 #include "rwn/transport/encrypted_fallback.hpp"
 #include "rwn/transport/apple_network_contract.hpp"
+#include "rwn/transport/pairing_selector.hpp"
 #include "rwn/transport/resilient_transport.hpp"
 #include "rwn/transport/verification.hpp"
 #include "test_support.hpp"
@@ -1030,6 +1031,41 @@ void apple_network_contract_accepts_explicit_paired_identities() {
     RWN_CHECK(rwn::transport::certificate_sha256_hex(peer) ==
               "00112233445566778899aabbccddeeff"
               "102030405060708090a0b0c0d0e0f001");
+}
+
+void pairing_selector_round_trips_and_rejects_bad_magic() {
+    using rwn::transport::PairingTag;
+    PairingTag tag{};
+    for (std::size_t i = 0; i < tag.size(); ++i) tag[i] = static_cast<std::byte>(i);
+    RWN_CHECK(rwn::transport::pairing_id(tag) == "000102030405060708090a0b");
+
+    const auto selector = rwn::transport::encode_pairing_selector(tag);
+    static_assert(selector.size() == rwn::transport::pairing_selector_bytes);
+    RWN_CHECK(selector[0] == std::byte{'L'} && selector[1] == std::byte{'P'} &&
+              selector[2] == std::byte{'H'} && selector[3] == std::byte{'1'});
+    RWN_CHECK(std::equal(tag.begin(), tag.end(), selector.begin() + 4));
+    const auto decoded = rwn::transport::decode_pairing_selector(selector);
+    RWN_CHECK(decoded.has_value() && *decoded == tag);
+
+    // Every magic byte is checked, not only the first.
+    for (std::size_t i = 0; i < 4; ++i) {
+        auto flipped = selector;
+        flipped[i] ^= std::byte{0x01};
+        RWN_CHECK(!rwn::transport::decode_pairing_selector(flipped).has_value());
+    }
+
+    // The tag is the first 12 bytes of SHA-256 over the root DER.
+    const std::vector root{std::byte{0x30}, std::byte{0x03}, std::byte{0x02},
+                           std::byte{0x01}, std::byte{0x05}};
+    const auto digest = rwn::core::sha256(root);
+    const auto root_tag = rwn::transport::pairing_tag(root);
+    RWN_CHECK(std::equal(root_tag.begin(), root_tag.end(), digest.begin()));
+    RWN_CHECK(rwn::transport::pairing_id(root_tag) ==
+              rwn::core::sha256_hex(root).substr(0, 24));
+    bool empty_rejected = false;
+    try { static_cast<void>(rwn::transport::pairing_tag({})); }
+    catch (const std::invalid_argument&) { empty_rejected = true; }
+    RWN_CHECK(empty_rejected);
 }
 
 [[nodiscard]] std::vector<std::byte> bytes_from_hex(
@@ -4763,6 +4799,7 @@ int main() {
     runner.run("product runtime configs are strict and complete", product_runtime_configs_are_strict_and_complete);
     runner.run("Node control stream opens policy-scoped session", node_control_stream_opens_policy_scoped_session);
     runner.run("Apple Network contract accepts explicit paired identities", apple_network_contract_accepts_explicit_paired_identities);
+    runner.run("pairing selector round-trips and rejects bad magic", pairing_selector_round_trips_and_rejects_bad_magic);
     runner.run("envelope preserves unknown fields", envelope_round_trip_preserves_unknown_fields);
     runner.run("protocol and release security gates accept valid corpora", protocol_mutation_and_release_security_gates_pass_valid_corpora);
     runner.run("release compatibility verifies signed package binding", release_compatibility_and_signed_update_bind_real_package);

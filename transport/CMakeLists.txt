@@ -3,11 +3,12 @@ add_library(rwn_transport
   src/certificate_identity.cpp
   src/channel_session.cpp
   src/encrypted_fallback.cpp
+  src/pairing_selector.cpp
   src/resilient_transport.cpp
   src/verification.cpp
 )
 target_include_directories(rwn_transport PUBLIC include)
-target_link_libraries(rwn_transport PRIVATE rwn_project_options)
+target_link_libraries(rwn_transport PRIVATE rwn::core rwn_project_options)
 add_library(rwn::transport ALIAS rwn_transport)
 
 add_executable(rwn-transport-verification verification_main.cpp)

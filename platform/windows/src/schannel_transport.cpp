@@ -528,6 +528,7 @@ public:
         core::CancellationCallback cancellation(options_.establishment_stop,[this]()noexcept{cancel_io();});
         if(options_.establishment_stop.stop_requested())throw rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::cancelled,"TLS handshake cancelled");
         if (dedicated_tcp) configure_dedicated_tcp();
+        if (options_.pairing_tag) send_pairing_selector(dedicated_tcp);
         handshake();
         validate_context();
         query_sizes();
@@ -701,6 +702,17 @@ public:
     void cancel_io() noexcept { io_stop_.request_stop();static_cast<void>(shutdown(socket_.get(), SD_BOTH)); }
 
 private:
+    // Exactly the 16 selector bytes, ahead of the ClientHello on the same
+    // socket. Only multi-pairing Windows hosts read it.
+    void send_pairing_selector(const bool dedicated_tcp) {
+        if (datagram_ || inbound_ || !dedicated_tcp)
+            throw std::logic_error("pairing selector requires a dedicated desktop TLS channel");
+        const auto selector = transport::encode_pairing_selector(*options_.pairing_tag);
+        send_all(socket_.get(),
+            {reinterpret_cast<const std::uint8_t*>(selector.data()), selector.size()},
+            deadline_after(options_.connect_timeout), io_stop_.token());
+    }
+
     void open_certificate() {
         if (options_.certificate_store_name != L"MY") {
             throw std::invalid_argument(
@@ -1622,6 +1634,9 @@ public:
     explicit Impl(SchannelFallbackClientOptions options)
         : options_(std::move(options)) {
         validate_schannel_fallback_client_options(options_);
+        if (options_.pairing_tag)
+            throw std::invalid_argument(
+                "pairing selector is limited to dedicated desktop TLS");
     }
 
     std::unique_ptr<FallbackReliablePlane> connect_tls13(
@@ -1816,6 +1831,89 @@ private:
     std::mutex read_mutex_, write_mutex_;
     std::atomic<bool> cancelled_{};
 };
+
+class AcceptedDesktopChannel final : public SchannelDesktopChannel {
+public:
+    AcceptedDesktopChannel(std::unique_ptr<NativeSchannelChannel> native,
+                           const transport::PairingTag& tag)
+        : channel_(std::move(native)), tag_(tag) {}
+    const rwn::transport::AuthenticatedPeerEvidence& peer() const noexcept override {
+        return channel_.peer();
+    }
+    void write(std::span<const std::byte> bytes, std::chrono::milliseconds timeout) override {
+        channel_.write(bytes, timeout);
+    }
+    std::vector<std::byte> read_some(std::chrono::milliseconds timeout) override {
+        return channel_.read_some(timeout);
+    }
+    bool wait_readable(std::chrono::milliseconds timeout) override {
+        return channel_.wait_readable(timeout);
+    }
+    void cancel() noexcept override { channel_.cancel(); }
+    transport::PairingTag pairing_tag() const noexcept override { return tag_; }
+
+private:
+    DedicatedSchannelChannel channel_;
+    transport::PairingTag tag_;
+};
+
+constexpr std::chrono::seconds pairing_selector_timeout{5};
+constexpr std::size_t maximum_desktop_credential_sets = 64U;
+
+using PairingSelector = std::array<std::byte, transport::pairing_selector_bytes>;
+
+// Reads exactly the 16 selector bytes and never more, so the ClientHello
+// that follows stays in the socket for the handshake. Every peer-caused
+// failure (short read, close, reset, socket error, deadline) returns
+// nullopt; only the caller's stop request throws.
+[[nodiscard]] std::optional<PairingSelector> read_pairing_selector(
+    const SOCKET socket_value, const std::chrono::steady_clock::time_point deadline,
+    const core::CancellationToken& stop) {
+    PairingSelector selector{};
+    std::size_t received{};
+    while (received < selector.size()) {
+        if (stop.stop_requested())
+            throw transport::TlsTransportInterrupted(
+                transport::TlsTransportInterrupted::Reason::cancelled, "desktop TLS accept cancelled");
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return std::nullopt;
+        const auto slice = std::min(
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline - now),
+            std::chrono::microseconds{50'000});
+        timeval timeout{
+            .tv_sec = static_cast<long>(slice.count() / 1'000'000),
+            .tv_usec = static_cast<long>(slice.count() % 1'000'000),
+        };
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(socket_value, &readable);
+        const auto status = select(0, &readable, nullptr, nullptr, &timeout);
+        if (status == 0) continue;
+        if (status == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            return std::nullopt;
+        }
+        const auto amount = recv(socket_value,
+            reinterpret_cast<char*>(selector.data() + received),
+            static_cast<int>(selector.size() - received), 0);
+        if (amount == SOCKET_ERROR) {
+            const auto error = WSAGetLastError();
+            if (error == WSAEWOULDBLOCK || error == WSAEINTR) continue;
+            return std::nullopt;
+        }
+        if (amount == 0) return std::nullopt;
+        received += static_cast<std::size_t>(amount);
+    }
+    return selector;
+}
+
+// The single close used for every selector failure: an abortive reset that
+// looks the same whichever check failed and reveals nothing about tags.
+void reset_connection(SocketHandle socket) noexcept {
+    const linger abortive{1, 0};
+    static_cast<void>(setsockopt(socket.get(), SOL_SOCKET, SO_LINGER,
+        reinterpret_cast<const char*>(&abortive), sizeof(abortive)));
+}
 }
 
 std::unique_ptr<rwn::transport::TlsByteChannel> connect_dedicated_tls_channel(
@@ -1827,9 +1925,12 @@ std::unique_ptr<rwn::transport::TlsByteChannel> connect_dedicated_tls_channel(
 
 class SchannelDesktopListener::Impl {
 public:
-    Impl(const SchannelDesktopServerOptions& options,
+    Impl(std::vector<SchannelDesktopServerOptions> options,
          std::string_view bind_ipv4, const std::uint16_t port) {
-        update_credentials(options);
+        // The mode is fixed here; update_credentials cannot switch it.
+        legacy_ = std::ranges::any_of(
+            options, [](const auto& entry) { return entry.legacy_no_selector; });
+        update_credentials(std::move(options));
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_port = htons(port);
@@ -1861,7 +1962,7 @@ public:
         port_ = ntohs(address.sin_port);
     }
 
-    [[nodiscard]] std::unique_ptr<transport::TlsByteChannel> accept(
+    [[nodiscard]] std::unique_ptr<SchannelDesktopChannel> accept(
         const std::chrono::milliseconds timeout, const core::CancellationToken stop) {
         const auto deadline = deadline_after(timeout);
         for (;;) {
@@ -1872,7 +1973,26 @@ public:
                 if (error == WSAEWOULDBLOCK || error == WSAEINTR) continue;
                 fail_winsock("desktop TLS accept");
             }
-            auto credentials = credentials_;
+            std::optional<transport::PairingTag> selected;
+            if (!legacy_) {
+                const auto selector = read_pairing_selector(accepted.get(),
+                    std::min(deadline, std::chrono::steady_clock::now() + pairing_selector_timeout), stop);
+                if (selector) selected = transport::decode_pairing_selector(*selector);
+                if (!selected) {
+                    reset_connection(std::move(accepted));
+                    continue;
+                }
+            }
+            // Snapshot after selection: a set replaced from here on does not
+            // affect this handshake, and a removed tag is never selected again.
+            const auto set = snapshot();
+            const auto chosen = legacy_ ? set->begin() : std::ranges::find(
+                *set, *selected, &DesktopCredential::tag);
+            if (chosen == set->end()) {
+                reset_connection(std::move(accepted));
+                continue;
+            }
+            auto credentials = chosen->options;
             credentials.establishment_stop = stop;
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
                 deadline - std::chrono::steady_clock::now());
@@ -1880,38 +2000,74 @@ public:
                 throw transport::TlsTransportInterrupted(
                     transport::TlsTransportInterrupted::Reason::timeout, "desktop TLS accept timed out");
             credentials.connect_timeout = std::min(credentials.connect_timeout, remaining);
-            return std::make_unique<DedicatedSchannelChannel>(
-                std::make_unique<NativeSchannelChannel>(credentials, std::move(accepted)));
+            return std::make_unique<AcceptedDesktopChannel>(
+                std::make_unique<NativeSchannelChannel>(credentials, std::move(accepted)),
+                chosen->tag);
         }
     }
 
     [[nodiscard]] std::uint16_t listen_port() const noexcept { return port_; }
 
-    void update_credentials(const SchannelDesktopServerOptions& options) {
-        if (options.root_der.empty() || options.crl_der.empty())
-            throw std::invalid_argument("desktop TLS listener requires a root and CRL");
-        SchannelFallbackClientOptions next;
-        next.client_certificate_sha1 = options.server_certificate_sha1;
-        next.allowed_server_certificate_sha256 = {options.paired_client_sha256};
-        next.exclusive_root_der = options.root_der;
-        next.exclusive_crl_der = options.crl_der;
-        validate_schannel_fallback_client_options(next);
+    void update_credentials(std::vector<SchannelDesktopServerOptions> options) {
+        if (options.empty() || options.size() > maximum_desktop_credential_sets)
+            throw std::invalid_argument("desktop TLS listener requires 1 to 64 credential sets");
+        const auto legacy = std::ranges::count_if(
+            options, [](const auto& entry) { return entry.legacy_no_selector; });
+        if (legacy != 0 && options.size() != 1)
+            throw std::invalid_argument("desktop TLS legacy mode requires exactly one credential set");
+        if ((legacy != 0) != legacy_)
+            throw std::invalid_argument("desktop TLS listener mode cannot change");
+        auto next = std::make_shared<std::vector<DesktopCredential>>();
+        next->reserve(options.size());
+        for (const auto& entry : options) {
+            if (entry.root_der.empty() || entry.crl_der.empty())
+                throw std::invalid_argument("desktop TLS listener requires a root and CRL");
+            SchannelFallbackClientOptions credential;
+            credential.client_certificate_sha1 = entry.server_certificate_sha1;
+            credential.allowed_server_certificate_sha256 = {entry.paired_client_sha256};
+            credential.certificate_in_machine_store = entry.certificate_in_machine_store;
+            credential.exclusive_root_der = entry.root_der;
+            credential.exclusive_crl_der = entry.crl_der;
+            validate_schannel_fallback_client_options(credential);
+            const auto tag = transport::pairing_tag(entry.root_der);
+            if (std::ranges::find(*next, tag, &DesktopCredential::tag) != next->end())
+                throw std::invalid_argument("desktop TLS credential sets share a pairing tag");
+            next->push_back({tag, std::move(credential)});
+        }
+        std::scoped_lock lock(credentials_mutex_);
         credentials_ = std::move(next);
     }
 
 private:
-    SchannelFallbackClientOptions credentials_;
+    struct DesktopCredential {
+        transport::PairingTag tag{};
+        SchannelFallbackClientOptions options;
+    };
+    using CredentialSet = std::vector<DesktopCredential>;
+
+    [[nodiscard]] std::shared_ptr<const CredentialSet> snapshot() const {
+        std::scoped_lock lock(credentials_mutex_);
+        return credentials_;
+    }
+
+    bool legacy_{};
+    mutable std::mutex credentials_mutex_;
+    std::shared_ptr<const CredentialSet> credentials_;
     SocketHandle listener_;
     std::uint16_t port_{};
 };
 
+SchannelDesktopListener::SchannelDesktopListener(std::vector<SchannelDesktopServerOptions> options,
+                                                const std::string_view bind_ipv4,
+                                                const std::uint16_t port)
+    : impl_(std::make_unique<Impl>(std::move(options), bind_ipv4, port)) {}
 SchannelDesktopListener::SchannelDesktopListener(const SchannelDesktopServerOptions& options,
                                                 const std::string_view bind_ipv4,
                                                 const std::uint16_t port)
-    : impl_(std::make_unique<Impl>(options, bind_ipv4, port)) {}
+    : SchannelDesktopListener(std::vector{options}, bind_ipv4, port) {}
 SchannelDesktopListener::~SchannelDesktopListener() = default;
 
-std::unique_ptr<transport::TlsByteChannel> SchannelDesktopListener::accept(
+std::unique_ptr<SchannelDesktopChannel> SchannelDesktopListener::accept(
     const std::chrono::milliseconds timeout, core::CancellationToken stop) {
     return impl_->accept(timeout, std::move(stop));
 }
@@ -1920,8 +2076,12 @@ std::uint16_t SchannelDesktopListener::listen_port() const noexcept {
     return impl_->listen_port();
 }
 
+void SchannelDesktopListener::update_credentials(std::vector<SchannelDesktopServerOptions> options) {
+    impl_->update_credentials(std::move(options));
+}
+
 void SchannelDesktopListener::update_credentials(const SchannelDesktopServerOptions& options) {
-    impl_->update_credentials(options);
+    update_credentials(std::vector{options});
 }
 
 void detail::probe_connection_cancellation(core::CancellationToken stop,const std::function<void()>& on_wait){
