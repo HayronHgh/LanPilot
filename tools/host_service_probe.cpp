@@ -450,12 +450,22 @@ void desktop_following() {
             check(win::follow_input_desktop());          // moved back to the input desktop
             check(win::thread_desktop_name() == input);
             check(!win::follow_input_desktop());         // already there
-            // Input follows before every event: a zero-delta wheel is refused
-            // after the follow, so nothing is sent.
+            // Input follows before an event, at most every 100 ms (M4). An
+            // empty text commit follows and sends nothing.
             win::WindowsInputBackend backend(false, true);
             check(SetThreadDesktop(hidden) != FALSE);
-            check(!error_of([&] { backend.pointer_wheel(0, false); }).empty());
+            backend.text_commit("");
             check(win::thread_desktop_name() == input);
+            const auto checked = Clock::now();
+            check(SetThreadDesktop(hidden) != FALSE);
+            backend.text_commit("");
+            if (Clock::now() - checked < std::chrono::milliseconds{90})
+                check(win::thread_desktop_name() == hidden_name);  // no new check yet
+            std::this_thread::sleep_for(std::chrono::milliseconds{150});
+            backend.text_commit("");
+            check(win::thread_desktop_name() == input);
+            // Arguments are still checked first: a zero-delta wheel is refused.
+            check(!error_of([&] { backend.pointer_wheel(0, false); }).empty());
         } catch (const std::exception& error) {
             failure = error.what();
         }

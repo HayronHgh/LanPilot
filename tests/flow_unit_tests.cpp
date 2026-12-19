@@ -2910,6 +2910,61 @@ void trust_registry_save_survives_a_briefly_open_target() {
     RWN_CHECK(directory.entry_count() == 1U);
 }
 
+// Task 9 fix M4: the input thread follows the input desktop at most every
+// 100 ms; while it cannot, single events are dropped instead of ending the
+// session, which ends only after 10 s of failures (as capture does).
+void input_desktop_follower_rate_limits_and_budgets_failures() {
+    using rwn::platform::windows::InputDesktopFollower;
+    using namespace std::chrono_literals;
+    const auto t0 = InputDesktopFollower::Clock::time_point{} + 1h;
+    int calls = 0;
+    bool failing = false;
+    const auto follow = [&] {
+        ++calls;
+        if (failing) throw std::system_error(ERROR_ACCESS_DENIED, std::system_category(), "input desktop unavailable");
+        return false;
+    };
+    const auto throws = [](auto&& action) {
+        try {
+            action();
+        } catch (const std::system_error&) {
+            return true;
+        }
+        return false;
+    };
+    InputDesktopFollower follower;
+    RWN_CHECK(follower.before_event(t0, follow) && calls == 1);
+    // Within 100 ms: no new OpenInputDesktop.
+    RWN_CHECK(follower.before_event(t0 + 50ms, follow) && calls == 1);
+    RWN_CHECK(follower.before_event(t0 + 100ms, follow) && calls == 2);
+    // A transient failure drops that event, and every event until a check
+    // succeeds, without another check inside 100 ms.
+    failing = true;
+    RWN_CHECK(!follower.before_event(t0 + 200ms, follow) && calls == 3);
+    RWN_CHECK(!follower.before_event(t0 + 250ms, follow) && calls == 3);
+    RWN_CHECK(!follower.before_event(t0 + 200ms + 10s, follow));
+    // Past the 10 s budget the session ends.
+    RWN_CHECK(throws([&] { static_cast<void>(follower.before_event(t0 + 200ms + 10s + 100ms, follow)); }));
+    // A success resets the budget.
+    InputDesktopFollower recovering;
+    RWN_CHECK(!recovering.before_event(t0, follow));
+    failing = false;
+    RWN_CHECK(recovering.before_event(t0 + 9s, follow));
+    failing = true;
+    RWN_CHECK(!recovering.before_event(t0 + 18s, follow));
+    RWN_CHECK(!recovering.before_event(t0 + 27s, follow));
+    // A send that fails (the desktop switched inside the 100 ms) drops the
+    // event and checks again at the next one, within the same budget.
+    failing = false;
+    InputDesktopFollower sending;
+    RWN_CHECK(sending.before_event(t0, follow));
+    const auto before = calls;
+    RWN_CHECK(!throws([&] { sending.after_send_failed(t0 + 10ms); }));
+    RWN_CHECK(sending.before_event(t0 + 20ms, follow) && calls == before + 1);
+    sending.after_send_failed(t0 + 30ms);
+    RWN_CHECK(throws([&] { sending.after_send_failed(t0 + 30ms + 10s + 1ms); }));
+}
+
 // Task 9 fix I2: the LocalSystem service's image directory may be written by
 // no one outside its trusted owners, and no ancestor may let anyone else
 // delete, rename or re-ACL it. Unelevated, this user stands in for the
@@ -7142,6 +7197,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
                trust_registry_save_survives_a_briefly_open_target);
     runner.run("trust registry save keeps a protected DACL", trust_registry_save_keeps_a_protected_dacl);
     runner.run("host program directory protection is checked", host_program_directory_protection_is_checked);
+    runner.run("input desktop follower rate-limits and budgets failures",
+               input_desktop_follower_rate_limits_and_budgets_failures);
     runner.run("host device id is 32 lowercase hex and malformed is an error",
                host_device_id_is_32_lowercase_hex_and_malformed_is_an_error);
     runner.run("enrollment scopes keep user paths and fail closed unelevated",

@@ -5,9 +5,12 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <system_error>
 
 namespace rwn::platform::windows {
 
@@ -65,6 +68,50 @@ struct WindowsH264QueueDepths {
 // or a hook on its desktop).
 bool follow_input_desktop();
 
+// Task 9 fix M4: how the input thread follows the input desktop. It checks
+// (follow_input_desktop) at most every 100 ms. While a check or a send
+// fails (a desktop switch under way), events are dropped, one at a time,
+// rather than ending the session; only 10 s of failures end it, as for
+// capture. Not thread-safe: one per input thread.
+class InputDesktopFollower {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto check_interval = std::chrono::milliseconds{100};
+    static constexpr auto failure_budget = std::chrono::seconds{10};
+
+    // Before one event. True to send it, false to drop it. Rethrows the
+    // check's std::system_error once failures have lasted over the budget.
+    template <class Follow>
+    [[nodiscard]] bool before_event(const Clock::time_point now, Follow&& follow) {
+        if (next_check_ && now < *next_check_) return !failed_since_;
+        next_check_ = now + check_interval;
+        try {
+            static_cast<void>(follow());
+        } catch (const std::system_error&) {
+            if (!failed_since_) failed_since_ = now;
+            if (now - *failed_since_ > failure_budget) throw;
+            return false;
+        }
+        failed_since_.reset();
+        return true;
+    }
+
+    // A send failed: the desktop may have switched since the last check.
+    // The event is dropped and the next one checks again. Throws
+    // std::system_error once failures have lasted over the budget.
+    void after_send_failed(const Clock::time_point now) {
+        next_check_.reset();
+        if (!failed_since_) failed_since_ = now;
+        if (now - *failed_since_ > failure_budget)
+            throw std::system_error(std::make_error_code(std::errc::permission_denied),
+                                    "input cannot reach the input desktop");
+    }
+
+private:
+    std::optional<Clock::time_point> next_check_;
+    std::optional<Clock::time_point> failed_since_;
+};
+
 class WindowsDesktopCaptureBackend final : public desktop::CaptureBackend {
 public:
     // With follow_input_desktop, every capture first checks (at most every
@@ -118,8 +165,10 @@ private:
 
 class WindowsInputBackend final : public desktop::InputBackend {
 public:
-    // With follow_input_desktop, each event first moves the calling thread to
-    // the input desktop when that changed, so input reaches the lock screen.
+    // With follow_input_desktop, events first move the calling thread to the
+    // input desktop when that changed (InputDesktopFollower: at most every
+    // 100 ms), so input reaches the lock screen; during a switch events are
+    // dropped, and only 10 s of failures end the session.
     explicit WindowsInputBackend(bool virtual_desktop = true, bool follow_input_desktop = false)
         : virtual_desktop_(virtual_desktop), follow_(follow_input_desktop) {}
     void raw_key(std::uint32_t hid_usage, bool pressed) override;
@@ -128,9 +177,11 @@ public:
     void pointer_button(std::uint8_t button, bool pressed) override;
     void pointer_wheel(std::int32_t delta, bool horizontal) override;
 private:
-    void prepare() const;
+    [[nodiscard]] bool prepare();
+    [[nodiscard]] bool send(INPUT& input);
     bool virtual_desktop_;
     bool follow_;
+    InputDesktopFollower follower_;
 };
 
 class WindowsClipboardBackend final : public desktop::ClipboardBackend {
