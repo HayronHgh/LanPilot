@@ -61,6 +61,9 @@ public:
 
     [[nodiscard]] std::unique_ptr<transport::TlsByteChannel> accept(
         std::chrono::milliseconds timeout, core::CancellationToken stop = {});
+    // Call between accepts on the listener owner thread. Accepted channels
+    // retain the credentials with which they completed their handshake.
+    void update_credentials(const SchannelDesktopServerOptions&);
     [[nodiscard]] std::uint16_t listen_port() const noexcept;
 
 private:

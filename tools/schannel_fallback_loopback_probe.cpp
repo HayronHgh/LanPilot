@@ -71,7 +71,7 @@ int main(const int argc, const char* const argv[]) {
             return 1;
         }
     }
-    if (argc == 8 && std::string_view(argv[1]) == "--desktop-tls") {
+    if ((argc == 8 || argc == 12) && std::string_view(argv[1]) == "--desktop-tls") {
         using namespace rwn;
         using namespace rwn::platform::windows;
         using namespace std::chrono_literals;
@@ -82,26 +82,55 @@ int main(const int argc, const char* const argv[]) {
                 parse_schannel_sha1_thumbprint(argv[2]),
                 parse_schannel_sha256_fingerprint(argv[3]), root, crl},
                 "127.0.0.1", 0);
+            const transport::TransportEndpoint endpoint{
+                "127.0.0.1", listener.listen_port(), transport::NetworkPath::lan};
+            const auto options = [&](const char* thumbprint, const char* server_pin) {
+                return SchannelFallbackClientOptions{
+                    .client_certificate_sha1 = parse_schannel_sha1_thumbprint(thumbprint),
+                    .allowed_server_certificate_sha256 = {parse_schannel_sha256_fingerprint(server_pin)},
+                    .exclusive_root_der = root, .exclusive_crl_der = crl,
+                };
+            };
             constexpr std::array ping{std::byte{0x12}, std::byte{0x34}};
-            auto server = std::async(std::launch::async, [&] {
-                auto channel = listener.accept(10s);
-                transport::TlsStreamIo io(*channel);
+            const auto echo = [&](const SchannelFallbackClientOptions& credentials) {
+                auto server = std::async(std::launch::async, [&] {
+                    auto channel = listener.accept(10s);
+                    transport::TlsStreamIo io(*channel);
+                    std::array<std::byte, ping.size()> bytes{};
+                    io.read_exact(bytes, 2s);
+                    if (bytes != ping) throw std::runtime_error("desktop TLS request mismatch");
+                    io.write_all(bytes, 2s);
+                });
+                auto client = connect_dedicated_tls_channel(credentials, endpoint);
+                transport::TlsStreamIo io(*client);
+                io.write_all(ping, 2s);
                 std::array<std::byte, ping.size()> bytes{};
                 io.read_exact(bytes, 2s);
-                if (bytes != ping) throw std::runtime_error("desktop TLS request mismatch");
-                io.write_all(bytes, 2s);
-            });
-            auto client = connect_dedicated_tls_channel({
-                .client_certificate_sha1 = parse_schannel_sha1_thumbprint(argv[4]),
-                .allowed_server_certificate_sha256 = {parse_schannel_sha256_fingerprint(argv[5])},
-                .exclusive_root_der = root, .exclusive_crl_der = crl,
-            }, {"127.0.0.1", listener.listen_port(), transport::NetworkPath::lan});
-            transport::TlsStreamIo io(*client);
-            io.write_all(ping, 2s);
-            std::array<std::byte, ping.size()> bytes{};
-            io.read_exact(bytes, 2s);
-            server.get();
-            if (bytes != ping) throw std::runtime_error("desktop TLS echo mismatch");
+                server.get();
+                if (bytes != ping) throw std::runtime_error("desktop TLS echo mismatch");
+            };
+            echo(options(argv[4], argv[5]));
+            if (argc == 12) {
+                listener.update_credentials({
+                    parse_schannel_sha1_thumbprint(argv[8]),
+                    parse_schannel_sha256_fingerprint(argv[9]), root, crl,
+                });
+                auto rejected = std::async(std::launch::async, [&] {
+                    try { static_cast<void>(listener.accept(5s)); }
+                    catch (const std::exception& error) {
+                        if (std::string_view(error.what()) != "Schannel peer certificate is not paired") throw;
+                        return true;
+                    }
+                    return false;
+                });
+                try { static_cast<void>(connect_dedicated_tls_channel(options(argv[4], argv[11]), endpoint)); }
+                catch (const std::exception&) {
+                    // The listener's admission is the authoritative result.
+                }
+                if (!rejected.get()) throw std::runtime_error("retired TLS client was accepted");
+                echo(options(argv[10], argv[11]));
+                std::cout << "desktop_tls_rotation=PASS same_listener=1 retired_client_rejected=1\n";
+            }
             std::cout << "desktop_tls_loopback=PASS tls=1.3 mutual_certificate_validation=1\n";
             return 0;
         } catch (const std::exception& error) {

@@ -116,9 +116,26 @@ StatusSnapshot EnrollmentStatus::accept(FileEnrollmentJournal& f,IdentityStore& 
     require(f.read_status()==previous);f.store_status(next.wire);require(f.read_status()==std::optional<Bytes>{next.wire});return next;
 }
 Bytes status_request(const EnrollmentCommitRecord& r){require(!r.receipts[4].empty() && r.receipts[5].empty());Bytes b{std::byte{'L'},std::byte{'P'},std::byte{'Q'},std::byte{'1'}};append(b,scope(r));return b;}
+namespace {
+template<class Request, class Status>
+void serve_status_response(EnrollmentChannel& c, Request expected_request, Status installed_status,
+                           const std::atomic_bool& stop) {
+    struct Close{EnrollmentChannel& c;~Close(){c.close();}} close{c};
+    const auto until=PairingConsent::Clock::now()+std::chrono::seconds{3};
+    const auto expected=expected_request();
+    Bytes request;
+    read(c,request,expected.size(),stop,until);
+    require(std::ranges::equal(request,expected));
+    c.write(installed_status(),until,stop);
+}
+}
 void serve_status(EnrollmentChannel& c,FileEnrollmentJournal& f,KeyStore& keys,IdentityStore& ids,const PairProofVerifier& v,Time now,const std::atomic_bool& stop){
-    struct Close{EnrollmentChannel& c;~Close(){c.close();}} close{c};const auto until=PairingConsent::Clock::now()+std::chrono::seconds{3};Bytes request;const auto expected=status_request(committed(f,v));read(c,request,expected.size(),stop,until);require(request==expected);
-    const auto status=EnrollmentStatus::issue(f,keys,ids,v,now);c.write(status.wire,until,stop);
+    serve_status_response(c,[&]{return status_request(committed(f,v));},
+        [&]{return EnrollmentStatus::issue(f,keys,ids,v,now).wire;},stop);
+}
+void serve_status(EnrollmentChannel& c,std::span<const std::byte> expected,
+                  const std::function<Bytes()>& installed_status,const std::atomic_bool& stop){
+    serve_status_response(c,[=]{return expected;},installed_status,stop);
 }
 StatusSnapshot fetch_status(EnrollmentChannel& c,FileEnrollmentJournal& f,IdentityStore& ids,const PairProofVerifier& v,Time now,const std::atomic_bool& stop){
     return EnrollmentStatus::accept(f,ids,v,exchange_status(c,status_request(committed(f,v)),stop),now);

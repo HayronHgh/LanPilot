@@ -1821,13 +1821,7 @@ class SchannelDesktopListener::Impl {
 public:
     Impl(const SchannelDesktopServerOptions& options,
          std::string_view bind_ipv4, const std::uint16_t port) {
-        credentials_.client_certificate_sha1 = options.server_certificate_sha1;
-        credentials_.allowed_server_certificate_sha256 = {options.paired_client_sha256};
-        credentials_.exclusive_root_der = options.root_der;
-        credentials_.exclusive_crl_der = options.crl_der;
-        if (options.root_der.empty() || options.crl_der.empty())
-            throw std::invalid_argument("desktop TLS listener requires a root and CRL");
-        validate_schannel_fallback_client_options(credentials_);
+        update_credentials(options);
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_port = htons(port);
@@ -1886,6 +1880,18 @@ public:
 
     [[nodiscard]] std::uint16_t listen_port() const noexcept { return port_; }
 
+    void update_credentials(const SchannelDesktopServerOptions& options) {
+        if (options.root_der.empty() || options.crl_der.empty())
+            throw std::invalid_argument("desktop TLS listener requires a root and CRL");
+        SchannelFallbackClientOptions next;
+        next.client_certificate_sha1 = options.server_certificate_sha1;
+        next.allowed_server_certificate_sha256 = {options.paired_client_sha256};
+        next.exclusive_root_der = options.root_der;
+        next.exclusive_crl_der = options.crl_der;
+        validate_schannel_fallback_client_options(next);
+        credentials_ = std::move(next);
+    }
+
 private:
     SchannelFallbackClientOptions credentials_;
     SocketHandle listener_;
@@ -1905,6 +1911,10 @@ std::unique_ptr<transport::TlsByteChannel> SchannelDesktopListener::accept(
 
 std::uint16_t SchannelDesktopListener::listen_port() const noexcept {
     return impl_->listen_port();
+}
+
+void SchannelDesktopListener::update_credentials(const SchannelDesktopServerOptions& options) {
+    impl_->update_credentials(options);
 }
 
 void detail::probe_connection_cancellation(core::CancellationToken stop,const std::function<void()>& on_wait){

@@ -366,25 +366,30 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
     using namespace std::chrono_literals;
     constexpr auto slot = win::EnrollmentSlot::windows_host;
     const auto now = [] { return std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()); };
-    win::SchannelDesktopServerOptions credentials;
-    std::array<std::byte, 4> address{};
-    std::uint16_t port{};
-    e::Time expires{};
-    {
+    const auto saved = [&] {
+        auto file = win::enrollment_journal(slot);
+        auto verifier = win::enrollment_pairing_verifier();
+        auto record = e::DurablePairing::inspect(*file, *verifier);
+        if (!record || record->staged.role != e::PairRole::host ||
+            record->receipts[4].empty() || !record->receipts[5].empty())
+            throw std::runtime_error("Pair this Windows host first");
+        return std::move(*record);
+    }();
+    const auto request = e::status_request(saved);
+    const auto address = saved.transcript.host.desktop_ipv4;
+    const auto port = saved.transcript.host.desktop_port;
+    const auto renew = [&] {
         auto file = win::enrollment_journal(slot);
         auto keys = win::enrollment_key_store();
         auto identities = win::enrollment_identity_store();
         auto verifier = win::enrollment_pairing_verifier();
-        const auto saved = e::DurablePairing::inspect(*file, *verifier);
-        if (!saved || saved->staged.role != e::PairRole::host ||
-            saved->receipts[4].empty() || !saved->receipts[5].empty())
-            throw std::runtime_error("Pair this Windows host first");
-        address = saved->transcript.host.desktop_ipv4;
-        port = saved->transcript.host.desktop_port;
+        const auto current = e::DurablePairing::inspect(*file, *verifier);
+        if (!current || e::status_request(*current) != request)
+            throw std::runtime_error("Windows host pairing changed");
         const auto time = now();
-        const auto status = e::EnrollmentStatus::issue(*file, *keys, *identities, *verifier, time, true);
-        expires = status.expires;
+        auto status = e::EnrollmentStatus::issue(*file, *keys, *identities, *verifier, time, true);
         const auto local = e::CredentialInstaller::install(*file, *keys, *identities, *verifier, time);
+        win::SchannelDesktopServerOptions credentials;
         if (local.native_reference.size() != credentials.server_certificate_sha1.size())
             throw std::runtime_error("Saved Windows host identity is unavailable");
         for (std::size_t i = 0; i < local.native_reference.size(); ++i)
@@ -392,9 +397,11 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
         const auto hash = core::sha256(status.bundle.client);
         for (std::size_t i = 0; i < hash.size(); ++i)
             credentials.paired_client_sha256[i] = std::to_integer<std::uint8_t>(hash[i]);
-        credentials.root_der = status.bundle.root;
-        credentials.crl_der = status.bundle.crl;
-    }
+        credentials.root_der = std::move(status.bundle.root);
+        credentials.crl_der = std::move(status.bundle.crl);
+        return std::pair{std::move(credentials), std::move(status)};
+    };
+    auto [credentials, installed] = renew();
     std::string ip;
     for (const auto octet : address) {
         if (!ip.empty()) ip += '.';
@@ -402,6 +409,7 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
     }
     auto status_listener = tcp::listen(address, tcp::pairing_port);
     win::SchannelDesktopListener desktop_listener(credentials, ip, port);
+    std::mutex status_mutex;
     std::atomic_bool cancelled{};
     std::jthread status_worker([&](const std::stop_token stop) {
         std::stop_callback on_stop(stop, [&] { cancelled = true; });
@@ -415,11 +423,17 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
                 return;
             }
             try {
-                auto file = win::enrollment_journal(slot);
-                auto keys = win::enrollment_key_store();
-                auto identities = win::enrollment_identity_store();
-                auto verifier = win::enrollment_pairing_verifier();
-                e::serve_status(*channel, *file, *keys, *identities, *verifier, now(), cancelled);
+                e::serve_status(*channel, request, [&] {
+                    std::lock_guard lock(status_mutex);
+                    if (now() >= installed.expires)
+                        throw std::runtime_error("Windows host status expired");
+                    auto file = win::enrollment_journal(slot);
+                    auto verifier = win::enrollment_pairing_verifier();
+                    const auto current = e::DurablePairing::inspect(*file, *verifier);
+                    if (!current || e::status_request(*current) != request)
+                        throw std::runtime_error("Windows host pairing changed");
+                    return installed.wire;
+                }, cancelled);
             } catch (const std::exception&) {
                 // A failed status request closes its own socket. The desktop
                 // transport keeps its previously verified certificate policy.
@@ -429,9 +443,22 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
     });
     if (ready) ready(ip);
     std::cerr << "LanPilot Windows host is listening on " << ip << ':' << port << '\n';
+    auto retry_after = std::chrono::steady_clock::time_point::min();
     while (!host_stop.stop_requested()) {
-        if (now() >= expires)
-            throw std::runtime_error("Windows host credentials need refresh. Stop and start sharing again.");
+        const auto time = now();
+        if (time >= installed.expires ||
+            (time + 1h >= installed.expires && std::chrono::steady_clock::now() >= retry_after)) {
+            try {
+                std::lock_guard lock(status_mutex);
+                auto [next_credentials, next] = renew();
+                desktop_listener.update_credentials(next_credentials);
+                installed = std::move(next);
+            } catch (const std::exception& error) {
+                if (now() >= installed.expires) throw;
+                std::cerr << "Windows host credential refresh failed: " << error.what() << '\n';
+            }
+            retry_after = std::chrono::steady_clock::now() + 1min;
+        }
         try {
             static_cast<void>(serve_windows_lan_session(desktop_listener, interactive, host_stop, 5s, allow_audio));
         } catch (const transport::TlsTransportInterrupted& error) {

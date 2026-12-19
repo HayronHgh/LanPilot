@@ -27,6 +27,10 @@ inline constexpr std::size_t status_wire_cap=131104;
 Bytes status_request(const EnrollmentCommitRecord&);
 void serve_status(EnrollmentChannel&,FileEnrollmentJournal&,KeyStore&,IdentityStore&,
     const PairProofVerifier&,Time,const std::atomic_bool&);
+// The host may serve the status of the credentials it already installed.
+// The callback runs only after the request matches this pairing.
+void serve_status(EnrollmentChannel&,std::span<const std::byte> expected_request,
+    const std::function<Bytes()>& installed_status,const std::atomic_bool&);
 StatusSnapshot fetch_status(EnrollmentChannel&,FileEnrollmentJournal&,IdentityStore&,
     const PairProofVerifier&,Time,const std::atomic_bool&);
 Bytes exchange_status(EnrollmentChannel&,std::span<const std::byte> request,const std::atomic_bool&);

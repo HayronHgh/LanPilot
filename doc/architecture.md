@@ -50,6 +50,11 @@ explicit `interactive` setting and respects Windows session and input privileges
 4. Close the Viewer when finished. The host keeps listening for the paired
    computer until you click **Stop sharing** or close the host window.
 
+Between sessions the host refreshes signed status and TLS credentials before
+expiry, keeping the desktop port bound. New connections use the refreshed
+credentials. The status endpoint advertises the credentials installed on the
+listener.
+
 Both devices save native keys and pairing state for subsequent connections.
 The host address is needed only for pairing. The CLI variants remain available:
 `--pair-windows-host <host-ip>`, `--pair-windows-lan <host-ip>`,

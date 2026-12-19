@@ -199,6 +199,13 @@ void status_fixture(core::enrollment::FileEnrollmentJournal& host,
     auto other_round=request;other_round[4]^=std::byte{1};StatusChannel foreign(other_round);
     reject([&]{e::serve_status(foreign,host,keys,ids,verifier,future+hours{13},stop);});
     check(foreign.closed && foreign.sent.empty() && e::EnrollmentStatus::cached(host,ids,verifier,future+hours{13})->wire==next.wire);
+    unsigned served{};
+    const auto installed_status = [&]{++served;return next.wire;};
+    StatusChannel installed_request(request), wrong_request(other_round);
+    e::serve_status(installed_request,request,installed_status,stop);
+    reject([&]{e::serve_status(wrong_request,request,installed_status,stop);});
+    check(served==1 && installed_request.closed && installed_request.sent==next.wire &&
+        wrong_request.closed && wrong_request.sent.empty());
     check(e::encode_enrollment_commit(*e::DurablePairing::inspect(host,verifier))==hrecord &&
         e::encode_enrollment_commit(*e::DurablePairing::inspect(client,verifier))==crecord);
     check(ids.ready(*local) && keys.open(cr.staged.keys.back().reference)->public_key()==local->subject_key);
