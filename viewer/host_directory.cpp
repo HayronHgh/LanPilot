@@ -2,6 +2,7 @@
 
 #include "rwn/core/enrollment_commit.hpp"
 #include "rwn/core/enrollment_journal.hpp"
+#include "rwn/core/enrollment_pairing.hpp"
 #include "rwn/host/json_file.hpp"
 #include "rwn/host/trust_registry.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
@@ -165,7 +166,10 @@ void append_hosts(std::string& out, const std::vector<PairedHost>& hosts) {
 
 bool valid_route_ipv4(const std::string_view address) noexcept {
     const auto parsed = parse_ipv4(address);
-    return parsed && platform::enrollment::admissible_source_ipv4(*parsed);
+    // Exactly the addresses parse_private_ipv4 accepts for the status and
+    // desktop connects: private LAN, 100.64/10 and loopback. 169.254/16 is
+    // admissible to a host listener but never a route.
+    return parsed && core::enrollment::is_enrollment_ipv4(*parsed);
 }
 
 std::string ipv4_text(const std::array<std::byte, 4>& address) {
@@ -222,7 +226,7 @@ void HostDirectory::save(const std::filesystem::path& path) const {
     out.push_back(',');
     append_hosts(out, hosts_);
     if (out.size() > maximum_hosts_file_bytes) throw std::runtime_error("paired hosts file would exceed 64 KiB");
-    host::json_file::replace(path, out);
+    host::json_file::replace(path, out, file_subject);
 }
 
 void HostDirectory::add(PairedHost host) {
@@ -253,25 +257,31 @@ std::vector<std::string> HostDirectory::candidates(const std::string& pairing_id
                                                    const std::vector<DiscoveredHost>& discovered) const {
     const auto* host = find(pairing_id);
     if (!host) throw std::invalid_argument("unknown paired host");
-    std::vector<std::string> result;
-    const auto add = [&](std::string address) {
-        if (result.size() < maximum_connect_candidates && valid_route_ipv4(address) &&
-            std::ranges::find(result, address) == result.end())
-            result.push_back(std::move(address));
-    };
-    // Discovery is only a route hint: matched by device id, or, while the
-    // id is unknown, by an address this pairing already connected through.
+    // Discovery is only a route hint, and anyone on the LAN can answer for
+    // the host's device id: it adds at most ONE route, the first entry
+    // matched by device id (by an address this pairing already connected
+    // through while the id is unknown). Every stored route keeps its slot.
+    std::optional<std::string> hinted;
     for (const auto& entry : discovered) {
-        if (!platform::enrollment::admissible_source_ipv4(entry.ipv4)) continue;
         auto address = ipv4_text(entry.ipv4);
+        if (!valid_route_ipv4(address)) continue;
         const bool same_device = !host->host_device_id.empty() ? entry.device_id == host->host_device_id
                                                                : std::ranges::find(host->addresses, address) !=
                                                                      host->addresses.end();
-        if (same_device) add(std::move(address));
+        if (same_device) {
+            hinted = std::move(address);
+            break;
+        }
     }
+    std::vector<std::string> result;
+    // A new address goes first only while it displaces no stored route.
+    if (hinted && (host->addresses.size() < maximum_connect_candidates ||
+                   std::ranges::find(host->addresses, *hinted) != host->addresses.end()))
+        result.push_back(*hinted);
     for (const bool shared : {false, true})
         for (const auto& address : host->addresses)
-            if (tailscale(address) == shared) add(address);
+            if (tailscale(address) == shared && std::ranges::find(result, address) == result.end())
+                result.push_back(address);
     return result;
 }
 
@@ -287,6 +297,11 @@ std::string HostDirectory::list_json() const {
     std::string out = R"({"version":1,)";
     append_hosts(out, hosts_);
     return out;
+}
+
+std::vector<std::string> paired_host_routes(const std::filesystem::path& hosts_file, const std::string& pairing_id,
+                                            const std::vector<DiscoveredHost>& discovered) {
+    return HostDirectory::load(hosts_file).candidates(pairing_id, discovered);
 }
 
 // ---- the current user's directory ----

@@ -3,6 +3,7 @@
 #include "rwn/transport/channel_session.hpp"
 #include "rwn/transport/tls_stream_io.hpp"
 #include "rwn/desktop/text_clipboard.hpp"
+#include "host_directory.hpp"
 #include <algorithm>
 #include <exception>
 #include <filesystem>
@@ -41,10 +42,13 @@ public:
         return bytes;
     }
     TlsPreviewConnection(const platform::windows::SchannelFallbackClientOptions& options,
-                         const transport::TransportEndpoint& endpoint, bool request_input = false) {
+                         const transport::TransportEndpoint& endpoint, bool request_input = false,
+                         bool* verified = nullptr) {
         using namespace std::chrono_literals;
         auto check_stop=[&]{if(options.establishment_stop.stop_requested())throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,"TLS admission cancelled");};
         check_stop();channels_[0]=platform::windows::connect_dedicated_tls_channel(options,endpoint);
+        // The handshake with the pins succeeded: this is the paired host.
+        if(verified)*verified=true;
         core::CancellationCallback first(options.establishment_stop,[channel=channels_[0].get()]()noexcept{channel->cancel();});
         check_stop();channels_[1]=platform::windows::connect_dedicated_tls_channel(options,endpoint);
         core::CancellationCallback second(options.establishment_stop,[channel=channels_[1].get()]()noexcept{channel->cancel();});
@@ -163,8 +167,8 @@ public:
 // only a route: every attempt keeps that pairing's pinned server
 // certificate, exclusive root and client identity, verifies the server by
 // the paired label (expected_server_name) and, when set, sends the pairing
-// selector. At most 8 attempts, each with a 3 s connect timeout.
-inline constexpr std::size_t maximum_route_attempts = 8;
+// selector. At most 8 attempts (maximum_connect_candidates), each with a
+// 3 s connect timeout.
 inline constexpr std::chrono::milliseconds route_connect_timeout{3000};
 
 struct RoutedConnection {
@@ -174,8 +178,10 @@ struct RoutedConnection {
 
 // `pinned` holds the pairing's pins and label; `paired` its paired address
 // and desktop port. `refresh(options, route)` renews the credentials over
-// `route` (the status port of that address) and returns them; it may
-// throw, which moves on to the next candidate.
+// `route` (the status port of that address) and returns them. A failure
+// before the TLS handshake with the pins succeeds (refresh, connect, wrong
+// host) moves on to the next candidate; once the host is verified, its
+// answer (refused, view-only, ended) is final (connect_first_route).
 template <typename Refresh>
 RoutedConnection connect_paired_windows_host(const platform::windows::SchannelFallbackClientOptions& pinned,
                                              const transport::TransportEndpoint& paired,
@@ -184,15 +190,13 @@ RoutedConnection connect_paired_windows_host(const platform::windows::SchannelFa
     if (pinned.expected_server_name.empty() || pinned.allowed_server_certificate_sha256.size() != 1 ||
         pinned.exclusive_root_der.empty())
         throw std::invalid_argument("a paired Windows host needs its label and pins");
-    if (candidates.empty()) throw std::runtime_error("No address is known for this Windows host.");
-    std::exception_ptr last;
-    const auto attempts = std::min(candidates.size(), maximum_route_attempts);
-    for (std::size_t index = 0; index < attempts; ++index) {
-        if (pinned.establishment_stop.stop_requested())
-            throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,
-                                                     "TLS admission cancelled");
-        const transport::TransportEndpoint route{candidates[index], paired.port, paired.path};
-        try {
+    return connect_first_route(
+        candidates, [&] { return pinned.establishment_stop.stop_requested(); },
+        [&](const std::string& address, bool& verified) -> RoutedConnection {
+            if (pinned.establishment_stop.stop_requested())
+                throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,
+                                                         "TLS admission cancelled");
+            const transport::TransportEndpoint route{address, paired.port, paired.path};
             auto active = refresh(pinned, route);
             // A renewal may move the server pin to the renewed certificate
             // (signed status, same root); nothing else of the pairing moves.
@@ -203,14 +207,7 @@ RoutedConnection connect_paired_windows_host(const platform::windows::SchannelFa
             active.pairing_tag = pinned.pairing_tag;
             active.establishment_stop = pinned.establishment_stop;
             active.connect_timeout = std::min(pinned.connect_timeout, route_connect_timeout);
-            return {std::make_unique<TlsPreviewConnection>(active, route, request_input), route.host};
-        } catch (const transport::TlsTransportInterrupted& error) {
-            if (error.reason() == transport::TlsTransportInterrupted::Reason::cancelled) throw;
-            last = std::current_exception();
-        } catch (const std::exception&) {
-            last = std::current_exception();
-        }
-    }
-    std::rethrow_exception(last);
+            return {std::make_unique<TlsPreviewConnection>(active, route, request_input, &verified), address};
+        });
 }
 }

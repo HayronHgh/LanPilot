@@ -72,9 +72,25 @@ address. The Tailscale policy and the host firewall must permit the Viewer to
 reach TCP 45444 for pairing and signed status, and TCP 45443 for the desktop.
 
 The host address is needed only for pairing. The CLI variants remain available:
-`--pair-windows-host <host-ip>`, `--pair-windows-lan <host-ip>`,
-`--host-windows view-only` on the agent, and `--connect-windows view-only`
-on the Viewer. Use `interactive` for explicitly authorized input.
+`--pair-windows-lan <host-ip>`, `--host-windows view-only` on the agent, and
+`--connect-windows view-only` on the Viewer. Use `interactive` for explicitly
+authorized input. To pair this computer as a Windows LAN host, use the
+Windows LAN panel.
+
+A Windows computer running the LanPilotHost service is paired with
+`--pair-windows-host <host-ip>` on the Viewer. Each such pairing gets a record
+of its own in `%LOCALAPPDATA%\LanPilot\hosts\hosts.json`, with its pairing
+state in `hosts\<pairing-id>\`. `--list-hosts` prints the records as JSON.
+`--connect-host <pairing-id> [view-only|interactive]` then reaches the host
+by any route: the address DNS-SD reports for its device id, then the
+addresses that worked before, LAN before Tailscale. Every route is verified
+with the same pairing and the paired address as the certificate label, so
+pairing over the LAN and connecting over Tailscale needs no new pairing. An
+interactive session adds **傳送 Ctrl+Alt+Del** to the window menu.
+
+On first use, a pairing saved by `--pair-windows-lan` is imported as the
+first record. Its pairing state stays in the old location until the first
+connect through the record verifies the host, and then moves under `hosts\`.
 
 ## Optional system audio
 

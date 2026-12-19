@@ -6,6 +6,8 @@
 #include <fstream>
 #include <ios>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <system_error>
 
 namespace rwn::host::json_file {
@@ -56,6 +58,15 @@ std::optional<std::string> read_bounded(const std::filesystem::path& path, const
 
 void replace(const std::filesystem::path& path, const std::string_view bytes) {
     detail::replace_file_atomically(staging_path(path), path, bytes);
+}
+
+void replace(const std::filesystem::path& path, const std::string_view bytes, const std::string_view subject) {
+    try {
+        replace(path, bytes);
+    } catch (const std::runtime_error&) {
+        // The backend's messages name the trusted devices file.
+        throw std::runtime_error(std::string(subject) + " could not be saved");
+    }
 }
 
 }  // namespace rwn::host::json_file

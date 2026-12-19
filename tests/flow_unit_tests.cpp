@@ -2325,11 +2325,12 @@ void host_directory_caps_addresses_at_8_most_recent_first() {
     // Only the address list changes.
     auto unchanged = paired_host(directory.find(id)->addresses);
     RWN_CHECK(*directory.find(id) == unchanged);
-    // At most 8 candidates, however much discovery reports.
+    // At most 8 candidates, however much discovery reports: here the 8
+    // stored routes (fix r1 I1).
     std::vector<rwn::viewer::DiscoveredHost> many;
     for (unsigned last = 1; last <= 20; ++last)
         many.push_back(discovered(paired_host_device, ipv4(192, 168, 1, last)));
-    RWN_CHECK(directory.candidates(id, many).size() == rwn::viewer::maximum_connect_candidates);
+    RWN_CHECK(directory.candidates(id, many) == directory.find(id)->addresses);
     for (const auto* bad : {"8.8.8.8", "192.168.01.1", "localhost", "", "192.168.0.256", " 10.0.0.1"}) {
         bool rejected = false;
         try {
@@ -2424,6 +2425,156 @@ void host_directory_file_is_strict_and_round_trips() {
     std::filesystem::remove(path);
     std::filesystem::create_directory(path);
     RWN_CHECK(hosts_load_rejects(path));  // not a regular file
+}
+
+// Fix r1 I1: forged DNS-SD answers carrying the host's (public) device id
+// can add at most one route; every stored route keeps its slot.
+void host_directory_forged_discovery_keeps_every_stored_route() {
+    const std::string id(paired_host_id);
+    std::vector<rwn::viewer::DiscoveredHost> forged;
+    for (unsigned last = 1; last <= 20; ++last)
+        forged.push_back(discovered(paired_host_device, ipv4(192, 168, 1, last)));
+    rwn::viewer::HostDirectory some;
+    some.add(paired_host({"100.96.8.10", "192.168.0.15", "10.0.0.7"}));
+    RWN_CHECK((some.candidates(id, forged) ==
+               std::vector<std::string>{"192.168.1.1", "192.168.0.15", "10.0.0.7", "100.96.8.10"}));
+    // A full record: all 8 stored routes, the new discovered one left out.
+    const std::vector<std::string> eight{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4",
+                                         "10.0.0.5", "10.0.0.6", "10.0.0.7", "100.96.8.10"};
+    rwn::viewer::HostDirectory full;
+    full.add(paired_host(eight));
+    RWN_CHECK(full.candidates(id, forged) == eight);
+    // A discovered address already stored still goes first.
+    forged.insert(forged.begin(), discovered(paired_host_device, ipv4(10, 0, 0, 5)));
+    RWN_CHECK((full.candidates(id, forged) ==
+               std::vector<std::string>{"10.0.0.5", "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.6",
+                                        "10.0.0.7", "100.96.8.10"}));
+}
+
+// Fix r1 M1: a route is an address the status and desktop connects accept
+// (parse_private_ipv4): private LAN, 100.64/10 or loopback. 169.254/16 is
+// admissible to a host listener but is never a route.
+void host_directory_routes_exclude_link_local() {
+    RWN_CHECK(!rwn::viewer::valid_route_ipv4("169.254.1.2"));
+    for (const auto* route : {"10.0.0.1", "172.16.0.1", "192.168.0.15", "100.96.8.10", "127.0.0.1"})
+        RWN_CHECK(rwn::viewer::valid_route_ipv4(route));
+    const std::string id(paired_host_id);
+    rwn::viewer::HostDirectory directory;
+    directory.add(paired_host({"192.168.0.15"}));
+    RWN_CHECK((directory.candidates(id, {discovered(paired_host_device, ipv4(169, 254, 1, 2)),
+                                         discovered(paired_host_device, ipv4(192, 168, 0, 20))}) ==
+               std::vector<std::string>{"192.168.0.20", "192.168.0.15"}));
+    bool rejected = false;
+    try {
+        directory.record_success(id, "169.254.1.2");
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    RWN_CHECK(rejected);
+    const TrustRegistryDirectory files("hosts-link-local");
+    const auto path = files.root() / "hosts.json";
+    write_trust_file(path, hosts_document(host_json(R"(["169.254.1.2"])")));
+    RWN_CHECK(hosts_load_rejects(path));
+}
+
+// Fix r1 M2: only an error before the host proved the pairing moves on to
+// the next route; the host's own answer after that is final.
+void connect_first_route_retries_only_before_the_host_is_verified() {
+    const std::vector<std::string> routes{"10.0.0.1", "10.0.0.2", "10.0.0.3"};
+    const auto never = [] { return false; };
+    std::vector<std::string> tried;
+    // Unreachable, then wrong pins: both before verification.
+    const auto reached = rwn::viewer::connect_first_route(routes, never, [&](const std::string& route, bool&) {
+        tried.push_back(route);
+        if (route != "10.0.0.3") throw std::runtime_error("unreachable");
+        return route;
+    });
+    RWN_CHECK(reached == "10.0.0.3" && tried == routes);
+    // Verified, then refused: final, the next route is not tried.
+    tried.clear();
+    std::string error;
+    try {
+        static_cast<void>(rwn::viewer::connect_first_route(routes, never, [&](const std::string& route, bool& verified) {
+            tried.push_back(route);
+            verified = true;
+            throw std::runtime_error("TLS desktop admission rejected");
+            return route;
+        }));
+    } catch (const std::runtime_error& failure) {
+        error = failure.what();
+    }
+    RWN_CHECK(error == "TLS desktop admission rejected" && tried == std::vector<std::string>{"10.0.0.1"});
+    // Stopped: final.
+    tried.clear();
+    bool stopped = false;
+    try {
+        static_cast<void>(rwn::viewer::connect_first_route(routes, [] { return true; },
+                                                           [&](const std::string& route, bool&) -> std::string {
+                                                               tried.push_back(route);
+                                                               throw std::runtime_error("cancelled");
+                                                           }));
+    } catch (const std::runtime_error&) {
+        stopped = true;
+    }
+    RWN_CHECK(stopped && tried.size() == 1);
+    // Every route fails before verification: the last error, at most 8 tried.
+    tried.clear();
+    std::vector<std::string> many;
+    for (unsigned last = 1; last <= 12; ++last) many.push_back("10.0.1." + std::to_string(last));
+    error.clear();
+    try {
+        static_cast<void>(rwn::viewer::connect_first_route(many, never, [&](const std::string& route, bool&) -> std::string {
+            tried.push_back(route);
+            throw std::runtime_error("unreachable " + route);
+        }));
+    } catch (const std::runtime_error& failure) {
+        error = failure.what();
+    }
+    RWN_CHECK(tried.size() == rwn::viewer::maximum_connect_candidates && error == "unreachable 10.0.1.8");
+}
+
+// Fix r1 M5: the routes come from hosts.json as it is at each connect.
+void paired_host_routes_reread_the_directory() {
+    const TrustRegistryDirectory files("hosts-routes");
+    const auto path = files.root() / "hosts.json";
+    const std::string id(paired_host_id);
+    rwn::viewer::HostDirectory hosts;
+    hosts.add(paired_host({"192.168.0.15"}));
+    hosts.save(path);
+    RWN_CHECK((rwn::viewer::paired_host_routes(path, id, {}) == std::vector<std::string>{"192.168.0.15"}));
+    // Another viewer remembered a new route (a DHCP change) since.
+    hosts.record_success(id, "192.168.0.31");
+    hosts.save(path);
+    RWN_CHECK((rwn::viewer::paired_host_routes(path, id, {discovered(paired_host_device, ipv4(192, 168, 0, 40))}) ==
+               std::vector<std::string>{"192.168.0.40", "192.168.0.31", "192.168.0.15"}));
+    // A record that is gone fails closed.
+    rwn::viewer::HostDirectory{}.save(path);
+    bool gone = false;
+    try {
+        static_cast<void>(rwn::viewer::paired_host_routes(path, id, {}));
+    } catch (const std::invalid_argument&) {
+        gone = true;
+    }
+    RWN_CHECK(gone);
+}
+
+// Fix r1 M7: a failed save of hosts.json names that file.
+void host_directory_save_errors_name_the_hosts_file() {
+    const TrustRegistryDirectory files("hosts-save-error");
+    const auto path = files.root() / "hosts.json";
+    std::filesystem::create_directory(path);  // cannot be replaced by a file
+    rwn::viewer::HostDirectory hosts;
+    hosts.add(paired_host({"192.168.0.15"}));
+    std::string error;
+    try {
+        hosts.save(path);
+    } catch (const std::runtime_error& failure) {
+        error = failure.what();
+    }
+    RWN_CHECK(!error.empty());
+    RWN_CHECK(error.find("trusted devices") == std::string::npos);
+    RWN_CHECK(error.find("paired hosts file") != std::string::npos);
+    RWN_CHECK(files.entry_count() == 1);  // no temporary file left behind
 }
 
 void dns_sd_discovery_accepts_only_the_host_shape() {
@@ -6868,6 +7019,13 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
                host_directory_caps_addresses_at_8_most_recent_first);
     runner.run("host directory file is strict and round-trips", host_directory_file_is_strict_and_round_trips);
     runner.run("DNS-SD discovery accepts only the host shape", dns_sd_discovery_accepts_only_the_host_shape);
+    runner.run("host directory forged discovery keeps every stored route",
+               host_directory_forged_discovery_keeps_every_stored_route);
+    runner.run("host directory routes exclude link-local", host_directory_routes_exclude_link_local);
+    runner.run("connect first route retries only before the host is verified",
+               connect_first_route_retries_only_before_the_host_is_verified);
+    runner.run("paired host routes reread the directory", paired_host_routes_reread_the_directory);
+    runner.run("host directory save errors name the hosts file", host_directory_save_errors_name_the_hosts_file);
     runner.run("host storage rejects wider access, foreign owner and reparse points",
                host_storage_rejects_wider_access_foreign_owner_and_reparse_points);
     runner.run("trust registry save survives a briefly open target",

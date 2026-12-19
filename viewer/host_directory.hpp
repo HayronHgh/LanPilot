@@ -11,12 +11,15 @@
 #include "rwn/platform/windows/dns_sd_discovery.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,7 +51,8 @@ struct PairedHost {
     friend bool operator==(const PairedHost&, const PairedHost&) = default;
 };
 
-// True for an admissible_source_ipv4 address in strict dotted form
+// True for a route: private LAN, 100.64/10 or loopback (is_enrollment_ipv4,
+// what parse_private_ipv4 accepts; not 169.254/16) in strict dotted form
 // ("192.168.0.15": no leading zeros, no spaces, four parts).
 [[nodiscard]] bool valid_route_ipv4(std::string_view address) noexcept;
 [[nodiscard]] std::string ipv4_text(const std::array<std::byte, 4>& address);
@@ -81,13 +85,14 @@ public:
     // A connect through `address` verified this pairing: it becomes the
     // most recent address (at most 8 kept). Only the address list changes.
     // Throws std::invalid_argument for an unknown pairing or an address
-    // that is not an admissible IPv4.
+    // that is not a route (valid_route_ipv4).
     void record_success(const std::string& pairing_id, std::string address);
 
-    // Addresses to try, in order, at most 8: the discovered address of this
+    // Addresses to try, in order, at most 8: ONE discovered address of this
     // host's device id (by stored address when the id is unknown), then the
     // stored addresses with private LAN before 100.64/10 (each most recent
-    // first). Discovered addresses that are not admissible are ignored.
+    // first). Every stored address keeps its slot: a new discovered one is
+    // left out of a record with 8. Discovered non-routes are ignored.
     // Throws std::invalid_argument for an unknown pairing.
     [[nodiscard]] std::vector<std::string> candidates(const std::string& pairing_id,
                                                       const std::vector<DiscoveredHost>& discovered) const;
@@ -108,6 +113,37 @@ private:
     bool legacy_imported_{};
     std::optional<std::string> legacy_pending_;
 };
+
+// Connects through the first of `routes` that reaches this pairing's host,
+// trying at most maximum_connect_candidates of them in order.
+// attempt(route, verified) connects through one route and sets `verified`
+// once the host there has proven it holds this pairing (the TLS handshake
+// with the pairing's pins succeeded). Only an error before that moves on to
+// the next route. An error after it (the host refused, granted less, ended
+// the session) is the host's answer and is final, as is any error once
+// stopped() is true. Otherwise the last route's error is rethrown.
+template <typename Attempt, typename Stopped>
+auto connect_first_route(const std::vector<std::string>& routes, Stopped&& stopped, Attempt&& attempt) {
+    if (routes.empty()) throw std::runtime_error("No address is known for this Windows host.");
+    std::exception_ptr last;
+    const auto count = std::min(routes.size(), maximum_connect_candidates);
+    for (std::size_t index = 0; index < count; ++index) {
+        bool verified = false;
+        try {
+            return attempt(routes[index], verified);
+        } catch (const std::exception&) {
+            if (verified || stopped()) throw;
+            last = std::current_exception();
+        }
+    }
+    std::rethrow_exception(last);
+}
+
+// The candidates for `pairing_id` from hosts.json as it is now, read again
+// on every call so a reconnect tries the routes remembered since.
+[[nodiscard]] std::vector<std::string> paired_host_routes(const std::filesystem::path& hosts_file,
+                                                          const std::string& pairing_id,
+                                                          const std::vector<DiscoveredHost>& discovered);
 
 // ---- the current user's directory (Windows) ----
 

@@ -163,11 +163,10 @@ struct ViewerLaunchOptions {
         rwn::viewer::D3D11ScaleMode::fit};
     std::filesystem::path visual_trace_path;
     // --connect-host: a paired Windows host reached by any of its candidate
-    // addresses. tls_endpoint is then its paired label and desktop port.
+    // addresses. tls_endpoint is then its paired label and desktop port;
+    // the routes and the journal directory are read at each connect.
     struct PairedHostRoute {
         std::string pairing_id;
-        std::filesystem::path journal;
-        std::vector<std::string> candidates;
     };
     std::optional<PairedHostRoute> paired_host;
 };
@@ -196,10 +195,10 @@ ViewerLaunchOptions paired_host_options(const std::wstring_view pairing_id, cons
     const auto directory = rwn::viewer::open_host_directory();
     const auto* host = directory.find(id);
     if (!host) throw std::runtime_error("This Windows host is not paired. Pair with it first.");
-    ViewerLaunchOptions::PairedHostRoute route{id, rwn::viewer::host_journal_directory(directory, id), {}};
+    const auto journal = rwn::viewer::host_journal_directory(directory, id);
     win::WindowsLanConnection connection;
     {
-        auto file = win::enrollment_journal_at(route.journal, win::EnrollmentScope::user);
+        auto file = win::enrollment_journal_at(journal, win::EnrollmentScope::user);
         auto ids = win::enrollment_identity_store();
         auto verifier = win::enrollment_pairing_verifier();
         connection = win::saved_windows_lan_connection(*file, *ids, *verifier);
@@ -209,7 +208,6 @@ ViewerLaunchOptions paired_host_options(const std::wstring_view pairing_id, cons
     const auto tag = rwn::transport::pairing_tag(connection.options.exclusive_root_der);
     if (rwn::transport::pairing_id(tag) != id || connection.endpoint.host != host->label_ipv4)
         throw std::runtime_error("The saved pairing for this Windows host is damaged. Pair with it again.");
-    route.candidates = directory.candidates(id, rwn::viewer::discover_hosts(std::chrono::milliseconds{1500}));
     ViewerLaunchOptions options;
     options.tls = options.native_status = options.windows_lan = true;
     options.exact_only = options.visual_protocol = options.raw_rect_experimental = true;
@@ -222,7 +220,7 @@ ViewerLaunchOptions paired_host_options(const std::wstring_view pairing_id, cons
     // does not read a selector.
     if (host->selector) options.tls_options.pairing_tag = tag;
     options.tls_options.connect_timeout = rwn::viewer::route_connect_timeout;
-    options.paired_host = std::move(route);
+    options.paired_host = ViewerLaunchOptions::PairedHostRoute{id};
     return options;
 }
 
@@ -3389,13 +3387,21 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                     if(options.paired_host){
                         namespace win=rwn::platform::windows;
                         const auto& route=*options.paired_host;
+                        // Read again for every connect and reconnect: routes
+                        // remembered since (a DHCP change) and an imported
+                        // journal that moved under hosts\ after its first
+                        // verified connect.
+                        const auto journal=rwn::viewer::host_journal_directory(
+                            rwn::viewer::HostDirectory::load(rwn::viewer::hosts_file()),route.pairing_id);
+                        const auto candidates=rwn::viewer::paired_host_routes(rwn::viewer::hosts_file(),
+                            route.pairing_id,rwn::viewer::discover_hosts(std::chrono::milliseconds{1500}));
                         auto routed=rwn::viewer::connect_paired_windows_host(options.tls_options,options.tls_endpoint,
-                            route.candidates,options.interactive,
+                            candidates,options.interactive,
                             [&](const win::SchannelFallbackClientOptions& attempt,const rwn::transport::TransportEndpoint& via){
                                 // The status port is reached through the same
                                 // address; the record checked is the label's.
                                 const auto status=rwn::platform::enrollment::parse_private_ipv4(via.host);
-                                auto file=win::enrollment_journal_at(route.journal,win::EnrollmentScope::user);
+                                auto file=win::enrollment_journal_at(journal,win::EnrollmentScope::user);
                                 auto keys=win::enrollment_key_store();auto ids=win::enrollment_identity_store();
                                 auto verifier=win::enrollment_pairing_verifier();
                                 return win::refresh_native_credentials(attempt,options.tls_endpoint,*file,*keys,*ids,

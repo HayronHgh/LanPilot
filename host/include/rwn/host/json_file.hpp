@@ -310,5 +310,8 @@ inline void append_string(std::string& out, const std::string_view value) {
 // leaves the old file or the new one; on failure the temporary file is
 // removed and std::runtime_error is thrown.
 void replace(const std::filesystem::path& path, std::string_view bytes);
+// The same, for a file other than trusted-devices.json: a failure throws
+// std::runtime_error naming `subject` instead of the trusted devices file.
+void replace(const std::filesystem::path& path, std::string_view bytes, std::string_view subject);
 
 }  // namespace rwn::host::json_file
