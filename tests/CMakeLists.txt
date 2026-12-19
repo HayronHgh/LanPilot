@@ -37,6 +37,11 @@ endif()
 if(TARGET rwn-enrollment-key-probe)
   add_test(NAME lanpilot-native-enrollment-key COMMAND rwn-enrollment-key-probe)
   set_tests_properties(lanpilot-native-enrollment-key PROPERTIES LABELS "workflow;security" TIMEOUT 30)
+  if(APPLE)
+    # Hosted macOS Keychain enrollment has finished just below 30 seconds
+    # on a successful run and hit that limit on slower runners.
+    set_tests_properties(lanpilot-native-enrollment-key PROPERTIES TIMEOUT 60)
+  endif()
 endif()
 if(TARGET rwn-enrollment-pairing-probe)
   add_test(NAME lanpilot-native-enrollment-pairing COMMAND rwn-enrollment-pairing-probe)
