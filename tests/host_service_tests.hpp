@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -472,6 +473,32 @@ inline void helper_backoff_doubles_to_30s() {
     RWN_CHECK((delays == std::vector<std::chrono::seconds>{1s, 2s, 4s, 8s, 16s, 30s, 30s, 30s}));
     backoff.reset();
     RWN_CHECK(backoff.next() == 1s);
+}
+
+// ---- fix round 1 ----------------------------------------------------------------
+
+// I1: a logon, logoff or console connect in the console session restarts the
+// helper (its tray user and consent pipe are fixed at start); nothing else does.
+inline void helper_restarts_on_console_session_changes() {
+    using rwn::host::SessionChange;
+    using rwn::host::should_restart_helper;
+    constexpr std::uint32_t console = 3;
+    constexpr std::uint32_t none = 0xFFFFFFFFU;
+    for (const auto event : {SessionChange::logon, SessionChange::logoff, SessionChange::console_connect})
+        RWN_CHECK(should_restart_helper(static_cast<std::uint32_t>(event), console, console, console));
+    // Not in the console session, or no helper, or no console.
+    for (const auto event : {SessionChange::logon, SessionChange::logoff, SessionChange::console_connect}) {
+        RWN_CHECK(!should_restart_helper(static_cast<std::uint32_t>(event), 7, console, console));
+        RWN_CHECK(!should_restart_helper(static_cast<std::uint32_t>(event), console, console, std::nullopt));
+        RWN_CHECK(!should_restart_helper(static_cast<std::uint32_t>(event), none, none, console));
+    }
+    // Every other change leaves the helper alone.
+    for (const auto event : {SessionChange::console_disconnect, SessionChange::remote_connect,
+                             SessionChange::remote_disconnect, SessionChange::lock, SessionChange::unlock,
+                             SessionChange::remote_control, SessionChange::create, SessionChange::terminate})
+        RWN_CHECK(!should_restart_helper(static_cast<std::uint32_t>(event), console, console, console));
+    RWN_CHECK(!should_restart_helper(0, console, console, console));
+    RWN_CHECK(!should_restart_helper(99, console, console, console));
 }
 
 }  // namespace host_service_tests

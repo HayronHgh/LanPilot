@@ -428,8 +428,11 @@ private:
 
 class HostService {
 public:
-    HostService(detail::HostServiceNames names, const HANDLE stop, const HANDLE wake)
+    using SessionEvents = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+    HostService(detail::HostServiceNames names, const HANDLE stop, const HANDLE wake,
+                std::function<SessionEvents()> take_session_events)
         : names_(std::move(names)),
+          take_session_events_(std::move(take_session_events)),
           stop_event_(stop),
           wake_event_(wake),
           kill_event_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
@@ -622,9 +625,16 @@ private:
             const bool hosting = core_.hosting();
             const auto console = WTSGetActiveConsoleSessionId();
             const bool wanted = names_.run_helper && hosting && console != 0xFFFFFFFFU;
-            if (helper_ && (!wanted || helper_->session != console)) {
-                // Hosting off, or the console moved to another session: the
-                // helper follows the console at once.
+            // A logon, logoff or console connect in the console session: the
+            // helper starts again for the user now signed in (I1).
+            bool restart = false;
+            for (const auto& [event, session] : take_session_events_())
+                restart = restart || host::should_restart_helper(event, session, console,
+                                                                 helper_ ? std::optional<std::uint32_t>(helper_->session)
+                                                                         : std::nullopt);
+            if (helper_ && (restart || !wanted || helper_->session != console)) {
+                // Hosting off, the console moved to another session, or its
+                // user changed: the helper follows the console at once.
                 stop_helper();
                 backoff.reset();
                 next_launch = Clock::now();
@@ -665,6 +675,7 @@ private:
     }
 
     detail::HostServiceNames names_;
+    std::function<SessionEvents()> take_session_events_;
     HANDLE stop_event_;
     HANDLE wake_event_;
     Handle kill_event_;
@@ -690,6 +701,10 @@ struct ServiceState {
     Handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     Handle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     int exit_code{};
+    // SERVICE_CONTROL_SESSIONCHANGE (event type, session id), taken by the
+    // supervisor.
+    std::mutex session_events_mutex;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> session_events;
 };
 
 ServiceState* running_service{};
@@ -707,7 +722,8 @@ void report_status(ServiceState& state, const DWORD current, const DWORD exit_co
     SetServiceStatus(state.status_handle, &state.status);
 }
 
-DWORD WINAPI control_handler(const DWORD control, DWORD, LPVOID, const LPVOID context) {
+DWORD WINAPI control_handler(const DWORD control, const DWORD event_type, const LPVOID event_data,
+                             const LPVOID context) {
     auto& state = *static_cast<ServiceState*>(context);
     switch (control) {
         case SERVICE_CONTROL_STOP:
@@ -716,6 +732,13 @@ DWORD WINAPI control_handler(const DWORD control, DWORD, LPVOID, const LPVOID co
             SetEvent(state.stop.value);
             return NO_ERROR;
         case SERVICE_CONTROL_SESSIONCHANGE:
+            if (event_data) {
+                const auto* notification = static_cast<const WTSSESSION_NOTIFICATION*>(event_data);
+                std::lock_guard lock(state.session_events_mutex);
+                // Bounded: the supervisor drains it at least every 2 s.
+                if (state.session_events.size() < 64)
+                    state.session_events.emplace_back(event_type, notification->dwSessionId);
+            }
             SetEvent(state.wake.value);
             return NO_ERROR;
         case SERVICE_CONTROL_INTERROGATE:
@@ -736,7 +759,10 @@ void WINAPI service_main(DWORD, LPWSTR*) {
     DWORD exit_code = NO_ERROR;
     try {
         detail::set_host_event_source(state.names.event_source);
-        HostService service(state.names, state.stop.value, state.wake.value);
+        HostService service(state.names, state.stop.value, state.wake.value, [&state] {
+            std::lock_guard lock(state.session_events_mutex);
+            return std::exchange(state.session_events, {});
+        });
         report_status(state, SERVICE_RUNNING);
         service.run();
         if (service.failed_) exit_code = 2;

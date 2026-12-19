@@ -6996,6 +6996,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("management caller must be the console user",
                host_service_tests::management_caller_must_be_the_console_user);
     runner.run("helper backoff doubles to 30 s", host_service_tests::helper_backoff_doubles_to_30s);
+    runner.run("helper restarts on console session changes",
+               host_service_tests::helper_restarts_on_console_session_changes);
     runner.run("visual session end round-trips and rejects unknown reason",
                visual_session_end_round_trips_and_rejects_unknown_reason);
     runner.run("viewer reconnects only after ordinary session ends",

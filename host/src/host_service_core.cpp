@@ -620,6 +620,15 @@ bool HostServiceCore::hosting() noexcept {
     }
 }
 
+bool should_restart_helper(const std::uint32_t event, const std::uint32_t event_session,
+                           const std::uint32_t console_session,
+                           const std::optional<std::uint32_t> helper_session) noexcept {
+    if (!helper_session || console_session == 0xFFFFFFFFU || event_session != console_session) return false;
+    return event == static_cast<std::uint32_t>(SessionChange::logon) ||
+           event == static_cast<std::uint32_t>(SessionChange::logoff) ||
+           event == static_cast<std::uint32_t>(SessionChange::console_connect);
+}
+
 std::chrono::seconds HelperBackoff::next() noexcept {
     const auto delay = next_;
     next_ = std::min(next_ * 2, maximum);

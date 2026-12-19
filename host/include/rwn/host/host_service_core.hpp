@@ -217,6 +217,30 @@ private:
     std::optional<time_point> last_secure_attention_;
 };
 
+// SERVICE_CONTROL_SESSIONCHANGE event types (the WTS_* values).
+enum class SessionChange : std::uint32_t {
+    console_connect = 1,
+    console_disconnect = 2,
+    remote_connect = 3,
+    remote_disconnect = 4,
+    logon = 5,
+    logoff = 6,
+    lock = 7,
+    unlock = 8,
+    remote_control = 9,
+    create = 10,
+    terminate = 11,
+};
+
+// Whether a session change restarts the running helper (in helper_session):
+// a logon, logoff or console connect in the active console session. The
+// helper takes its tray user and consent pipe when it starts, so it must
+// start again for the user now signed in; the grace survives in the service.
+// A move of the console to another session is handled by the caller.
+[[nodiscard]] bool should_restart_helper(std::uint32_t event, std::uint32_t event_session,
+                                         std::uint32_t console_session,
+                                         std::optional<std::uint32_t> helper_session) noexcept;
+
 // The service's restart delay for the helper: 1 s, doubling to 30 s. reset()
 // after a session change or a helper that ran long enough.
 class HelperBackoff {
