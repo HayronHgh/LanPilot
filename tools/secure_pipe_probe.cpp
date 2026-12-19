@@ -38,6 +38,8 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+#include <imm.h>
+#include <oleacc.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -447,6 +449,7 @@ public:
     PrivateDesktop& operator=(const PrivateDesktop&) = delete;
     // "<window station>\<desktop>" for STARTUPINFOW::lpDesktop.
     [[nodiscard]] const std::wstring& qualified_name() const noexcept { return qualified_; }
+    [[nodiscard]] HDESK handle() const noexcept { return desktop_; }
 
 private:
     std::wstring name_, qualified_;
@@ -642,6 +645,61 @@ bool has_label(const std::vector<std::wstring>& texts, const std::wstring_view t
     return std::ranges::find(texts, text) != texts.end();
 }
 
+// The child labels, in creation (reading) order.
+std::vector<HWND> label_windows(const HWND window) {
+    std::vector<HWND> found;
+    for (HWND child = FindWindowExW(window, nullptr, nullptr, nullptr); child;
+         child = FindWindowExW(window, child, nullptr, nullptr))
+        found.push_back(child);
+    return found;
+}
+
+// What MSAA reports for a label (fix round 1, I1): role and state.
+struct AccessibleInfo {
+    LONG role{-1};
+    LONG state{};
+};
+
+// The tray's desktop (the private one, or null for the probe's own). COM
+// gives a thread windows, and a thread with windows cannot change desktop,
+// so each query runs on a short thread of its own on that desktop.
+HDESK msaa_desktop{};
+
+AccessibleInfo accessible_info(const HWND control) {
+    AccessibleInfo info;
+    std::thread([&info, control] {
+        if (msaa_desktop && !SetThreadDesktop(msaa_desktop)) return;
+        if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return;
+        IAccessible* object{};
+        if (SUCCEEDED(AccessibleObjectFromWindow(control, static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible,
+                                                 reinterpret_cast<void**>(&object))) &&
+            object) {
+            VARIANT self{};
+            self.vt = VT_I4;
+            self.lVal = CHILDID_SELF;
+            VARIANT value{};
+            if (SUCCEEDED(object->get_accRole(self, &value)) && value.vt == VT_I4) info.role = value.lVal;
+            VariantClear(&value);
+            if (SUCCEEDED(object->get_accState(self, &value)) && value.vt == VT_I4) info.state = value.lVal;
+            VariantClear(&value);
+            object->Release();
+        }
+        CoUninitialize();
+    }).join();
+    return info;
+}
+
+// Waits up to `limit` for `control`'s MSAA state to satisfy `wanted`.
+template <typename Wanted>
+bool wait_state(const HWND control, Wanted&& wanted, const std::chrono::milliseconds limit = 1500ms) {
+    const auto until = std::chrono::steady_clock::now() + limit;
+    do {
+        if (wanted(accessible_info(control).state)) return true;
+        std::this_thread::sleep_for(25ms);
+    } while (std::chrono::steady_clock::now() < until);
+    return false;
+}
+
 // A key press and release as the window's queue would see it.
 void key(const HWND window, const UINT vk) {
     PostMessageW(window, WM_KEYDOWN, vk, 1);
@@ -661,6 +719,8 @@ int tray_prompt_probe(const bool visible) {
         // Declared first so that it outlives every child started on it.
         std::optional<PrivateDesktop> desktop;
         if (!visible) desktop.emplace();
+        // Fix round 1 (I1): MSAA queries run on short threads on the tray's desktop.
+        msaa_desktop = desktop ? desktop->handle() : nullptr;
         const std::wstring child_desktop = desktop ? desktop->qualified_name() : std::wstring{};
         const auto me = win::OwnedSid::current_user();
         const auto pipe_name = unique_pipe_name(L"Tray");
@@ -741,6 +801,26 @@ int tray_prompt_probe(const bool visible) {
             check(labels.front() == ui::format(ui::Str::consent_title, L"Probe Laptop") &&
                       labels.back() == ui::text(ui::Str::consent_accept),
                   "labels read in visual order");
+            // Fix round 1 (I1): screen readers get roles and states, not
+            // only names: the texts, the checkbox (unchecked) and two
+            // focusable push buttons, nothing focused before a click.
+            {
+                const auto controls = label_windows(prompt);
+                check(controls.size() == 6U, "six labels on a desktop request");
+                const std::array<LONG, 6> roles{ROLE_SYSTEM_STATICTEXT, ROLE_SYSTEM_STATICTEXT,
+                                                ROLE_SYSTEM_CHECKBUTTON, ROLE_SYSTEM_STATICTEXT,
+                                                ROLE_SYSTEM_PUSHBUTTON,  ROLE_SYSTEM_PUSHBUTTON};
+                for (std::size_t i = 0; i < roles.size(); ++i)
+                    check(accessible_info(controls[i]).role == roles[i], "each label has its MSAA role");
+                const auto box = accessible_info(controls[2]).state;
+                check((box & STATE_SYSTEM_FOCUSABLE) != 0 && (box & STATE_SYSTEM_CHECKED) == 0,
+                      "the checkbox is focusable and unchecked");
+                for (const auto index : {4U, 5U}) {
+                    const auto state = accessible_info(controls[index]).state;
+                    check((state & STATE_SYSTEM_FOCUSABLE) != 0 && (state & STATE_SYSTEM_FOCUSED) == 0,
+                          "the buttons are focusable, not focused before a click");
+                }
+            }
             for (const auto key : {VK_RETURN, VK_SPACE}) {
                 PostMessageW(prompt, WM_KEYDOWN, key, 0);
                 PostMessageW(prompt, WM_CHAR, key == VK_RETURN ? L'\r' : L' ', 0);
@@ -771,6 +851,16 @@ int tray_prompt_probe(const bool visible) {
             const auto shown =
                 ask({.id = 2, .device_name = "Probe Laptop", .wants_input = false, .pairing = false, .comparison = {}});
             armed_click(shown, HostTrayTarget::always_accept);
+            // I1: the checkbox's MSAA state follows it (CHECKED), and back.
+            const auto box = label_windows(shown.window).at(2);
+            check(wait_state(box, [](const LONG state) { return (state & STATE_SYSTEM_CHECKED) != 0; }),
+                  "the checkbox reports CHECKED once ticked");
+            click(shown.window, HostTrayTarget::always_accept);
+            check(wait_state(box, [](const LONG state) { return (state & STATE_SYSTEM_CHECKED) == 0; }),
+                  "and unchecked once cleared");
+            click(shown.window, HostTrayTarget::always_accept);
+            check(wait_state(box, [](const LONG state) { return (state & STATE_SYSTEM_CHECKED) != 0; }),
+                  "and CHECKED again");
             click(shown.window, HostTrayTarget::accept);
             const auto reply = next_reply(*pipe, 3s);
             check(reply && *reply == host::ConsentReply{.id = 2, .accept = true, .always_accept = true},
@@ -805,7 +895,8 @@ int tray_prompt_probe(const bool visible) {
             check(IsWindowVisible(shown.window), "prompt still open after Enter");
             key(shown.window, VK_SPACE);
             const auto reply = next_reply(*pipe, 3s);
-            check(reply && *reply == host::ConsentReply{.id = 11, .accept = false, .always_accept = false},
+            check(reply && *reply == host::ConsentReply{.id = 11, .accept = false, .always_accept = false} &&
+                      std::chrono::steady_clock::now() - shown.seen < 2500ms,
                   "the focus starts on 拒絕: Space declines");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
@@ -836,6 +927,63 @@ int tray_prompt_probe(const bool visible) {
             const auto reply = next_reply(*pipe, 3s);
             check(reply && *reply == host::ConsentReply{.id = 13, .accept = true, .always_accept = true},
                   "Space ticks 一律接受 and Tab follows the visual order");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+        }
+        // Fix round 1 (M1): Escape on a prompt that holds the keyboard declines.
+        {
+            const auto shown =
+                ask({.id = 15, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
+            wait_armed(shown);
+            click(shown.window, HostTrayTarget::body);
+            key(shown.window, VK_ESCAPE);
+            const auto reply = next_reply(*pipe, 3s);
+            // The fixture's prompts reject by themselves after 3 s: the reply
+            // must come well before that to be Escape's.
+            check(reply && *reply == host::ConsentReply{.id = 15, .accept = false, .always_accept = false} &&
+                      std::chrono::steady_clock::now() - shown.seen < 2500ms,
+                  "Escape declines (not the timeout)");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+        }
+        // Fix round 1 (M3, I1): every time the keyboard comes to the prompt
+        // the focus is on 拒絕, never left on 接受, and MSAA says so.
+        {
+            const auto shown =
+                ask({.id = 16, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
+            wait_armed(shown);
+            const auto controls = label_windows(shown.window);
+            check(controls.size() == 6U, "six labels");
+            const auto focused = [](const LONG state) { return (state & STATE_SYSTEM_FOCUSED) != 0; };
+            const auto unfocused = [](const LONG state) { return (state & STATE_SYSTEM_FOCUSED) == 0; };
+            click(shown.window, HostTrayTarget::body);
+            check(wait_state(controls[4], focused) && wait_state(controls[5], unfocused),
+                  "MSAA: 拒絕 is focused after the click");
+            key(shown.window, VK_RIGHT);  // -> 接受
+            check(wait_state(controls[5], focused) && wait_state(controls[4], unfocused),
+                  "MSAA: the focus moves to 接受");
+            click(shown.window, HostTrayTarget::body);  // the keyboard comes back
+            check(wait_state(controls[4], focused) && wait_state(controls[5], unfocused),
+                  "a new click puts the focus back on 拒絕");
+            key(shown.window, VK_SPACE);
+            const auto reply = next_reply(*pipe, 3s);
+            check(reply && *reply == host::ConsentReply{.id = 16, .accept = false, .always_accept = false} &&
+                      std::chrono::steady_clock::now() - shown.seen < 2500ms,
+                  "Space after the focus came back declines (not the timeout)");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+        }
+        // Fix round 1 (M5): an idle prompt repaints when its countdown's
+        // second changes, not five times a second.
+        {
+            const auto shown =
+                ask({.id = 17, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
+            std::this_thread::sleep_for(200ms);
+            const auto before = reinterpret_cast<std::uintptr_t>(GetPropW(shown.window, host_tray_paint_count_property));
+            std::this_thread::sleep_for(1500ms);
+            const auto after = reinterpret_cast<std::uintptr_t>(GetPropW(shown.window, host_tray_paint_count_property));
+            check(before > 0U, "the fixture counts the prompt's paints");
+            check(after > before && after - before <= 3U, "an idle prompt repaints once per second");
+            click(shown.window, HostTrayTarget::decline);
+            const auto reply = next_reply(*pipe, 3s);
+            check(reply && reply->id == 17 && !reply->accept, "prompt declines");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
         // A pairing is approved only by a click: Space and Enter on the
@@ -1011,7 +1159,18 @@ int tray_prompt_probe(const bool visible) {
                 check(again != nullptr, "bar shown");
                 key(again, VK_SPACE);
                 check(!next_reply(*pipe, 300ms).has_value(), "keys before a click on the bar do nothing");
+                // I1: 中斷 is a push button for MSAA, the texts static text.
+                const auto controls = label_windows(again);
+                check(controls.size() == 3U && accessible_info(controls[0]).role == ROLE_SYSTEM_STATICTEXT &&
+                          accessible_info(controls[1]).role == ROLE_SYSTEM_STATICTEXT &&
+                          accessible_info(controls[2]).role == ROLE_SYSTEM_PUSHBUTTON,
+                      "the bar's labels have their MSAA roles");
                 click(again, HostTrayTarget::body);
+                check(wait_state(controls[2], [](const LONG state) { return (state & STATE_SYSTEM_FOCUSED) != 0; }),
+                      "MSAA: 中斷 is focused after a click on the bar");
+                // Fix round 1 (M4): only Space presses 中斷.
+                key(again, VK_RETURN);
+                check(!next_reply(*pipe, 500ms).has_value() && IsWindowVisible(again), "Enter does not press 中斷");
                 key(again, VK_SPACE);
                 const auto by_key = next_reply(*pipe, 3s);
                 check(by_key && *by_key == host::ConsentReply{.id = 0, .accept = false, .always_accept = false},
@@ -1065,7 +1224,9 @@ int tray_prompt_probe(const bool visible) {
                      "click_accept=1 always_accept=1 decline=1 timeout_reject=1 pairing=1 no_stacking=1 "
                      "bar_disconnect=id0 single_instance=1 unverified_server_ignored=1 named_labels=1 "
                      "keyboard_after_click=1 default_focus=decline enter_accept=0 pairing_keys_approve=0 "
-                     "bar_drag=1 bar_disconnect_under_1s=1 second_tray_during_prompt=0\n";
+                     "bar_drag=1 bar_disconnect_under_1s=1 second_tray_during_prompt=0 msaa_roles=1 "
+                     "msaa_checked=1 escape_declines=1 focus_reset_on_entry=1 idle_repaint_per_second=1 "
+                     "bar_enter_ignored=1\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "consent_tray=FAIL " << error.what() << '\n';
@@ -1078,6 +1239,11 @@ int fixture_tray(const std::wstring& pipe, const std::wstring& mutex, const std:
     if (mode != L"match" && mode != L"system") return 64;
     const auto seconds = std::stoi(countdown);
     if (seconds < 1 || seconds > 60) return 64;
+    // No input method here: on a fresh desktop with no text-input host,
+    // the IME makes each SetFocus wait about 2 s, which would let the
+    // fixture's 3 s countdown answer before a key does. (The product runs
+    // on the user's desktop, where that host runs.)
+    static_cast<void>(ImmDisableIME(static_cast<DWORD>(-1)));
     const auto image = own_image();
     HostTrayFixture fixture{
         .pipe_name = pipe,

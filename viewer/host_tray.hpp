@@ -83,4 +83,7 @@ enum class HostTrayTarget { accept, decline, always_accept, disconnect, body };
 // Client-area centre of `target` in a prompt or bar window, for the probe's
 // synthetic clicks.
 POINT host_tray_fixture_point(HWND window, HostTrayTarget target);
+// Fixture builds only: the prompt window's WM_PAINT count, as a window
+// property the probe reads (an idle prompt repaints once per second).
+inline constexpr wchar_t host_tray_paint_count_property[] = L"LanPilot.Probe.PromptPaints";
 #endif

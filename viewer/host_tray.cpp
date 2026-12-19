@@ -30,6 +30,8 @@
 #include "rwn/platform/windows/secure_pipe.hpp"
 #include "ui/ui_kit.hpp"
 
+#include <oleacc.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -280,19 +282,41 @@ void draw_wrapped(const HDC dc, RECT rect, const std::wstring_view text, const H
 [[nodiscard]] HFONT name_face(const Scale s) { return ui::font(s, label_font, FW_SEMIBOLD); }
 [[nodiscard]] HFONT small_face(const Scale s) { return ui::font(s, small_font, FW_NORMAL); }
 
-// The comparison's monospace face, one per DPI for the life of the process
+// The comparison's monospace face, one per DPI, until release_code_fonts()
 // (the kit's cache holds only its own face).
+struct CodeFonts {
+    std::mutex mutex;
+    std::map<UINT, HFONT> fonts;
+};
+CodeFonts& code_fonts() {
+    static CodeFonts cache;
+    return cache;
+}
+
 [[nodiscard]] HFONT code_face(const Scale s) {
-    static std::mutex mutex;
-    static std::map<UINT, HFONT> fonts;
-    const std::lock_guard lock(mutex);
-    if (const auto found = fonts.find(s.dpi); found != fonts.end()) return found->second;
+    auto& cache = code_fonts();
+    const std::lock_guard lock(cache.mutex);
+    if (const auto found = cache.fonts.find(s.dpi); found != cache.fonts.end()) return found->second;
     const auto font = CreateFontW(-s.px(code_font), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN,
                                   L"Consolas");
     if (!font) return static_cast<HFONT>(GetStockObject(ANSI_FIXED_FONT));
-    fonts.emplace(s.dpi, font);
+    cache.fonts.emplace(s.dpi, font);
     return font;
+}
+
+[[nodiscard]] std::size_t code_font_count() {
+    auto& cache = code_fonts();
+    const std::lock_guard lock(cache.mutex);
+    return cache.fonts.size();
+}
+
+// M7: frees them; the tray does when it stops, the probe after drawing.
+void release_code_fonts() {
+    auto& cache = code_fonts();
+    const std::lock_guard lock(cache.mutex);
+    for (const auto& [dpi, font] : cache.fonts) DeleteObject(font);
+    cache.fonts.clear();
 }
 
 // ---- drawing ------------------------------------------------------------------
@@ -430,13 +454,26 @@ void paint_bar(const HDC dc, const RECT client, const BarView& v, const Scale s,
 // ---- accessible names ---------------------------------------------------------
 
 // One STATIC label per thing the window draws, in reading (visual) order:
-// its window text is the accessible name, its rectangle where it is drawn.
+// its window text is the accessible name, its rectangle where it is drawn,
+// and its MSAA role and state (set through IAccPropServices, fix round 1
+// I1) say what it stands for: static text, the checkbox or a push button.
+// The labels themselves never take the focus; FOCUSED marks the control
+// the window's own keyboard focus is on.
 struct Label {
     std::wstring text;
     RECT rect{};
+    LONG role{ROLE_SYSTEM_STATICTEXT};
+    LONG state{STATE_SYSTEM_READONLY};
 };
 
+// A control's state: focusable, focused while the window holds the keyboard
+// and its focus is on it, checked for a ticked checkbox.
+[[nodiscard]] LONG control_state(const bool focused, const bool checked = false) {
+    return STATE_SYSTEM_FOCUSABLE | (focused ? STATE_SYSTEM_FOCUSED : 0) | (checked ? STATE_SYSTEM_CHECKED : 0);
+}
+
 std::vector<Label> prompt_labels(const PromptView& v, const PromptLayout& l, const Language language) {
+    const auto focused = [&](const Hit control) { return v.keyboard && v.focus == control; };
     std::vector<Label> labels{{fill_slot(title_key(v.pairing), language, v.name), l.title}};
     if (v.pairing) {
         labels.push_back({std::wstring(ui::text(Str::pairing_compare, language)), l.detail});
@@ -450,45 +487,96 @@ std::vector<Label> prompt_labels(const PromptView& v, const PromptLayout& l, con
         labels.push_back({std::wstring(ui::text(Str::consent_always, language)) +
                               std::wstring(ui::text(Str::status_separator, language)) +
                               std::wstring(ui::text(v.always ? Str::toggle_on : Str::toggle_off, language)),
-                          l.always_row});
+                          l.always_row, ROLE_SYSTEM_CHECKBUTTON,
+                          control_state(focused(Hit::always_accept), v.always)});
     }
     labels.push_back({fill_slot(Str::consent_countdown, language, std::to_wstring(v.seconds)), l.countdown});
-    labels.push_back({std::wstring(ui::text(decline_key(v.pairing), language)), l.decline});
-    labels.push_back({std::wstring(ui::text(accept_key(v.pairing), language)), l.accept});
+    labels.push_back({std::wstring(ui::text(decline_key(v.pairing), language)), l.decline, ROLE_SYSTEM_PUSHBUTTON,
+                      control_state(focused(Hit::decline))});
+    labels.push_back({std::wstring(ui::text(accept_key(v.pairing), language)), l.accept, ROLE_SYSTEM_PUSHBUTTON,
+                      control_state(focused(Hit::accept))});
     return labels;
 }
 
 std::vector<Label> bar_labels(const BarView& v, const BarLayout& l, const Language language) {
     return {{fill_slot(Str::controlled_bar, language, v.name), {l.dot.left, l.label.top, l.label.right, l.label.bottom}},
             {fill_slot(Str::controlled_elapsed, language, clock_text(v.seconds)), l.elapsed},
-            {std::wstring(ui::text(Str::controlled_disconnect, language)), l.disconnect}};
+            {std::wstring(ui::text(Str::controlled_disconnect, language)), l.disconnect, ROLE_SYSTEM_PUSHBUTTON,
+             control_state(v.keyboard)}};
 }
 
-// Creates the labels on first use, then keeps their text and place current.
-void sync_labels(const HWND window, std::vector<HWND>& controls, const std::vector<Label>& labels) {
+// MSAA annotation ids (oleacc.h), spelled out here so no GUID library is
+// needed: CLSID_AccPropServices, IID_IAccPropServices, PROPID_ACC_ROLE,
+// PROPID_ACC_STATE.
+constexpr GUID acc_prop_services_class{0xb5f8350b, 0x0548, 0x48b1, {0xa6, 0xee, 0x88, 0xbd, 0x00, 0xb4, 0xa5, 0xe7}};
+constexpr GUID acc_prop_services_interface{
+    0x6e26e776, 0x04f0, 0x495d, {0x80, 0xe4, 0x33, 0x30, 0x35, 0x2e, 0x31, 0x69}};
+constexpr GUID acc_role{0xcb905ff2, 0x7bd1, 0x4c05, {0xb3, 0xc8, 0xe6, 0xc2, 0x41, 0x36, 0x4d, 0x70}};
+constexpr GUID acc_state{0xa8d4d5b0, 0x0a21, 0x42d0, {0xa5, 0xc0, 0x51, 0x4e, 0x98, 0x4f, 0x45, 0x7b}};
+
+// A label window and the role and state last given to MSAA for it.
+struct LabelControl {
+    HWND window{};
+    LONG role{-1};
+    LONG state{-1};
+};
+
+void annotate(IAccPropServices* accessibility, const HWND window, const MSAAPROPID& property, const LONG value) {
+    VARIANT variant{};
+    variant.vt = VT_I4;
+    variant.lVal = value;
+    static_cast<void>(accessibility->SetHwndProp(window, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property,
+                                                 variant));
+}
+
+// Creates the labels on first use, then keeps their text, place, role and
+// state current. `accessibility` may be null (no COM): names only.
+void sync_labels(const HWND window, std::vector<LabelControl>& controls, const std::vector<Label>& labels,
+                 IAccPropServices* accessibility) {
     if (controls.empty()) {
         for (const auto& label : labels) {
             const auto& r = label.rect;
-            controls.push_back(CreateWindowExW(0, L"STATIC", label.text.c_str(), WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-                                               r.left, r.top, r.right - r.left, r.bottom - r.top, window, nullptr,
-                                               GetModuleHandleW(nullptr), nullptr));
+            controls.push_back({CreateWindowExW(0, L"STATIC", label.text.c_str(), WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+                                                r.left, r.top, r.right - r.left, r.bottom - r.top, window, nullptr,
+                                                GetModuleHandleW(nullptr), nullptr)});
         }
-        return;
     }
     for (std::size_t i = 0; i < controls.size() && i < labels.size(); ++i) {
-        const auto control = controls[i];
-        if (!control) continue;
+        auto& control = controls[i];
+        if (!control.window) continue;
         wchar_t current[512]{};
-        GetWindowTextW(control, current, static_cast<int>(std::size(current)));
-        if (labels[i].text != current) SetWindowTextW(control, labels[i].text.c_str());
+        GetWindowTextW(control.window, current, static_cast<int>(std::size(current)));
+        if (labels[i].text != current) SetWindowTextW(control.window, labels[i].text.c_str());
         RECT bounds{};
-        GetWindowRect(control, &bounds);
+        GetWindowRect(control.window, &bounds);
         MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&bounds), 2);
         const auto& r = labels[i].rect;
         if (!EqualRect(&bounds, &r))
-            SetWindowPos(control, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+            SetWindowPos(control.window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!accessibility) continue;
+        if (control.role != labels[i].role) {
+            annotate(accessibility, control.window, acc_role, labels[i].role);
+            control.role = labels[i].role;
+        }
+        if (control.state != labels[i].state) {
+            annotate(accessibility, control.window, acc_state, labels[i].state);
+            control.state = labels[i].state;
+        }
     }
+}
+
+// Before the labels go: their MSAA annotations go with them.
+void clear_labels(std::vector<LabelControl>& controls, IAccPropServices* accessibility) {
+    if (accessibility) {
+        const MSAAPROPID properties[]{acc_role, acc_state};
+        for (const auto& control : controls)
+            if (control.window && control.role != -1)
+                static_cast<void>(accessibility->ClearHwndProps(control.window, static_cast<DWORD>(OBJID_CLIENT),
+                                                                CHILDID_SELF, properties,
+                                                                static_cast<int>(std::size(properties))));
+    }
+    controls.clear();
 }
 
 // Rounded corners and a theme border where DWM offers them (Windows 11:
@@ -553,6 +641,12 @@ void take_keyboard(const HWND window) {
     const auto size = static_cast<std::ptrdiff_t>(order.size());
     const auto index = found == order.end() ? std::ptrdiff_t{0} : found - order.begin();
     return order[static_cast<std::size_t>(((index + step) % size + size) % size)];
+}
+
+// The control a Space press holds down: the focused one, except a pairing's
+// 相符，配對, which no key approves, so Space shows no press on it (M2).
+[[nodiscard]] Hit space_target(const Hit focus, const bool pairing) {
+    return pairing && focus == Hit::accept ? Hit::none : focus;
 }
 
 // ---- process ------------------------------------------------------------------
@@ -677,6 +771,12 @@ public:
             messages_ = nullptr;
             return false;
         }
+        // MSAA roles and states for the labels (fix round 1, I1); without COM
+        // the labels keep their names only.
+        com_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+        if (FAILED(CoCreateInstance(acc_prop_services_class, nullptr, CLSCTX_INPROC_SERVER, acc_prop_services_interface,
+                                    reinterpret_cast<void**>(&accessibility_))))
+            accessibility_ = nullptr;
         return true;
     }
 
@@ -699,6 +799,12 @@ public:
         messages_ = nullptr;
         CloseHandle(stop_);
         stop_ = nullptr;
+        // After the windows (their labels cleared their annotations).
+        if (accessibility_) accessibility_->Release();
+        accessibility_ = nullptr;
+        if (com_) CoUninitialize();
+        com_ = false;
+        release_code_fonts();  // M7
     }
 
 private:
@@ -719,9 +825,10 @@ private:
         Hit pressed{Hit::none};      // by the mouse
         Hit key_pressed{Hit::none};  // by Space, on the focused control
         Hit focus{Hit::decline};     // never starts on accept
+        long long shown_seconds{-1};  // the countdown second on screen
         bool keyboard{};             // the window holds the keyboard
         Theme theme;
-        std::vector<HWND> labels;
+        std::vector<LabelControl> labels;
     };
     struct Bar {
         HWND window{};
@@ -735,7 +842,7 @@ private:
         POINT drag_from{};    // screen point of the press
         POINT window_from{};  // window origin at the press
         Theme theme;
-        std::vector<HWND> labels;
+        std::vector<LabelControl> labels;
     };
 
     static bool register_class(const HINSTANCE instance, const wchar_t* name, WNDPROC procedure) {
@@ -939,7 +1046,8 @@ private:
         const auto view = prompt_view();
         sync_labels(p.window, p.labels,
                     prompt_labels(view, layout_prompt(client, Scale::for_window(p.window), view.pairing),
-                                  ui::current_language()));
+                                  ui::current_language()),
+                    accessibility_);
     }
 
     void show_prompt(host::ConsentRequest request, const std::uint64_t generation) {
@@ -970,6 +1078,7 @@ private:
         const auto s = Scale::for_window(window);
         prompt_->deadline = Clock::now() + (pairing ? options_.pairing_countdown : options_.countdown);
         prompt_->armed_tick = GetTickCount() + prompt_arm_delay_ms;
+        prompt_->shown_seconds = seconds_left();
         const auto width = s.px(prompt_width);
         const auto height = s.px(pairing ? pairing_prompt_height : prompt_height);
         const auto margin = s.px(screen_margin);
@@ -1020,14 +1129,15 @@ private:
         auto& p = *prompt_;
         if (step != 0) p.focus = next_focus(p.focus, p.request.pairing, step);
         p.key_pressed = Hit::none;
+        sync_prompt();  // MSAA: FOCUSED moves before the focus event
         repaint(p.window);
         // Labels end with decline and accept; a desktop request's checkbox is the third.
         const auto count = p.labels.size();
         const auto index = p.focus == Hit::accept    ? count - 1U
                            : p.focus == Hit::decline ? count - 2U
                                                      : std::size_t{2};
-        if (count >= 3U && p.labels[index])
-            NotifyWinEvent(EVENT_OBJECT_FOCUS, p.labels[index], OBJID_CLIENT, CHILDID_SELF);
+        if (count >= 3U && p.labels[index].window)
+            NotifyWinEvent(EVENT_OBJECT_FOCUS, p.labels[index].window, OBJID_CLIENT, CHILDID_SELF);
     }
 
     [[nodiscard]] Hit prompt_hit(const POINT point) const {
@@ -1063,6 +1173,13 @@ private:
             GetClientRect(window, &client);
             render(window, dc, client, {0, 0}, paint);
             EndPaint(window, &ps);
+#if defined(LANPILOT_TEST_FIXTURES)
+            {
+                // The probe reads how often the prompt repaints.
+                const auto count = reinterpret_cast<std::uintptr_t>(GetPropW(window, host_tray_paint_count_property));
+                SetPropW(window, host_tray_paint_count_property, reinterpret_cast<HANDLE>(count + 1U));
+            }
+#endif
             return 0;
         }
         case WM_DRAWITEM:
@@ -1090,22 +1207,32 @@ private:
             repaint(window);
             // Press and release on the same target.
             if (pressed == Hit::none || pressed != hit) return 0;
-            if (hit == Hit::body)
-                take_keyboard(window);  // a deliberate click: the keyboard may follow
-            else
+            if (hit != Hit::body) {
                 tray->activate_prompt(hit);
+            } else if (GetFocus() == window) {
+                // A new deliberate click while it holds the keyboard: back to
+                // the safe button, as when the keyboard first arrives (M3).
+                prompt.focus = Hit::decline;
+                tray->move_focus(0);
+            } else {
+                take_keyboard(window);  // WM_SETFOCUS puts the focus on 拒絕
+            }
             return 0;
         }
         case WM_CAPTURECHANGED:
             if (reinterpret_cast<HWND>(lparam) != window) prompt.pressed = Hit::none;
             return 0;
         case WM_SETFOCUS:
+            // M3: the keyboard always arrives on the safe button (拒絕 / 取消),
+            // never on 接受 left focused from an earlier visit.
             prompt.keyboard = true;
+            prompt.focus = Hit::decline;
             tray->move_focus(0);
             return 0;
         case WM_KILLFOCUS:
             prompt.keyboard = false;
             prompt.key_pressed = Hit::none;
+            tray->sync_prompt();
             repaint(window);
             return 0;
         case WM_KEYDOWN:
@@ -1125,7 +1252,7 @@ private:
                 tray->move_focus(-1);
                 return 0;
             case VK_SPACE:
-                if ((lparam & (1L << 30)) == 0) prompt.key_pressed = prompt.focus;  // not a repeat
+                if ((lparam & (1L << 30)) == 0) prompt.key_pressed = space_target(prompt.focus, prompt.request.pairing);  // not a repeat
                 break;
             case VK_ESCAPE:
                 tray->answer(false);  // a refusal is always safe
@@ -1151,7 +1278,9 @@ private:
                 // R7.5: no answer before the deadline is a reject.
                 if (Clock::now() >= prompt.deadline) {
                     tray->answer(false);
-                } else {
+                } else if (const auto seconds = tray->seconds_left(); seconds != prompt.shown_seconds) {
+                    // M5: only when the second shown changes, not every tick.
+                    prompt.shown_seconds = seconds;
                     tray->sync_prompt();
                     repaint(window);
                 }
@@ -1184,6 +1313,7 @@ private:
             return 0;
         case WM_DESTROY:
             KillTimer(window, countdown_timer);
+            clear_labels(prompt.labels, tray->accessibility_);
             // Destroyed without an answer (not by the pipe dropping): reject.
             if (!prompt.answered) {
                 prompt.answered = true;
@@ -1192,6 +1322,9 @@ private:
             }
             return 0;
         case WM_NCDESTROY:
+#if defined(LANPILOT_TEST_FIXTURES)
+            RemovePropW(window, host_tray_paint_count_property);
+#endif
             tray->prompt_.reset();
             return DefWindowProcW(window, message, wparam, lparam);
         default:
@@ -1214,7 +1347,8 @@ private:
         RECT client{};
         GetClientRect(b.window, &client);
         sync_labels(b.window, b.labels,
-                    bar_labels(bar_view(), layout_bar(client, Scale::for_window(b.window)), ui::current_language()));
+                    bar_labels(bar_view(), layout_bar(client, Scale::for_window(b.window)), ui::current_language()),
+                    accessibility_);
     }
 
     void show_bar(const std::string& device_name, const std::uint64_t generation) {
@@ -1373,23 +1507,26 @@ private:
             return 0;
         case WM_SETFOCUS:
             bar.keyboard = true;
+            tray->sync_bar();
             repaint(window);
-            if (bar.labels.size() == 3U && bar.labels[2])  // 中斷
-                NotifyWinEvent(EVENT_OBJECT_FOCUS, bar.labels[2], OBJID_CLIENT, CHILDID_SELF);
+            if (bar.labels.size() == 3U && bar.labels[2].window)  // 中斷
+                NotifyWinEvent(EVENT_OBJECT_FOCUS, bar.labels[2].window, OBJID_CLIENT, CHILDID_SELF);
             return 0;
         case WM_KILLFOCUS:
             bar.keyboard = false;
             bar.key_pressed = false;
+            tray->sync_bar();
             repaint(window);
             return 0;
         case WM_KEYDOWN:
-            if (GetFocus() == window && (wparam == VK_SPACE || wparam == VK_RETURN) && (lparam & (1L << 30)) == 0) {
+            // M4: Space only, as everywhere in the tray; Enter presses nothing.
+            if (GetFocus() == window && wparam == VK_SPACE && (lparam & (1L << 30)) == 0) {
                 bar.key_pressed = true;
                 repaint(window);
             }
             return 0;
         case WM_KEYUP:
-            if ((wparam == VK_SPACE || wparam == VK_RETURN) && std::exchange(bar.key_pressed, false) &&
+            if (wparam == VK_SPACE && std::exchange(bar.key_pressed, false) &&
                 GetFocus() == window)
                 tray->disconnect();
             return 0;
@@ -1429,6 +1566,7 @@ private:
             return 0;
         case WM_DESTROY:
             KillTimer(window, elapsed_timer);
+            clear_labels(bar.labels, tray->accessibility_);
             return 0;
         case WM_NCDESTROY:
             tray->bar_.reset();
@@ -1448,6 +1586,8 @@ private:
     std::mutex mutex_;
     std::shared_ptr<win::SecurePipe> pipe_;
     std::uint64_t generation_{};
+    IAccPropServices* accessibility_{};  // MSAA annotations of the labels (UI thread)
+    bool com_{};                         // this thread's COM, released in stop()
 };
 
 #if defined(LANPILOT_TEST_FIXTURES)
@@ -1650,6 +1790,22 @@ void check_prompts(const HDC dc, const Scale s, const Language language, const T
             expect(reading_order(labels), "prompt: labels follow the visual order");
             if (pairing)
                 expect(labels[2].text == code[0] && labels[3].text == code[1], "prompt: the 16 groups are two labels");
+            // I1: the buttons and the checkbox carry MSAA roles and states.
+            {
+                const auto n = labels.size();
+                const bool roles = labels[n - 1].role == ROLE_SYSTEM_PUSHBUTTON &&
+                                   labels[n - 2].role == ROLE_SYSTEM_PUSHBUTTON &&
+                                   labels[n - 3].role == ROLE_SYSTEM_STATICTEXT &&
+                                   labels[0].role == ROLE_SYSTEM_STATICTEXT &&
+                                   (pairing ? labels[2].role == ROLE_SYSTEM_STATICTEXT
+                                            : labels[2].role == ROLE_SYSTEM_CHECKBUTTON &&
+                                                  ((labels[2].state & STATE_SYSTEM_CHECKED) != 0) == view.always);
+                expect(roles, "prompt: labels carry push button, checkbox and text roles");
+                expect((labels[n - 2].state & STATE_SYSTEM_FOCUSED) != 0 &&
+                           (labels[n - 1].state & STATE_SYSTEM_FOCUSED) == 0 &&
+                           (labels[n - 1].state & STATE_SYSTEM_FOCUSABLE) != 0,
+                       "prompt: MSAA marks the focused 拒絕, not 接受");
+            }
             // R5.4: drawn in the theme, light and dark alike.
             Canvas canvas(dc, client.right, client.bottom);
             expect(canvas.ready(), "prompt: off-screen bitmap");
@@ -1784,7 +1940,21 @@ void check_host_tray_layout(const std::function<void(bool, const char*)>& expect
                next_focus(Hit::accept, false, 1) == Hit::always_accept && next_focus(Hit::decline, true, 1) == Hit::accept &&
                next_focus(Hit::accept, true, 1) == Hit::decline && PromptView{}.focus == Hit::decline,
            "prompt: focus order 一律接受, 拒絕, 接受; it starts on 拒絕");
+    // Fix round 1 (M2): Space never holds 相符，配對 down (no pressed look
+    // for a key that does nothing); it does on every other control.
+    expect(space_target(Hit::accept, true) == Hit::none && space_target(Hit::decline, true) == Hit::decline &&
+               space_target(Hit::accept, false) == Hit::accept &&
+               space_target(Hit::always_accept, false) == Hit::always_accept,
+           "prompt: Space shows no press on a pairing's 相符，配對");
     DeleteDC(dc);
+    // Fix round 1 (M7): the comparison fonts (one per DPI drawn above) are
+    // freed, as the tray frees them when it stops.
+    const auto held = code_font_count();
+    const auto objects_before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    release_code_fonts();
+    const auto objects_after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    expect(held == 3U && code_font_count() == 0U && objects_before - objects_after == held,
+           "the comparison fonts are freed (GDI objects returned)");
 }
 
 struct EmbeddedHostTray::Impl {
