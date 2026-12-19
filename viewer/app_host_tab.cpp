@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdint>
 #include <cwctype>
 #include <deque>
 #include <mutex>
@@ -41,6 +42,7 @@ constexpr int empty_card_dip = 64;
 constexpr int toggle_width_dip = 44;
 constexpr int toggle_height_dip = 24;
 constexpr int text_line_dip = 20;  // one wrapped line of 14 DIP text
+constexpr int audio_detail_lines = 2;
 constexpr int status_line_dip = 20;
 constexpr int dot_dip = 8;
 constexpr int info_line_dip = 24;
@@ -263,7 +265,7 @@ HostTabLayout layout_host_tab(const HostTabShape& shape, const Scale scale, cons
         y += scale.px(section_gap_dip);
         const int top = y;
         const int title_h = scale.px(name_line_dip);
-        const int detail_h = scale.px(text_line_dip);
+        const int detail_h = scale.px(text_line_dip * audio_detail_lines);
         const int height = scale.px(card_padding_dip) * 2 + title_h + scale.px(2) + detail_h;
         const int toggle_top = top + (height - toggle_h) / 2;
         out.audio_toggle = {inner_right - room - toggle_w, toggle_top, inner_right - room, toggle_top + toggle_h};
@@ -351,12 +353,26 @@ InstallResult launch_service_install(const HWND owner, const std::atomic_bool& c
     // A refused administrator prompt: nothing ran, nothing changed.
     if (!started) return error == ERROR_CANCELLED ? InstallResult::declined : InstallResult::failed;
     if (!info.hProcess) return InstallResult::failed;
+    const auto result = wait_for_install(info.hProcess, cancelled);
+    CloseHandle(info.hProcess);
+    return result;
+}
+
+InstallResult wait_for_install(const HANDLE process, const std::atomic_bool& cancelled,
+                               const std::chrono::milliseconds limit) {
+    if (!process) return InstallResult::failed;
+    // M1: never longer than `limit`; the elevated program is left to finish
+    // (or not) on its own, and the next read shows what it did.
+    const auto deadline = GetTickCount64() + static_cast<ULONGLONG>(std::max<std::int64_t>(0, limit.count()));
     DWORD wait = WAIT_TIMEOUT;
-    while (!cancelled && (wait = WaitForSingleObject(info.hProcess, 200)) == WAIT_TIMEOUT) {
+    while (!cancelled) {
+        const auto now = GetTickCount64();
+        if (now >= deadline) break;
+        wait = WaitForSingleObject(process, static_cast<DWORD>(std::min<ULONGLONG>(200, deadline - now)));
+        if (wait != WAIT_TIMEOUT) break;
     }
     DWORD code = 1;
-    if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(info.hProcess, &code)) code = 1;
-    CloseHandle(info.hProcess);
+    if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(process, &code)) return InstallResult::failed;
     return code == 0 ? InstallResult::installed : InstallResult::failed;
 }
 
@@ -520,6 +536,7 @@ struct HostTab::State {
         if (unreadable) return View::unreadable;
         if (!answered || !state) return View::checking;
         if (!state->service_installed) return View::missing;
+        if (state->refused) return View::refused;
         if (!state->service_running) return View::stopped;
         return state->hosting ? View::on : View::off;
     }
@@ -544,6 +561,7 @@ struct HostTab::State {
         case View::missing: return Str::host_state_missing;
         case View::stopped: return Str::host_state_stopped;
         case View::unreadable: return Str::host_state_unreadable;
+        case View::refused: return Str::host_state_refused;
         case View::off: return Str::host_state_off;
         case View::on: return Str::host_state_on;
         }
@@ -555,6 +573,7 @@ struct HostTab::State {
         case View::missing: return Str::host_missing;
         case View::stopped: return Str::host_stopped;
         case View::unreadable: return Str::host_unreadable;
+        case View::refused: return Str::host_refused;
         case View::off: return Str::host_off;
         case View::on: return Str::host_on;
         }
@@ -608,7 +627,10 @@ struct HostTab::State {
             const auto shown_name = device_name(*found);
             set_text(controls.more, std::wstring(ui::text(Str::row_more_name)) + L" " + shown_name);
             for (std::size_t k = 0; k < 3; ++k)
-                set_text(controls.toggle[k], switch_name(field_label[k], shown_name, field_value(*found, k)));
+                set_text(controls.toggle[k],
+                         switch_name(field_label[k], shown_name, field_value(*found, k)) +
+                             // M3: its own choice, and that it does not apply now.
+                             (k == 2 && !state->audio ? std::wstring(ui::text(Str::sound_off_qualifier)) : std::wstring()));
             // A device's 聲音 applies only while 分享系統聲音 is on.
             EnableWindow(controls.toggle[2], state->audio);
         }
@@ -983,8 +1005,8 @@ void HostTab::paint(const HDC dc, const Scale scale, const ui::Theme& theme, con
     if (shape.audio) {
         ui::draw_card(dc, at(l.audio_card), theme, scale);
         ui::draw_text(dc, at(l.audio_title), ui::text(Str::share_system_audio), name_font, theme.text);
-        ui::draw_text(dc, at(l.audio_detail), ui::text(s.state->audio ? Str::audio_on_detail : Str::audio_off_detail),
-                      ui::font(scale, ui::FontRole::small), theme.muted);
+        draw_wrapped(dc, at(l.audio_detail), ui::text(s.state->audio ? Str::audio_on_detail : Str::audio_off_detail),
+                     ui::font(scale, ui::FontRole::small), theme.muted);
     }
 }
 

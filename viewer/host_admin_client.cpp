@@ -1,6 +1,7 @@
 // The 這台電腦 tab's management client. See host_admin_client.hpp.
 #include "host_admin_client.hpp"
 
+#include "rwn/host/host_service_core.hpp"
 #include "rwn/platform/windows/host_service.hpp"
 #include "rwn/transport/pairing_selector.hpp"
 
@@ -110,12 +111,18 @@ std::optional<HostState> HostAdminClient::list() {
     if (status == ServiceStatus::stopped) return state;
     // One command per connection; any that cannot reach the service means
     // it is not (or no longer) answering.
+    // M2: a caller who is not the console's signed-in user is refused by
+    // the service; said so, and nothing else of the answer is believed.
+    const auto refused = [&](const std::optional<std::string>& reply) {
+        if (reply && *reply == rwn::host::management_console_refusal) state.refused = true;
+        return state.refused;
+    };
     const auto hosting = send("hosting");
-    if (!hosting) return state;
+    if (!hosting || refused(hosting)) return state;
     const auto audio = send("audio");
-    const auto devices = audio ? send("list") : std::nullopt;
-    const auto code = devices ? send("code") : std::nullopt;
-    if (!audio || !devices || !code) return state;
+    const auto devices = audio && !refused(audio) ? send("list") : std::nullopt;
+    const auto code = devices && !refused(devices) ? send("code") : std::nullopt;
+    if (state.refused || !audio || !devices || !code || refused(code)) return state;
     const auto hosting_flag = parse_host_flag(*hosting);
     const auto audio_flag = parse_host_flag(*audio);
     auto parsed = parse_host_device_list(*devices);

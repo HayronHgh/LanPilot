@@ -1483,7 +1483,7 @@ struct FakeHost {
     std::filesystem::path root;
     std::unique_ptr<rwn::host::HostServiceCore> core;
     std::atomic<ServiceStatus> status{ServiceStatus::missing};
-    std::atomic_bool reachable{true}, refuse_changes{false}, oversize{false}, hold_install{false};
+    std::atomic_bool reachable{true}, refuse_changes{false}, oversize{false}, hold_install{false}, not_console{false};
     std::atomic_int installs{0};
     std::atomic<InstallResult> install_result{InstallResult::declined};
     std::mutex mutex;
@@ -1533,6 +1533,7 @@ HostAdminTransport fake_host_transport(const std::shared_ptr<FakeHost>& fake) {
             }
             if (!fake->reachable) throw std::runtime_error("the LanPilot host service is not running");
             if (fake->oversize && command == "list") throw std::length_error("message over the cap");
+            if (fake->not_console) return std::string(rwn::host::management_console_refusal);
             const bool change = command.starts_with("set ") || command.starts_with("rename ") ||
                                 command.starts_with("remove ") || command.find(' ') != std::string_view::npos;
             if (fake->refuse_changes && change) return "error: the trusted devices could not be read or written";
@@ -1664,6 +1665,31 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
         std::atomic_bool cancelled{false};
         expect(!installed_agent() && launch_service_install(nullptr, cancelled) == InstallResult::unavailable,
                "a development build has no installed agent and elevates nothing");
+        // Fix round 1 (M1): the wait for the install ends within its limit.
+        expect(install_wait_limit == std::chrono::minutes(3), "the install wait is capped at 3 minutes");
+        const HANDLE never = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        const auto started = GetTickCount64();
+        expect(never && wait_for_install(never, cancelled, std::chrono::milliseconds(150)) == InstallResult::failed &&
+                   GetTickCount64() - started < 3000,
+               "an install that never ends is reported failed after the limit");
+        if (never) CloseHandle(never);
+        const auto exited = [](const wchar_t* code) -> HANDLE {
+            std::wstring command = std::wstring(L"cmd.exe /d /c exit ") + code;
+            STARTUPINFOW startup{};
+            startup.cb = sizeof(startup);
+            PROCESS_INFORMATION process{};
+            if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                                &startup, &process))
+                return nullptr;
+            CloseHandle(process.hThread);
+            return process.hProcess;
+        };
+        const HANDLE ok = exited(L"0");
+        const HANDLE bad = exited(L"3");
+        expect(ok && wait_for_install(ok, cancelled) == InstallResult::installed, "exit code 0 is installed");
+        expect(bad && wait_for_install(bad, cancelled) == InstallResult::failed, "another exit code is failed");
+        if (ok) CloseHandle(ok);
+        if (bad) CloseHandle(bad);
     }
     expect(host_tab_draws(app), "missing with a notice: the tab draws");
     // Installed: the fresh list shows the running service (hosting on by default).
@@ -1695,9 +1721,25 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
     expect(host_tab_draws(app), "unreadable: the tab draws");
     fake.oversize = false;
 
+    // Fix round 1 (M2): not the console's signed-in user: said so, no retry
+    // promised, nothing to change.
+    fake.not_console = true;
+    click(retry);
+    expect(settle() && tab.view() == View::refused, "a refused caller is the refused state");
+    expect(tab.status_message() == text(Str::host_refused) && window_text(message) == text(Str::host_refused) &&
+               hosting_named(Str::host_state_refused) && !IsWindowEnabled(hosting) && !shows(retry) &&
+               tab.device_count() == 0 && !shows(audio) && !shows(tab.control(HostTab::code_id)),
+           "refused: only the person at this computer can change host settings");
+    expect(rwn::ui::text(Str::host_refused, Language::zh_tw) == L"只有在這台電腦前登入的使用者可以變更主機設定" &&
+               rwn::ui::text(Str::host_refused, Language::en) ==
+                   L"Only the person signed in at this computer can change host settings",
+           "refused: the agreed copy");
+    expect(host_tab_draws(app), "refused: the tab draws");
+    fake.not_console = false;
+
     // R4.1: hosting off, then on through the switch (R4.3: never optimistic).
     static_cast<void>(fake.core->manage("hosting 0"));
-    click(retry);
+    tab.refresh();
     expect(settle() && tab.view() == View::off, "hosting off is the off state");
     expect(shows(hosting) && IsWindowEnabled(hosting) && hosting_named(Str::host_state_off) &&
                tab.status_message() == text(Str::host_off) && !shows(retry) && shows(audio),
@@ -1754,9 +1796,26 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
                !IsWindowEnabled(tab.device_controls(0)[3]) && !IsWindowEnabled(tab.device_controls(1)[3]),
            "sound off: no device's 聲音 applies");
     expect(fake.registry().find_by_tag(probe_tag(1))->allow_audio, "the devices keep their own sound choice");
+    // Fix round 1 (M3): the device's 聲音 says the system sound is off.
+    expect(window_text(tab.device_controls(0)[3]) ==
+                   switch_name(Str::sound, L"Laptop", true) + text(Str::sound_off_qualifier) &&
+               window_text(tab.device_controls(1)[3]) ==
+                   switch_name(Str::sound, long_name, true) + text(Str::sound_off_qualifier) &&
+               window_text(tab.device_controls(0)[2]) == switch_name(Str::keyboard_mouse, L"Laptop", true),
+           "sound off: each 聲音 name says the system sound is off");
+    expect(rwn::ui::text(Str::sound_off_qualifier, Language::zh_tw) == L"（系統聲音已關閉）" &&
+               rwn::ui::text(Str::sound_off_qualifier, Language::en) == L" (system sound off)",
+           "sound off: the agreed qualifier");
+    // Fix round 1 (I1): the detail promises only what is enforced.
+    expect(rwn::ui::text(Str::audio_off_detail, Language::zh_tw) == L"從下一次連線開始，所有裝置都不會收到這台電腦的聲音" &&
+               rwn::ui::text(Str::audio_off_detail, Language::en) ==
+                   L"Starting with the next connection, no device hears this computer.",
+           "sound off: the detail says it applies from the next connection");
     expect(host_tab_draws(app), "sound off: the tab draws");
     click(audio);
     expect(settle() && fake.registry().audio() && IsWindowEnabled(tab.device_controls(0)[3]), "sound on again");
+    expect(window_text(tab.device_controls(0)[3]) == switch_name(Str::sound, L"Laptop", true),
+           "sound on: no qualifier");
 
     // R4.5: only the 8-digit device code; no full id, pairing id or key.
     const auto code = window_text(tab.control(HostTab::code_id));
@@ -2029,8 +2088,8 @@ void check_host_layout(const HDC dc, const Scale scale, const Language language,
                                    !overlaps(l.audio_title, l.audio_detail),
                                "host: sound parts never overlap");
                         expect(line_fits(row_name_font(scale), text(Str::share_system_audio), l.audio_title) &&
-                                   line_fits(small_font, text(Str::audio_on_detail), l.audio_detail) &&
-                                   line_fits(small_font, text(Str::audio_off_detail), l.audio_detail),
+                                   wrapped_fits(small_font, text(Str::audio_on_detail), l.audio_detail, 2) &&
+                                   wrapped_fits(small_font, text(Str::audio_off_detail), l.audio_detail, 2),
                                "host: sound texts fit");
                     }
                 }

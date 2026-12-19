@@ -1055,7 +1055,7 @@ void serve_management_client(SecurePipe& pipe, host::HostServiceCore& core, cons
         const host::ManagementCaller caller{pipe.client_session_id(), identity.interactive, identity.service_account,
                                             is_console_user};
         if (!host::management_caller_allowed(caller, console_session)) {
-            reply = "error: only the user signed in at this computer's console may manage it";
+            reply = std::string(host::management_console_refusal);
         } else {
             reply = core.manage(std::string_view(reinterpret_cast<const char*>(message->data()), message->size()));
         }

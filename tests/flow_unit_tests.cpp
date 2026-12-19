@@ -2733,6 +2733,24 @@ void host_admin_client_parses_list_and_rejects_oversize() {
     RWN_CHECK(!client.set(first, "allow_input", false));
     override_reply = {};
 
+    // Fix round 1 (M2): a caller who is not the console's signed-in user is
+    // told so, not shown an unreadable state; nothing else is believed.
+    override_reply = [&](const std::string_view) -> std::optional<std::string> {
+        return std::string(rwn::host::management_console_refusal);
+    };
+    state = client.list();
+    RWN_CHECK(state && state->service_installed && !state->service_running && state->refused &&
+              state->devices.empty() && state->device_code.empty());
+    RWN_CHECK(!client.hosting(true));
+    override_reply = [&](const std::string_view command) -> std::optional<std::string> {
+        if (command == "list") return std::string(rwn::host::management_console_refusal);
+        return std::nullopt;
+    };
+    state = client.list();
+    RWN_CHECK(state && state->refused && !state->service_running && state->devices.empty());
+    override_reply = {};
+    RWN_CHECK(client.list() && !client.list()->refused);
+
     // Not running, not installed: the state says so, no device is invented.
     reachable = false;
     state = client.list();

@@ -166,6 +166,10 @@ struct ManagementCaller {
 // the host. A caller in any other session, a service account, a caller
 // without the INTERACTIVE group, another user than the one signed in at the
 // console (M8), and an unknown console session (0xFFFFFFFF) are refused.
+// The reply to a caller management_caller_allowed() refuses (clients
+// recognise it to say why nothing can be changed).
+inline constexpr std::string_view management_console_refusal =
+    "error: only the user signed in at this computer's console may manage it";
 [[nodiscard]] bool management_caller_allowed(const ManagementCaller& caller, std::uint32_t console_session) noexcept;
 
 // ---- Service state ---------------------------------------------------------------

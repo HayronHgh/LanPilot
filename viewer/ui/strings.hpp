@@ -100,6 +100,9 @@ enum class Str : std::uint16_t {
     remove_confirm,
     remove_action,
     name_invalid,
+    host_state_refused,
+    host_refused,
+    sound_off_qualifier,
     count_
 };
 
@@ -218,7 +221,9 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::trusted_unavailable, L"主機服務可以使用時，才能管理信任的裝置",
      L"Trusted devices can be managed once the host service is available"},
     {Str::audio_on_detail, L"已允許「聲音」的裝置會收到這台電腦的聲音", L"Devices allowed Sound hear this computer"},
-    {Str::audio_off_detail, L"所有裝置都不會收到這台電腦的聲音", L"No device hears this computer"},
+    // I1: a session already running keeps its grant until it ends.
+    {Str::audio_off_detail, L"從下一次連線開始，所有裝置都不會收到這台電腦的聲音",
+     L"Starting with the next connection, no device hears this computer."},
     // In accessible names only: a switch's state ("一律接受 Laptop，開啟").
     {Str::toggle_on, L"開啟", L"on"},
     {Str::toggle_off, L"關閉", L"off"},
@@ -229,6 +234,12 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::remove_action, L"移除", L"Remove"},
     {Str::name_invalid, L"名稱需要 1 到 64 個位元組，且不能有控制字元。沒有變更。",
      L"A name needs 1 to 64 bytes and no control characters. Nothing was changed."},
+    // Fix round 1 (M2): the service answers only the console's signed-in user.
+    {Str::host_state_refused, L"不能變更", L"Not allowed"},
+    {Str::host_refused, L"只有在這台電腦前登入的使用者可以變更主機設定",
+     L"Only the person signed in at this computer can change host settings"},
+    // M3: after a device's 聲音 name while 分享系統聲音 is off (accessible name only).
+    {Str::sound_off_qualifier, L"（系統聲音已關閉）", L" (system sound off)"},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

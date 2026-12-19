@@ -17,6 +17,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -80,6 +81,12 @@ std::optional<std::filesystem::path> installed_agent();
 // ShellExecuteExW(runas) on installed_agent() --install-service, once, and
 // its exit code: declined when the UAC prompt was refused.
 InstallResult launch_service_install(HWND owner, const std::atomic_bool& cancelled);
+// The started install's end: installed for exit code 0; failed for any other
+// code, an unreadable code, or no end within `limit` (the worker is freed and
+// the switch can be used again).
+inline constexpr std::chrono::minutes install_wait_limit{3};
+InstallResult wait_for_install(HANDLE process, const std::atomic_bool& cancelled,
+                               std::chrono::milliseconds limit = install_wait_limit);
 
 // GetComputerNameExW(ComputerNameDnsHostname).
 std::wstring this_computer_name();
@@ -101,7 +108,8 @@ public:
         std::function<void()> changed;  // content changed: re-layout, redraw
     };
     // The four states (R4.1), before the first answer and an unusable answer.
-    enum class View { checking, missing, stopped, unreadable, off, on };
+    // refused: the service answers, but only to the console's signed-in user.
+    enum class View { checking, missing, stopped, unreadable, refused, off, on };
     enum class Panel { closed, edit, confirm };
     // A device's switches, in their visual order.
     enum class Field { always_accept = 0, allow_input = 1, allow_audio = 2 };

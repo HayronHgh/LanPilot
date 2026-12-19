@@ -3675,8 +3675,11 @@ int check_ui_kit() {
                     case Str::info_name: case Str::info_code: case Str::info_addresses: spec = {112, 14, FW_NORMAL, 1}; break;
                     case Str::addresses_none: case Str::rename_label: spec = {320, 14, FW_NORMAL, 1}; break;
                     case Str::trusted_empty: case Str::trusted_unavailable: spec = {440, 14, FW_NORMAL, 2}; break;
-                    case Str::audio_on_detail: case Str::audio_off_detail: spec = {360, 13, FW_NORMAL, 1}; break;
-                    case Str::toggle_on: case Str::toggle_off: spec = {400, 14, FW_NORMAL, 1}; break;  // accessible names only
+                    case Str::audio_on_detail: case Str::audio_off_detail: spec = {360, 13, FW_NORMAL, 2}; break;
+                    case Str::toggle_on: case Str::toggle_off: case Str::sound_off_qualifier:
+                        spec = {400, 14, FW_NORMAL, 1}; break;  // accessible names only
+                    case Str::host_state_refused: spec = {160, 13, FW_NORMAL, 1}; break;
+                    case Str::host_refused: spec = {440, 14, FW_NORMAL, 4}; break;
                     case Str::remove_confirm: case Str::name_invalid: spec = {440, 14, FW_NORMAL, 3}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }

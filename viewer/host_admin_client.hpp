@@ -30,6 +30,9 @@ struct HostState {
     // The management pipe answered (the service runs and is the protected
     // copy). False with service_installed: stopped, starting or not ours.
     bool service_running{};
+    // The service answered that only the user signed in at this computer's
+    // console may manage it (this caller is not). Nothing else is known.
+    bool refused{};
     bool hosting{};
     // 分享系統聲音: trusted-devices.json "audio" (a device's allow_audio
     // applies only while it is on).
