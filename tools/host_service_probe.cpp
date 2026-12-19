@@ -329,7 +329,7 @@ void helper_pipe_policy() {
             using rwn::host::Admission;
             check(policy.decide(office, true) == Admission::ask);
             check(policy.decide(office, false) == Admission::reject_no_tray);
-            policy.on_consent(office.tag, true);
+            policy.on_consent(office.tag, rwn::host::ConsentOutcome::accepted);
             policy.on_session_start(office.tag);
             // Another device while one is active: busy, as a logic_error.
             check(policy.decide(viewer, true) == Admission::reject_busy);
@@ -348,7 +348,7 @@ void helper_pipe_policy() {
             policy.on_session_end(rwn::host::EndReason::viewer_closed);
             // A view-only session never sends Ctrl+Alt+Del.
             check(policy.decide(viewer, true) == Admission::ask);
-            policy.on_consent(viewer.tag, true);
+            policy.on_consent(viewer.tag, rwn::host::ConsentOutcome::accepted);
             policy.on_session_start(viewer.tag);
             check(!policy.secure_attention());
             policy.on_session_end(rwn::host::EndReason::viewer_closed);

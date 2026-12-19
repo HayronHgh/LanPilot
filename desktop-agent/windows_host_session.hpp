@@ -80,7 +80,8 @@ class HostPolicyChannel {
 public:
     virtual ~HostPolicyChannel() = default;
     [[nodiscard]] virtual host::Admission decide(const host::TrustedDevice& device, bool tray_available) = 0;
-    virtual void on_consent(const transport::PairingTag& tag, bool accepted) = 0;
+    // How the prompt ended (M7: the event log tells the outcomes apart).
+    virtual void on_consent(const transport::PairingTag& tag, host::ConsentOutcome outcome) = 0;
     // Throws std::logic_error when another session started first.
     virtual void on_session_start(const transport::PairingTag& tag) = 0;
     virtual void on_activity() = 0;
@@ -112,8 +113,8 @@ public:
     host::Admission decide(const host::TrustedDevice& device, const bool tray_available) override {
         return core_.decide(device.tag, tray_available, Clock::now());
     }
-    void on_consent(const transport::PairingTag& tag, const bool accepted) override {
-        core_.on_consent(tag, accepted, Clock::now());
+    void on_consent(const transport::PairingTag& tag, const host::ConsentOutcome outcome) override {
+        core_.on_consent(tag, outcome, Clock::now());
     }
     void on_session_start(const transport::PairingTag& tag) override { core_.on_session_start(tag, Clock::now()); }
     void on_activity() override { core_.on_activity(Clock::now()); }
@@ -163,8 +164,8 @@ public:
             fail("host service admission out of range");
         return static_cast<host::Admission>(*value);
     }
-    void on_consent(const transport::PairingTag& tag, const bool accepted) override {
-        static_cast<void>(call({.op = host::HelperOp::consent, .tag = tag, .flag = accepted}, false));
+    void on_consent(const transport::PairingTag& tag, const host::ConsentOutcome outcome) override {
+        static_cast<void>(call({.op = host::HelperOp::consent, .tag = tag, .consent = outcome}, false));
     }
     void on_session_start(const transport::PairingTag& tag) override {
         static_cast<void>(call({.op = host::HelperOp::session_start, .tag = tag}, false));
@@ -565,6 +566,22 @@ inline std::string paired_device_name(const std::array<std::byte, 4>& source, co
 // three as a reject; a pairing cools its source down only after the first
 // two (a human decision or the full pairing time).
 enum class ConsentAnswer { accept, accept_always, reject, timeout, dropped, no_tray, busy, cancelled };
+
+// What the service logs for a prompt's answer (busy and cancelled never
+// reach it).
+[[nodiscard]] inline host::ConsentOutcome consent_outcome(const ConsentAnswer answer) noexcept {
+    switch (answer) {
+        case ConsentAnswer::accept:
+        case ConsentAnswer::accept_always: return host::ConsentOutcome::accepted;
+        case ConsentAnswer::timeout: return host::ConsentOutcome::timeout;
+        case ConsentAnswer::dropped: return host::ConsentOutcome::dropped;
+        case ConsentAnswer::no_tray: return host::ConsentOutcome::no_tray;
+        case ConsentAnswer::reject:
+        case ConsentAnswer::busy:
+        case ConsentAnswer::cancelled: break;
+    }
+    return host::ConsentOutcome::declined;
+}
 
 // The helper's end of the consent pipe: one tray at a time, one prompt at a
 // time. A tray that is not in this session is dropped before anything is
@@ -1319,10 +1336,14 @@ private:
                                                          "host session stopping");
             // Another prompt is open: not this user's answer, so no cooldown.
             if (answer == ConsentAnswer::busy) return host::EndReason::busy;
-            // The tray went away before the prompt was sent: no tray.
-            if (answer == ConsentAnswer::no_tray) return host::EndReason::rejected;
+            // The tray went away before the prompt was sent: no tray (logged,
+            // no cooldown).
+            if (answer == ConsentAnswer::no_tray) {
+                policy_->on_consent(tag, host::ConsentOutcome::no_tray);
+                return host::EndReason::rejected;
+            }
             const bool accepted = answer == ConsentAnswer::accept || answer == ConsentAnswer::accept_always;
-            policy_->on_consent(tag, accepted);
+            policy_->on_consent(tag, consent_outcome(answer));
             if (!accepted) {
                 std::cerr << "LanPilot host: " << device->name << " was not admitted\n";
                 return host::EndReason::rejected;

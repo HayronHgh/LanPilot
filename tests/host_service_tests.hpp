@@ -20,6 +20,7 @@
 namespace host_service_tests {
 using namespace std::chrono_literals;
 using rwn::host::Admission;
+using rwn::host::ConsentOutcome;
 using rwn::host::EndReason;
 using rwn::host::HelperOp;
 using rwn::host::HelperReply;
@@ -163,7 +164,9 @@ inline void helper_wire_round_trips_and_is_strict() {
     std::vector<HelperRequest> requests;
     requests.push_back({.op = HelperOp::decide, .tag = tag(1), .flag = true});
     requests.push_back({.op = HelperOp::decide, .tag = tag(2), .flag = false});
-    requests.push_back({.op = HelperOp::consent, .tag = tag(3), .flag = true});
+    for (const auto outcome : {ConsentOutcome::accepted, ConsentOutcome::declined, ConsentOutcome::timeout,
+                               ConsentOutcome::no_tray, ConsentOutcome::dropped})
+        requests.push_back({.op = HelperOp::consent, .tag = tag(3), .consent = outcome});
     requests.push_back({.op = HelperOp::session_start, .tag = tag(4)});
     requests.push_back({.op = HelperOp::activity});
     requests.push_back({.op = HelperOp::expired});
@@ -212,6 +215,11 @@ inline void helper_wire_round_trips_and_is_strict() {
     refused(end, "end reason 0");
     end.back() = std::byte{7};
     refused(end, "end reason 7");
+    auto consent = rwn::host::encode_helper_request({.op = HelperOp::consent, .tag = tag(3)});
+    consent.back() = std::byte{0};
+    refused(consent, "consent outcome 0");
+    consent.back() = std::byte{6};
+    refused(consent, "consent outcome 6");
     auto upsert = rwn::host::encode_helper_request({.op = HelperOp::upsert_device, .device = device(5, "Name")});
     upsert[4 + 3 + 12] = std::byte{8};
     refused(upsert, "upsert unknown flag");
@@ -281,12 +289,12 @@ inline void service_core_decides_from_the_registry_and_logs_each_step() {
     const auto before = events.list.size();
     RWN_CHECK(core.decide(tag(2), true, now + 100s) == Admission::ask);
     RWN_CHECK(events.list.size() == before + 1U && events.list.back().event == HostEvent::request);
-    core.on_consent(tag(2), false, now + 101s);
+    core.on_consent(tag(2), ConsentOutcome::declined, now + 101s);
     RWN_CHECK(events.list.size() == before + 2U && events.list.back().event == HostEvent::rejected);
     RWN_CHECK(core.decide(tag(2), true, now + 105s) == Admission::reject_cooldown);
     RWN_CHECK(core.decide(tag(2), false, now + 112s) == Admission::reject_no_tray);
     RWN_CHECK(core.decide(tag(2), true, now + 113s) == Admission::ask);
-    core.on_consent(tag(2), true, now + 114s);
+    core.on_consent(tag(2), ConsentOutcome::accepted, now + 114s);
     RWN_CHECK(events.list.back().event == HostEvent::accepted);
     // No event ever carries more than the name and a short detail.
     for (const auto& entry : events.list)
@@ -299,7 +307,7 @@ inline void service_core_keeps_grace_across_a_helper_restart() {
     HostServiceCore core(directory.file());
     const auto now = t0();
     RWN_CHECK(core.decide(tag(1), true, now) == Admission::ask);
-    core.on_consent(tag(1), true, now);
+    core.on_consent(tag(1), ConsentOutcome::accepted, now);
     core.on_session_start(tag(1), now);
     RWN_CHECK(!core.expired(now + 14min));
     core.on_activity(now + 10min);
@@ -510,7 +518,7 @@ inline void hosting_off_ends_the_session_without_grace() {
     HostServiceCore core(directory.file(), {.events = events.sink(), .send_secure_attention = {}});
     const auto now = t0();
     RWN_CHECK(core.decide(tag(1), true, now) == Admission::ask);
-    core.on_consent(tag(1), true, now);
+    core.on_consent(tag(1), ConsentOutcome::accepted, now);
     core.on_session_start(tag(1), now);
     RWN_CHECK(core.manage("hosting 0", now + 1min) == "ok");
     RWN_CHECK(events.count(HostEvent::session_ended) == 1U);
@@ -526,6 +534,50 @@ inline void hosting_off_ends_the_session_without_grace() {
     // With no session, hosting 0 ends nothing.
     RWN_CHECK(core.manage("hosting 0", now + 3min) == "ok");
     RWN_CHECK(events.count(HostEvent::session_ended) == 1U);
+}
+
+// M7 (spec 5.8): each way a prompt ends has its own rejected text, so the
+// log tells "declined" from "no answer", "no tray" and "rate-limited". All
+// but no tray start the 10 s cooldown.
+inline void consent_outcomes_are_told_apart() {
+    const Directory directory("consent-outcomes");
+    save(directory.file(), {device(1, "Laptop")});
+    Events events;
+    HostServiceCore core(directory.file(), {.events = events.sink(), .send_secure_attention = {}});
+    auto now = t0();
+    const auto rejected_with = [&](const ConsentOutcome outcome) {
+        RWN_CHECK(core.decide(tag(1), true, now) == Admission::ask);
+        core.on_consent(tag(1), outcome, now);
+        RWN_CHECK(events.list.back().event == HostEvent::rejected && events.list.back().device == "Laptop");
+        const auto detail = events.list.back().detail;
+        const bool cooling = core.decide(tag(1), true, now + 1s) == Admission::reject_cooldown;
+        now += 1min;
+        return std::pair{detail, cooling};
+    };
+    const auto declined = rejected_with(ConsentOutcome::declined);
+    const auto timeout = rejected_with(ConsentOutcome::timeout);
+    const auto dropped = rejected_with(ConsentOutcome::dropped);
+    const auto no_tray = rejected_with(ConsentOutcome::no_tray);
+    RWN_CHECK(declined.first == "declined at the prompt" && declined.second);
+    RWN_CHECK(timeout.first == "no answer at the prompt in time" && timeout.second);
+    RWN_CHECK(dropped.first == "the prompt closed without an answer" && dropped.second);
+    RWN_CHECK(no_tray.first == "nobody signed in to answer" && !no_tray.second);
+    // Rate-limited: refused at decide, with its own text.
+    RWN_CHECK(core.decide(tag(1), true, now) == Admission::ask);
+    core.on_consent(tag(1), ConsentOutcome::declined, now);
+    RWN_CHECK(core.decide(tag(1), true, now + 2s) == Admission::reject_cooldown);
+    RWN_CHECK(events.list.back().detail == "rate-limited: rejected less than 10 seconds ago");
+    // Accepted.
+    RWN_CHECK(core.decide(tag(1), true, now + 20s) == Admission::ask);
+    core.on_consent(tag(1), ConsentOutcome::accepted, now + 20s);
+    RWN_CHECK(events.list.back().event == HostEvent::accepted && events.list.back().detail == "accepted at the prompt");
+    // Over the helper pipe, the outcome arrives as sent.
+    core.on_session_start(tag(1), now + 21s);
+    core.on_session_end(EndReason::viewer_closed, now + 22s);
+    RWN_CHECK(core.decide(tag(1), true, now + 40s) == Admission::ask);
+    RWN_CHECK(core.handle({.op = HelperOp::consent, .tag = tag(1), .consent = ConsentOutcome::timeout}, now + 40s)
+                  .status == rwn::host::HelperStatus::ok);
+    RWN_CHECK(events.list.back().detail == "no answer at the prompt in time");
 }
 
 }  // namespace host_service_tests

@@ -83,6 +83,23 @@ private:
            value <= static_cast<std::uint8_t>(EndReason::viewer_closed);
 }
 
+[[nodiscard]] bool valid_consent_outcome(const std::uint8_t value) noexcept {
+    return value >= static_cast<std::uint8_t>(ConsentOutcome::accepted) &&
+           value <= static_cast<std::uint8_t>(ConsentOutcome::dropped);
+}
+
+// The event detail for each way a prompt ended (spec 5.8).
+[[nodiscard]] std::string_view consent_text(const ConsentOutcome outcome) noexcept {
+    switch (outcome) {
+        case ConsentOutcome::accepted: return "accepted at the prompt";
+        case ConsentOutcome::declined: return "declined at the prompt";
+        case ConsentOutcome::timeout: return "no answer at the prompt in time";
+        case ConsentOutcome::no_tray: return "nobody signed in to answer";
+        case ConsentOutcome::dropped: return "the prompt closed without an answer";
+    }
+    return "declined at the prompt";
+}
+
 [[nodiscard]] std::string_view end_reason_text(const EndReason reason) noexcept {
     switch (reason) {
         case EndReason::idle: return "no activity for 15 minutes";
@@ -164,9 +181,13 @@ std::vector<std::byte> encode_helper_request(const HelperRequest& request) {
     Writer out(static_cast<std::uint8_t>(request.op));
     switch (request.op) {
         case HelperOp::decide:
-        case HelperOp::consent:
             out.raw(request.tag);
             out.u8(request.flag ? 1U : 0U);
+            break;
+        case HelperOp::consent:
+            if (!valid_consent_outcome(static_cast<std::uint8_t>(request.consent))) malformed("helper consent outcome");
+            out.raw(request.tag);
+            out.u8(static_cast<std::uint8_t>(request.consent));
             break;
         case HelperOp::session_start:
         case HelperOp::remember_always_accept:
@@ -217,10 +238,16 @@ HelperRequest decode_helper_request(const std::span<const std::byte> frame) {
     request.op = static_cast<HelperOp>(op);
     switch (request.op) {
         case HelperOp::decide:
-        case HelperOp::consent:
             in.raw(request.tag);
             request.flag = in.boolean();
             break;
+        case HelperOp::consent: {
+            in.raw(request.tag);
+            const auto outcome = in.u8();
+            if (!valid_consent_outcome(outcome)) malformed("helper consent outcome");
+            request.consent = static_cast<ConsentOutcome>(outcome);
+            break;
+        }
         case HelperOp::session_start:
         case HelperOp::remember_always_accept:
             in.raw(request.tag);
@@ -327,7 +354,7 @@ Admission HostServiceCore::decide(const transport::PairingTag& tag, const bool t
             emit(HostEvent::rejected, device.name, "another device is in control");
             break;
         case Admission::reject_cooldown:
-            emit(HostEvent::rejected, device.name, "rejected less than 10 seconds ago");
+            emit(HostEvent::rejected, device.name, "rate-limited: rejected less than 10 seconds ago");
             break;
         case Admission::reject_no_tray:
             emit(HostEvent::rejected, device.name, "nobody signed in to answer");
@@ -338,17 +365,19 @@ Admission HostServiceCore::decide(const transport::PairingTag& tag, const bool t
     return admission;
 }
 
-void HostServiceCore::on_consent(const transport::PairingTag& tag, const bool accepted, const time_point now) {
+void HostServiceCore::on_consent(const transport::PairingTag& tag, const ConsentOutcome outcome,
+                                 const time_point now) {
     std::lock_guard lock(mutex_);
-    policy_.on_consent(tag, accepted, now);
+    const bool accepted = outcome == ConsentOutcome::accepted;
+    // No tray: nobody decided, so no cooldown (as decide's reject_no_tray).
+    if (outcome != ConsentOutcome::no_tray) policy_.on_consent(tag, accepted, now);
     std::string name;
     try {
         if (const auto* device = load().find_by_tag(tag)) name = device->name;
     } catch (const std::exception&) {
         // The decision is recorded; only the name is missing from the event.
     }
-    emit(accepted ? HostEvent::accepted : HostEvent::rejected, name,
-         accepted ? "accepted at the prompt" : "declined or not answered in 30 seconds");
+    emit(accepted ? HostEvent::accepted : HostEvent::rejected, name, consent_text(outcome));
 }
 
 void HostServiceCore::on_session_start(const transport::PairingTag& tag, const time_point now) {
@@ -464,7 +493,7 @@ HelperReply HostServiceCore::handle(const HelperRequest& request, const time_poi
             case HelperOp::decide:
                 return {HelperStatus::ok, static_cast<std::uint8_t>(decide(request.tag, request.flag, now))};
             case HelperOp::consent:
-                on_consent(request.tag, request.flag, now);
+                on_consent(request.tag, request.consent, now);
                 return {};
             case HelperOp::session_start:
                 try {

@@ -57,7 +57,7 @@ using HostEventSink = std::function<void(HostEvent event, std::string_view devic
 //
 // Request payloads (integers big-endian, booleans are 0 or 1):
 //   decide (1)                  tag[12] | u8 tray_available
-//   consent (2)                 tag[12] | u8 accepted
+//   consent (2)                 tag[12] | u8 ConsentOutcome (1..5)
 //   session_start (3)           tag[12]
 //   activity (4), expired (5), session_lost (7), secure_attention (12): empty
 //   session_end (6)             u8 EndReason (1..6)
@@ -71,6 +71,17 @@ using HostEventSink = std::function<void(HostEvent event, std::string_view devic
 // remember_always_accept, pairing_begin, secure_attention: 0 or 1).
 inline constexpr std::size_t maximum_helper_frame_bytes = 512;
 inline constexpr std::size_t helper_frame_header_bytes = 7;
+
+// How a consent prompt ended (spec 5.8), as the event log tells them apart.
+// declined, timeout and dropped (the tray went away while it was shown)
+// start the 10 s cooldown; no_tray (no tray to show it on) does not.
+enum class ConsentOutcome : std::uint8_t {
+    accepted = 1,
+    declined = 2,
+    timeout = 3,
+    no_tray = 4,
+    dropped = 5,
+};
 
 enum class HelperOp : std::uint8_t {
     decide = 1,
@@ -90,7 +101,8 @@ enum class HelperOp : std::uint8_t {
 struct HelperRequest {
     HelperOp op{HelperOp::activity};
     transport::PairingTag tag{};          // decide, consent, session_start, remember_always_accept
-    bool flag{};                          // decide: tray; consent: accepted; pairing_end: approved
+    bool flag{};                          // decide: tray; pairing_end: approved
+    ConsentOutcome consent{ConsentOutcome::accepted};  // consent
     EndReason reason{EndReason::idle};    // session_end
     std::array<std::byte, 4> source{};    // pairing_begin, pairing_end
     TrustedDevice device{};               // upsert_device
@@ -165,7 +177,7 @@ public:
     // and throws when it cannot be read; decide and session_start also throw
     // (std::runtime_error) for a device that is no longer trusted.
     [[nodiscard]] Admission decide(const transport::PairingTag& tag, bool tray_available, time_point now);
-    void on_consent(const transport::PairingTag& tag, bool accepted, time_point now);
+    void on_consent(const transport::PairingTag& tag, ConsentOutcome outcome, time_point now);
     // Throws std::logic_error, like SessionPolicy, when a session is active.
     void on_session_start(const transport::PairingTag& tag, time_point now);
     void on_activity(time_point now);
