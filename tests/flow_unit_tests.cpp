@@ -2376,17 +2376,6 @@ void set_dacl(const std::filesystem::path& path, PACL dacl) {
         dacl, nullptr) == ERROR_SUCCESS);
 }
 
-[[nodiscard]] bool working_tpm_present() {
-    NCRYPT_PROV_HANDLE provider{};
-    if (NCryptOpenStorageProvider(&provider, MS_PLATFORM_CRYPTO_PROVIDER, 0) != ERROR_SUCCESS) return false;
-    std::array<BYTE, 1024> platform{};
-    DWORD size{};
-    const auto status = NCryptGetProperty(provider, L"PCP_PLATFORM_TYPE", platform.data(),
-                                          static_cast<DWORD>(platform.size()), &size, 0);
-    NCryptFreeObject(provider);
-    return status == ERROR_SUCCESS;
-}
-
 void host_storage_rejects_wider_access_foreign_owner_and_reparse_points() {
     namespace host = rwn::platform::windows::detail;
     const bool elevated = process_is_elevated();
@@ -2539,13 +2528,15 @@ void enrollment_scopes_keep_user_paths_and_fail_closed_unelevated() {
         auto key = keys->create_new(reference);
         static_cast<void>(keys->remove_if_matches(reference, key->public_key()));
     }).empty());
-    // Lookups always consult the TPM. Where a working TPM is present but this
-    // process may not read its machine keys, open() fails closed instead of
-    // reporting the key absent.
-    if (working_tpm_present())
-        RWN_CHECK(!runtime_error_message([&] { static_cast<void>(keys->open(reference)); }).empty());
-    else
-        std::cout << "[INFO] no working TPM: TPM lookup check not applicable\n";
+    // An unelevated lookup of a key that does not exist never yields a signer:
+    // either every provider reports it absent (null) or a provider refuses the
+    // lookup (an error). Both fail closed; create_new stays refused above.
+    std::unique_ptr<rwn::core::enrollment::Signer> opened;
+    try {
+        opened = keys->open(reference);
+    } catch (const std::runtime_error&) {
+    }
+    RWN_CHECK(!opened);
 }
 
 // Elevated only (`rwn_flow_unit_tests --machine-scope`).

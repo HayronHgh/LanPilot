@@ -125,7 +125,8 @@ bool tpm_not_present(SECURITY_STATUS status){
 // Unattended host keys: NCRYPT_MACHINE_KEY_FLAG in the TPM provider when it
 // can create a P-256 key, otherwise in the software KSP. The export policy is
 // only ever set to 0 (not exportable). Lookups always consult every provider
-// that can hold a key, so open() is null only when the key is absent.
+// that can hold a key, so open() is null only when every provider reports
+// the key absent to this caller.
 class MachineStore final:public e::KeyStore {
 public:
     MachineStore(){
