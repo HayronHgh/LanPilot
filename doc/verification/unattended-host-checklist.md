@@ -120,6 +120,19 @@ schtasks /delete /tn LanPilotAdminProbe /f
 Remove-Item C:\ProgramData\LanPilot\admin-probe.txt
 ```
 
+Another account's process in the console session is refused too (fix M8:
+the caller must be the user signed in at the console, not only someone in
+its session). If the PC has a second local account, run this from the
+console and type that account's password yourself:
+
+```powershell
+runas /user:$env:COMPUTERNAME\<other local account> "cmd /k `"`"$PWD\rwn-desktop-agent.exe`" --host-admin list`""
+```
+
+Passes when the new window prints `error: only the user signed in at this
+computer's console may manage it`. Record `skipped: no second account` if
+there is none.
+
 ## 4. Discovery from a second PC (R9.6)
 
 On a second PC on the same Private network, browse with Bonjour's `dns-sd`
@@ -135,10 +148,13 @@ Passes when the host appears as
 `<COMPUTERNAME>._lanpilot._tcp.local`, port `45443`, with TXT exactly
 `v=2`, `id=<32 hex>`, `os=windows` and nothing else.
 
-Then on the host run `.\rwn-desktop-agent.exe --host-admin hosting 0`.
-Within 30 s the entry must disappear from the second PC. Run
+Then, with the controller connected, run
+`.\rwn-desktop-agent.exe --host-admin hosting 0` on the host. The Viewer's
+session must end at once (fix M1: as a disconnect on this computer), and
+within 30 s the entry must disappear from the second PC. Run
 `.\rwn-desktop-agent.exe --host-admin hosting 1` and check that it comes
-back. Stop the service (`Stop-Service LanPilotHost`): the entry must
+back. Connect again from the controller within 2 minutes: the host must
+show the consent prompt (no grace survives `hosting 0`). Stop the service (`Stop-Service LanPilotHost`): the entry must
 disappear. Start it again (`Start-Service LanPilotHost`).
 
 Record:
@@ -168,12 +184,20 @@ Connect from the controller with keyboard and mouse. Then:
 
 The session must not end at any step. Record the time of each step.
 
+On the secure desktops (the lock screen, UAC and Ctrl+Alt+Del: Winlogon),
+the host captures with GDI, not DXGI desktop duplication, which cannot
+capture them reliably (a documented deviation, fix M5). Expect a lower
+frame rate there; record it if it is below 5 frames per second. The
+desktop returns to DXGI capture after step 4, 6 and 8.
+
 ## 6. Logoff and logon (reconnect without a prompt)
 
 | Step | Action | Pass when | Time |
 | --- | --- | --- | --- |
 | 1 | With the Viewer connected, sign out of Windows from the Viewer | the Viewer shows the logon screen within 2 min, with no consent prompt on the host | |
 | 2 | Sign in from the Viewer | the Viewer shows the desktop within 2 min, with no consent prompt | |
+| 3 | On the host, note the LanPilot tray icon; sign out and sign in again at the host keyboard as a different user (or the same user if there is only one) | within 30 s of the sign-in the LanPilot tray icon is in that user's notification area (fix I1: the helper restarted for the new user) | |
+| 4 | Connect from the controller (more than 2 min after step 2, so no grace) | the consent prompt appears in that user's tray | |
 
 ## 7. Event log (R9.8)
 
@@ -185,9 +209,35 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='LanPilot'} 
 Passes when, for the connections above, the log has exactly one entry for each
 request (100), accept (101), reject (102), session start (110) and session end
 (111), and one entry for each trust change (120) and pairing (121). The
-only error entries are the event 130 entries from step 1b. Each entry
+only error entries are the event 130 entries from step 1b, and there is no
+warning 131 ("Host service problem"). A rejected request names why (fix
+M7): `declined at the prompt`, `no answer at the prompt in time`,
+`the prompt closed without an answer`, `nobody signed in to answer` or
+`rate-limited: rejected less than 10 seconds ago`. Each entry
 names the device and holds no key, certificate, pairing code, password or
 path. Paste the output here.
+
+## 7b. Removing a device forgets its pairing (fix M9)
+
+Do this last, before step 8: it removes the controller's pairing. From the
+administrator window:
+
+```powershell
+.\rwn-desktop-agent.exe --host-admin list
+$id = '<the controller id from the list>'
+$before = (Get-ChildItem Cert:\LocalMachine\My).Count
+.\rwn-desktop-agent.exe --host-admin remove $id
+Test-Path "C:\ProgramData\LanPilot\host\pairings\$id"
+(Get-ChildItem Cert:\LocalMachine\My).Count - $before
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='LanPilot'} -MaxEvents 3 |
+  Format-Table TimeCreated, Id, LevelDisplayName, Message -AutoSize -Wrap
+```
+
+Passes when `remove` prints `ok`, `Test-Path` prints `False`, the
+certificate count went down by at least 1, the newest events show 120
+`Trusted devices changed: "<name>", removed` and no 131 after it, and the
+controller can no longer connect (closed with no prompt). Its keys are
+checked by `lanpilot-host-session-loopback`.
 
 ## 8. Uninstall
 
@@ -209,18 +259,21 @@ Passes when:
 - No LanPilot Host firewall rule is left.
 - `SoftwareSASGeneration` is back to its value before step 1.
 - The event source key is gone.
-- `Test-Path "$env:ProgramFiles\LanPilot\host"` prints `False` (run it
-  too).
-- The data is kept: `Test-Path` prints `True`.
+- The program folder is gone: the first `Test-Path` prints `False`.
+- The data is kept: the second `Test-Path` prints `True`.
 
 ## 9. Automated elevated checks
 
 From the same administrator window, in the build folder:
 
 ```powershell
-ctest -R "lanpilot-host-service-elevated|lanpilot-machine-scope-stores" --output-on-failure
+ctest -V -R "lanpilot-host-service-elevated|lanpilot-machine-scope-stores"
 ```
 
-Passes when both tests pass, not skip. The first one installs, runs and removes
-the separate `LanPilotHostTest` service. It skips when the production
+Passes when both tests pass, not skip. The first prints (with `-V`)
+`host_service_elevated=PASS rollback=5 install_idempotent=1
+running_within_10s=1 protected_program_folder=1 admin_list_empty=1
+uninstall_idempotent=1`. It installs the separate `LanPilotHostTest`
+service from a protected copy in `%ProgramFiles%\LanPilot\host-test`, runs
+it and removes both. It skips when the production
 `LanPilotHost` service is installed, so run it after step 8 or before step 1.
