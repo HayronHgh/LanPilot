@@ -11,6 +11,7 @@
 #include "rwn/core/enrollment_status.hpp"
 #include "enrollment_status_fixture.hpp"
 #include "enrollment_credential_fixture.hpp"
+#include <source_location>
 #include <iostream>
 #include <fstream>
 #include <future>
@@ -38,7 +39,7 @@
 #endif
 namespace e=rwn::core::enrollment;namespace tcp=rwn::platform::enrollment;
 namespace {
-void check(bool b){if(!b)throw std::runtime_error("isolated setup probe failed");}
+void check(bool b,const std::source_location where=std::source_location::current()){if(!b)throw std::runtime_error("isolated setup probe failed at line "+std::to_string(where.line()));}
 template<class F>void reject(F f){bool failed=false;try{f();}catch(...){failed=true;}check(failed);}
 struct NativeStores {
 #if defined(_WIN32)
@@ -839,7 +840,7 @@ int host_session_loopback(const bool capture) {
     auto host = std::async(std::launch::async, [&] {
         return rwn::preview::serve_host_session(std::move(settings), host_stop.token());
     });
-    std::optional<HostSessionController> a, b, c, retry, d;
+    std::optional<HostSessionController> a, b, c, retry, d, g;
     std::atomic_bool stop{};
     std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{};
     try {
@@ -892,6 +893,23 @@ int host_session_loopback(const bool capture) {
                 check(std::filesystem::is_directory(root / "pairings" / rwn::transport::pairing_id(device->tag)));
             }
         }
+
+        std::size_t devices = 2;
+        // Sets a device's always-accept in the registry file and waits for
+        // the helper to reload it.
+        const auto set_always_accept = [&](HostSessionController& controller, const bool always) {
+            auto registry = rwn::host::TrustRegistry::load(registry_path);
+            auto device = *registry.find_by_tag(controller.tag());
+            device.always_accept = always;
+            registry.upsert(device);
+            const auto before = reload_count();
+            registry.save(registry_path);
+            check(wait_reload(before) == devices);
+        };
+        // Every registry change is reloaded, also two within one second (the
+        // file time has whole-second resolution here): an edit right after a
+        // pairing, or a removal right after an edit, must not wait an hour.
+        for (const bool always : {true, false, true, false}) set_always_accept(*a, always);
 
         // R8.3: a status request that matches no pairing, or no request at
         // all, is closed without a byte.
@@ -1002,8 +1020,6 @@ int host_session_loopback(const bool capture) {
             }
         }
 
-        std::size_t devices = 2;
-
         // Ruling 4 (fix M6): the tray must still be in the active console
         // session when each prompt is sent. Otherwise it is dropped unasked
         // and the prompt counts as no tray (no consent cooldown).
@@ -1023,6 +1039,26 @@ int host_session_loopback(const bool capture) {
         }
         ScriptedTray tray2;
         tray2.start(pipe_name);
+
+        // Fix I1 (ruling 3): no session starts while a pairing is in
+        // progress, not even for an always-accept device, whose input could
+        // otherwise click the comparison. It is busy, unasked, and the
+        // pairing then completes normally.
+        {
+            set_always_accept(*b, true);
+            tray2.answer = ScriptedTray::Answer::hold;
+            g.emplace();
+            const auto before = tray2.count();
+            auto pairing = std::async(std::launch::async, [&] { return pair(*g, "127.0.0.7"); });
+            tray2.wait_count(before);
+            check(tray2.last().pairing);
+            expect_end(*b, visual_session_end_busy);
+            check(tray2.count() == before + 1);
+            tray2.answer = ScriptedTray::Answer::accept;
+            check(pairing.get());
+            wait_served(++devices);
+            set_always_accept(*b, false);
+        }
 
         // Fix M1: an unanswered desktop prompt is a reject after the consent
         // timeout (2 s here, 30 s in the product), an unanswered pairing
@@ -1064,7 +1100,7 @@ int host_session_loopback(const bool capture) {
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
-                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1" << '\n';
+                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1" << '\n';
     } catch (...) {
         stop = true;
         host_stop.request_stop();

@@ -826,7 +826,7 @@ public:
                               << error.what() << '\n';
                 }
             }
-            auto registry_time = registry_write_time();
+            auto registry_bytes = registry_snapshot();
             reload();
             auto next_reload = std::chrono::steady_clock::now() + 1h;
             if (broker_) consent_thread_ = std::jthread([this] { broker_->run(stop_.token()); });
@@ -847,9 +847,9 @@ public:
                 if (stop_.token().stop_requested()) break;
                 // Hot reload: the registry file changed (a device paired,
                 // removed or edited), or an hour passed (credential renewal).
-                const auto time = registry_write_time();
-                if (requested || time != registry_time || std::chrono::steady_clock::now() >= next_reload) {
-                    registry_time = time;
+                auto bytes = registry_snapshot();
+                if (requested || bytes != registry_bytes || std::chrono::steady_clock::now() >= next_reload) {
+                    registry_bytes = std::move(bytes);
                     reload();
                     next_reload = std::chrono::steady_clock::now() + 1h;
                 }
@@ -926,11 +926,33 @@ private:
         return platform::windows::enrollment_journal_at(directory, platform::windows::EnrollmentScope::machine);
     }
     [[nodiscard]] std::filesystem::path registry_path() const { return settings_.data_root / L"trusted-devices.json"; }
-    [[nodiscard]] std::optional<std::filesystem::file_time_type> registry_write_time() const {
-        std::error_code error;
-        const auto time = std::filesystem::last_write_time(registry_path(), error);
-        if (error) return std::nullopt;
-        return time;
+    // What the reload poll compares: the registry file's bytes (at most
+    // 64 KiB, one more to see an oversized file). The file time is not
+    // enough: it has whole-second resolution here, so a removal written in
+    // the same second as the previous write would wait for the hourly
+    // reload. Opened with full sharing so a writer's atomic replace is never
+    // refused. Empty when the file cannot be read (no file, or unreadable).
+    [[nodiscard]] std::optional<std::string> registry_snapshot() const {
+        const HANDLE file = CreateFileW(registry_path().c_str(), GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+        std::string bytes(host::maximum_trusted_devices_file_bytes + 1, '\0');
+        std::size_t size{};
+        bool ok = true;
+        while (size < bytes.size()) {
+            DWORD read{};
+            if (!ReadFile(file, bytes.data() + size, static_cast<DWORD>(bytes.size() - size), &read, nullptr)) {
+                ok = false;
+                break;
+            }
+            if (read == 0) break;
+            size += read;
+        }
+        CloseHandle(file);
+        if (!ok) return std::nullopt;
+        bytes.resize(size);
+        return bytes;
     }
 
     // ---- trusted devices ----
@@ -1150,6 +1172,10 @@ private:
                                             std::optional<host::TrustedDevice>& admitted) {
         auto device = served_device(tag);
         if (!device) return host::EndReason::revoked;
+        // Ruling 3, the other way round: while a pairing is in progress no
+        // session starts, on any path (always-accept and grace included), so
+        // a controller's input can never reach the pairing comparison.
+        if (pairing_running_) return host::EndReason::busy;
         const bool tray = broker_ && broker_->available();
         auto admission = policy_->decide(*device, tray);
         if (admission == host::Admission::ask) {
@@ -1179,13 +1205,18 @@ private:
         }
         if (admission == host::Admission::reject_busy) return host::EndReason::busy;
         if (admission != host::Admission::admit) return host::EndReason::rejected;
-        try {
-            policy_->on_session_start(tag);
-        } catch (const std::logic_error&) {
-            return host::EndReason::busy;  // another device started meanwhile
-        }
-        admitted = *device;
         {
+            // With start_pairing: either the pairing sees this session, or
+            // this session sees the pairing (it may have begun during a
+            // prompt above).
+            std::lock_guard exclusive(exclusive_mutex_);
+            if (pairing_running_) return host::EndReason::busy;
+            try {
+                policy_->on_session_start(tag);
+            } catch (const std::logic_error&) {
+                return host::EndReason::busy;  // another device started meanwhile
+            }
+            admitted = *device;
             std::lock_guard lock(state_mutex_);
             active_ = ActiveSession{tag, &session_stop};
         }
@@ -1276,10 +1307,12 @@ private:
     }
 
     void start_pairing(PairingPeer peer, std::vector<std::byte> head) {
+        std::lock_guard lock(pairing_worker_mutex_);
         // A remote controller could click this prompt through its own
         // session's input: no pairing while a session runs (no cooldown).
+        // Held until pairing_running_ is set, so no session starts between.
+        std::lock_guard exclusive(exclusive_mutex_);
         if (session_active()) return;
-        std::lock_guard lock(pairing_worker_mutex_);
         if (pairing_running_) return;
         if (pairing_worker_.joinable()) pairing_worker_.join();
         auto slot = PairingSlot::begin(gate_mutex_, gate_, peer.source);
@@ -1472,6 +1505,8 @@ private:
 
     std::mutex gate_mutex_;
     host::PairingGate gate_;
+    // A session starts, or a pairing begins, never both (ruling 3).
+    std::mutex exclusive_mutex_;
 
     std::mutex connections_mutex_;
     std::list<Connection> connections_;
