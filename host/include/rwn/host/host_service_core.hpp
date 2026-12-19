@@ -162,6 +162,10 @@ struct HostServiceHooks {
     HostEventSink events;
     // Called for an allowed secure_attention (the service: SendSAS(FALSE)).
     std::function<void()> send_secure_attention;
+    // M9: after `remove <id>` has saved the registry without that device,
+    // deletes its pairing's journal, certificate and keys. False or a throw:
+    // something was left behind (logged; the removal stands).
+    std::function<bool(const transport::PairingTag&)> forget_pairing{};
 };
 
 // Thread-safe; every public call takes one mutex. Times are steady_clock

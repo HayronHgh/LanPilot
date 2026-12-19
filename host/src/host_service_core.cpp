@@ -627,6 +627,19 @@ std::string HostServiceCore::manage_locked(const std::string_view command, const
         registry.remove(tag);
         registry.save(registry_path_);
         emit(HostEvent::trust_changed, name, "removed");
+        // M9: revoked above; now the pairing's own files, certificate and
+        // keys. A failure is logged and changes nothing about the removal.
+        if (hooks_.forget_pairing) {
+            bool forgotten = false;
+            try {
+                forgotten = hooks_.forget_pairing(tag);
+            } catch (const std::exception&) {
+                // Its text may name a path: only the fact is logged.
+            }
+            if (!forgotten)
+                emit(HostEvent::service_warning, name,
+                     "removed, but its pairing files, certificate or keys could not all be deleted");
+        }
         return "ok";
     }
     if (args[0] == "set" && args.size() == 4U) {

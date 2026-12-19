@@ -588,4 +588,49 @@ inline void consent_outcomes_are_told_apart() {
     RWN_CHECK(events.list.back().detail == "no answer at the prompt in time");
 }
 
+// M9 (spec 5.3 #8, 5.4): `remove <id>` revokes first (the registry), then
+// forgets the pairing's journal, certificate and keys through the service's
+// hook. A failure there is logged and never undoes or blocks the removal.
+inline void remove_forgets_the_pairing_after_revoking() {
+    const Directory directory("remove-forgets");
+    save(directory.file(), {device(1, "Laptop"), device(2, "Desk")});
+    Events events;
+    std::vector<rwn::transport::PairingTag> forgotten;
+    bool still_listed = true;
+    int mode = 0;  // 0 all gone, 1 some left, 2 throws
+    HostServiceCore core(directory.file(),
+                         {.events = events.sink(),
+                          .send_secure_attention = {},
+                          .forget_pairing = [&](const rwn::transport::PairingTag& removed) {
+                              forgotten.push_back(removed);
+                              // Revocation came first: the registry no longer has it.
+                              still_listed =
+                                  rwn::host::TrustRegistry::load(directory.file()).find_by_tag(removed) != nullptr;
+                              if (mode == 2) throw std::runtime_error("C:\\ProgramData\\secret path");
+                              return mode == 0;
+                          }});
+    const auto first = rwn::transport::pairing_id(tag(1));
+    RWN_CHECK(core.manage("remove " + first) == "ok");
+    RWN_CHECK(forgotten.size() == 1U && forgotten.back() == tag(1) && !still_listed);
+    RWN_CHECK(events.count(HostEvent::service_warning) == 0U);
+    // Something left behind: still removed, and logged (no path, no error text).
+    save(directory.file(), {device(1, "Laptop"), device(2, "Desk")});
+    mode = 1;
+    RWN_CHECK(core.manage("remove " + first) == "ok");
+    RWN_CHECK(!rwn::host::TrustRegistry::load(directory.file()).find_by_tag(tag(1)));
+    RWN_CHECK(events.count(HostEvent::service_warning) == 1U);
+    RWN_CHECK(events.list.back().device == "Laptop" &&
+              events.list.back().detail == "removed, but its pairing files, certificate or keys could not all be "
+                                           "deleted");
+    mode = 2;
+    const auto second = rwn::transport::pairing_id(tag(2));
+    RWN_CHECK(core.manage("remove " + second) == "ok");
+    RWN_CHECK(!rwn::host::TrustRegistry::load(directory.file()).find_by_tag(tag(2)));
+    RWN_CHECK(events.count(HostEvent::service_warning) == 2U);
+    RWN_CHECK(events.list.back().detail.find('\\') == std::string::npos);
+    // An unknown id forgets nothing.
+    RWN_CHECK(core.manage("remove " + second).starts_with("error: "));
+    RWN_CHECK(forgotten.size() == 3U);
+}
+
 }  // namespace host_service_tests

@@ -2,6 +2,9 @@
 // installation and the firewall rules. See host_service.hpp.
 #include "rwn/platform/windows/host_service.hpp"
 
+#include "rwn/core/enrollment_credentials.hpp"
+#include "rwn/platform/windows/enrollment_identity.hpp"
+#include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/windows/host_install.hpp"
 #include "rwn/platform/windows/host_paths.hpp"
 
@@ -484,6 +487,17 @@ public:
                             report_host_event(event, widen(device), widen(detail));
                         },
                     .send_secure_attention = &send_secure_attention_sequence,
+                    // M9: a removed device's pairing goes too.
+                    .forget_pairing =
+                        [root = data_root_](const transport::PairingTag& tag) {
+                            const auto id = transport::pairing_id(tag);
+                            const auto directory = root / L"pairings" / std::wstring(id.begin(), id.end());
+                            std::error_code error;
+                            if (!std::filesystem::exists(directory, error)) return !error;
+                            return detail::forget_host_pairing(
+                                enrollment_journal_at(directory, EnrollmentScope::machine), directory,
+                                EnrollmentScope::machine);
+                        },
                 }) {
         if (!kill_event_.value) fail("service event unavailable");
     }
@@ -881,6 +895,22 @@ std::optional<HostServiceNames> service_names_for_argument(const std::wstring_vi
     if (argument.empty()) return production_service_names();
     if (argument == L"test") return test_service_names();
     return std::nullopt;
+}
+
+bool forget_host_pairing(std::unique_ptr<core::enrollment::FileEnrollmentJournal> journal,
+                         const std::filesystem::path& directory, const EnrollmentScope scope) {
+    if (!journal) throw std::invalid_argument("pairing journal");
+    bool all = false;
+    {
+        const auto keys = enrollment_key_store(scope);
+        const auto identities = enrollment_identity_store(scope);
+        const auto verifier = enrollment_pairing_verifier();
+        all = core::enrollment::CredentialInstaller::forget(*journal, *keys, *identities, *verifier);
+        journal.reset();  // its lease ends before its directory goes
+    }
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    return all && !error;
 }
 
 void serve_pipe_with_retry(const std::function<void()>& serve,

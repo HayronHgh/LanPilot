@@ -882,6 +882,7 @@ int host_session_loopback(const bool capture) {
     std::optional<HostSessionController> a, b, c, retry, d, g;
     std::atomic_bool stop{};
     std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
+    std::size_t forgotten{};
     try {
         check(ports_ready.wait_for(15s) == std::future_status::ready);
         const auto [desktop_port, pairing_port] = ports_ready.get();
@@ -1372,6 +1373,49 @@ int host_session_loopback(const bool capture) {
             check(tray2->count() == before);
             ++removed_closed;
         }
+        // Task 9 fix M9: the service then forgets b's host pairing: its
+        // journal directory, its certificate (original and renewed) and the
+        // keys it created. Here with this fixture's current-user stores.
+        {
+            namespace e = rwn::core::enrollment;
+            const auto directory = root / "pairings" / rwn::transport::pairing_id(b->tag());
+            auto keys = win::enrollment_key_store();
+            auto identities = win::enrollment_identity_store();
+            const auto verifier = win::enrollment_pairing_verifier();
+            std::optional<e::EnrollmentCommitRecord> record;
+            {
+                auto file = win::enrollment_journal_fixture(directory, win::EnrollmentSlot::windows_host);
+                record = e::DurablePairing::inspect(*file, *verifier);
+            }
+            check(record && record->staged.keys.size() == 2U);
+            const auto& server = record->staged.keys.back();
+            // Certificates in CurrentUser\My for b's server key (original or renewed).
+            const auto certificates = [&] {
+                const HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                                                       CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG, L"MY");
+                check(store != nullptr);
+                std::size_t count{};
+                PCCERT_CONTEXT certificate{};
+                while ((certificate = CertEnumCertificatesInStore(store, certificate))) {
+                    const auto& key = certificate->pCertInfo->SubjectPublicKeyInfo.PublicKey;
+                    if (key.cbData == server.point.size() + 1U && key.pbData[0] == 4U &&
+                        std::memcmp(key.pbData + 1, server.point.data(), server.point.size()) == 0)
+                        ++count;
+                }
+                CertCloseStore(store, 0);
+                return count;
+            };
+            check(certificates() >= 1U);
+            for (const auto& key : record->staged.keys) check(keys->open(key.reference) != nullptr);
+            check(win::detail::forget_host_pairing(
+                win::enrollment_journal_fixture(directory, win::EnrollmentSlot::windows_host), directory,
+                win::EnrollmentScope::user));
+            check(!std::filesystem::exists(directory));
+            for (const auto& key : record->staged.keys) check(keys->open(key.reference) == nullptr);
+            check(certificates() == 0U);
+            check(!identities->locate(server.reference, record->staged.bundle.server, record->staged.server_ipv4));
+            ++forgotten;
+        }
         tray2->stop();
         scripted.stop();
         host_stop.request_stop();
@@ -1380,6 +1424,7 @@ int host_session_loopback(const bool capture) {
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
                   << " connect_by_device_label=" << connected_by_device
+                  << " removed_pairing_forgotten=" << forgotten
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
                   << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1 integrity_failure_not_served=1" << '\n';
     } catch (...) {

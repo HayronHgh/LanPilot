@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rwn/host/host_service_core.hpp"
+#include "rwn/platform/windows/enrollment_journal.hpp"
 #include "rwn/platform/windows/secure_pipe.hpp"
 
 #include <atomic>
@@ -212,6 +213,11 @@ void serve_management_client(SecurePipe& pipe, host::HostServiceCore& core, DWOR
 // matches `expected`.
 [[nodiscard]] std::string send_management_command(std::string_view command, const std::wstring& pipe_name,
                                                   const PipeServerExpectation& expected);
+// M9: forgets one removed host pairing: CredentialInstaller::forget with
+// `scope`'s key and identity stores (the service: machine), then deletes its
+// journal `directory`. True when nothing is left.
+[[nodiscard]] bool forget_host_pairing(std::unique_ptr<core::enrollment::FileEnrollmentJournal> journal,
+                                       const std::filesystem::path& directory, EnrollmentScope scope);
 // %ProgramData%\LanPilot\<names.data_directory>, created protected.
 [[nodiscard]] std::filesystem::path service_data_root(const HostServiceNames& names);
 // The device id kept in that root (production: host_device_id()).

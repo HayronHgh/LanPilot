@@ -7162,6 +7162,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("hosting off ends the session without grace",
                host_service_tests::hosting_off_ends_the_session_without_grace);
     runner.run("consent outcomes are told apart", host_service_tests::consent_outcomes_are_told_apart);
+    runner.run("remove forgets the pairing after revoking",
+               host_service_tests::remove_forgets_the_pairing_after_revoking);
     runner.run("visual session end round-trips and rejects unknown reason",
                visual_session_end_round_trips_and_rejects_unknown_reason);
     runner.run("viewer reconnects only after ordinary session ends",

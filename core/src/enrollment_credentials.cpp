@@ -65,4 +65,35 @@ AssociatedIdentity CredentialInstaller::install(FileEnrollmentJournal& file,KeyS
     auto installed=stage.associate_renewed(proof);if(retired.load())require(old.rollback());
     require(ids.ready(installed));return installed;
 }
+bool CredentialInstaller::forget(FileEnrollmentJournal& file,KeyStore& keys,IdentityStore& ids,const PairProofVerifier& verifier){
+    const auto origin=DurablePairing::inspect(file,verifier);
+    if(!origin)return true; // nothing durable was ever installed
+    bool all=true;
+    // The original association, unless its certificate predates the pairing,
+    // then the current and retired renewals (always this pairing's own).
+    std::vector<EnrollmentRecord> records;
+    if(!origin->staged.certificate_existed)records.push_back(origin->staged);
+    for(const bool retired:{false,true}){
+        try{if(const auto bytes=file.read_credential(retired))records.push_back(decode_enrollment_record(*bytes));}
+        catch(const std::exception&){all=false;}
+    }
+    for(const auto& r:records){
+        if(r.phase==EnrollmentPhase::keys || r.keys.empty())continue; // no certificate yet
+        try{
+            auto found=ids.locate(r.keys.back().reference,local(r),r.server_ipv4);
+            if(!found)continue;
+            found->created=true;
+            if(!ids.remove_created(*found))all=false;
+        }catch(const std::exception&){all=false;}
+    }
+    for(const auto& k:origin->staged.keys){
+        if(k.existed)continue; // not this pairing's to delete
+        try{
+            auto key=keys.open(k.reference);if(!key)continue;
+            const auto point=key->public_key();key.reset();
+            if(!keys.remove_if_matches(k.reference,point))all=false;
+        }catch(const std::exception&){all=false;}
+    }
+    return all;
+}
 }
