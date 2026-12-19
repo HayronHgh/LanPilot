@@ -134,9 +134,20 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                                    : std::set<core::Capability>{},
             .denied = {},
         };
+        const auto local_now_us = [] {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now().time_since_epoch()).count());
+        };
+        // A Viewer that reports its held keys lets lost key-up events heal; the
+        // backstop only applies once such reports are known to be flowing.
+        const auto release_stuck_keys = [&] {
+            if (interactive && input.keyboard_state_seen())
+                static_cast<void>(input.release_stuck_keys(local_now_us(), 5s));
+        };
         try {
             std::uint64_t sequence{};
             while (!stop.stop_requested() && !host_stop.stop_requested() && Clock::now() < expires) {
+                release_stuck_keys();
                 if (!control_io.wait_message_start(100ms)) continue;
                 std::array<std::byte, reverse_control_header_size> wire{};
                 control_io.read_exact(wire, 2s);
@@ -158,8 +169,14 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                     } else {
                         const auto event = decode_input_event(payload);
                         static_cast<void>(input.receive(event, event.kind != InputKind::pointer_move,
-                                                        authorization));
+                                                        authorization, local_now_us()));
                     }
+                    continue;
+                }
+                if (header.type == ReverseControlType::keyboard_state) {
+                    if (!interactive)
+                        throw std::invalid_argument("Windows desktop input unavailable");
+                    static_cast<void>(input.reconcile_keys(decode_keyboard_state(payload), local_now_us()));
                     continue;
                 }
                 if (header.type == ReverseControlType::text_clipboard)
