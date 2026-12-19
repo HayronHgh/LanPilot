@@ -36,8 +36,10 @@ The Windows agent can share the logged-in user's unrotated primary display
 with the existing Windows Viewer. It uses the same visual and control TLS
 channels. An idle desktop receives an initial snapshot, and the host sends
 byte-exact rectangular updates for changes within the rectangle budget.
-Larger updates use a fresh snapshot. Interactive control requires the host's
-explicit `interactive` setting and respects Windows session and input privileges.
+Sparse changes that are far apart can share one commit as separate rectangles.
+Changes that exceed the rectangle budget use a fresh snapshot. Interactive
+control requires the host's explicit `interactive` setting and respects Windows
+session and input privileges.
 
 1. Open **LanPilot → Windows LAN** on both computers. With the portable build,
    open `rwn-viewer.exe`.

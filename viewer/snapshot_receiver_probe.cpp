@@ -1,16 +1,18 @@
 // Intentionally compile the production receiver/compositor in this isolated
 // runtime probe. This avoids a second implementation and changes no viewer CLI.
 #include "main.cpp"
+#include "../desktop-agent/windows_lan_damage.hpp"
 #include <iostream>
 
 int main(int argc, char** argv) {
     using namespace rwn::desktop;
     const bool timeout_case = argc == 2 && std::string_view(argv[1]) == "timeout";
     const bool malformed = argc == 2 && std::string_view(argv[1]) == "malformed";
+    const bool uhd = argc == 2 && std::string_view(argv[1]) == "uhd";
     const bool eof_case = malformed || (argc == 2 && std::string_view(argv[1]) == "eof");
     const bool concurrent = timeout_case ||
         (argc == 2 && std::string_view(argv[1]) == "concurrent");
-    if (argc > 2 || (argc == 2 && !concurrent && !eof_case)) return 64;
+    if (argc > 2 || (argc == 2 && !concurrent && !eof_case && !uhd)) return 64;
     HWND window{};
     HANDLE write_pipe{};
     HANDLE unused_control_read{};
@@ -27,7 +29,9 @@ int main(int argc, char** argv) {
         if (!CreatePipe(&state.output_read, &write_pipe, nullptr, 0) ||
             !CreatePipe(&unused_control_read, &state.input_write, nullptr, 0))
             throw std::runtime_error("probe pipe creation failed");
-        constexpr std::uint32_t width = 1920, height = 1080, stride = width * 4;
+        const std::uint32_t width = uhd ? 3840 : 1920;
+        const std::uint32_t height = uhd ? 2160 : 1080;
+        const std::uint32_t stride = width * 4;
         std::vector<std::byte> pixels(stride * height);
         for (std::size_t i = 0; i < pixels.size(); ++i)
             pixels[i] = i % 4 == 3 ? std::byte{255} : static_cast<std::byte>((i * 19U + i / stride) % 256U);
@@ -66,6 +70,42 @@ int main(int argc, char** argv) {
         const auto pause_offset = wire.size();
         const auto damaged_header_offset = last_header_offset;
         snapshot(4, pixels.size(), true);
+        std::optional<FrameCommitAck> expected_rect_ack;
+        std::size_t patch_count{}, patch_bytes{};
+        auto final_snapshot_digest = rwn::core::sha256(pixels);
+        if (uhd) {
+            RawFrame base{.width = width, .height = height, .row_stride = stride,
+                          .bgra = std::move(pixels)};
+            auto target = base;
+            const auto unchanged = rwn::preview::pack_windows_lan_damage(base, target, 4);
+            if (!unchanged || !unchanged->empty())
+                throw std::runtime_error("unchanged Windows surface sent a patch");
+            target.bgra[0] ^= std::byte{15};
+            const auto single = rwn::preview::pack_windows_lan_damage(base, target, 4);
+            if (!single || single->size() != 1 || single->front().bgra.size() != 4)
+                throw std::runtime_error("one changed Windows pixel lost the tight update");
+            target.bgra[target.bgra.size() - 2] ^= std::byte{63};
+            const auto patches = rwn::preview::pack_windows_lan_damage(base, target, 4);
+            if (!patches || patches->size() != 2)
+                throw std::runtime_error("sparse UHD Windows update did not split");
+            message(VisualMessageType::state_reset, 5, encode_visual_state_reset({}));
+            for (const auto& rect : *patches) {
+                const auto payload = encode_visual_raw_rect(rect);
+                patch_bytes += payload.size();
+                message(VisualMessageType::raw_rect, 5, payload);
+            }
+            if (patch_bytes > default_raw_rect_selector_bytes)
+                throw std::runtime_error("sparse UHD Windows update exceeded its test budget");
+            patch_count = patches->size();
+            message(VisualMessageType::frame_commit, 5, encode_visual_frame_commit({4}));
+            expected_rect_ack = FrameCommitAck{77, 5, 5,
+                advance_canonical_rect_digest(final_snapshot_digest, 5, *patches)};
+            pixels = std::move(target.bgra);
+            std::fill(base.bgra.begin(), base.bgra.end(), std::byte{});
+            if (rwn::preview::pack_windows_lan_damage(base,
+                    RawFrame{.width = width, .height = height, .row_stride = stride, .bgra = pixels}, 5))
+                throw std::runtime_error("dense UHD Windows update exceeded the rectangle budget");
+        }
         if (eof_case) {
             if (malformed) {
                 wire.resize(damaged_header_offset + visual_message_header_size);
@@ -101,7 +141,7 @@ int main(int argc, char** argv) {
         });
         // Reader drains a real byte pipe through production framing/validation.
         // Process its bounded commands afterward to make ordering deterministic.
-        frame_reader_loop(state, true, false, true);
+        frame_reader_loop(state, true, uhd, true);
         writer.join();
         if (writer_error) std::rethrow_exception(writer_error);
         if (eof_case && (state.snapshot_commands.empty() ||
@@ -110,7 +150,8 @@ int main(int argc, char** argv) {
         if (!concurrent)
             state.compositor = std::jthread([&](std::stop_token stop) { compositor_loop(state, stop); });
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while ((eof_case ? state.snapshot_cancels.load() < 5 : state.snapshot_commits.load() < 2) &&
+        while ((eof_case ? state.snapshot_cancels.load() < 5 :
+                   (state.snapshot_commits.load() < 2 || (uhd && state.rect_commits.load() < 1))) &&
                std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         state.compositor.request_stop();
@@ -138,15 +179,19 @@ int main(int argc, char** argv) {
                 acks.push_back(decode_frame_commit_ack(control.payload));
             if (control.type == ReverseControlType::request_full_snapshot) ++recovery_requests;
         }
-        if (acks.size() != (eof_case ? 1U : 2U) || recovery_requests != (timeout_case ? 2U : 1U) ||
+        if (acks.size() != (eof_case ? 1U : uhd ? 3U : 2U) ||
+            recovery_requests != (timeout_case ? 2U : 1U) ||
             !frame_commit_ack_matches(acks[0], 77, 1, 1, first_digest) ||
-            (!eof_case && !frame_commit_ack_matches(acks[1], 77, 4, 4, rwn::core::sha256(pixels))))
+            (!eof_case && !frame_commit_ack_matches(acks[1], 77, 4, 4, final_snapshot_digest)) ||
+            (expected_rect_ack && acks.back() != *expected_rect_ack))
             throw std::runtime_error("invalid or missing recovery ACK");
         std::cout << "receiver_recovery=PASS commits=" << state.snapshot_commits.load()
                   << " valid_acks=" << acks.size() << " aborted_acks=0 eof=" << eof_case
                   << " malformed=" << malformed
                   << " recovery_requests=" << recovery_requests
                   << " concurrent=" << concurrent << " timeout=" << timeout_case
+                  << " surface=" << width << 'x' << height
+                  << " patches=" << patch_count << " patch_payload_bytes=" << patch_bytes
                   << " gpu_mismatch_bytes=0 input_events=0\n";
         state.stop();
         CloseHandle(unused_control_read); unused_control_read = nullptr;

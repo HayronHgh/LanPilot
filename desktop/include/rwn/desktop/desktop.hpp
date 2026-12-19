@@ -33,6 +33,7 @@ inline constexpr std::size_t reverse_control_header_size = 40;
 inline constexpr std::size_t maximum_reverse_control_payload = 64U * 1024U;
 inline constexpr std::size_t maximum_snapshot_total_bytes = 32U * 1024U * 1024U;
 inline constexpr std::size_t maximum_snapshot_wire_chunk_bytes = 64U * 1024U;
+inline constexpr std::size_t visual_raw_rect_payload_header_bytes = 40U;
 inline constexpr std::size_t maximum_raw_rect_protocol_bytes =
     1920U * 1080U * 4U;
 inline constexpr std::size_t maximum_raw_rect_transaction_count = 256U;

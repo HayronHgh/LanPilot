@@ -667,8 +667,8 @@ std::vector<std::byte> encode_visual_raw_rect(const VisualRawRect& rect) {
 
 VisualRawRect decode_visual_raw_rect(
     const std::span<const std::byte> payload) {
-    if (payload.size() < 44U ||
-        payload.size() > 40U + maximum_raw_rect_protocol_bytes) {
+    if (payload.size() < visual_raw_rect_payload_header_bytes + 4U ||
+        payload.size() > visual_raw_rect_payload_header_bytes + maximum_raw_rect_protocol_bytes) {
         throw std::invalid_argument("invalid raw rectangle size");
     }
     Reader reader(payload);
@@ -684,7 +684,7 @@ VisualRawRect decode_visual_raw_rect(
         .pixel_format = static_cast<CanonicalPixelFormat>(reader.u32()),
         .bgra = {},
     };
-    const auto bytes = reader.bytes(payload.size() - 40U);
+    const auto bytes = reader.bytes(payload.size() - visual_raw_rect_payload_header_bytes);
     rect.bgra.assign(bytes.begin(), bytes.end());
     static_cast<void>(encode_visual_raw_rect(rect));
     return rect;

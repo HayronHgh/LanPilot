@@ -1,5 +1,6 @@
 #pragma once
 
+#include "windows_lan_damage.hpp"
 #include "rwn/core/content_hash.hpp"
 #include "rwn/core/enrollment_credentials.hpp"
 #include "rwn/core/enrollment_status.hpp"
@@ -24,35 +25,6 @@
 #include <utility>
 
 namespace rwn::preview {
-
-struct WindowsDirtyRegion {
-    std::uint32_t left, top, right, bottom;
-    [[nodiscard]] bool empty() const { return left == right || top == bottom; }
-};
-
-inline WindowsDirtyRegion windows_dirty_region(const desktop::RawFrame& base,
-                                                const desktop::RawFrame& source) {
-    WindowsDirtyRegion region{source.width, source.height, source.width, source.height};
-    bool changed = false;
-    for (std::uint32_t y = 0; y < source.height; ++y) {
-        const auto offset = static_cast<std::size_t>(y) * source.row_stride;
-        const auto* previous = base.bgra.data() + offset;
-        const auto* current = source.bgra.data() + offset;
-        if (std::memcmp(previous, current, source.row_stride) == 0) continue;
-        if (!changed) {
-            region = {source.width, y, 0, y + 1};
-            changed = true;
-        }
-        region.bottom = y + 1;
-        std::uint32_t left = 0;
-        while (std::memcmp(previous + 4U * left, current + 4U * left, 4) == 0) ++left;
-        std::uint32_t right = source.width;
-        while (std::memcmp(previous + 4U * (right - 1), current + 4U * (right - 1), 4) == 0) --right;
-        region.left = std::min(region.left, left);
-        region.right = std::max(region.right, right);
-    }
-    return region;
-}
 
 inline std::vector<std::byte> read_windows_host_der(const std::filesystem::path& path) {
     if (!path.is_absolute() || !std::filesystem::is_regular_file(path))
@@ -259,7 +231,7 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                 send_recovery = std::exchange(recover, false);
             }
             auto source = capture.capture(50ms);
-            std::optional<VisualRawRect> rectangle;
+            std::optional<std::vector<VisualRawRect>> patches;
             if (source) {
                 if (source->bgra.size() > maximum_snapshot_total_bytes)
                     throw std::runtime_error("Windows capture exceeds snapshot size limit");
@@ -267,28 +239,8 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                     source->bgra[i] = std::byte{255};
                 if (!send_recovery && latest && latest->width == source->width &&
                     latest->height == source->height && latest->row_stride == source->row_stride) {
-                    const auto region = windows_dirty_region(*latest, *source);
-                    if (region.empty()) continue;
-                    const auto width = region.right - region.left;
-                    const auto height = region.bottom - region.top;
-                    const auto stride = width * 4U;
-                    const auto size = static_cast<std::size_t>(stride) * height;
-                    if (size <= maximum_raw_rect_protocol_bytes) {
-                        rectangle = VisualRawRect{
-                            .base_frame_id = frame_id,
-                            .surface_width = source->width,
-                            .surface_height = source->height,
-                            .x = region.left, .y = region.top, .width = width, .height = height,
-                            .row_stride = stride,
-                            .bgra = std::vector<std::byte>(size),
-                        };
-                        for (std::uint32_t y = 0; y < height; ++y) {
-                            const auto offset = static_cast<std::size_t>(region.top + y) *
-                                source->row_stride + region.left * 4U;
-                            std::memcpy(rectangle->bgra.data() + static_cast<std::size_t>(y) * stride,
-                                        source->bgra.data() + offset, stride);
-                        }
-                    }
+                    patches = pack_windows_lan_damage(*latest, *source, frame_id);
+                    if (patches && patches->empty()) continue;
                 }
                 latest = std::move(source);
             } else if (!latest) {
@@ -298,12 +250,12 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
             } else if (!send_recovery) {
                 continue;
             }
-            const bool send_reset = !rectangle || !rect_epoch;
+            const bool send_reset = !patches || !rect_epoch;
             if (send_reset) ++epoch;
-            rect_epoch = rectangle.has_value();
+            rect_epoch = patches.has_value();
             ++frame_id;
-            digest = rectangle
-                ? advance_canonical_rect_digest(digest, frame_id, std::span(&*rectangle, 1))
+            digest = patches
+                ? advance_canonical_rect_digest(digest, frame_id, *patches)
                 : core::sha256(latest->bgra);
             {
                 std::lock_guard lock(mutex);
@@ -312,13 +264,14 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
             }
             if (send_reset)
                 send(VisualMessageType::state_reset, 0, encode_visual_state_reset(
-                    {rectangle ? VisualStateResetReason::representation_transition
+                    {patches ? VisualStateResetReason::representation_transition
                                : VisualStateResetReason::snapshot_required}));
-            if (rectangle) {
-                send(VisualMessageType::raw_rect, 0, encode_visual_raw_rect(*rectangle));
+            if (patches) {
+                for (const auto& rectangle : *patches)
+                    send(VisualMessageType::raw_rect, 0, encode_visual_raw_rect(rectangle));
                 send(VisualMessageType::frame_commit, visual_flag_frame_final,
-                     encode_visual_frame_commit({rectangle->base_frame_id}));
-                ++rectangles;
+                     encode_visual_frame_commit({patches->front().base_frame_id}));
+                rectangles += patches->size();
                 continue;
             }
             const auto count = latest->bgra.size();
