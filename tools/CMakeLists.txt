@@ -3,6 +3,10 @@ if(WIN32 OR APPLE)
   target_link_libraries(rwn-enrollment-setup-probe PRIVATE rwn_project_options)
   if(WIN32)
     target_link_libraries(rwn-enrollment-setup-probe PRIVATE rwn::platform_windows rwn::host)
+    # The host session loopback runs the helper on a fixture data root
+    # (LANPILOT_HOST_DATA_ROOT) with current-user stores; only fixture builds
+    # contain that switch, and rwn-desktop-agent.exe is never one.
+    target_compile_definitions(rwn-enrollment-setup-probe PRIVATE LANPILOT_TEST_FIXTURES=1)
   else()
     target_link_libraries(rwn-enrollment-setup-probe PRIVATE rwn::platform_macos)
   endif()

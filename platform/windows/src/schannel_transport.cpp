@@ -1926,11 +1926,13 @@ std::unique_ptr<rwn::transport::TlsByteChannel> connect_dedicated_tls_channel(
 
 class SchannelDesktopListener::Impl {
 public:
-    Impl(std::vector<SchannelDesktopServerOptions> options,
+    Impl(std::vector<SchannelDesktopServerOptions> options, const bool host_listener,
          std::string_view bind_ipv4, const std::uint16_t port) {
         // The mode is fixed here; update_credentials cannot switch it.
+        host_listener_ = host_listener;
         legacy_ = std::ranges::any_of(
             options, [](const auto& entry) { return entry.legacy_no_selector; });
+        if (legacy_ && host_listener_) throw std::invalid_argument("the host listener uses selectors only");
         update_credentials(std::move(options));
         sockaddr_in address{};
         address.sin_family = AF_INET;
@@ -1942,7 +1944,11 @@ public:
             throw std::invalid_argument("desktop TLS listener requires an explicit LAN IPv4 address");
         const auto ip = std::bit_cast<std::array<std::byte, 4>>(address.sin_addr);
         const bool link_local = ip[0] == std::byte{169} && ip[1] == std::byte{254};
-        if (!core::enrollment::is_enrollment_ipv4(ip) && !link_local)
+        // The unattended host's listener alone may bind every interface (with
+        // a fixed port): source admission in accept() still closes every peer
+        // outside the private and Tailscale ranges before reading a byte.
+        const bool wildcard = host_listener_ && ip == std::array<std::byte, 4>{} && port != 0;
+        if (!wildcard && !core::enrollment::is_enrollment_ipv4(ip) && !link_local)
             throw std::invalid_argument("desktop TLS listener requires a private or loopback address");
         if (port == 0 && ip[0] != std::byte{127})
             throw std::invalid_argument("automatic desktop TLS port is limited to loopback");
@@ -2021,7 +2027,9 @@ public:
     [[nodiscard]] std::uint16_t listen_port() const noexcept { return port_; }
 
     void update_credentials(std::vector<SchannelDesktopServerOptions> options) {
-        if (options.empty() || options.size() > maximum_desktop_credential_sets)
+        // Only the unattended host's listener may hold no set (no trusted
+        // device yet): every selector is then unknown and reset.
+        if ((options.empty() && !host_listener_) || options.size() > maximum_desktop_credential_sets)
             throw std::invalid_argument("desktop TLS listener requires 1 to 64 credential sets");
         const auto legacy = std::ranges::count_if(
             options, [](const auto& entry) { return entry.legacy_no_selector; });
@@ -2063,6 +2071,7 @@ private:
     }
 
     bool legacy_{};
+    bool host_listener_{};
     mutable std::mutex credentials_mutex_;
     std::shared_ptr<const CredentialSet> credentials_;
     SocketHandle listener_;
@@ -2072,7 +2081,11 @@ private:
 SchannelDesktopListener::SchannelDesktopListener(std::vector<SchannelDesktopServerOptions> options,
                                                 const std::string_view bind_ipv4,
                                                 const std::uint16_t port)
-    : impl_(std::make_unique<Impl>(std::move(options), bind_ipv4, port)) {}
+    : impl_(std::make_unique<Impl>(std::move(options), false, bind_ipv4, port)) {}
+SchannelDesktopListener::SchannelDesktopListener(HostListener, std::vector<SchannelDesktopServerOptions> options,
+                                                const std::string_view bind_ipv4,
+                                                const std::uint16_t port)
+    : impl_(std::make_unique<Impl>(std::move(options), true, bind_ipv4, port)) {}
 SchannelDesktopListener::SchannelDesktopListener(const SchannelDesktopServerOptions& options,
                                                 const std::string_view bind_ipv4,
                                                 const std::uint16_t port)

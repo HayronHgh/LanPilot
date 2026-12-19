@@ -1,6 +1,11 @@
 // Explicit isolated runtime probe. Synthetic comparison exists ONLY here;
 // production native UIs never accept an auto-approve flag. The optional
 // Windows stream probe discards captured pixels and never injects input.
+#if defined(_WIN32)
+// Winsock before any windows.h. This target is a fixture build
+// (LANPILOT_TEST_FIXTURES), so the host session honours its fixture root.
+#include "../desktop-agent/windows_host_session.hpp"
+#endif
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "enrollment_journal_fixture.hpp"
 #include "rwn/core/enrollment_status.hpp"
@@ -573,6 +578,406 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
         return 0;
     }catch(...){stop=true;throw;}
 }
+
+// ---- --host-session-loopback ------------------------------------------------
+// The unattended host's helper runs in this process on a fixture data root
+// (LANPILOT_HOST_DATA_ROOT, honoured only because this probe is a fixture
+// build), with current-user stores, loopback ports and a scripted tray on its
+// consent pipe. Controllers pair and connect as the Viewer does, with their
+// pairing selector.
+
+// The user's side of the consent pipe: answers every request as scripted and
+// records what the helper sent.
+struct ScriptedTray {
+    enum class Answer { accept, accept_always, reject };
+    std::atomic<Answer> answer{Answer::accept};
+    std::mutex mutex;
+    std::vector<rwn::host::ConsentRequest> requests;
+    std::vector<rwn::host::SessionNotice> notices;
+    std::exception_ptr failure;
+    std::promise<void> connected;
+    std::jthread worker;
+
+    void start(const std::wstring& pipe_name) {
+        using namespace std::chrono_literals;
+        auto ready = connected.get_future();
+        worker = std::jthread([this, pipe_name](const std::stop_token stop) {
+            bool signalled = false;
+            try {
+                auto pipe = rwn::platform::windows::connect_secure_pipe(pipe_name, 5s);
+                check(pipe != nullptr);
+                signalled = true;
+                connected.set_value();
+                while (!stop.stop_requested()) {
+                    const auto frame = pipe->read(100ms);
+                    if (!frame) continue;
+                    const auto message = rwn::host::decode_consent_message(*frame);
+                    if (const auto* request = std::get_if<rwn::host::ConsentRequest>(&message)) {
+                        const auto mode = answer.load();
+                        {
+                            std::lock_guard lock(mutex);
+                            requests.push_back(*request);
+                        }
+                        pipe->write(rwn::host::encode_consent_message(rwn::host::ConsentReply{
+                            .id = request->id, .accept = mode != Answer::reject,
+                            .always_accept = mode == Answer::accept_always && !request->pairing}));
+                    } else if (const auto* notice = std::get_if<rwn::host::SessionNotice>(&message)) {
+                        std::lock_guard lock(mutex);
+                        notices.push_back(*notice);
+                    } else {
+                        throw std::runtime_error("the helper sent a consent reply");
+                    }
+                }
+            } catch (...) {
+                std::lock_guard lock(mutex);
+                failure = std::current_exception();
+                if (!signalled) connected.set_exception(failure);
+            }
+        });
+        check(ready.wait_for(10s) == std::future_status::ready);
+        ready.get();
+        // The helper takes a new tray from its pipe server every 250 ms.
+        std::this_thread::sleep_for(1s);
+    }
+    void stop() {
+        worker.request_stop();
+        if (worker.joinable()) worker.join();
+        std::lock_guard lock(mutex);
+        if (failure) std::rethrow_exception(failure);
+        // The helper notices the closed pipe on its next 250 ms read.
+        std::this_thread::sleep_for(std::chrono::seconds{1});
+    }
+    std::size_t count() {
+        std::lock_guard lock(mutex);
+        return requests.size();
+    }
+    rwn::host::ConsentRequest last() {
+        std::lock_guard lock(mutex);
+        check(!requests.empty());
+        return requests.back();
+    }
+    ~ScriptedTray() {
+        worker.request_stop();
+    }
+};
+
+// One controller: its own fixture journal and the current user's stores, as
+// the Viewer pairs and connects.
+struct HostSessionController {
+    rwn::fixture::JournalDirectory directory;
+    std::unique_ptr<e::FileEnrollmentJournal> file;
+    std::unique_ptr<e::KeyStore> keys = rwn::platform::windows::enrollment_key_store();
+    std::unique_ptr<e::IdentityStore> ids = rwn::platform::windows::enrollment_identity_store();
+    std::unique_ptr<e::PairProofVerifier> verifier = rwn::platform::windows::enrollment_pairing_verifier();
+    rwn::core::PairingConsent::Binding binding{};
+    HostSessionController() {
+        directory.slot = rwn::platform::windows::EnrollmentSlot::windows_client;
+        file = directory.open();
+    }
+    ~HostSessionController() {
+        try {
+            if (!file) file = directory.open();
+            cleanup(directory.root, *keys, *ids, *verifier);
+            file.reset();
+        } catch (const std::exception& error) {
+            std::cerr << "fixture cleanup failed: " << error.what() << '\n';
+        }
+    }
+    rwn::transport::PairingTag tag() const {
+        const auto record = e::DurablePairing::inspect(*file, *verifier);
+        check(record.has_value());
+        return rwn::transport::pairing_tag(record->staged.bundle.root);
+    }
+};
+
+// A pairing-port connection from `source` (a loopback address) to the host.
+std::unique_ptr<e::EnrollmentChannel> connect_pairing_port(const char* source, const std::uint16_t port) {
+    const auto socket_value = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    check(socket_value != INVALID_SOCKET);
+    auto channel = std::make_unique<rwn::preview::detail::HostSocketChannel>(socket_value);
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    check(InetPtonA(AF_INET, source, &local.sin_addr) == 1);
+    check(::bind(socket_value, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == 0);
+    sockaddr_in remote{};
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(port);
+    check(InetPtonA(AF_INET, "127.0.0.1", &remote.sin_addr) == 1);
+    check(::connect(socket_value, reinterpret_cast<const sockaddr*>(&remote), sizeof(remote)) == 0);
+    u_long nonblocking = 1;
+    check(ioctlsocket(socket_value, FIONBIO, &nonblocking) == 0);
+    return channel;
+}
+
+// True when the host closes the connection without sending a byte.
+bool closed_without_reply(e::EnrollmentChannel& channel) {
+    std::array<std::byte, 64> buffer{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{6};
+    while (std::chrono::steady_clock::now() < deadline) {
+        try {
+            const auto read = channel.read(buffer, std::chrono::milliseconds{100});
+            if (read.bytes != 0) return false;
+            if (read.eof) return true;
+        } catch (const std::exception&) {
+            return true;  // reset
+        }
+    }
+    return false;
+}
+
+int host_session_loopback(const bool capture) {
+    using namespace std::chrono_literals;
+    namespace win = rwn::platform::windows;
+    using namespace rwn::desktop;
+    const auto root = std::filesystem::canonical(std::filesystem::temp_directory_path()) /
+        ("lanpilot-host-session-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    check(std::filesystem::create_directory(root));
+    struct RemoveRoot {
+        std::filesystem::path root;
+        ~RemoveRoot() {
+            std::error_code error;
+            std::filesystem::remove_all(root, error);
+        }
+    } remove_root{root};
+    check(_wputenv_s(L"LANPILOT_HOST_DATA_ROOT", root.c_str()) == 0);
+    auto settings = rwn::preview::host_session_settings();
+    check(settings.fixture && settings.data_root == root && settings.bind_ipv4 == "127.0.0.1");
+    const auto registry_path = root / "trusted-devices.json";
+
+    std::mutex reload_mutex;
+    std::condition_variable reloaded;
+    std::optional<std::size_t> served;
+    settings.reloaded = [&](const std::size_t devices) {
+        {
+            std::lock_guard lock(reload_mutex);
+            served = devices;
+        }
+        reloaded.notify_all();
+    };
+    const auto wait_served = [&](const std::size_t devices) {
+        std::unique_lock lock(reload_mutex);
+        check(reloaded.wait_for(lock, 15s, [&] { return served == devices; }));
+    };
+    std::promise<std::pair<std::uint16_t, std::uint16_t>> ready;
+    auto ports_ready = ready.get_future();
+    settings.ready = [&](const std::uint16_t desktop, const std::uint16_t pairing) {
+        ready.set_value({desktop, pairing});
+    };
+    const auto pipe_name = settings.consent_pipe;
+    // Host pairings keep their keys and certificates in the current user's
+    // stores in this fixture. Runs after the host below has stopped.
+    struct RemoveHostPairings {
+        std::filesystem::path pairings;
+        ~RemoveHostPairings() {
+            try {
+                if (!std::filesystem::is_directory(pairings)) return;
+                auto keys = rwn::platform::windows::enrollment_key_store();
+                auto ids = rwn::platform::windows::enrollment_identity_store();
+                auto verifier = rwn::platform::windows::enrollment_pairing_verifier();
+                for (const auto& entry : std::filesystem::directory_iterator(pairings))
+                    cleanup(entry.path(), *keys, *ids, *verifier);
+            } catch (const std::exception& error) {
+                std::cerr << "fixture cleanup failed: " << error.what() << '\n';
+            }
+        }
+    } remove_host_pairings{root / "pairings"};
+    rwn::core::CancellationSource host_stop;
+    auto host = std::async(std::launch::async, [&] {
+        return rwn::preview::serve_host_session(std::move(settings), host_stop.token());
+    });
+    std::optional<HostSessionController> a, b, c, retry, d;
+    std::atomic_bool stop{};
+    std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{};
+    try {
+        check(ports_ready.wait_for(15s) == std::future_status::ready);
+        const auto [desktop_port, pairing_port] = ports_ready.get();
+        static_cast<void>(desktop_port);
+        wait_served(0);
+        ScriptedTray tray;
+        tray.start(pipe_name);
+        const auto loopback = tcp::parse_private_ipv4("127.0.0.1");
+
+        // Pairs `controller` from `source`; false when the host refused.
+        const auto pair = [&](HostSessionController& controller, const char* source) {
+            e::EnrollmentSetupCallbacks callbacks;
+            callbacks.random = tcp::secure_random;
+            callbacks.show_comparison = [&](auto model) {
+                controller.binding = model->binding();
+                check(model->local_decision(model->binding(), true, e::PairingSession::Clock::now()));
+            };
+            try {
+                auto channel = connect_pairing_port(source, pairing_port);
+                static_cast<void>(e::enroll_client(*channel, *controller.file, *controller.keys, *controller.ids,
+                                                   *controller.verifier, loopback, callbacks, stop));
+                return true;
+            } catch (const std::exception& error) {
+                std::cerr << "host session probe: pairing from " << source << " refused: " << error.what() << '\n';
+                return false;
+            }
+        };
+        // R8.2: the comparison reaches the host only through the tray, and
+        // the tray's approval completes the pairing.
+        a.emplace();
+        b.emplace();
+        for (auto* controller : {&*a, &*b}) {
+            const auto before = tray.count();
+            check(pair(*controller, "127.0.0.1"));
+            check(tray.count() == before + 1);
+            const auto request = tray.last();
+            check(request.pairing && !request.wants_input && request.device_name == "127.0.0.1" &&
+                  request.comparison == rwn::host::format_pairing_comparison(controller->binding));
+            wait_served(controller == &*a ? 1 : 2);
+        }
+        {
+            const auto registry = rwn::host::TrustRegistry::load(registry_path);
+            check(registry.devices().size() == 2);
+            for (auto* controller : {&*a, &*b}) {
+                const auto* device = registry.find_by_tag(controller->tag());
+                check(device && rwn::host::valid_device_name(device->name) && !device->always_accept &&
+                      device->allow_input && !device->allow_audio);
+                check(std::filesystem::is_directory(root / "pairings" / rwn::transport::pairing_id(device->tag)));
+            }
+        }
+
+        // R8.3: a status request that matches no pairing, or no request at
+        // all, is closed without a byte.
+        {
+            std::vector<std::byte> request(164);
+            tcp::secure_random(request);
+            std::memcpy(request.data(), "LPQ1", 4);
+            auto channel = connect_pairing_port("127.0.0.1", pairing_port);
+            channel->write(request, e::PairingSession::Clock::now() + 3s, stop);
+            check(closed_without_reply(*channel));
+            ++unknown_status_closed;
+            auto junk = connect_pairing_port("127.0.0.1", pairing_port);
+            const std::array garbage{std::byte{'G'}, std::byte{'E'}, std::byte{'T'}, std::byte{' '}};
+            junk->write(garbage, e::PairingSession::Clock::now() + 3s, stop);
+            check(closed_without_reply(*junk));
+            ++unknown_status_closed;
+        }
+
+        // R8.2: a declined comparison completes nothing, and the same source
+        // is then closed without a prompt for 60 s.
+        tray.answer = ScriptedTray::Answer::reject;
+        c.emplace();
+        retry.emplace();
+        {
+            const auto before = tray.count();
+            check(!pair(*c, "127.0.0.2"));
+            check(tray.count() == before + 1 && tray.last().pairing);
+            std::this_thread::sleep_for(500ms);
+            check(!pair(*retry, "127.0.0.2"));
+            check(tray.count() == before + 1);
+            ++pairing_rejected;
+        }
+        // With no tray, pairing is refused without a prompt.
+        tray.stop();
+        d.emplace();
+        check(!pair(*d, "127.0.0.3"));
+        ++pairing_rejected;
+        check(rwn::host::TrustRegistry::load(registry_path).devices().size() == 2);
+
+        rwn::core::CancellationSource session;
+        const auto connect = [&](HostSessionController& controller, const bool request_input) {
+            controller.ids = win::enrollment_identity_store();
+            const auto connection = win::saved_windows_lan_connection(*controller.file, *controller.ids,
+                                                                      *controller.verifier);
+            auto active = win::refresh_native_credentials(connection.options, connection.endpoint, *controller.file,
+                *controller.keys, *controller.ids, *controller.verifier, pairing_port, session.token());
+            active.pairing_tag = controller.tag();
+            return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, connection.endpoint, request_input);
+        };
+        const auto expect_end = [&](HostSessionController& controller, const std::uint8_t reason) {
+            auto viewer = connect(controller, true);
+            ProbeStream wire;
+            check(pump_windows_stream(*viewer, wire, false) == reason);
+        };
+
+        // No tray: a device that is not always-accept is rejected unasked.
+        expect_end(*b, visual_session_end_rejected);
+        ScriptedTray scripted;
+        scripted.answer = ScriptedTray::Answer::reject;
+        scripted.start(pipe_name);
+        // R8.1: the prompt comes after TLS and the selector lookup, and a
+        // declined prompt admits nothing. A rejected device is rejected
+        // again within 10 s without a prompt.
+        expect_end(*a, visual_session_end_rejected);
+        check(scripted.count() == 1);
+        {
+            const auto request = scripted.last();
+            const auto registry = rwn::host::TrustRegistry::load(registry_path);
+            check(!request.pairing && request.wants_input &&
+                  request.device_name == registry.find_by_tag(a->tag())->name);
+        }
+        expect_end(*a, visual_session_end_rejected);
+        check(scripted.count() == 1);
+
+        std::size_t snapshots{};
+        if (capture) {
+            // Sessions capture the real desktop; run by hand (not in ctest).
+            std::this_thread::sleep_for(rwn::host::consent_reject_cooldown);
+            scripted.answer = ScriptedTray::Answer::accept_always;
+            auto first = connect(*a, true);
+            ProbeStream first_wire;
+            check(!pump_windows_stream(*first, first_wire, true));
+            ++snapshots;
+            check(scripted.count() == 2);
+            // R8.6: a second device while the first is active gets busy,
+            // without a prompt, and the first is unaffected.
+            expect_end(*b, visual_session_end_busy);
+            check(scripted.count() == 2);
+            send_windows_control(*first, first_wire, ReverseControlType::request_full_snapshot);
+            check(!pump_windows_stream(*first, first_wire, true));
+            send_windows_control(*first, first_wire, ReverseControlType::session_close);
+            reject([&] { static_cast<void>(pump_windows_stream(*first, first_wire, false)); });
+            first.reset();
+            wait_served(2);
+            check(rwn::host::TrustRegistry::load(registry_path).find_by_tag(a->tag())->always_accept);
+            // The second device, alone, is asked and admitted.
+            scripted.answer = ScriptedTray::Answer::accept;
+            for (auto* controller : {&*b, &*a}) {
+                const auto before = scripted.count();
+                auto viewer = connect(*controller, true);
+                ProbeStream wire;
+                check(!pump_windows_stream(*viewer, wire, true));
+                ++snapshots;
+                // b is asked; a is now always-accept and is not.
+                check(scripted.count() == before + (controller == &*b ? 1 : 0));
+                send_windows_control(*viewer, wire, ReverseControlType::session_close);
+                reject([&] { static_cast<void>(pump_windows_stream(*viewer, wire, false)); });
+            }
+        }
+
+        // R8.7: removing a device stops its next connection at the selector,
+        // with no prompt, after one registry reload.
+        {
+            auto registry = rwn::host::TrustRegistry::load(registry_path);
+            check(registry.remove(b->tag()));
+            registry.save(registry_path);
+        }
+        wait_served(1);
+        {
+            const auto before = scripted.count();
+            reject([&] { static_cast<void>(connect(*b, true)); });
+            check(scripted.count() == before);
+            ++removed_closed;
+        }
+        scripted.stop();
+        host_stop.request_stop();
+        check(host.get() == 0);
+        std::cout << "host_session_loopback=PASS paired=2 pairing_comparison_via_tray=1"
+                  << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
+                  << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
+                  << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
+                  << " busy_while_active=" << (capture ? 1 : 0) << '\n';
+    } catch (...) {
+        stop = true;
+        host_stop.request_stop();
+        if (host.valid()) host.wait();
+        throw;
+    }
+    return 0;
+}
 #endif
 int socket_test(){
     for(const auto* bad:{"8.8.8.8","0.0.0.0","192.168.00.1","192.168.1.1x","::1","example.test","192.168.1",
@@ -611,6 +1016,10 @@ int main(int argc,char** argv){try{
         return windows_pairing_test(false,tcp::parse_private_ipv4("100.96.8.10"));
     if((argc==2 || argc==3) && std::string_view(argv[1])=="--windows-lan-stream")
         return windows_pairing_test(true,tcp::parse_private_ipv4(argc==3 ? argv[2] : "127.0.0.1"));
+    // --capture adds the sessions that capture the real desktop (manual).
+    if((argc==2 || (argc==3 && std::string_view(argv[2])=="--capture")) &&
+       std::string_view(argv[1])=="--host-session-loopback")
+        return host_session_loopback(argc==3);
 #endif
     check(argc>=4);const std::string mode(argv[1]);const auto ip=tcp::parse_private_ipv4(argv[2]);unsigned port{};const auto number=std::string_view(argv[3]);
     const auto parsed=std::from_chars(number.data(),number.data()+number.size(),port);check(parsed.ec==std::errc{} && parsed.ptr==number.data()+number.size() && port<=65535);

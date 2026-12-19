@@ -1,0 +1,1481 @@
+#pragma once
+
+// `rwn-desktop-agent --host-session`: the unattended host's helper. The
+// LanPilotHost service (Task 9) starts it as SYSTEM in the console session;
+// for development it can run elevated from a console.
+//
+//  - TCP 45443, every interface: one selector listener holds the credentials
+//    of every trusted device. A connection's channels are served only after
+//    TLS, the selector lookup and the policy decision (consent included).
+//  - TCP 45444, every interface: the first four bytes choose. "LPP1" is a
+//    pairing, shown to the signed-in user through the tray; anything else is
+//    a status request, answered only for the pairing it matches.
+//  - The tray on \\.\pipe\LanPilot.Consent.<session>: consent prompts,
+//    pairing comparisons and the "being controlled" bar.
+//
+// The helper creates no window or other UI: every prompt is the tray's.
+// Session policy, grace and registry writes go through HostPolicyChannel;
+// Task 9 moves them into the service behind the same interface.
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <wtsapi32.h>
+
+#include "windows_lan_host.hpp"
+#include "rwn/core/enrollment_status.hpp"
+#include "rwn/host/consent_wire.hpp"
+#include "rwn/host/session_policy.hpp"
+#include "rwn/host/trust_registry.hpp"
+#include "rwn/platform/enrollment_tcp.hpp"
+#include "rwn/platform/windows/enrollment_identity.hpp"
+#include "rwn/platform/windows/enrollment_journal.hpp"
+#include "rwn/platform/windows/enrollment_key.hpp"
+#include "rwn/platform/windows/host_paths.hpp"
+#include "rwn/platform/windows/schannel_transport.hpp"
+#include "rwn/platform/windows/secure_pipe.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace rwn::preview {
+
+// ---- Policy seam --------------------------------------------------------------
+
+// Admission, grace, idle expiry and registry writes for the helper. This
+// task's implementation runs in the helper; Task 9 replaces it with one
+// backed by the service over \\.\pipe\LanPilot.Helper, so a grace survives a
+// helper restart. Every call may throw; the helper then refuses (no session).
+class HostPolicyChannel {
+public:
+    virtual ~HostPolicyChannel() = default;
+    [[nodiscard]] virtual host::Admission decide(const host::TrustedDevice& device, bool tray_available) = 0;
+    virtual void on_consent(const transport::PairingTag& tag, bool accepted) = 0;
+    // Throws std::logic_error when another session started first.
+    virtual void on_session_start(const transport::PairingTag& tag) = 0;
+    virtual void on_activity() = 0;
+    [[nodiscard]] virtual bool expired() = 0;
+    virtual void on_session_end(host::EndReason reason) = 0;
+    // The session ended without a reason (transport error, helper stopping):
+    // the unexpected drop that keeps the device's grace.
+    virtual void on_session_lost() = 0;
+    virtual void upsert_device(host::TrustedDevice device) = 0;
+};
+
+namespace detail {
+
+class InProcessHostPolicy final : public HostPolicyChannel {
+public:
+    explicit InProcessHostPolicy(std::filesystem::path registry_path) : registry_path_(std::move(registry_path)) {}
+
+    host::Admission decide(const host::TrustedDevice& device, const bool tray_available) override {
+        std::lock_guard lock(mutex_);
+        return policy_.decide(device, tray_available, Clock::now());
+    }
+    void on_consent(const transport::PairingTag& tag, const bool accepted) override {
+        std::lock_guard lock(mutex_);
+        policy_.on_consent(tag, accepted, Clock::now());
+    }
+    void on_session_start(const transport::PairingTag& tag) override {
+        std::lock_guard lock(mutex_);
+        policy_.on_session_start(tag, Clock::now());
+    }
+    void on_activity() override {
+        std::lock_guard lock(mutex_);
+        policy_.on_activity(Clock::now());
+    }
+    bool expired() override {
+        std::lock_guard lock(mutex_);
+        return policy_.expired(Clock::now());
+    }
+    void on_session_end(const host::EndReason reason) override {
+        std::lock_guard lock(mutex_);
+        policy_.on_session_end(reason, Clock::now());
+    }
+    void on_session_lost() override {
+        std::lock_guard lock(mutex_);
+        policy_.on_session_lost(Clock::now());
+    }
+    // Reads the current file, so a registry that cannot be read is never
+    // overwritten with a partial list: the load throws and nothing is saved.
+    void upsert_device(host::TrustedDevice device) override {
+        std::lock_guard lock(mutex_);
+        auto registry = host::TrustRegistry::load(registry_path_);
+        registry.upsert(std::move(device));
+        registry.save(registry_path_);
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    std::mutex mutex_;
+    host::SessionPolicy policy_;
+    std::filesystem::path registry_path_;
+};
+
+}  // namespace detail
+
+[[nodiscard]] inline std::unique_ptr<HostPolicyChannel> make_in_process_policy(std::filesystem::path registry_path) {
+    return std::make_unique<detail::InProcessHostPolicy>(std::move(registry_path));
+}
+
+// ---- Settings -----------------------------------------------------------------
+
+struct HostSessionSettings {
+    std::filesystem::path data_root;
+    std::string bind_ipv4{"0.0.0.0"};
+    std::uint16_t desktop_port{45443};
+    std::uint16_t pairing_port{platform::enrollment::pairing_port};
+    // The session this helper serves. Only a consent-pipe client in it is
+    // used; with require_console_session it must also be the active console
+    // session at the time.
+    DWORD session_id{};
+    bool require_console_session{true};
+    // Empty: no tray (nobody signed in), so every prompt counts as a reject.
+    std::wstring consent_pipe;
+    std::vector<platform::windows::OwnedSid> consent_clients;
+    // Granted PROCESS_QUERY_LIMITED_INFORMATION so its tray can verify us.
+    std::optional<platform::windows::OwnedSid> tray_user;
+    // Honoured only in fixture builds: current-user stores and journals under
+    // data_root instead of the machine-scope ones.
+    bool fixture{};
+    // Observers for probes and logs.
+    std::function<void(std::uint16_t desktop_port, std::uint16_t pairing_port)> ready;
+    std::function<void(std::size_t served_devices)> reloaded;
+};
+
+// The release settings: %ProgramData%\LanPilot\host, machine-scope stores,
+// 0.0.0.0:45443/45444, and the tray of the user signed in to this console
+// session. Fixture builds alone (LANPILOT_TEST_FIXTURES) read
+// LANPILOT_HOST_DATA_ROOT and then use loopback, automatic ports,
+// current-user stores and a per-process consent pipe.
+[[nodiscard]] inline HostSessionSettings host_session_settings() {
+    namespace win = platform::windows;
+    HostSessionSettings settings;
+    DWORD session{};
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session))
+        throw std::runtime_error("host session id unavailable");
+    settings.session_id = session;
+#if defined(LANPILOT_TEST_FIXTURES)
+    if (const auto* fixture_root = _wgetenv(L"LANPILOT_HOST_DATA_ROOT"); fixture_root && *fixture_root) {
+        settings.data_root = fixture_root;
+        if (!settings.data_root.is_absolute() || !std::filesystem::is_directory(settings.data_root))
+            throw std::invalid_argument("fixture host data root must be an existing absolute directory");
+        settings.fixture = true;
+        settings.bind_ipv4 = "127.0.0.1";
+        settings.desktop_port = 0;
+        settings.pairing_port = 0;
+        settings.require_console_session = false;
+        settings.consent_pipe = L"\\\\.\\pipe\\LanPilot.Consent.Fixture." + std::to_wstring(GetCurrentProcessId());
+        settings.consent_clients.push_back(win::OwnedSid::current_user());
+        return settings;
+    }
+#endif
+    settings.data_root = win::host_data_root();
+    // No signed-in user (logon screen) or not the console: no tray.
+    if (session != 0 && session == WTSGetActiveConsoleSessionId()) {
+        try {
+            settings.consent_clients = win::consent_pipe_allowed_sids(session);
+            settings.tray_user.emplace(settings.consent_clients.at(1));
+            settings.consent_pipe = win::consent_pipe_name(session);
+        } catch (const std::exception&) {
+            settings.consent_clients.clear();
+            settings.tray_user.reset();
+            std::cerr << "LanPilot host: no signed-in user in this session; prompts count as rejected\n";
+        }
+    }
+    return settings;
+}
+
+namespace detail {
+
+// ---- Pairing-port sockets -----------------------------------------------------
+
+class WinsockRuntime {
+public:
+    WinsockRuntime() {
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) throw std::runtime_error("Winsock unavailable");
+    }
+    ~WinsockRuntime() { WSACleanup(); }
+    WinsockRuntime(const WinsockRuntime&) = delete;
+    WinsockRuntime& operator=(const WinsockRuntime&) = delete;
+};
+
+// An abortive close: what every refused pairing-port peer gets.
+inline void reset_socket(const SOCKET value) noexcept {
+    const linger abortive{1, 0};
+    static_cast<void>(setsockopt(value, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&abortive),
+                                 sizeof(abortive)));
+    closesocket(value);
+}
+
+// The enrollment channel over one pairing-port socket (owns it).
+class HostSocketChannel final : public core::enrollment::EnrollmentChannel {
+public:
+    explicit HostSocketChannel(const SOCKET value) : socket_(value) {}
+    ~HostSocketChannel() override { close(); }
+    HostSocketChannel(const HostSocketChannel&) = delete;
+    HostSocketChannel& operator=(const HostSocketChannel&) = delete;
+
+    Read read(const std::span<std::byte> bytes, const std::chrono::milliseconds timeout) override {
+        if (socket_ == INVALID_SOCKET || bytes.empty() || bytes.size() > maximum_io_bytes ||
+            timeout < std::chrono::milliseconds::zero() || timeout > std::chrono::seconds{120})
+            throw std::runtime_error("pairing connection unavailable");
+        if (!wait(false, timeout)) return {};
+        const auto received = recv(socket_, reinterpret_cast<char*>(bytes.data()),
+                                   static_cast<int>(std::min<std::size_t>(bytes.size(), 65536)), 0);
+        if (received == SOCKET_ERROR) {
+            const auto error = WSAGetLastError();
+            if (error == WSAEWOULDBLOCK || error == WSAEINTR) return {};
+            throw std::runtime_error("pairing connection failed");
+        }
+        return {static_cast<std::size_t>(received), received == 0};
+    }
+    void write(const std::span<const std::byte> bytes, const core::PairingConsent::Clock::time_point deadline,
+               const std::atomic_bool& cancelled) override {
+        if (bytes.empty() || bytes.size() > maximum_io_bytes) throw std::runtime_error("pairing write out of bounds");
+        std::size_t offset{};
+        while (offset < bytes.size()) {
+            if (cancelled || socket_ == INVALID_SOCKET || core::PairingConsent::Clock::now() >= deadline)
+                throw std::runtime_error("pairing connection unavailable or timed out");
+            if (!wait(true, std::chrono::milliseconds{20})) continue;
+            const auto sent = send(socket_, reinterpret_cast<const char*>(bytes.data() + offset),
+                                   static_cast<int>(std::min<std::size_t>(bytes.size() - offset, 65536)), 0);
+            if (sent == SOCKET_ERROR) {
+                const auto error = WSAGetLastError();
+                if (error == WSAEWOULDBLOCK || error == WSAEINTR) continue;
+                throw std::runtime_error("pairing connection failed");
+            }
+            offset += static_cast<std::size_t>(sent);
+        }
+    }
+    void close() noexcept override {
+        if (socket_ != INVALID_SOCKET) closesocket(std::exchange(socket_, INVALID_SOCKET));
+    }
+
+private:
+    // The enrollment stream's own frame cap (as the shared TCP channel).
+    static constexpr std::size_t maximum_io_bytes = 131104;
+
+    [[nodiscard]] bool wait(const bool writing, const std::chrono::milliseconds timeout) const {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(socket_, &set);
+        timeval limit{};
+        limit.tv_sec = static_cast<long>(timeout.count() / 1000);
+        limit.tv_usec = static_cast<long>((timeout.count() % 1000) * 1000);
+        const auto ready = select(0, writing ? nullptr : &set, writing ? &set : nullptr, nullptr, &limit);
+        if (ready == SOCKET_ERROR) throw std::runtime_error("pairing connection wait failed");
+        return ready > 0;
+    }
+
+    SOCKET socket_{INVALID_SOCKET};
+};
+
+// Gives back the bytes the helper already read to choose a handler, then
+// reads on. `before_read` runs on the reading thread before every read.
+class ReplayChannel final : public core::enrollment::EnrollmentChannel {
+public:
+    ReplayChannel(core::enrollment::EnrollmentChannel& inner, std::vector<std::byte> prefix,
+                  std::function<void()> before_read = {})
+        : inner_(inner), prefix_(std::move(prefix)), before_read_(std::move(before_read)) {}
+    Read read(const std::span<std::byte> bytes, const std::chrono::milliseconds timeout) override {
+        if (before_read_) before_read_();
+        if (offset_ < prefix_.size()) {
+            const auto count = std::min(bytes.size(), prefix_.size() - offset_);
+            std::memcpy(bytes.data(), prefix_.data() + offset_, count);
+            offset_ += count;
+            return {count, false};
+        }
+        return inner_.read(bytes, timeout);
+    }
+    void write(const std::span<const std::byte> bytes, const core::PairingConsent::Clock::time_point deadline,
+               const std::atomic_bool& cancelled) override {
+        inner_.write(bytes, deadline, cancelled);
+    }
+    void close() noexcept override { inner_.close(); }
+
+private:
+    core::enrollment::EnrollmentChannel& inner_;
+    std::vector<std::byte> prefix_;
+    std::function<void()> before_read_;
+    std::size_t offset_{};
+};
+
+struct PairingPeer {
+    std::unique_ptr<HostSocketChannel> channel;
+    std::array<std::byte, 4> source{};
+    std::array<std::byte, 4> local{};  // the address the controller reached
+};
+
+// TCP 45444. Peers outside the private and Tailscale ranges are reset before
+// a byte is read.
+class PairingPortListener {
+public:
+    PairingPortListener(const std::string_view bind_ipv4, const std::uint16_t port) {
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(port);
+        const std::string host(bind_ipv4);
+        if (InetPtonA(AF_INET, host.c_str(), &address.sin_addr) != 1)
+            throw std::invalid_argument("pairing listener requires an IPv4 address");
+        socket_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (socket_ == INVALID_SOCKET) throw std::runtime_error("pairing listener socket unavailable");
+        const BOOL exclusive = TRUE;
+        u_long nonblocking = 1;
+        int length = sizeof(address);
+        if (setsockopt(socket_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
+                       sizeof(exclusive)) != 0 ||
+            ioctlsocket(socket_, FIONBIO, &nonblocking) != 0 ||
+            !SetHandleInformation(reinterpret_cast<HANDLE>(socket_), HANDLE_FLAG_INHERIT, 0) ||
+            bind(socket_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+            listen(socket_, 4) != 0 ||
+            getsockname(socket_, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+            closesocket(std::exchange(socket_, INVALID_SOCKET));
+            throw std::runtime_error("pairing listener bind failed");
+        }
+        port_ = ntohs(address.sin_port);
+    }
+    ~PairingPortListener() {
+        if (socket_ != INVALID_SOCKET) closesocket(socket_);
+    }
+    PairingPortListener(const PairingPortListener&) = delete;
+    PairingPortListener& operator=(const PairingPortListener&) = delete;
+
+    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+
+    [[nodiscard]] std::optional<PairingPeer> accept(const std::chrono::milliseconds timeout) {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(socket_, &set);
+        timeval limit{};
+        limit.tv_sec = static_cast<long>(timeout.count() / 1000);
+        limit.tv_usec = static_cast<long>((timeout.count() % 1000) * 1000);
+        const auto ready = select(0, &set, nullptr, nullptr, &limit);
+        if (ready == SOCKET_ERROR) throw std::runtime_error("pairing listener wait failed");
+        if (ready == 0) return std::nullopt;
+        sockaddr_in peer{};
+        int peer_length = sizeof(peer);
+        const auto accepted = ::accept(socket_, reinterpret_cast<sockaddr*>(&peer), &peer_length);
+        if (accepted == INVALID_SOCKET) {
+            const auto error = WSAGetLastError();
+            if (error == WSAEWOULDBLOCK || error == WSAEINTR || error == WSAECONNRESET) return std::nullopt;
+            throw std::runtime_error("pairing listener accept failed");
+        }
+        const auto source = std::bit_cast<std::array<std::byte, 4>>(peer.sin_addr);
+        if (peer_length != static_cast<int>(sizeof(peer)) || peer.sin_family != AF_INET ||
+            !platform::enrollment::admissible_source_ipv4(source)) {
+            reset_socket(accepted);
+            return std::nullopt;
+        }
+        PairingPeer result{std::make_unique<HostSocketChannel>(accepted), source, {}};
+        sockaddr_in local{};
+        int local_length = sizeof(local);
+        u_long nonblocking = 1;
+        if (ioctlsocket(accepted, FIONBIO, &nonblocking) != 0 ||
+            !SetHandleInformation(reinterpret_cast<HANDLE>(accepted), HANDLE_FLAG_INHERIT, 0) ||
+            getsockname(accepted, reinterpret_cast<sockaddr*>(&local), &local_length) != 0 ||
+            local.sin_family != AF_INET)
+            return std::nullopt;  // closed by the channel
+        result.local = std::bit_cast<std::array<std::byte, 4>>(local.sin_addr);
+        return result;
+    }
+
+private:
+    WinsockRuntime winsock_;
+    SOCKET socket_{INVALID_SOCKET};
+    std::uint16_t port_{};
+};
+
+// Reads exactly bytes.size() bytes before `deadline`; false on close,
+// timeout or error.
+inline bool read_exactly(core::enrollment::EnrollmentChannel& channel, const std::span<std::byte> bytes,
+                         const std::chrono::steady_clock::time_point deadline) {
+    std::size_t offset{};
+    try {
+        while (offset < bytes.size()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+            const auto read = channel.read(bytes.subspan(offset), std::min(remaining, std::chrono::milliseconds{100}));
+            if (read.eof) return false;
+            offset += read.bytes;
+        }
+    } catch (const std::exception&) {
+        return false;
+    }
+    return true;
+}
+
+inline std::string ipv4_text(const std::array<std::byte, 4>& address) {
+    std::string text;
+    for (const auto octet : address) {
+        if (!text.empty()) text += '.';
+        text += std::to_string(std::to_integer<unsigned>(octet));
+    }
+    return text;
+}
+
+// The name a new pairing gets: the controller's NetBIOS or DNS name, or
+// "Device <first 4 hex of the pairing id>". A name that valid_device_name
+// refuses (too long, control or bidi characters) is not used.
+inline std::string paired_device_name(const std::array<std::byte, 4>& source, const transport::PairingTag& tag) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    std::memcpy(&address.sin_addr, source.data(), source.size());
+    std::array<wchar_t, NI_MAXHOST> name{};
+    if (GetNameInfoW(reinterpret_cast<const sockaddr*>(&address), sizeof(address), name.data(),
+                     static_cast<DWORD>(name.size()), nullptr, 0, NI_NAMEREQD | NI_NOFQDN) == 0) {
+        const auto length = static_cast<int>(wcsnlen(name.data(), name.size()));
+        const auto bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), length, nullptr, 0,
+                                               nullptr, nullptr);
+        if (bytes > 0 && static_cast<std::size_t>(bytes) <= host::maximum_device_name_bytes) {
+            std::string utf8(static_cast<std::size_t>(bytes), '\0');
+            if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), length, utf8.data(), bytes,
+                                    nullptr, nullptr) == bytes &&
+                host::valid_device_name(utf8))
+                return utf8;
+        }
+    }
+    return "Device " + transport::pairing_id(tag).substr(0, 4);
+}
+
+// ---- Consent pipe -------------------------------------------------------------
+
+enum class ConsentAnswer { accept, accept_always, reject, no_tray, busy, cancelled };
+
+// The helper's end of the consent pipe: one tray at a time, one prompt at a
+// time. A tray that is not in this session is dropped before anything is
+// sent to it.
+class ConsentBroker {
+public:
+    ConsentBroker(std::wstring pipe_name, const std::vector<platform::windows::OwnedSid>& clients,
+                  const DWORD session, const bool require_console)
+        : server_(std::move(pipe_name), sids(clients)), session_(session), require_console_(require_console) {}
+
+    void on_disconnect(std::function<void()> action) { disconnect_ = std::move(action); }
+
+    [[nodiscard]] bool available() {
+        std::lock_guard lock(mutex_);
+        return pipe_ != nullptr;
+    }
+
+    // Runs until `stop`: takes a tray, reads its replies, drops it on any
+    // error or malformed frame.
+    void run(const core::CancellationToken stop) {
+        using namespace std::chrono_literals;
+        bool reported{};
+        while (!stop.stop_requested()) {
+            std::shared_ptr<platform::windows::SecurePipe> pipe;
+            {
+                std::lock_guard lock(mutex_);
+                pipe = pipe_;
+            }
+            if (!pipe) {
+                std::unique_ptr<platform::windows::SecurePipe> client;
+                try {
+                    client = server_.accept(250ms);
+                } catch (const std::exception& error) {
+                    if (!std::exchange(reported, true))
+                        std::cerr << "LanPilot host: consent pipe unavailable: " << error.what() << '\n';
+                    std::this_thread::sleep_for(1s);
+                    continue;
+                }
+                if (!client || !in_session(*client)) continue;  // dropped before anything is sent
+                std::lock_guard lock(mutex_);
+                pipe_ = std::move(client);
+                continue;
+            }
+            try {
+                const auto frame = pipe->read(250ms);
+                if (frame) receive(host::decode_consent_reply(*frame));
+            } catch (const std::exception&) {
+                drop(pipe);
+            }
+        }
+        std::lock_guard lock(mutex_);
+        drop_locked();
+    }
+
+    // One prompt, at most consent_prompt_timeout. no_tray when no tray could
+    // be sent the prompt; once shown, no answer in time, a tray that goes
+    // away, or a reply that is not an accept, is reject.
+    [[nodiscard]] ConsentAnswer ask(host::ConsentRequest request, const core::CancellationToken stop) {
+        using namespace std::chrono_literals;
+        std::shared_ptr<platform::windows::SecurePipe> pipe;
+        {
+            std::lock_guard lock(mutex_);
+            if (!pipe_) return ConsentAnswer::no_tray;
+            if (pending_) return ConsentAnswer::busy;
+            request.id = ++next_id_;
+            pending_.emplace(Pending{request.id, {}, false});
+            pipe = pipe_;
+        }
+        struct Clear {
+            ConsentBroker& broker;
+            ~Clear() {
+                std::lock_guard lock(broker.mutex_);
+                broker.pending_.reset();
+            }
+        } clear{*this};
+        try {
+            pipe->write(host::encode_consent_message(request), 2s);
+        } catch (const std::invalid_argument&) {
+            throw;  // not a valid prompt: no session
+        } catch (const std::exception&) {
+            drop(pipe);
+            return ConsentAnswer::no_tray;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + host::consent_prompt_timeout;
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            if (pending_->reply)
+                return !pending_->reply->accept ? ConsentAnswer::reject
+                     : pending_->reply->always_accept ? ConsentAnswer::accept_always : ConsentAnswer::accept;
+            if (pending_->dropped) return ConsentAnswer::reject;
+            if (stop.stop_requested()) return ConsentAnswer::cancelled;
+            if (std::chrono::steady_clock::now() >= deadline) return ConsentAnswer::reject;
+            changed_.wait_for(lock, 100ms);
+        }
+    }
+
+    // Best effort: the bar is a notice, not a decision.
+    void notice(const host::SessionNotice& message) noexcept {
+        std::shared_ptr<platform::windows::SecurePipe> pipe;
+        {
+            std::lock_guard lock(mutex_);
+            pipe = pipe_;
+        }
+        if (!pipe) return;
+        try {
+            pipe->write(host::encode_consent_message(message), std::chrono::seconds{2});
+        } catch (const std::exception&) {
+            drop(pipe);
+        }
+    }
+
+private:
+    struct Pending {
+        std::uint64_t id{};
+        std::optional<host::ConsentReply> reply;
+        bool dropped{};
+    };
+
+    static std::vector<PSID> sids(const std::vector<platform::windows::OwnedSid>& clients) {
+        std::vector<PSID> result;
+        for (const auto& sid : clients) result.push_back(sid.get());
+        return result;
+    }
+
+    [[nodiscard]] bool in_session(const platform::windows::SecurePipe& client) const noexcept {
+        try {
+            return client.client_session_id() == session_ &&
+                   (!require_console_ || WTSGetActiveConsoleSessionId() == session_);
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    void receive(const host::ConsentReply& reply) {
+        if (reply.id == 0) {
+            // The bar's Disconnect (decoding guarantees accept is false).
+            if (disconnect_) disconnect_();
+            return;
+        }
+        std::lock_guard lock(mutex_);
+        // A late or unknown id is ignored: it answers nothing pending.
+        if (pending_ && pending_->id == reply.id && !pending_->reply && !pending_->dropped) {
+            pending_->reply = reply;
+            changed_.notify_all();
+        }
+    }
+
+    void drop(const std::shared_ptr<platform::windows::SecurePipe>& pipe) {
+        std::lock_guard lock(mutex_);
+        if (pipe_ == pipe) drop_locked();
+    }
+    void drop_locked() {
+        pipe_.reset();
+        if (pending_) pending_->dropped = true;
+        changed_.notify_all();
+    }
+
+    platform::windows::SecurePipeServer server_;
+    const DWORD session_;
+    const bool require_console_;
+    std::function<void()> disconnect_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::shared_ptr<platform::windows::SecurePipe> pipe_;
+    std::optional<Pending> pending_;
+    std::uint64_t next_id_{};
+};
+
+// ---- Desktop channel routing ----------------------------------------------------
+
+// Hands each accepted desktop channel to the connection of its pairing.
+// The first channel of a pairing with no connection collecting channels
+// starts one; later channels of that pairing go to it until it completes.
+class ChannelRouter {
+public:
+    using Channel = std::unique_ptr<platform::windows::SchannelDesktopChannel>;
+    // Returns false when it did not take the channel (closed, then).
+    using Start = std::function<bool(Channel&&)>;
+
+    explicit ChannelRouter(Start start) : start_(std::move(start)) {}
+
+    void route(Channel channel) {
+        const auto tag = channel->pairing_tag();
+        {
+            std::lock_guard lock(mutex_);
+            if (const auto claim = claims_.find(tag); claim != claims_.end()) {
+                if (claim->second.size() < maximum_queued_channels) {
+                    claim->second.push_back(std::move(channel));
+                    changed_.notify_all();
+                }
+                return;  // over the cap: closed here
+            }
+            if (claims_.size() >= maximum_claims) return;
+            claims_.emplace(tag, std::deque<Channel>{});
+        }
+        if (!start_(std::move(channel))) release(tag);
+    }
+
+    [[nodiscard]] Channel next(const transport::PairingTag& tag, const std::chrono::milliseconds timeout,
+                               const core::CancellationToken stop) {
+        using Interrupted = transport::TlsTransportInterrupted;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            if (const auto claim = claims_.find(tag); claim != claims_.end() && !claim->second.empty()) {
+                auto channel = std::move(claim->second.front());
+                claim->second.pop_front();
+                return channel;
+            }
+            if (stop.stop_requested()) throw Interrupted(Interrupted::Reason::cancelled, "desktop channel cancelled");
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw Interrupted(Interrupted::Reason::timeout, "desktop channel timed out");
+            changed_.wait_for(lock, std::chrono::milliseconds{100});
+        }
+    }
+
+    // The connection of `tag` takes no more channels. Any it did not take
+    // start the next connection.
+    void release(const transport::PairingTag& tag) noexcept {
+        std::deque<Channel> leftover;
+        {
+            std::lock_guard lock(mutex_);
+            if (const auto claim = claims_.find(tag); claim != claims_.end()) {
+                leftover = std::move(claim->second);
+                claims_.erase(claim);
+            }
+        }
+        for (auto& channel : leftover) route(std::move(channel));
+    }
+
+private:
+    // A connection has at most three channels; more queued for one pairing
+    // are closed.
+    static constexpr std::size_t maximum_queued_channels = 2;
+    static constexpr std::size_t maximum_claims = host::maximum_trusted_devices;
+
+    Start start_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::map<transport::PairingTag, std::deque<Channel>> claims_;
+};
+
+class RoutedChannelSource final : public DesktopChannelSource {
+public:
+    RoutedChannelSource(ChannelRouter& router, const transport::PairingTag& tag, ChannelRouter::Channel first)
+        : router_(router), tag_(tag), first_(std::move(first)) {}
+    ~RoutedChannelSource() override { complete(); }
+    RoutedChannelSource(const RoutedChannelSource&) = delete;
+    RoutedChannelSource& operator=(const RoutedChannelSource&) = delete;
+
+    [[nodiscard]] ChannelRouter::Channel next(const std::chrono::milliseconds timeout,
+                                              const core::CancellationToken stop) override {
+        if (first_) return std::move(first_);
+        if (completed_) throw std::logic_error("desktop connection already complete");
+        return router_.next(tag_, timeout, stop);
+    }
+    void complete() noexcept override {
+        if (!std::exchange(completed_, true)) router_.release(tag_);
+    }
+
+private:
+    ChannelRouter& router_;
+    transport::PairingTag tag_;
+    ChannelRouter::Channel first_;
+    bool completed_{};
+};
+
+// Holds PairingGate's one in-flight slot; every exit ends it, as a reject
+// unless approve() was called.
+class PairingSlot {
+public:
+    using Clock = std::chrono::steady_clock;
+    [[nodiscard]] static std::optional<PairingSlot> begin(std::mutex& mutex, host::PairingGate& gate,
+                                                          const host::PairingGate::Source source) {
+        std::lock_guard lock(mutex);
+        if (!gate.try_begin(source, Clock::now())) return std::nullopt;
+        return PairingSlot(mutex, gate, source);
+    }
+    PairingSlot(PairingSlot&& other) noexcept
+        : mutex_(other.mutex_), gate_(other.gate_), source_(other.source_), approved_(other.approved_),
+          active_(std::exchange(other.active_, false)) {}
+    PairingSlot& operator=(PairingSlot&&) = delete;
+    PairingSlot(const PairingSlot&) = delete;
+    ~PairingSlot() {
+        if (!active_) return;
+        std::lock_guard lock(*mutex_);
+        gate_->end(source_, approved_, Clock::now());
+    }
+    void approve() noexcept { approved_ = true; }
+
+private:
+    PairingSlot(std::mutex& mutex, host::PairingGate& gate, const host::PairingGate::Source source)
+        : mutex_(&mutex), gate_(&gate), source_(source) {}
+    std::mutex* mutex_;
+    host::PairingGate* gate_;
+    host::PairingGate::Source source_{};
+    bool approved_{};
+    bool active_{true};
+};
+
+// ---- The helper ---------------------------------------------------------------
+
+class HostSession {
+public:
+    HostSession(HostSessionSettings settings, std::unique_ptr<HostPolicyChannel> policy)
+        : settings_(std::move(settings)), policy_(std::move(policy)),
+          router_([this](ChannelRouter::Channel&& channel) { return start_connection(std::move(channel)); }) {
+        if (!policy_) throw std::invalid_argument("host session needs a policy");
+    }
+    ~HostSession() { shutdown(); }
+    HostSession(const HostSession&) = delete;
+    HostSession& operator=(const HostSession&) = delete;
+
+    int run(const core::CancellationToken stop) {
+        using namespace std::chrono_literals;
+        core::CancellationCallback link(stop, [this]() noexcept { stop_.request_stop(); });
+        try {
+            listener_ = std::make_unique<platform::windows::SchannelDesktopListener>(
+                platform::windows::SchannelDesktopListener::HostListener{},
+                std::vector<platform::windows::SchannelDesktopServerOptions>{}, settings_.bind_ipv4,
+                settings_.desktop_port);
+            desktop_port_ = listener_->listen_port();
+            pairing_listener_ = std::make_unique<PairingPortListener>(settings_.bind_ipv4, settings_.pairing_port);
+            if (!settings_.consent_pipe.empty()) {
+                try {
+                    // The tray talks only to a helper it can verify.
+                    if (settings_.tray_user) platform::windows::allow_process_verification(*settings_.tray_user);
+                    broker_ = std::make_unique<ConsentBroker>(settings_.consent_pipe, settings_.consent_clients,
+                                                              settings_.session_id,
+                                                              settings_.require_console_session);
+                    broker_->on_disconnect([this] { disconnect_active(); });
+                } catch (const std::exception& error) {
+                    // No tray: every prompt counts as rejected.
+                    broker_.reset();
+                    std::cerr << "LanPilot host: consent pipe unavailable, prompts count as rejected: "
+                              << error.what() << '\n';
+                }
+            }
+            auto registry_time = registry_write_time();
+            reload();
+            auto next_reload = std::chrono::steady_clock::now() + 1h;
+            if (broker_) consent_thread_ = std::jthread([this] { broker_->run(stop_.token()); });
+            desktop_thread_ = std::jthread([this] { accept_desktop(); });
+            pairing_thread_ = std::jthread([this] { accept_pairing_port(); });
+            std::cerr << "LanPilot host session is listening on " << settings_.bind_ipv4 << ':' << desktop_port_
+                      << " (pairing and status on port " << pairing_listener_->port() << ")\n";
+            if (settings_.ready) settings_.ready(desktop_port_, pairing_listener_->port());
+            while (!stop_.token().stop_requested()) {
+                bool requested{};
+                {
+                    std::unique_lock lock(reload_signal_mutex_);
+                    reload_signal_.wait_for(lock, 500ms, [this] {
+                        return reload_requested_ || stop_.token().stop_requested();
+                    });
+                    requested = std::exchange(reload_requested_, false);
+                }
+                if (stop_.token().stop_requested()) break;
+                // Hot reload: the registry file changed (a device paired,
+                // removed or edited), or an hour passed (credential renewal).
+                const auto time = registry_write_time();
+                if (requested || time != registry_time || std::chrono::steady_clock::now() >= next_reload) {
+                    registry_time = time;
+                    reload();
+                    next_reload = std::chrono::steady_clock::now() + 1h;
+                }
+            }
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+        shutdown();
+        return 0;
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    // Connections in flight at once: the session, a refusal and a prompt.
+    // Each holds one registration on the helper's stop token (at most 8).
+    static constexpr std::size_t maximum_connections = 3;
+    // "LPQ1" and the pairing scope: the only status request a controller sends.
+    static constexpr std::size_t status_request_bytes = 164;
+
+    // One trusted device as served: what the listener presents for its
+    // selector and what the status port answers for it.
+    struct ServedPairing {
+        host::TrustedDevice device;
+        core::enrollment::Bytes status_request;
+        core::enrollment::StatusSnapshot installed;
+        platform::windows::SchannelDesktopServerOptions credentials;
+    };
+    struct ActiveSession {
+        transport::PairingTag tag{};
+        core::CancellationSource* stop{};
+    };
+    struct Connection {
+        std::jthread thread;
+        std::shared_ptr<std::atomic_bool> done;
+    };
+
+    [[nodiscard]] bool stopping() const { return stop_.token().stop_requested(); }
+
+    // ---- stores ----
+
+    [[nodiscard]] platform::windows::EnrollmentScope scope() const {
+#if defined(LANPILOT_TEST_FIXTURES)
+        if (settings_.fixture) return platform::windows::EnrollmentScope::user;
+#endif
+        return platform::windows::EnrollmentScope::machine;
+    }
+    [[nodiscard]] std::filesystem::path pairings_root() const {
+        const auto path = settings_.data_root / L"pairings";
+#if defined(LANPILOT_TEST_FIXTURES)
+        if (settings_.fixture) {
+            std::error_code created;
+            std::filesystem::create_directory(path, created);
+            if (created) throw std::runtime_error("fixture pairings directory unavailable");
+            return path;
+        }
+#endif
+        platform::windows::detail::ensure_protected_directory(path);
+        return path;
+    }
+    [[nodiscard]] std::filesystem::path pairing_path(const transport::PairingTag& tag) const {
+#if defined(LANPILOT_TEST_FIXTURES)
+        if (settings_.fixture) return pairings_root() / transport::pairing_id(tag);
+#endif
+        return platform::windows::pairing_directory(tag);
+    }
+    [[nodiscard]] std::unique_ptr<core::enrollment::FileEnrollmentJournal> open_journal(
+        const std::filesystem::path& directory) const {
+#if defined(LANPILOT_TEST_FIXTURES)
+        if (settings_.fixture)
+            return platform::windows::enrollment_journal_fixture(directory,
+                                                                 platform::windows::EnrollmentSlot::windows_host);
+#endif
+        return platform::windows::enrollment_journal_at(directory, platform::windows::EnrollmentScope::machine);
+    }
+    [[nodiscard]] std::filesystem::path registry_path() const { return settings_.data_root / L"trusted-devices.json"; }
+    [[nodiscard]] std::optional<std::filesystem::file_time_type> registry_write_time() const {
+        std::error_code error;
+        const auto time = std::filesystem::last_write_time(registry_path(), error);
+        if (error) return std::nullopt;
+        return time;
+    }
+
+    // ---- trusted devices ----
+
+    // As stream_windows_lan_with_pairing's renew(), with this helper's stores.
+    [[nodiscard]] ServedPairing renew(const host::TrustedDevice& device) const {
+        namespace e = core::enrollment;
+        namespace win = platform::windows;
+        const auto directory = pairing_path(device.tag);
+        // Opening a journal creates its directory; a missing one is an error.
+        std::error_code missing;
+        if (!std::filesystem::is_directory(directory, missing)) throw std::runtime_error("pairing directory missing");
+        auto file = open_journal(directory);
+        auto keys = win::enrollment_key_store(scope());
+        auto identities = win::enrollment_identity_store(scope());
+        auto verifier = win::enrollment_pairing_verifier();
+        const auto record = e::DurablePairing::inspect(*file, *verifier);
+        if (!record || record->staged.role != e::PairRole::host || record->receipts[4].empty() ||
+            !record->receipts[5].empty())
+            throw std::runtime_error("not a completed host pairing");
+        if (transport::pairing_tag(record->staged.bundle.root) != device.tag)
+            throw std::runtime_error("pairing does not match its trust entry");
+        const auto time = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        auto status = e::EnrollmentStatus::issue(*file, *keys, *identities, *verifier, time, true);
+        const auto local = e::CredentialInstaller::install(*file, *keys, *identities, *verifier, time);
+        ServedPairing served{device, e::status_request(*record), {}, {}};
+        auto& credentials = served.credentials;
+        if (local.native_reference.size() != credentials.server_certificate_sha1.size())
+            throw std::runtime_error("host identity is unavailable");
+        for (std::size_t i = 0; i < local.native_reference.size(); ++i)
+            credentials.server_certificate_sha1[i] = std::to_integer<std::uint8_t>(local.native_reference[i]);
+        const auto hash = core::sha256(status.bundle.client);
+        for (std::size_t i = 0; i < hash.size(); ++i)
+            credentials.paired_client_sha256[i] = std::to_integer<std::uint8_t>(hash[i]);
+        credentials.root_der = status.bundle.root;
+        credentials.crl_der = status.bundle.crl;
+        credentials.certificate_in_machine_store = scope() == win::EnrollmentScope::machine;
+        // The listener selects by the tag of the root it presents.
+        if (transport::pairing_tag(credentials.root_der) != device.tag)
+            throw std::runtime_error("renewed pairing root no longer matches its selector");
+        served.installed = std::move(status);
+        return served;
+    }
+
+    // Loads the registry and renews every device's credentials. A registry
+    // that cannot be read serves no device (logged once per failure); a
+    // device that cannot be renewed is left out, the others are served.
+    void reload() {
+        std::lock_guard serial(reload_mutex_);
+        std::vector<host::TrustedDevice> devices;
+        std::string failure;
+        try {
+            devices = host::TrustRegistry::load(registry_path()).devices();
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        if (failure != registry_failure_) {
+            if (!failure.empty())
+                std::cerr << "LanPilot host: trusted devices unreadable, serving none: " << failure << '\n';
+            else
+                std::cerr << "LanPilot host: trusted devices readable again\n";
+            registry_failure_ = failure;
+        }
+        std::vector<ServedPairing> served;
+        std::vector<platform::windows::SchannelDesktopServerOptions> credentials;
+        for (const auto& device : devices) {
+            try {
+                served.push_back(renew(device));
+                credentials.push_back(served.back().credentials);
+            } catch (const std::exception& error) {
+                std::cerr << "LanPilot host: pairing " << transport::pairing_id(device.tag)
+                          << " not served: " << error.what() << '\n';
+            }
+        }
+        try {
+            listener_->update_credentials(std::move(credentials));
+        } catch (const std::exception& error) {
+            std::cerr << "LanPilot host: credentials refused, serving none: " << error.what() << '\n';
+            served.clear();
+            listener_->update_credentials(std::vector<platform::windows::SchannelDesktopServerOptions>{});
+        }
+        const auto count = served.size();
+        {
+            std::lock_guard lock(state_mutex_);
+            served_ = std::move(served);
+        }
+        if (settings_.reloaded) settings_.reloaded(count);
+    }
+
+    void request_reload() {
+        {
+            std::lock_guard lock(reload_signal_mutex_);
+            reload_requested_ = true;
+        }
+        reload_signal_.notify_all();
+    }
+
+    [[nodiscard]] std::optional<host::TrustedDevice> served_device(const transport::PairingTag& tag) {
+        std::lock_guard lock(state_mutex_);
+        const auto found = std::ranges::find(served_, tag, [](const ServedPairing& entry) { return entry.device.tag; });
+        if (found == served_.end()) return std::nullopt;
+        return found->device;
+    }
+
+    // ---- desktop sessions ----
+
+    void accept_desktop() noexcept {
+        using Interrupted = transport::TlsTransportInterrupted;
+        try {
+            core::CancellationSource accept_stop;
+            core::CancellationCallback link(stop_.token(), [&]() noexcept { accept_stop.request_stop(); });
+            while (!stopping()) {
+                try {
+                    // A slow or silent peer holds only this thread (up to the
+                    // 5 s selector window), never a running session.
+                    if (auto channel = listener_->accept(std::chrono::seconds{1}, accept_stop.token()))
+                        router_.route(std::move(channel));
+                } catch (const Interrupted& error) {
+                    if (stopping()) break;
+                    if (error.reason() != Interrupted::Reason::timeout && error.reason() != Interrupted::Reason::closed)
+                        std::cerr << "LanPilot host: desktop connection refused: " << error.what() << '\n';
+                } catch (const std::exception& error) {
+                    if (stopping()) break;
+                    // A failed handshake closes only that connection.
+                    std::cerr << "LanPilot host: desktop connection refused: " << error.what() << '\n';
+                    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                }
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "LanPilot host: desktop listener stopped: " << error.what() << '\n';
+        }
+    }
+
+    [[nodiscard]] bool start_connection(ChannelRouter::Channel&& channel) noexcept {
+        try {
+            std::lock_guard lock(connections_mutex_);
+            reap_connections();
+            if (closing_ || stopping() || connections_.size() >= maximum_connections) return false;
+            auto done = std::make_shared<std::atomic_bool>();
+            connections_.push_back({std::jthread([this, done, first = std::move(channel)]() mutable {
+                serve_connection(std::move(first));
+                done->store(true);
+            }), done});
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    // Joins finished connection threads. Called with connections_mutex_.
+    void reap_connections() {
+        for (auto entry = connections_.begin(); entry != connections_.end();) {
+            if (entry->done->load()) {
+                entry->thread.join();
+                entry = connections_.erase(entry);
+            } else {
+                ++entry;
+            }
+        }
+    }
+
+    void serve_connection(ChannelRouter::Channel first) noexcept {
+        using Interrupted = transport::TlsTransportInterrupted;
+        const auto tag = first->pairing_tag();
+        try {
+            RoutedChannelSource channels(router_, tag, std::move(first));
+            core::CancellationSource session_stop;
+            core::CancellationCallback link(stop_.token(), [&]() noexcept { session_stop.request_stop(); });
+            std::optional<host::TrustedDevice> admitted;
+            host::EndReason reason{};
+            try {
+                reason = serve_windows_lan_connection(
+                    channels,
+                    [&](const transport::PairingTag& selected) { return admit(selected, session_stop, admitted); },
+                    session_stop.token(), std::chrono::seconds{1}, [this] { policy_->on_activity(); },
+                    [this, tag]() -> std::optional<host::EndReason> {
+                        // Removed from the trust list while connected.
+                        if (!served_device(tag)) return host::EndReason::revoked;
+                        if (policy_->expired()) return host::EndReason::idle;
+                        return std::nullopt;
+                    });
+            } catch (...) {
+                // An admitted session that ended without a reason is an
+                // unexpected drop: the device keeps its grace.
+                if (admitted) {
+                    end_active(*admitted);
+                    policy_->on_session_lost();
+                }
+                throw;
+            }
+            if (admitted) {
+                end_active(*admitted);
+                // Stopping the helper (logoff, restart) is not the user's
+                // Disconnect: the device keeps its grace.
+                if (reason == host::EndReason::host_disconnect && stopping())
+                    policy_->on_session_lost();
+                else
+                    policy_->on_session_end(reason);
+            }
+            std::cerr << "LanPilot host: connection from pairing " << transport::pairing_id(tag) << " ended ("
+                      << static_cast<unsigned>(reason) << ")\n";
+        } catch (const Interrupted& error) {
+            if (error.reason() != Interrupted::Reason::timeout && error.reason() != Interrupted::Reason::closed &&
+                error.reason() != Interrupted::Reason::cancelled)
+                std::cerr << "LanPilot host: desktop connection ended: " << error.what() << '\n';
+        } catch (const std::exception& error) {
+            std::cerr << "LanPilot host: desktop connection ended: " << error.what() << '\n';
+        } catch (...) {
+            std::cerr << "LanPilot host: desktop connection ended\n";
+        }
+    }
+
+    // The policy decision for one connection, after TLS, the selector lookup
+    // and the channel hellos, before any session data. May wait up to 30 s
+    // on the tray.
+    [[nodiscard]] WindowsLanAdmission admit(const transport::PairingTag& tag, core::CancellationSource& session_stop,
+                                            std::optional<host::TrustedDevice>& admitted) {
+        auto device = served_device(tag);
+        if (!device) return host::EndReason::revoked;
+        const bool tray = broker_ && broker_->available();
+        auto admission = policy_->decide(*device, tray);
+        if (admission == host::Admission::ask) {
+            const auto answer = broker_
+                ? broker_->ask({.id = 0, .device_name = device->name, .wants_input = device->allow_input,
+                                .pairing = false, .comparison = {}},
+                               session_stop.token())
+                : ConsentAnswer::no_tray;
+            if (answer == ConsentAnswer::cancelled)
+                throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,
+                                                         "host session stopping");
+            // Another prompt is open: not this user's answer, so no cooldown.
+            if (answer == ConsentAnswer::busy) return host::EndReason::busy;
+            // The tray went away before the prompt was sent: no tray.
+            if (answer == ConsentAnswer::no_tray) return host::EndReason::rejected;
+            const bool accepted = answer == ConsentAnswer::accept || answer == ConsentAnswer::accept_always;
+            policy_->on_consent(tag, accepted);
+            if (!accepted) {
+                std::cerr << "LanPilot host: " << device->name << " was not admitted\n";
+                return host::EndReason::rejected;
+            }
+            // Removed while the prompt was open.
+            device = served_device(tag);
+            if (!device) return host::EndReason::revoked;
+            if (answer == ConsentAnswer::accept_always) remember_always_accept(*device);
+            admission = host::Admission::admit;
+        }
+        if (admission == host::Admission::reject_busy) return host::EndReason::busy;
+        if (admission != host::Admission::admit) return host::EndReason::rejected;
+        try {
+            policy_->on_session_start(tag);
+        } catch (const std::logic_error&) {
+            return host::EndReason::busy;  // another device started meanwhile
+        }
+        admitted = *device;
+        {
+            std::lock_guard lock(state_mutex_);
+            active_ = ActiveSession{tag, &session_stop};
+        }
+        if (broker_) broker_->notice({.device_name = device->name, .started = true});
+        std::cerr << "LanPilot host: session started for " << device->name << '\n';
+        return SessionGrants{.input = device->allow_input, .audio = device->allow_audio};
+    }
+
+    void remember_always_accept(host::TrustedDevice device) {
+        device.always_accept = true;
+        try {
+            policy_->upsert_device(std::move(device));
+        } catch (const std::exception& error) {
+            // The user admitted this session; only the setting is lost.
+            std::cerr << "LanPilot host: always-accept not saved: " << error.what() << '\n';
+        }
+    }
+
+    void end_active(const host::TrustedDevice& device) noexcept {
+        {
+            std::lock_guard lock(state_mutex_);
+            active_.reset();
+        }
+        if (broker_) broker_->notice({.device_name = device.name, .started = false});
+    }
+
+    [[nodiscard]] bool session_active() {
+        std::lock_guard lock(state_mutex_);
+        return active_.has_value();
+    }
+
+    // The tray's Disconnect.
+    void disconnect_active() {
+        std::lock_guard lock(state_mutex_);
+        if (active_) active_->stop->request_stop();
+    }
+
+    // ---- pairing and status (45444) ----
+
+    void accept_pairing_port() noexcept {
+        while (!stopping()) {
+            std::optional<PairingPeer> peer;
+            try {
+                peer = pairing_listener_->accept(std::chrono::milliseconds{250});
+            } catch (const std::exception& error) {
+                std::cerr << "LanPilot host: pairing listener: " << error.what() << '\n';
+                std::this_thread::sleep_for(std::chrono::seconds{1});
+                continue;
+            }
+            if (!peer) continue;
+            try {
+                std::vector<std::byte> head(4);
+                if (!read_exactly(*peer->channel, head, Clock::now() + std::chrono::seconds{3})) continue;
+                if (std::memcmp(head.data(), "LPP1", 4) == 0)
+                    start_pairing(std::move(*peer), std::move(head));
+                else
+                    serve_status(*peer->channel, std::move(head));
+            } catch (const std::exception& error) {
+                // That connection only; it is closed with its channel.
+                std::cerr << "LanPilot host: pairing port request refused: " << error.what() << '\n';
+            }
+        }
+        std::lock_guard lock(pairing_worker_mutex_);
+        if (pairing_worker_.joinable()) pairing_worker_.join();
+    }
+
+    // Answers a status request only for the pairing it matches. Any other
+    // request is closed without a byte, the same for every mismatch.
+    void serve_status(core::enrollment::EnrollmentChannel& channel, std::vector<std::byte> request) {
+        if (std::memcmp(request.data(), "LPQ1", 4) != 0) return;
+        request.resize(status_request_bytes);
+        if (!read_exactly(channel, std::span(request).subspan(4), Clock::now() + std::chrono::seconds{3})) return;
+        core::enrollment::Bytes wire;
+        core::enrollment::Time expires{};
+        {
+            std::lock_guard lock(state_mutex_);
+            const auto found = std::ranges::find(served_, request, &ServedPairing::status_request);
+            if (found == served_.end()) return;
+            wire = found->installed.wire;
+            expires = found->installed.expires;
+        }
+        const std::atomic_bool cancelled{};
+        ReplayChannel replay(channel, request);
+        core::enrollment::serve_status(replay, request, [&] {
+            if (std::chrono::system_clock::now() >= expires) throw std::runtime_error("host status expired");
+            return wire;
+        }, cancelled);
+    }
+
+    void start_pairing(PairingPeer peer, std::vector<std::byte> head) {
+        // A remote controller could click this prompt through its own
+        // session's input: no pairing while a session runs (no cooldown).
+        if (session_active()) return;
+        std::lock_guard lock(pairing_worker_mutex_);
+        if (pairing_running_) return;
+        if (pairing_worker_.joinable()) pairing_worker_.join();
+        auto slot = PairingSlot::begin(gate_mutex_, gate_, peer.source);
+        if (!slot) return;  // one at a time, or this source is cooling down
+        if (!broker_ || !broker_->available()) return;  // no tray: rejected (the slot ends as a reject)
+        pairing_running_ = true;
+        try {
+            pairing_worker_ = std::jthread([this, peer = std::move(peer), head = std::move(head),
+                                            slot = std::move(*slot)]() mutable {
+                {
+                    // The gate slot ends here, before the next pairing may begin.
+                    auto owned = std::move(slot);
+                    pair(peer, std::move(head), owned);
+                }
+                pairing_running_ = false;
+            });
+        } catch (const std::exception&) {
+            pairing_running_ = false;
+            throw;
+        }
+    }
+
+    // One pairing with the controller at `peer`, shown only through the tray.
+    // The host side completes only when the user accepts the comparison.
+    void pair(PairingPeer& peer, std::vector<std::byte> head, PairingSlot& slot) noexcept {
+        namespace e = core::enrollment;
+        namespace win = platform::windows;
+        std::atomic_bool cancelled{};
+        core::CancellationCallback link(stop_.token(), [&]() noexcept { cancelled = true; });
+        core::CancellationSource prompt_stop;
+        const auto source = ipv4_text(peer.source);
+        std::mutex decision_mutex;
+        std::shared_ptr<core::PairingConsent> shown;
+        std::optional<ConsentAnswer> decided;
+        // Declared last: joined before anything it refers to goes away.
+        std::jthread prompt;
+        try {
+            const auto staging = pairings_root() / L"pending";
+            auto keys = win::enrollment_key_store(scope());
+            auto identities = win::enrollment_identity_store(scope());
+            auto verifier = win::enrollment_pairing_verifier();
+            {
+                auto file = open_journal(staging);
+                // A pairing that completed but was not moved into place.
+                if (completed_pairing(*file, *verifier)) {
+                    file.reset();
+                    promote(staging, {});
+                }
+            }
+            auto file = open_journal(staging);
+            // An unfinished earlier attempt signs its abort and frees its keys.
+            e::prepare_enrollment_retry(*file, *keys, *identities, *verifier, e::PairRole::host);
+            // The tray answers on its own thread, but the answer is applied on
+            // the enrollment thread, at its next read: the consent model
+            // fails closed when the times it is given go backwards, and the
+            // enrollment thread holds its own timestamps across signature
+            // checks.
+            const auto apply_decision = [&] {
+                std::shared_ptr<core::PairingConsent> model;
+                ConsentAnswer answer{};
+                {
+                    std::lock_guard lock(decision_mutex);
+                    if (!shown || !decided) return;
+                    model = std::exchange(shown, nullptr);
+                    answer = *decided;
+                }
+                const auto now = core::PairingConsent::Clock::now();
+                if (answer == ConsentAnswer::accept || answer == ConsentAnswer::accept_always)
+                    static_cast<void>(model->local_decision(model->binding(), true, now));
+                else if (answer == ConsentAnswer::reject)
+                    static_cast<void>(model->local_decision(model->binding(), false, now));
+                else
+                    model->cancel(now);
+            };
+            ReplayChannel channel(*peer.channel, std::move(head), apply_decision);
+            e::EnrollmentSetupCallbacks callbacks;
+            callbacks.random = platform::enrollment::secure_random;
+            callbacks.show_comparison = [&](std::shared_ptr<core::PairingConsent> model) {
+                // Must return at once.
+                if (prompt.joinable()) {
+                    model->cancel(core::PairingConsent::Clock::now());
+                    return;
+                }
+                const auto binding = model->binding();
+                {
+                    std::lock_guard lock(decision_mutex);
+                    shown = std::move(model);
+                }
+                prompt = std::jthread([&, binding, stop = prompt_stop.token()] {
+                    auto answer = ConsentAnswer::reject;
+                    try {
+                        answer = broker_->ask({.id = 0, .device_name = source, .wants_input = false, .pairing = true,
+                                               .comparison = host::format_pairing_comparison(binding)},
+                                              stop);
+                    } catch (const std::exception&) {
+                        answer = ConsentAnswer::reject;
+                    }
+                    std::lock_guard lock(decision_mutex);
+                    decided = answer;
+                });
+            };
+            static_cast<void>(e::enroll_host(channel, *file, *keys, *identities, *verifier,
+                                             {peer.local, desktop_port_}, callbacks, cancelled));
+            prompt_stop.request_stop();
+            if (prompt.joinable()) prompt.join();
+            if (!completed_pairing(*file, *verifier)) throw std::runtime_error("pairing did not complete");
+            file.reset();
+            const auto tag = promote(staging, peer.source);
+            slot.approve();
+            std::cerr << "LanPilot host: paired " << source << " as " << transport::pairing_id(tag) << '\n';
+        } catch (const std::exception& error) {
+            prompt_stop.request_stop();
+            if (prompt.joinable()) prompt.join();
+            std::cerr << "LanPilot host: pairing from " << source << " did not complete: " << error.what() << '\n';
+        }
+    }
+
+    [[nodiscard]] static bool completed_pairing(core::enrollment::FileEnrollmentJournal& file,
+                                                const core::enrollment::PairProofVerifier& verifier) {
+        const auto record = core::enrollment::DurablePairing::inspect(file, verifier);
+        return record && record->staged.role == core::enrollment::PairRole::host && !record->receipts[4].empty() &&
+               record->receipts[5].empty();
+    }
+
+    // Moves a completed pairing from `staging` to its pairing directory and
+    // trusts it. `source` names it; without one it gets the fallback name.
+    transport::PairingTag promote(const std::filesystem::path& staging,
+                                  const std::optional<std::array<std::byte, 4>>& source) {
+        transport::PairingTag tag{};
+        {
+            auto file = open_journal(staging);
+            const auto verifier = platform::windows::enrollment_pairing_verifier();
+            const auto record = core::enrollment::DurablePairing::inspect(*file, *verifier);
+            if (!record) throw std::runtime_error("pairing record unavailable");
+            tag = transport::pairing_tag(record->staged.bundle.root);
+        }
+        // Error codes, not filesystem_error: its text would name the path.
+        std::error_code moved;
+        std::filesystem::rename(staging, pairing_path(tag), moved);
+        if (moved) throw std::runtime_error("pairing could not be moved into place");
+        host::TrustedDevice device{
+            .tag = tag,
+            .name = source ? paired_device_name(*source, tag) : "Device " + transport::pairing_id(tag).substr(0, 4),
+            .always_accept = false,
+            .allow_input = true,
+            .allow_audio = false,
+            .paired_at = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()),
+        };
+        policy_->upsert_device(std::move(device));
+        request_reload();
+        return tag;
+    }
+
+    // ---- shutdown ----
+
+    void shutdown() noexcept {
+        stop_.request_stop();
+        for (auto* thread : {&desktop_thread_, &pairing_thread_, &consent_thread_})
+            if (thread->joinable()) thread->join();
+        std::list<Connection> connections;
+        {
+            std::lock_guard lock(connections_mutex_);
+            closing_ = true;
+            connections = std::move(connections_);
+        }
+        for (auto& connection : connections)
+            if (connection.thread.joinable()) connection.thread.join();
+        std::lock_guard lock(pairing_worker_mutex_);
+        if (pairing_worker_.joinable()) pairing_worker_.join();
+    }
+
+    HostSessionSettings settings_;
+    std::unique_ptr<HostPolicyChannel> policy_;
+    core::CancellationSource stop_;
+    std::unique_ptr<platform::windows::SchannelDesktopListener> listener_;
+    std::unique_ptr<PairingPortListener> pairing_listener_;
+    std::unique_ptr<ConsentBroker> broker_;
+    std::uint16_t desktop_port_{};
+    ChannelRouter router_;
+
+    std::mutex reload_mutex_;
+    std::string registry_failure_;
+    std::mutex reload_signal_mutex_;
+    std::condition_variable reload_signal_;
+    bool reload_requested_{};
+
+    std::mutex state_mutex_;
+    std::vector<ServedPairing> served_;
+    std::optional<ActiveSession> active_;
+
+    std::mutex gate_mutex_;
+    host::PairingGate gate_;
+
+    std::mutex connections_mutex_;
+    std::list<Connection> connections_;
+    bool closing_{};
+
+    std::mutex pairing_worker_mutex_;
+    std::atomic_bool pairing_running_{};
+    std::jthread pairing_worker_;
+    std::jthread desktop_thread_;
+    std::jthread pairing_thread_;
+    std::jthread consent_thread_;
+};
+
+}  // namespace detail
+
+// Serves until `stop` with the given settings and the in-process policy.
+inline int serve_host_session(HostSessionSettings settings, const core::CancellationToken stop) {
+    auto policy = make_in_process_policy(settings.data_root / L"trusted-devices.json");
+    detail::HostSession session(std::move(settings), std::move(policy));
+    return session.run(stop);
+}
+
+// `--host-session`.
+inline int run_host_session(const core::CancellationToken stop) {
+    return serve_host_session(host_session_settings(), stop);
+}
+
+}  // namespace rwn::preview

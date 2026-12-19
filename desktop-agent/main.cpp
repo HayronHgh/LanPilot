@@ -13,9 +13,10 @@
 #endif
 
 #if defined(_WIN32)
+// Winsock before any windows.h; it includes windows_lan_host.hpp.
+#include "windows_host_session.hpp"
 #include "rwn/platform/windows/audio_runtime.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
-#include "windows_lan_host.hpp"
 #endif
 
 #include <chrono>
@@ -43,6 +44,20 @@
 #include "tls_preview.hpp"
 
 namespace {
+
+#if defined(_WIN32)
+// --host-session from a console (development): Ctrl+C or closing the console
+// stops it cleanly.
+rwn::core::CancellationSource& host_session_stop() {
+    static rwn::core::CancellationSource source;
+    return source;
+}
+
+BOOL WINAPI stop_host_session(DWORD) {
+    host_session_stop().request_stop();
+    return TRUE;
+}
+#endif
 
 #if defined(__APPLE__)
 rwn::platform::macos::MacosVideoToolboxMode parse_vt_mode(
@@ -2312,7 +2327,14 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
 #endif
         }
 #if defined(_WIN32)
+        if (argc == 2 && std::string_view(argv[1]) == "--host-session") {
+            static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+            static_cast<void>(SetConsoleCtrlHandler(&stop_host_session, TRUE));
+            return rwn::preview::run_host_session(host_session_stop().token());
+        }
         if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--host-windows") {
+            std::cerr << "--host-windows is deprecated and will be removed in the next release; "
+                         "the LanPilotHost service runs --host-session instead.\n";
             const std::string_view control = argv[2];
             if (control != "view-only" && control != "interactive")
                 throw std::invalid_argument("invalid Windows LAN control policy");

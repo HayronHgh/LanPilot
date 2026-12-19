@@ -691,6 +691,19 @@ int pairing_selector_probe() {
         rejected([&] { legacy.update_credentials(std::vector{credentials(a, true), credentials(b, true)}); });
         if (invalid != 9) throw std::runtime_error("legacy mode change was accepted");
 
+        // The unattended host's listener: selector sets only, and it may
+        // start, and be left, with none. Only it may bind every interface,
+        // and then only with a fixed port.
+        using Host = SchannelDesktopListener::HostListener;
+        SchannelDesktopListener host(Host{}, std::vector<SchannelDesktopServerOptions>{}, "127.0.0.1", 0);
+        host.update_credentials(std::vector{credentials(a)});
+        host.update_credentials(std::vector<SchannelDesktopServerOptions>{});
+        rejected([&] { SchannelDesktopListener l(Host{}, std::vector{credentials(a, true)}, "127.0.0.1", 0); });
+        rejected([&] { host.update_credentials(std::vector{credentials(a, true)}); });
+        rejected([&] { SchannelDesktopListener l(std::vector{credentials(a)}, "0.0.0.0", 45443); });
+        rejected([&] { SchannelDesktopListener l(Host{}, std::vector<SchannelDesktopServerOptions>{}, "0.0.0.0", 0); });
+        if (invalid != 13) throw std::runtime_error("host listener accepted an invalid configuration");
+
         std::cout << "schannel_pairing_selector=PASS selected_a=1 selected_b=1 "
                      "client_pin_enforced=1 server_pin_enforced=1 unknown_tag_reset=1 "
                      "bad_magic_reset=1 short_read_reset=1 slow_cut_ms=" << slow_cut.count()

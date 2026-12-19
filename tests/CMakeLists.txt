@@ -30,6 +30,11 @@ if(TARGET rwn-enrollment-journal-probe)
   if(WIN32)
     add_test(NAME lanpilot-windows-lan-pairing COMMAND rwn-enrollment-setup-probe --windows-lan)
     set_tests_properties(lanpilot-windows-lan-pairing PROPERTIES LABELS "workflow;security" TIMEOUT 45)
+    # Headless part only; `--host-session-loopback --capture` adds the
+    # sessions that capture the real desktop and is run by hand.
+    add_test(NAME lanpilot-host-session-loopback COMMAND rwn-enrollment-setup-probe --host-session-loopback)
+    set_tests_properties(lanpilot-host-session-loopback PROPERTIES
+      LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "host_session_loopback=PASS")
   endif()
   add_test(NAME lanpilot-native-enrollment-journal COMMAND rwn-enrollment-journal-probe)
   set_tests_properties(lanpilot-native-enrollment-journal PROPERTIES LABELS "workflow;security" TIMEOUT 20)

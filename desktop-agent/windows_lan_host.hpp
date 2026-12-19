@@ -86,7 +86,36 @@ inline void send_windows_lan_session_end(transport::TlsStreamIo& visual_io,
     visual_io.write_all(payload, 2s);
 }
 
-// Serves one connection accepted from `listener` and reports how it ended.
+// Where serve_windows_lan_connection takes one connection's channels from:
+// visual first, then control, then audio when granted.
+class DesktopChannelSource {
+public:
+    virtual ~DesktopChannelSource() = default;
+    // The connection's next channel. Throws TlsTransportInterrupted (timeout
+    // or cancelled) when none arrives in time, like the listener's accept.
+    [[nodiscard]] virtual std::unique_ptr<platform::windows::SchannelDesktopChannel> next(
+        std::chrono::milliseconds timeout, core::CancellationToken stop) = 0;
+    // Called once no further channel will be taken for this connection.
+    virtual void complete() noexcept {}
+};
+
+// Every channel straight from one listener (the single-pairing paths).
+class ListenerChannelSource final : public DesktopChannelSource {
+public:
+    explicit ListenerChannelSource(platform::windows::SchannelDesktopListener& listener) : listener_(listener) {}
+    [[nodiscard]] std::unique_ptr<platform::windows::SchannelDesktopChannel> next(
+        const std::chrono::milliseconds timeout, const core::CancellationToken stop) override {
+        return listener_.accept(timeout, stop);
+    }
+
+private:
+    platform::windows::SchannelDesktopListener& listener_;
+};
+
+// Serves one connection taken from `channel_source` and reports how it ended.
+// Every channel must come from the same pairing as the visual one; a control
+// channel of another pairing ends the attempt before any decision, an audio
+// channel of another pairing ends the session.
 //
 // decide(tag) runs once, after TLS identified both channels' device and the
 // channel hello and both echoes were exchanged, and before the admission
@@ -123,7 +152,7 @@ inline void send_windows_lan_session_end(transport::TlsStreamIo& visual_io,
 //    grants is an unexpected drop (SessionPolicy::on_session_lost). A throw
 //    before then, or from decide(), means no session started.
 inline host::EndReason serve_windows_lan_connection(
-    platform::windows::SchannelDesktopListener& listener,
+    DesktopChannelSource& channel_source,
     const std::function<WindowsLanAdmission(const transport::PairingTag&)>& decide,
     core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
     const std::function<void()>& on_activity,
@@ -133,9 +162,9 @@ inline host::EndReason serve_windows_lan_connection(
     using Clock = std::chrono::steady_clock;
     if (!decide || !on_activity || !should_end)
         throw std::invalid_argument("Windows desktop session needs admission and idle hooks");
-    auto visual = listener.accept(accept_timeout, host_stop);
+    auto visual = channel_source.next(accept_timeout, host_stop);
     core::CancellationCallback stop_visual(host_stop, [&]() noexcept { visual->cancel(); });
-    auto control = listener.accept(10s, host_stop);
+    auto control = channel_source.next(10s, host_stop);
     core::CancellationCallback stop_control(host_stop, [&]() noexcept { control->cancel(); });
     const auto tag = visual->pairing_tag();
     if (control->pairing_tag() != tag)
@@ -187,6 +216,7 @@ inline host::EndReason serve_windows_lan_connection(
     }
     const bool interactive = session.input;
     const bool allow_audio = session.audio;
+    if (refused || !allow_audio) channel_source.complete();
     // Only bounds when the two or three channels may attach. How long the
     // session lasts is decided by `should_end`.
     const auto attach_until = Clock::now() + 1min;
@@ -218,12 +248,18 @@ inline host::EndReason serve_windows_lan_connection(
     platform::windows::WindowsDesktopCaptureBackend capture;
     control_io.write_all(transport::encode_channel_admission({id, generation, grants}), 5s);
 
-    std::unique_ptr<transport::TlsByteChannel> audio_channel;
+    std::unique_ptr<platform::windows::SchannelDesktopChannel> audio_channel;
     std::jthread audio_worker;
     if (allow_audio) {
+        bool foreign_audio = false;
         try {
-            audio_channel = listener.accept(3s, host_stop);
+            audio_channel = channel_source.next(3s, host_stop);
+            channel_source.complete();
             core::CancellationCallback stop_audio(host_stop, [&] { audio_channel->cancel(); });
+            if (audio_channel->pairing_tag() != tag) {
+                foreign_audio = true;
+                throw std::runtime_error("Windows desktop channels belong to different pairings");
+            }
             transport::TlsStreamIo io(*audio_channel);
             static_cast<void>(admit(admission, io, *audio_channel, transport::TcpChannel::audio, 3, 2s));
             audio_worker = std::jthread([&, channel = audio_channel.get()](std::stop_token stop) {
@@ -247,8 +283,9 @@ inline host::EndReason serve_windows_lan_connection(
                 std::cerr << "Windows system audio frames_written=" << written << '\n';
             });
         } catch (const std::exception& error) {
+            channel_source.complete();
             audio_channel.reset();
-            if (host_stop.stop_requested()) throw;
+            if (host_stop.stop_requested() || foreign_audio) throw;
             std::cerr << "Windows system audio unavailable: " << error.what() << '\n';
         }
     }
@@ -519,6 +556,17 @@ inline host::EndReason serve_windows_lan_connection(
     if (control_error) std::rethrow_exception(control_error);
     if (viewer_left) return host::EndReason::viewer_closed;
     throw std::runtime_error("Windows desktop session closed without a reason");
+}
+
+// serve_windows_lan_connection with every channel accepted from `listener`.
+inline host::EndReason serve_windows_lan_connection(
+    platform::windows::SchannelDesktopListener& listener,
+    const std::function<WindowsLanAdmission(const transport::PairingTag&)>& decide,
+    core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
+    const std::function<void()>& on_activity,
+    const std::function<std::optional<host::EndReason>()>& should_end) {
+    ListenerChannelSource channels(listener);
+    return serve_windows_lan_connection(channels, decide, host_stop, accept_timeout, on_activity, should_end);
 }
 
 // serve_windows_lan_connection with fixed grants: every connection is served.

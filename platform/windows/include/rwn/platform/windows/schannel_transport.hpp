@@ -84,6 +84,15 @@ public:
                             std::string_view bind_ipv4, std::uint16_t port);
     SchannelDesktopListener(const SchannelDesktopServerOptions& options,
                             std::string_view bind_ipv4, std::uint16_t port);
+    // The unattended host's listener (--host-session): selector sets only,
+    // possibly none at all (every selector is then reset, here and after an
+    // update to no set), and it alone may bind 0.0.0.0, with a fixed port.
+    // Source admission applies as for every listener.
+    struct HostListener {
+        explicit HostListener() = default;
+    };
+    SchannelDesktopListener(HostListener, std::vector<SchannelDesktopServerOptions> options,
+                            std::string_view bind_ipv4, std::uint16_t port);
     ~SchannelDesktopListener();
     SchannelDesktopListener(const SchannelDesktopListener&) = delete;
     SchannelDesktopListener& operator=(const SchannelDesktopListener&) = delete;
