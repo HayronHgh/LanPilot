@@ -2520,6 +2520,33 @@ void host_storage_rejects_wider_access_foreign_owner_and_reparse_points() {
     return bytes;
 }
 
+// A reader that holds trusted-devices.json open (full sharing) while a save
+// replaces it: MoveFileExW(REPLACE_EXISTING) then fails with access denied
+// for a moment. The save retries briefly instead of failing.
+void trust_registry_save_survives_a_briefly_open_target() {
+    const TrustRegistryDirectory directory("held-open");
+    rwn::host::TrustRegistry registry;
+    registry.upsert(trusted_device(1, "Before"));
+    registry.save(directory.file());
+    for (int round = 0; round < 3; ++round) {
+        const HANDLE held = CreateFileW(directory.file().c_str(), GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        RWN_CHECK(held != INVALID_HANDLE_VALUE);
+        std::jthread release([held] {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            CloseHandle(held);
+        });
+        registry.upsert(trusted_device(1, "After " + std::to_string(round)));
+        registry.save(directory.file());
+        release.join();
+        RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices().at(0).name ==
+                  "After " + std::to_string(round));
+    }
+    // Only the destination remains: no staging file is left behind.
+    RWN_CHECK(directory.entry_count() == 1U);
+}
+
 void host_device_id_is_32_lowercase_hex_and_malformed_is_an_error() {
     namespace host = rwn::platform::windows::detail;
     std::array<std::byte, 16> raw{};
@@ -6479,6 +6506,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("admissible source accepts private and Tailscale only", admissible_source_accepts_private_and_tailscale_only);
     runner.run("host storage rejects wider access, foreign owner and reparse points",
                host_storage_rejects_wider_access_foreign_owner_and_reparse_points);
+    runner.run("trust registry save survives a briefly open target",
+               trust_registry_save_survives_a_briefly_open_target);
     runner.run("host device id is 32 lowercase hex and malformed is an error",
                host_device_id_is_32_lowercase_hex_and_malformed_is_an_error);
     runner.run("enrollment scopes keep user paths and fail closed unelevated",

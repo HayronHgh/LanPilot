@@ -950,33 +950,28 @@ private:
         return platform::windows::enrollment_journal_at(directory, platform::windows::EnrollmentScope::machine);
     }
     [[nodiscard]] std::filesystem::path registry_path() const { return settings_.data_root / L"trusted-devices.json"; }
-    // What the reload poll compares: the registry file's bytes (at most
-    // 64 KiB, one more to see an oversized file). The file time is not
-    // enough: it has whole-second resolution here, so a removal written in
-    // the same second as the previous write would wait for the hourly
-    // reload. Opened with full sharing so a writer's atomic replace is never
-    // refused. Empty when the file cannot be read (no file, or unreadable).
-    [[nodiscard]] std::optional<std::string> registry_snapshot() const {
-        const HANDLE file = CreateFileW(registry_path().c_str(), GENERIC_READ,
-                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                        FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return std::nullopt;
-        std::string bytes(host::maximum_trusted_devices_file_bytes + 1, '\0');
-        std::size_t size{};
-        bool ok = true;
-        while (size < bytes.size()) {
-            DWORD read{};
-            if (!ReadFile(file, bytes.data() + size, static_cast<DWORD>(bytes.size() - size), &read, nullptr)) {
-                ok = false;
-                break;
-            }
-            if (read == 0) break;
-            size += read;
-        }
-        CloseHandle(file);
-        if (!ok) return std::nullopt;
-        bytes.resize(size);
-        return bytes;
+    // What the reload poll compares: the registry file's last-write time
+    // (100 ns units), size and creation time, read with GetFileAttributesExW
+    // so no handle is ever held. A held handle, even one sharing delete,
+    // makes the writer's MoveFileExW(REPLACE_EXISTING) fail. Every save is a
+    // new file moved into place, so its creation time changes as well, even
+    // when two saves land in one timestamp tick with the same size. Empty
+    // when the file cannot be queried (no file, or unreadable).
+    struct RegistryStamp {
+        std::uint64_t written{};
+        std::uint64_t created{};
+        std::uint64_t size{};
+        friend bool operator==(const RegistryStamp&, const RegistryStamp&) = default;
+    };
+    [[nodiscard]] std::optional<RegistryStamp> registry_snapshot() const {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExW(registry_path().c_str(), GetFileExInfoStandard, &data)) return std::nullopt;
+        const auto join = [](const DWORD high, const DWORD low) {
+            return (static_cast<std::uint64_t>(high) << 32U) | low;
+        };
+        return RegistryStamp{join(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime),
+                             join(data.ftCreationTime.dwHighDateTime, data.ftCreationTime.dwLowDateTime),
+                             join(data.nFileSizeHigh, data.nFileSizeLow)};
     }
 
     // ---- trusted devices ----
