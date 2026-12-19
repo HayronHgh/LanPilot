@@ -1,0 +1,98 @@
+// Every user-visible string of the unified LanPilot UI, in zh-TW and en.
+// "{0}" marks the single runtime slot (a device name); see rwn::ui::format.
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace rwn::ui {
+
+enum class Str : std::uint16_t {
+    tab_connect,
+    tab_this,
+    section_my_devices,
+    section_nearby,
+    add_by_address,
+    connect,
+    pair,
+    allow_remote,
+    trusted_devices,
+    always_accept,
+    keyboard_mouse,
+    sound,
+    share_system_audio,
+    consent_title,
+    consent_deny,
+    consent_accept,
+    consent_always,
+    controlled_bar,
+    controlled_disconnect,
+    pairing_match,
+    pairing_cancel,
+    tray_quit,
+    count_
+};
+
+struct StringEntry {
+    Str key;
+    std::wstring_view zh_tw;
+    std::wstring_view en;
+};
+
+inline constexpr std::size_t string_count = static_cast<std::size_t>(Str::count_);
+
+// Order must follow enum Str; verified at compile time below.
+inline constexpr std::array<StringEntry, string_count> string_table{{
+    {Str::tab_connect, L"連到其他電腦", L"Connect to other computers"},
+    {Str::tab_this, L"這台電腦", L"This computer"},
+    {Str::section_my_devices, L"我的裝置", L"My devices"},
+    {Str::section_nearby, L"附近的裝置", L"Nearby devices"},
+    {Str::add_by_address, L"＋ 用位址新增（LAN 或 Tailscale）", L"+ Add by address (LAN or Tailscale)"},
+    {Str::connect, L"連線", L"Connect"},
+    {Str::pair, L"配對", L"Pair"},
+    {Str::allow_remote, L"允許遠端控制", L"Allow remote control"},
+    {Str::trusted_devices, L"信任的裝置", L"Trusted devices"},
+    {Str::always_accept, L"一律接受", L"Always accept"},
+    {Str::keyboard_mouse, L"鍵鼠", L"Keyboard and mouse"},
+    {Str::sound, L"聲音", L"Sound"},
+    {Str::share_system_audio, L"分享系統聲音", L"Share system sound"},
+    {Str::consent_title, L"{0} 想要控制這台電腦", L"{0} wants to control this computer"},
+    {Str::consent_deny, L"拒絕", L"Deny"},
+    {Str::consent_accept, L"接受", L"Accept"},
+    {Str::consent_always, L"以後這台一律接受", L"Always accept this device"},
+    {Str::controlled_bar, L"正在被 {0} 控制", L"Being controlled by {0}"},
+    {Str::controlled_disconnect, L"中斷", L"Disconnect"},
+    {Str::pairing_match, L"相符，配對", L"Match, pair"},
+    {Str::pairing_cancel, L"取消", L"Cancel"},
+    {Str::tray_quit, L"結束 LanPilot", L"Quit LanPilot"},
+}};
+
+// A missing translation (empty text) or a table out of enum order fails to compile.
+constexpr bool string_table_complete() {
+    for (std::size_t i = 0; i < string_table.size(); ++i) {
+        const auto& entry = string_table[i];
+        if (static_cast<std::size_t>(entry.key) != i) return false;
+        if (entry.zh_tw.empty() || entry.en.empty()) return false;
+    }
+    return true;
+}
+static_assert(string_table_complete(),
+    "strings.hpp: every Str needs a zh-TW and an en text, in enum order");
+
+enum class Language : std::uint8_t { zh_tw, en };
+
+// True for Traditional Chinese LANGIDs (zh-TW, zh-HK, zh-MO, zh-Hant).
+constexpr bool is_traditional_chinese(std::uint16_t langid) {
+    return langid == 0x0404 || langid == 0x0C04 || langid == 0x1404 || langid == 0x7C04;
+}
+
+Language current_language();                    // forced override, else GetUserDefaultUILanguage()
+void force_language(std::uint16_t langid);      // tests: pretend the UI language is `langid`
+void clear_forced_language();
+std::wstring_view text(Str key);
+std::wstring_view text(Str key, Language language);
+std::wstring format(Str key, std::wstring_view arg);
+
+}  // namespace rwn::ui

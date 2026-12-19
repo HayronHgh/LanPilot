@@ -244,6 +244,10 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-windows-lan-layout)
   set_tests_properties(lanpilot-windows-lan-layout PROPERTIES
     LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "windows_lan_layout=PASS")
+  add_test(NAME lanpilot-ui-kit-layout
+    COMMAND "$<TARGET_FILE:rwn-viewer>" --check-ui-kit)
+  set_tests_properties(lanpilot-ui-kit-layout PROPERTIES
+    LABELS "workflow" TIMEOUT 20 PASS_REGULAR_EXPRESSION "ui_kit=PASS")
   add_test(NAME lanpilot-source-export-workflow
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/source_export_workflow.ps1"

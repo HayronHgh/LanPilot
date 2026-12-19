@@ -9,6 +9,7 @@
 #include "connection_startup.hpp"
 #include "host_tray.hpp"
 #include "pairing_client.hpp"
+#include "ui/ui_kit.hpp"
 #include "rwn/platform/windows/enrollment_status.hpp"
 #include "rwn/platform/windows/enrollment_identity.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
@@ -25,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdio>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -3534,6 +3536,106 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
         return static_cast<int>(message.wParam);
 }
 
+// --check-ui-kit: headless (memory DC only, no window) checks of the shared UI kit.
+int check_ui_kit() {
+    using namespace rwn::ui;
+    bool ok = true;
+    const auto expect = [&](bool condition, const char* what) {
+        if (!condition) { ok = false; std::printf("ui_kit FAIL: %s\n", what); }
+    };
+    // R1.2: WCAG AA (4.5:1) for every text pair, both themes.
+    for (const Theme& t : {Theme::light(), Theme::darkTheme(), Theme::legacy_setup()}) {
+        const char* name = t.dark ? "dark" : "light";
+        expect(contrast_ratio(t.text, t.background) >= 4.5, name);
+        expect(contrast_ratio(t.text, t.surface) >= 4.5, name);
+        expect(contrast_ratio(t.muted, t.background) >= 4.5, name);
+        expect(contrast_ratio(t.muted, t.surface) >= 4.5, name);
+        expect(contrast_ratio(t.accent_text, t.accent) >= 4.5, name);
+        expect(contrast_ratio(t.accent, t.background) >= 4.5, name);
+        expect(contrast_ratio(RGB(255, 255, 255), t.error) >= 4.5, name);
+    }
+    const auto light = Theme::light(), dark = Theme::darkTheme();
+    expect(light.accent == RGB(0x25, 0x63, 0xEB) && dark.accent == RGB(0x60, 0xA5, 0xFA), "accent");
+    expect(light.online == RGB(0x16, 0xA3, 0x4A) && light.offline == RGB(0x9C, 0xA3, 0xAF) &&
+           light.error == RGB(0xDC, 0x26, 0x26), "status colors");
+    // R1.1: follows the system setting; reacts to ImmersiveColorSet only.
+    DWORD system_light = 1, size = sizeof(system_light);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &system_light, &size);
+    expect(Theme::current().dark == (system_light == 0), "Theme::current follows registry");
+    expect(is_theme_change(WM_SETTINGCHANGE, reinterpret_cast<LPARAM>(L"ImmersiveColorSet")), "ImmersiveColorSet");
+    expect(!is_theme_change(WM_SETTINGCHANGE, reinterpret_cast<LPARAM>(L"Environment")), "other setting");
+    expect(!is_theme_change(WM_PAINT, reinterpret_cast<LPARAM>(L"ImmersiveColorSet")), "other message");
+    // DPI scale: 8 DIP grid.
+    expect(Scale{144}.px(8) == 12 && Scale{96}.px(8) == 8 && Scale{192}.px(8) == 16, "Scale::px");
+    // R1.4: copy under a forced zh-TW LANGID; en elsewhere; every key in both languages.
+    force_language(0x0404);
+    expect(text(Str::tab_connect) == L"連到其他電腦", "zh-TW tab_connect");
+    expect(text(Str::tab_this) == L"這台電腦", "zh-TW tab_this");
+    expect(text(Str::add_by_address) == L"＋ 用位址新增（LAN 或 Tailscale）", "zh-TW add_by_address");
+    expect(format(Str::consent_title, L"小明") == L"小明 想要控制這台電腦", "zh-TW consent");
+    expect(format(Str::controlled_bar, L"小明") == L"正在被 小明 控制", "zh-TW controlled");
+    force_language(0x0409);
+    expect(text(Str::tab_connect) == L"Connect to other computers", "en tab_connect");
+    clear_forced_language();
+    for (std::size_t i = 0; i < string_count; ++i) {
+        const auto key = static_cast<Str>(i);
+        expect(!text(key, Language::zh_tw).empty() && !text(key, Language::en).empty(), "string missing");
+    }
+    // Memory-DC drawing at 100/150/200%: pixels land, text fits, no GDI growth (R1.3).
+    const HDC screen = GetDC(nullptr);
+    const HDC dc = CreateCompatibleDC(screen);
+    ReleaseDC(nullptr, screen);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = 800; info.bmiHeader.biHeight = -400;
+    info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+    void* bits{};
+    const HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    const auto old_bitmap = SelectObject(dc, bitmap);
+    for (const UINT dpi : {96u, 144u, 192u}) {
+        const Scale scale{dpi};
+        for (const Language language : {Language::zh_tw, Language::en}) {
+            RECT button{scale.px(8), scale.px(8), scale.px(8) + scale.px(96), scale.px(8) + scale.px(32)};
+            for (const Str key : {Str::connect, Str::pair, Str::consent_accept, Str::consent_deny,
+                                  Str::controlled_disconnect, Str::pairing_cancel}) {
+                const auto size_text = measure_text(dc, font(scale, 14, FW_SEMIBOLD), text(key, language));
+                expect(size_text.cx <= button.right - button.left - scale.px(16) &&
+                       size_text.cy <= button.bottom - button.top, "button label fits 96x32 DIP");
+            }
+        }
+        RECT r{scale.px(8), scale.px(8), scale.px(96), scale.px(40)};
+        draw_button(dc, r, text(Str::connect, Language::zh_tw), ButtonKind::primary, false, false, light, scale);
+        expect(GetPixel(dc, r.left + scale.px(12), r.top + scale.px(4)) == light.accent, "primary fill is accent");
+        draw_card(dc, r, light, scale);
+        expect(GetPixel(dc, r.left + scale.px(40), r.top + scale.px(16)) == light.surface, "card fill is surface");
+    }
+    const auto gdi_before = [] { return GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS); };
+    for (const UINT dpi : {96u, 144u, 192u}) { font(Scale{dpi}, 14, FW_NORMAL); font(Scale{dpi}, 14, FW_SEMIBOLD); }  // warm the cache
+    const DWORD baseline = gdi_before();
+    for (int i = 0; i < 1000; ++i) {
+        const Theme& t = (i & 1) ? dark : light;
+        const Scale scale{static_cast<UINT>(96 + 48 * (i % 3))};
+        RECT r{scale.px(8), scale.px(8), scale.px(96), scale.px(40)};
+        const std::wstring_view label = text(Str::connect, (i & 2) ? Language::en : Language::zh_tw);
+        draw_button(dc, r, label, static_cast<ButtonKind>(i % 3), i % 5 == 0, i % 7 == 0, t, scale);
+        draw_toggle(dc, {scale.px(120), scale.px(8), scale.px(164), scale.px(32)}, i & 1, i % 11 == 0, t, scale);
+        draw_card(dc, {scale.px(8), scale.px(60), scale.px(300), scale.px(120)}, t, scale);
+        draw_status_dot(dc, {scale.px(200), scale.px(10), scale.px(210), scale.px(20)}, t.online);
+        draw_text(dc, {scale.px(8), scale.px(130), scale.px(100), scale.px(150)}, label, font(scale, 14, FW_NORMAL), t.text);
+    }
+    GdiFlush();
+    const DWORD after = gdi_before();
+    std::printf("ui_kit gdi_objects before=%lu after=%lu\n", baseline, after);
+    expect(after <= baseline, "no GDI growth over 1000 repaints");
+    SelectObject(dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    release_fonts();
+    std::printf("ui_kit=%s dpi_checked=96,144,192 strings=%zu\n", ok ? "PASS" : "FAIL", string_count);
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int WINAPI wWinMain(
@@ -3548,6 +3650,9 @@ int WINAPI wWinMain(
         const bool probe_local_adapters = argc == 3 && std::wstring_view(argv[2]) == L"local-adapters";
         if((argc==2 || probe_local_adapters) && std::wstring_view(argv[1])==L"--check-windows-lan-layout"){
             hidden_probe=true;LocalFree(argv);return check_windows_lan_layout(probe_local_adapters);
+        }
+        if(argc==2 && std::wstring_view(argv[1])==L"--check-ui-kit"){
+            hidden_probe=true;LocalFree(argv);return check_ui_kit();
         }
         if(argc==2 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             LocalFree(argv);return run_pairing_client_ui(L"127.0.0.1",true);

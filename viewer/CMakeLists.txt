@@ -5,7 +5,7 @@ if(WIN32)
   # LANPILOT_TEST_FIXTURES: these tray copies trust only the SYSTEM helper.
   # The fixture tray exists only in tools/rwn-secure-pipe-probe.
   # pairing_client.cpp pairs LanPilotHost hosts into host_directory.cpp.
-  set(_viewer_entry_sources host_directory.cpp host_tray.cpp pairing_client.cpp windows_lan_ui.cpp)
+  set(_viewer_entry_sources host_directory.cpp host_tray.cpp pairing_client.cpp windows_lan_ui.cpp ui/ui_kit.cpp ui/theme.cpp)
   add_executable(LanPilot WIN32 product_launcher.cpp)
   target_link_libraries(LanPilot PRIVATE shell32 ole32 user32 uuid rwn_project_options)
   if(MINGW)
@@ -19,7 +19,7 @@ if(WIN32)
   add_executable(rwn-input-queue-probe input_queue_probe.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-input-queue-probe PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
-    d3d11 dxgi gdi32 iphlpapi shell32 user32 rwn_project_options)
+    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 rwn_project_options)
   add_executable(rwn-color-gpu-probe color_gpu_probe.cpp d3d11_renderer.cpp)
   target_link_libraries(rwn-color-gpu-probe PRIVATE
     rwn::desktop rwn::platform_windows
@@ -27,11 +27,11 @@ if(WIN32)
   add_executable(rwn-decoder-epoch-probe decoder_epoch_probe.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-decoder-epoch-probe PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
-    d3d11 dxgi gdi32 iphlpapi shell32 user32 rwn_project_options)
+    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 rwn_project_options)
   add_executable(rwn-snapshot-receiver-probe snapshot_receiver_probe.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-snapshot-receiver-probe PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
-    d3d11 dxgi gdi32 iphlpapi shell32 user32 rwn_project_options)
+    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 rwn_project_options)
   add_executable(rwn-snapshot-gpu-probe snapshot_gpu_probe.cpp d3d11_renderer.cpp)
   target_link_libraries(rwn-snapshot-gpu-probe PRIVATE
     rwn::desktop rwn::platform_windows
@@ -39,7 +39,7 @@ if(WIN32)
   add_executable(rwn-viewer WIN32 main.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-viewer PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
-    d3d11 dxgi gdi32 iphlpapi shell32 user32 rwn_project_options)
+    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 rwn_project_options)
   if(MINGW)
     target_link_options(rwn-viewer PRIVATE -municode)
   endif()
