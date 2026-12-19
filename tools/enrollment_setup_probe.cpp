@@ -1282,6 +1282,41 @@ int host_session_loopback(const bool capture) {
             set_always_accept(*b, false);
         }
 
+        // Task 8 fix C: an integrity failure is not transient. Here a's and
+        // b's pairing directories are swapped, so neither matches its trust
+        // entry: both stop being served (closed at the selector, unasked)
+        // until their own pairings are back.
+        {
+            const auto pairings = root / "pairings";
+            const auto first = pairings / rwn::transport::pairing_id(a->tag());
+            const auto second = pairings / rwn::transport::pairing_id(b->tag());
+            const auto swap = [&] {
+                auto parked = first;
+                parked += ".parked";
+                std::filesystem::rename(first, parked);
+                std::filesystem::rename(second, first);
+                std::filesystem::rename(parked, second);
+            };
+            swap();
+            {
+                // A reload in which a and b renew another's pairing.
+                auto registry = rwn::host::TrustRegistry::load(registry_path);
+                auto device = *registry.find_by_tag(g->tag());
+                check(!device.always_accept);
+                device.always_accept = true;
+                registry.upsert(device);
+                registry.save(registry_path);
+            }
+            wait_served(devices - 2);
+            const auto before = tray2->count();
+            for (auto* controller : {&*a, &*b})
+                reject([&] { static_cast<void>(connect(*controller, true)); });
+            check(tray2->count() == before);
+            swap();
+            set_always_accept(*g, false);
+            wait_served(devices);
+        }
+
         // R8.7: removing a device stops its next connection at the selector,
         // with no prompt, after one registry reload.
         {
@@ -1304,7 +1339,7 @@ int host_session_loopback(const bool capture) {
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
-                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1" << '\n';
+                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1 integrity_failure_not_served=1" << '\n';
     } catch (...) {
         stop = true;
         host_stop.request_stop();

@@ -894,6 +894,11 @@ private:
     // "LPQ1" and the pairing scope: the only status request a controller sends.
     static constexpr std::size_t status_request_bytes = 164;
 
+    // A pairing that is not a completed host pairing, or no longer matches
+    // its trust entry or selector: never transient, so never served.
+    struct PairingIntegrityError final : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
     // One trusted device as served: what the listener presents for its
     // selector and what the status port answers for it.
     struct ServedPairing {
@@ -991,9 +996,9 @@ private:
         const auto record = e::DurablePairing::inspect(*file, *verifier);
         if (!record || record->staged.role != e::PairRole::host || record->receipts[4].empty() ||
             !record->receipts[5].empty())
-            throw std::runtime_error("not a completed host pairing");
+            throw PairingIntegrityError("not a completed host pairing");
         if (transport::pairing_tag(record->staged.bundle.root) != device.tag)
-            throw std::runtime_error("pairing does not match its trust entry");
+            throw PairingIntegrityError("pairing does not match its trust entry");
         const auto time = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
         auto status = e::EnrollmentStatus::issue(*file, *keys, *identities, *verifier, time, true);
         const auto local = e::CredentialInstaller::install(*file, *keys, *identities, *verifier, time);
@@ -1011,15 +1016,18 @@ private:
         credentials.certificate_in_machine_store = scope() == win::EnrollmentScope::machine;
         // The listener selects by the tag of the root it presents.
         if (transport::pairing_tag(credentials.root_der) != device.tag)
-            throw std::runtime_error("renewed pairing root no longer matches its selector");
+            throw PairingIntegrityError("renewed pairing root no longer matches its selector");
         served.installed = std::move(status);
         return served;
     }
 
     // Loads the registry and renews every device's credentials. A registry
     // that cannot be read serves no device (logged once per failure). A
-    // device whose renewal fails keeps what it was served with, or is left
-    // out if it never was; the others are served either way.
+    // device whose renewal fails for a transient reason (a store or file
+    // briefly unavailable) keeps what it was served with, or is left out if
+    // it never was. One whose pairing fails an integrity check
+    // (PairingIntegrityError) is not served at all. The others are served
+    // either way.
     void reload() {
         std::lock_guard serial(reload_mutex_);
         std::vector<host::TrustedDevice> devices;
@@ -1057,7 +1065,11 @@ private:
                     std::cerr << "LanPilot host: pairing " << transport::pairing_id(device.tag)
                               << " not renewed: " << reason << '\n';
                 failures.emplace(device.tag, reason);
-                // Still trusted: a failed renewal (a store or file briefly
+                // Fail closed: a pairing that is not complete or no longer
+                // matches its trust entry or selector is not served, also
+                // not with the credentials it had.
+                if (dynamic_cast<const PairingIntegrityError*>(&error)) continue;
+                // Still trusted: a transient renewal failure (a store or file briefly
                 // unavailable) keeps the credentials it was served with, so a
                 // running session is not ended as revoked. Only removal from
                 // the registry revokes a device.
