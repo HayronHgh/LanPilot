@@ -46,7 +46,9 @@ namespace {
 constexpr UINT status_changed_message = WM_APP + 2U;
 constexpr UINT cursor_changed_message = WM_APP + 3U;
 constexpr UINT reconnect_requested_message = WM_APP + 4U;
+constexpr UINT session_ended_message = WM_APP + 5U;
 constexpr int reconnect_session_exit = 75;
+constexpr int session_ended_exit = 76;
 constexpr UINT text_clipboard_menu = 0x1fb0U;
 constexpr UINT_PTR keyboard_state_timer = 0x4b53U;
 constexpr std::size_t snapshot_gpu_upload_batch_bytes = 1024U * 1024U;
@@ -76,6 +78,34 @@ bool safe_remote_token(const std::wstring_view value, const bool absolute_path) 
         return allowed.find(character) != std::wstring_view::npos;
     });
 }
+
+// What the Viewer shows when a Windows host ends the session on purpose.
+// Only reasons that do not reconnect reach here.
+std::wstring session_end_text(const std::uint8_t reason) {
+    switch (reason) {
+        case rwn::desktop::visual_session_end_idle:
+            return L"Disconnected after 15 minutes without activity.";
+        case rwn::desktop::visual_session_end_busy:
+            return L"The remote computer is being controlled by another device.";
+        case rwn::desktop::visual_session_end_rejected:
+            return L"The remote computer declined the connection.";
+        case rwn::desktop::visual_session_end_revoked:
+            return L"The remote computer no longer trusts this device. Pair again to connect.";
+        default:
+            return L"The remote computer ended the session.";
+    }
+}
+
+// A Windows host ended the session with a reason that must not reconnect.
+class ViewerSessionEnded final : public std::runtime_error {
+public:
+    explicit ViewerSessionEnded(const std::uint8_t reason)
+        : std::runtime_error("remote session ended"), reason_(reason) {}
+    [[nodiscard]] std::uint8_t reason() const noexcept { return reason_; }
+
+private:
+    std::uint8_t reason_;
+};
 
 std::uint32_t parse_u32(
     const std::wstring_view value, const std::uint32_t minimum,
@@ -536,6 +566,10 @@ struct ViewerState {
     const std::uintptr_t connection_instance=next_connection_instance.fetch_add(1);
     bool allow_reconnect{};
     bool user_closed{};
+    // Windows LAN host only; a Mac host never sends session_end.
+    bool windows_host{};
+    // A session_end reason that forbids reconnecting; 0 while none arrived.
+    std::atomic<std::uint8_t> final_session_end{};
     std::atomic_bool retry_forbidden{};
     std::atomic_bool connection_usable{true};
     std::atomic_bool resume_control_required{};
@@ -1766,6 +1800,30 @@ void frame_reader_loop(
                     throw std::runtime_error(
                         "visual message is forbidden by the selected runtime mode");
                 }
+                if (header.type ==
+                    rwn::desktop::VisualMessageType::session_end) {
+                    // Only the Windows LAN host sends it; the Mac path keeps
+                    // treating the type as an error, as before.
+                    if (!state.windows_host) {
+                        throw std::runtime_error(
+                            "unexpected session end from this host");
+                    }
+                    const auto reason =
+                        rwn::desktop::decode_visual_session_end(payload);
+                    std::cerr << "tls_session_end reason="
+                              << static_cast<unsigned>(reason) << '\n';
+                    // Reconnectable reasons are an ordinary drop: leave the
+                    // loop and take the stream-ended path below.
+                    if (rwn::desktop::visual_session_end_allows_reconnect(
+                            reason)) {
+                        break;
+                    }
+                    state.final_session_end.store(reason);
+                    state.set_status(session_end_text(reason));
+                    PostMessageW(state.window, session_ended_message,
+                                 state.connection_instance, 0);
+                    break;
+                }
                 const auto sequence_result = visual_sequence.receive(header);
                 if (sequence_result == rwn::desktop::VisualSequenceResult::gap) {
                     recover_snapshot(
@@ -2361,7 +2419,9 @@ void frame_reader_loop(
                 .bytes = {},
             });
         }
-        if (!state.stopping) {
+        // A final session_end already set the status and asked the window to
+        // end the session; it is not a drop to reconnect from.
+        if (!state.stopping && state.final_session_end.load() == 0) {
             state.set_status(L"Desktop stream ended");
             if (state.tls) state.report_tls_failure(rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::closed,"desktop stream ended"));
         }
@@ -2825,10 +2885,17 @@ LRESULT CALLBACK window_procedure(
     switch (message) {
         case reconnect_requested_message:
             if(state && wparam==state->connection_instance && state->allow_reconnect &&
-               !state->retry_forbidden && !state->user_closed){
+               !state->retry_forbidden && !state->user_closed && state->final_session_end.load()==0){
                 state->stop();
                 if(state->retry_forbidden)state->set_status(L"Connection stopped by an error. Automatic retry is disabled.");
                 else PostQuitMessage(reconnect_session_exit);
+            }
+            return 0;
+        case session_ended_message:
+            // The session's caller shows why it ended; no reconnect follows.
+            if(state && wparam==state->connection_instance && !state->user_closed){
+                state->stop();
+                PostQuitMessage(session_ended_exit);
             }
             return 0;
         case WM_CLOSE:
@@ -3138,6 +3205,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
         state.visual_protocol = options.visual_protocol;
         state.interactive = options.interactive;
         state.windows_lan_pointer = options.windows_lan;
+        state.windows_host = options.windows_lan;
         state.video_liveness_enabled.store(
             !options.exact_only, std::memory_order_relaxed);
         state.verify_exact_pixels = options.verify_exact_pixels;
@@ -3298,6 +3366,8 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        if (const auto reason = state.final_session_end.load(); reason != 0)
+            throw ViewerSessionEnded(reason);
         if (options.tls && options.probe_seconds) {
             std::uint64_t cursor_messages{};
             {
@@ -3427,6 +3497,15 @@ int WINAPI wWinMain(
             if(!wait_for_reconnect(window,*delay))return 0;
             resumed=true;
         }
+    } catch (const ViewerSessionEnded& ended) {
+        // Not an error and not retried: tell the user why the session ended.
+        if (hidden_probe || launcher_managed_errors) {
+            std::cerr << "viewer_session_ended reason=" << static_cast<unsigned>(ended.reason()) << '\n';
+            return 1; // Never block an unattended probe on a modal UI.
+        }
+        const auto message = session_end_text(ended.reason());
+        MessageBoxW(nullptr, message.c_str(), L"LanPilot Windows LAN", MB_OK | MB_ICONINFORMATION);
+        return 0;
     } catch (const std::exception& error) {
         if (hidden_probe || launcher_managed_errors) {
             std::cerr << "viewer_probe_failed=" << error.what() << '\n';

@@ -11,8 +11,12 @@
 #include <future>
 #include <thread>
 #include <algorithm>
+#include <atomic>
 #include <charconv>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #if defined(_WIN32)
 #include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/windows/enrollment_identity.hpp"
@@ -159,6 +163,83 @@ void receive_first_windows_snapshot(rwn::viewer::TlsPreviewConnection& client) {
     throw std::runtime_error("paired Windows snapshot exceeded the chunk budget");
 }
 
+// The probe Viewer's control sequence and its last acknowledged frame digest.
+struct ProbeStream {
+    std::uint64_t control{};
+    std::array<std::byte, 32> digest{};
+};
+
+void send_windows_control(rwn::viewer::TlsPreviewConnection& client, ProbeStream& stream,
+                          const rwn::desktop::ReverseControlType type,
+                          const std::span<const std::byte> payload = {}) {
+    client.write(rwn::desktop::encode_reverse_control_header({
+        .type = type, .payload_size = static_cast<std::uint32_t>(payload.size()),
+        .input_epoch = 1, .sequence = ++stream.control, .occurred_at_us = 1,
+    }));
+    if (!payload.empty()) client.write(payload);
+}
+
+// Reads the stream as the Viewer does and acknowledges every committed frame.
+// Returns the session_end reason, or nothing after the first commit when
+// `first_commit_only` is set.
+std::optional<std::uint8_t> pump_windows_stream(rwn::viewer::TlsPreviewConnection& client,
+                                                ProbeStream& stream, const bool first_commit_only) {
+    using namespace rwn::desktop;
+    std::optional<rwn::core::Sha256Accumulator> snapshot;
+    std::vector<VisualRawRect> rectangles;
+    for (unsigned count = 0; count < 20000; ++count) {
+        std::array<std::byte, visual_message_header_size> raw{};
+        client.read(raw, true);
+        const auto header = decode_visual_message_header(raw);
+        std::vector<std::byte> payload(header.payload_size);
+        client.read(payload);
+        validate_visual_message_payload(header, payload);
+        if (header.type == VisualMessageType::session_end) return decode_visual_session_end(payload);
+        if (header.type == VisualMessageType::full_snapshot) {
+            if (!snapshot) snapshot.emplace();
+            snapshot->update(decode_visual_full_snapshot_chunk(payload).chunk);
+        } else if (header.type == VisualMessageType::raw_rect) {
+            rectangles.push_back(decode_visual_raw_rect(payload));
+        } else if (header.type == VisualMessageType::frame_commit) {
+            stream.digest = snapshot ? snapshot->finish()
+                                     : advance_canonical_rect_digest(stream.digest, header.frame_id, rectangles);
+            snapshot.reset();
+            rectangles.clear();
+            const auto ack = encode_frame_commit_ack({
+                header.session_generation, header.representation_epoch, header.frame_id, stream.digest,
+            });
+            send_windows_control(client, stream, ReverseControlType::frame_commit_ack, ack);
+            if (first_commit_only) return std::nullopt;
+        }
+    }
+    throw std::runtime_error("Windows stream sent no session end");
+}
+
+// Host side of the session-end probe: the decision per cycle, the activity
+// hook, and how each served connection ended.
+struct SessionEndProbe {
+    std::atomic_uint cycle{};
+    std::atomic_uint activity{};
+    std::atomic_bool expire{};
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::string> ended;
+    void record(std::string value) {
+        {
+            std::lock_guard lock(mutex);
+            ended.push_back(std::move(value));
+        }
+        changed.notify_all();
+    }
+    std::string take() {
+        std::unique_lock lock(mutex);
+        check(changed.wait_for(lock, std::chrono::seconds{10}, [&] { return !ended.empty(); }));
+        auto value = std::move(ended.front());
+        ended.pop_front();
+        return value;
+    }
+};
+
 int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
     using namespace std::chrono_literals;
     using Slot=rwn::platform::windows::EnrollmentSlot;
@@ -249,47 +330,127 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
             verify_fixture_key_spec(host_reference, true);
             verify_fixture_key_spec(client_reference, true);
             host.file.reset();
-            rwn::core::CancellationSource sharing;
-            std::promise<std::uint16_t> ready;
-            auto ready_port = ready.get_future();
-            auto desktop = std::async(std::launch::async,[&] {
-                bool notified = false;
+            namespace win = rwn::platform::windows;
+            const auto with_host = [&](const rwn::preview::ServeWindowsLanConnection& serve_one,
+                                       const auto& body) {
+                rwn::core::CancellationSource sharing;
+                std::promise<std::uint16_t> ready;
+                auto ready_port = ready.get_future();
+                auto desktop = std::async(std::launch::async,[&] {
+                    bool notified = false;
+                    try {
+                        return rwn::preview::stream_windows_lan_with_pairing(false, false, sharing.token(),
+                            [&] { return host.directory.open(); }, 0, [&](std::string_view, std::uint16_t port) {
+                                ready.set_value(port);
+                                notified = true;
+                            }, serve_one);
+                    } catch (...) {
+                        if (!notified) ready.set_exception(std::current_exception());
+                        throw;
+                    }
+                });
                 try {
-                    return rwn::preview::stream_windows_lan_with_pairing(false, false, sharing.token(),
-                        [&] { return host.directory.open(); }, 0, [&](std::string_view, std::uint16_t port) {
-                            ready.set_value(port);
-                            notified = true;
-                        });
+                    check(ready_port.wait_for(10s) == std::future_status::ready);
+                    body(ready_port.get());
+                    sharing.request_stop();
+                    check(desktop.get() == 0);
                 } catch (...) {
-                    if (!notified) ready.set_exception(std::current_exception());
+                    sharing.request_stop();
+                    if (desktop.valid()) desktop.wait();
                     throw;
                 }
-            });
+            };
             rwn::core::CancellationSource session;
-            try {
-                check(ready_port.wait_for(10s) == std::future_status::ready);
-                const auto status_port = ready_port.get();
+            const auto connect = [&](const std::uint16_t status_port, const bool request_input) {
+                // The Viewer opens its native stores per connection. The
+                // old fixture handle can cache the pre-upgrade properties.
+                client.ids = win::enrollment_identity_store();
+                const auto connection = win::saved_windows_lan_connection(*client.file, *client.ids, *client.verifier);
+                const auto active = win::refresh_native_credentials(connection.options, connection.endpoint,
+                    *client.file, *client.keys, *client.ids, *client.verifier, status_port, session.token());
+                check(client_status().has_value());
+                verify_fixture_key_spec(client_reference);
+                return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, connection.endpoint, request_input);
+            };
+            // --host-windows as shipped: today's grants and the idle policy.
+            with_host({}, [&](const std::uint16_t status_port) {
                 verify_fixture_key_spec(host_reference);
-                namespace win = rwn::platform::windows;
                 for (unsigned cycle = 0; cycle < 2; ++cycle) {
-                    // The Viewer opens its native stores per connection. The
-                    // old fixture handle can cache the pre-upgrade properties.
-                    client.ids = win::enrollment_identity_store();
-                    const auto connection = win::saved_windows_lan_connection(*client.file, *client.ids, *client.verifier);
-                    const auto active = win::refresh_native_credentials(connection.options, connection.endpoint,
-                        *client.file, *client.keys, *client.ids, *client.verifier, status_port, session.token());
-                    check(client_status().has_value());
-                    verify_fixture_key_spec(client_reference);
-                    rwn::viewer::TlsPreviewConnection viewer(active, connection.endpoint);
-                    receive_first_windows_snapshot(viewer);
+                    auto viewer = connect(status_port, false);
+                    receive_first_windows_snapshot(*viewer);
                 }
-                sharing.request_stop();
-                check(desktop.get() == 0);
-            } catch (...) {
-                sharing.request_stop();
-                if (desktop.valid()) desktop.wait();
-                throw;
-            }
+            });
+            // Session end and activity, through the same stream with probe
+            // hooks: cycle 0 has input and ends idle, cycle 1 is refused as
+            // busy, cycle 2 is view-only and sends input.
+            SessionEndProbe probe;
+            const rwn::preview::ServeWindowsLanConnection serve_one =
+                [&](win::SchannelDesktopListener& desktop_listener, rwn::core::CancellationToken sharing_stop) {
+                    using rwn::host::EndReason;
+                    try {
+                        const auto reason = rwn::preview::serve_windows_lan_connection(desktop_listener,
+                            [&](const rwn::transport::PairingTag&) -> rwn::preview::WindowsLanAdmission {
+                                switch (probe.cycle.load()) {
+                                case 0: return rwn::preview::SessionGrants{.input = true, .audio = false};
+                                case 1: return EndReason::busy;
+                                default: return rwn::preview::SessionGrants{};
+                                }
+                            }, sharing_stop, 5s,
+                            [&] { ++probe.activity; probe.expire = true; },
+                            [&] { return probe.expire.load(); });
+                        probe.record("reason=" + std::to_string(static_cast<unsigned>(reason)));
+                        return reason;
+                    } catch (const rwn::transport::TlsTransportInterrupted& error) {
+                        // An accept that saw no Viewer is not a session.
+                        if (error.reason() != rwn::transport::TlsTransportInterrupted::Reason::timeout)
+                            probe.record(error.what());
+                        throw;
+                    } catch (const std::exception& error) {
+                        probe.record(error.what());
+                        throw;
+                    }
+                };
+            with_host(serve_one, [&](const std::uint16_t status_port) {
+                using namespace rwn::desktop;
+                probe.cycle = 0;
+                {
+                    auto viewer = connect(status_port, true);
+                    ProbeStream wire;
+                    check(!pump_windows_stream(*viewer, wire, true));
+                    // The Viewer's 250 ms held-key report, a snapshot request
+                    // and the ACKs above are not activity.
+                    const auto keys = encode_keyboard_state({});
+                    for (unsigned report = 0; report < 8; ++report)
+                        send_windows_control(*viewer, wire, ReverseControlType::keyboard_state, keys);
+                    send_windows_control(*viewer, wire, ReverseControlType::request_full_snapshot);
+                    std::this_thread::sleep_for(1s);
+                    check(probe.activity.load() == 0 && !probe.expire.load());
+                    // Input is; the probe then expires the session.
+                    send_windows_control(*viewer, wire, ReverseControlType::release_all_input);
+                    check(pump_windows_stream(*viewer, wire, false) == visual_session_end_idle);
+                    check(probe.activity.load() == 1);
+                }
+                check(probe.take() == "reason=1");
+                probe.cycle = 1;
+                probe.expire = false;
+                {
+                    auto viewer = connect(status_port, true);
+                    ProbeStream wire;
+                    check(pump_windows_stream(*viewer, wire, false) == visual_session_end_busy);
+                    reject([&] { static_cast<void>(pump_windows_stream(*viewer, wire, false)); });
+                }
+                check(probe.take() == "reason=3");
+                probe.cycle = 2;
+                {
+                    auto viewer = connect(status_port, false);
+                    ProbeStream wire;
+                    check(!pump_windows_stream(*viewer, wire, true));
+                    send_windows_control(*viewer, wire, ReverseControlType::release_all_input);
+                    reject([&] { static_cast<void>(pump_windows_stream(*viewer, wire, false)); });
+                }
+                check(probe.take() == "Windows desktop input unavailable");
+                check(probe.activity.load() == 1 && !probe.expire.load());
+            });
             host.file = host.directory.open();
             check(get_reference(host, true) == host_reference &&
                 get_reference(client, false) == client_reference);
@@ -299,7 +460,10 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
         host.finish();
         client.finish();
         std::cout<<"windows_lan_pairing=PASS native_keys=1 saved_both=1 signed_status=1 installed_changes=0"
-                 <<" snapshot_acks_sent="<<(stream?2:0)<<" repaired_legacy_bindings="<<(stream?2:0)<<" input_injected=0\n";
+                 <<" snapshot_acks_sent="<<(stream?2:0)<<" repaired_legacy_bindings="<<(stream?2:0)<<" input_injected=0";
+        if (stream)
+            std::cout<<" session_end_idle=1 keyboard_state_activity=0 session_end_busy=1 view_only_input_rejected=1";
+        std::cout<<'\n';
         return 0;
     }catch(...){stop=true;throw;}
 }

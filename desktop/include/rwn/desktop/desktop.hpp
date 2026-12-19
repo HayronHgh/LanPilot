@@ -99,6 +99,7 @@ enum class VisualMessageType : std::uint8_t {
     cursor_shape = 7,
     frame_commit = 8,
     state_reset = 9,
+    session_end = 10,
 };
 
 enum class VisualRuntimeMode : std::uint8_t {
@@ -198,6 +199,31 @@ struct VisualStateReset {
     const VisualStateReset& reset);
 [[nodiscard]] VisualStateReset decode_visual_state_reset(
     std::span<const std::byte> payload);
+
+// VisualMessageType::session_end: the host's last message before it closes a
+// session on purpose. The one-byte payload is an rwn::host::EndReason value.
+// rwn_host links this library, so the values are restated here; the Windows
+// host build and the unit tests pin them to the enum.
+inline constexpr std::size_t visual_session_end_payload_size = 1;
+inline constexpr std::uint8_t visual_session_end_idle = 1;
+inline constexpr std::uint8_t visual_session_end_revoked = 2;
+inline constexpr std::uint8_t visual_session_end_busy = 3;
+inline constexpr std::uint8_t visual_session_end_rejected = 4;
+inline constexpr std::uint8_t visual_session_end_host_disconnect = 5;
+inline constexpr std::uint8_t visual_session_end_viewer_closed = 6;
+
+// Both throw std::invalid_argument for a reason outside 1..6, and decode for
+// a payload that is not exactly one byte.
+[[nodiscard]] std::vector<std::byte> encode_visual_session_end(
+    std::uint8_t reason);
+[[nodiscard]] std::uint8_t decode_visual_session_end(
+    std::span<const std::byte> payload);
+// The Viewer's reconnect decision after a session_end. idle, busy, rejected
+// and revoked are final: reconnecting would only repeat them. host_disconnect
+// and viewer_closed are handled like an ordinary drop. Any other value is not
+// a reason to reconnect.
+[[nodiscard]] bool visual_session_end_allows_reconnect(
+    std::uint8_t reason) noexcept;
 
 struct VisualH264AccessUnit {
     std::uint32_t width{};

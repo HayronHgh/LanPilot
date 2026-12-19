@@ -19,6 +19,7 @@ bool visual_message_allowed(
         case VisualMessageType::cursor_position:
         case VisualMessageType::cursor_shape:
         case VisualMessageType::state_reset:
+        case VisualMessageType::session_end:
             return true;
         case VisualMessageType::h264_access_unit:
             return mode != VisualRuntimeMode::exact_only;
@@ -187,7 +188,7 @@ void validate_encoded_preview_header(
 void validate_visual_header(const VisualMessageHeader& header) {
     const auto type = static_cast<std::uint8_t>(header.type);
     if (type < static_cast<std::uint8_t>(VisualMessageType::h264_access_unit) ||
-        type > static_cast<std::uint8_t>(VisualMessageType::state_reset) ||
+        type > static_cast<std::uint8_t>(VisualMessageType::session_end) ||
         header.session_generation == 0 || header.representation_epoch == 0 ||
         header.visual_sequence == 0 ||
         header.captured_at_us == 0) {
@@ -212,6 +213,11 @@ void validate_visual_header(const VisualMessageHeader& header) {
         if (header.flags != 0 || header.payload_size < 20U ||
             header.payload_size > 20U + 256U * 256U * 4U) {
             throw std::invalid_argument("invalid cursor shape header");
+        }
+    } else if (header.type == VisualMessageType::session_end) {
+        if (header.flags != 0 ||
+            header.payload_size != visual_session_end_payload_size) {
+            throw std::invalid_argument("invalid session end header");
         }
     } else if (header.payload_size > maximum_preview_frame_size + 64U) {
         throw std::invalid_argument("visual message payload exceeds bounds");
@@ -584,6 +590,9 @@ void validate_visual_message_payload(
         case VisualMessageType::state_reset:
             static_cast<void>(decode_visual_state_reset(payload));
             return;
+        case VisualMessageType::session_end:
+            static_cast<void>(decode_visual_session_end(payload));
+            return;
     }
     throw std::invalid_argument("unknown visual message type");
 }
@@ -765,6 +774,31 @@ VisualStateReset decode_visual_state_reset(
         .reason = static_cast<VisualStateResetReason>(reader.u32())};
     static_cast<void>(encode_visual_state_reset(reset));
     return reset;
+}
+
+std::vector<std::byte> encode_visual_session_end(const std::uint8_t reason) {
+    if (reason < visual_session_end_idle ||
+        reason > visual_session_end_viewer_closed) {
+        throw std::invalid_argument("unknown session end reason");
+    }
+    Writer writer;
+    writer.u8(reason);
+    return writer.finish();
+}
+
+std::uint8_t decode_visual_session_end(
+    const std::span<const std::byte> payload) {
+    if (payload.size() != visual_session_end_payload_size) {
+        throw std::invalid_argument("invalid session end payload");
+    }
+    const auto reason = std::to_integer<std::uint8_t>(payload[0]);
+    static_cast<void>(encode_visual_session_end(reason));
+    return reason;
+}
+
+bool visual_session_end_allows_reconnect(const std::uint8_t reason) noexcept {
+    return reason == visual_session_end_host_disconnect ||
+           reason == visual_session_end_viewer_closed;
 }
 
 std::vector<std::byte> encode_frame_commit_ack(const FrameCommitAck& ack) {

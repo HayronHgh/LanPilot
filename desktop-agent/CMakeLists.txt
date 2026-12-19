@@ -1,7 +1,8 @@
 add_library(rwn_desktop_agent_entry STATIC main.cpp shutdown.cpp run_audit.cpp)
 target_link_libraries(rwn_desktop_agent_entry PUBLIC rwn::core rwn::desktop rwn_project_options)
 if(WIN32)
-  target_link_libraries(rwn_desktop_agent_entry PUBLIC rwn::platform_windows)
+  # windows_lan_host.hpp names the host session policy and end reasons.
+  target_link_libraries(rwn_desktop_agent_entry PUBLIC rwn::platform_windows rwn::host)
 endif()
 if(APPLE)
   target_link_libraries(rwn_desktop_agent_entry PUBLIC rwn::platform_macos)

@@ -732,9 +732,11 @@ int main(const int argc, const char* const argv[]) {
                 .legacy_no_selector = true,
             }, "127.0.0.1", port(argv[2]));
             std::cerr << "LanPilot Windows host is listening on loopback\n";
+            host::SessionPolicy policy;
             for (unsigned session = 0; session < 2; ++session) {
-                static_cast<void>(preview::serve_windows_lan_session(
-                    listener, pointer_preview && session == 0, {}, 15s, audio_first_session && session == 0));
+                static_cast<void>(preview::serve_paired_windows_lan_session(
+                    listener, {.input = pointer_preview && session == 0,
+                               .audio = audio_first_session && session == 0}, {}, 15s, policy));
                 std::cerr << "desktop_session_closed=" << (session + 1) << '\n';
             }
             core::CancellationSource stop;
@@ -743,7 +745,7 @@ int main(const int argc, const char* const argv[]) {
                 stop.request_stop();
             });
             bool stopped = false;
-            try { static_cast<void>(preview::serve_windows_lan_session(listener, false, stop.token(), 10s)); }
+            try { static_cast<void>(preview::serve_paired_windows_lan_session(listener, {}, stop.token(), 10s, policy)); }
             catch (const transport::TlsTransportInterrupted& error) {
                 stopped = error.reason() == transport::TlsTransportInterrupted::Reason::cancelled;
                 if (!stopped) throw;

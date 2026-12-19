@@ -1773,6 +1773,112 @@ void keyboard_state_and_acks_are_not_activity() {
     }
 }
 
+void visual_session_end_round_trips_and_rejects_unknown_reason() {
+    using namespace rwn::desktop;
+    const VisualMessageHeader valid{
+        .type = VisualMessageType::session_end,
+        .flags = 0,
+        .payload_size = 1,
+        .session_generation = 1,
+        .representation_epoch = 1,
+        .visual_sequence = 1,
+        .frame_id = 0,
+        .captured_at_us = 1,
+    };
+    const auto wire = encode_visual_message_header(valid);
+    RWN_CHECK(decode_visual_message_header(wire) == valid);
+    for (unsigned value = 1; value <= 6U; ++value) {
+        const auto reason = static_cast<std::uint8_t>(value);
+        const auto payload = encode_visual_session_end(reason);
+        RWN_CHECK(payload.size() == visual_session_end_payload_size);
+        RWN_CHECK(payload.size() == 1U && payload[0] == std::byte{reason});
+        RWN_CHECK(decode_visual_session_end(payload) == reason);
+        validate_visual_message_payload(valid, payload);
+    }
+    for (const unsigned value : {0U, 7U, 0xffU}) {
+        const auto reason = static_cast<std::uint8_t>(value);
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { static_cast<void>(encode_visual_session_end(reason)); },
+            "session end encodes an unknown reason");
+        const std::array payload{std::byte{reason}};
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { static_cast<void>(decode_visual_session_end(payload)); },
+            "session end decodes an unknown reason");
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { validate_visual_message_payload(valid, payload); },
+            "session end message carries an unknown reason");
+    }
+    // The payload is exactly one byte, in the codec and in the header.
+    rwn::test::require_throws<std::invalid_argument>(
+        [] { static_cast<void>(decode_visual_session_end(std::span<const std::byte>{})); },
+        "empty session end payload");
+    const std::array two{std::byte{1}, std::byte{1}};
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(decode_visual_session_end(two)); },
+        "two-byte session end payload");
+    for (const std::uint32_t size : {0U, 2U, 0xffffffffU}) {
+        auto oversized = valid;
+        oversized.payload_size = size;
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { static_cast<void>(encode_visual_message_header(oversized)); },
+            "session end header with a payload other than one byte");
+        auto forged = wire;
+        forged.at(12) = std::byte{static_cast<std::uint8_t>(size >> 24U)};
+        forged.at(13) = std::byte{static_cast<std::uint8_t>(size >> 16U)};
+        forged.at(14) = std::byte{static_cast<std::uint8_t>(size >> 8U)};
+        forged.at(15) = std::byte{static_cast<std::uint8_t>(size)};
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { static_cast<void>(decode_visual_message_header(forged)); },
+            "forged session end payload size");
+    }
+    auto flagged = valid;
+    flagged.flags = visual_flag_frame_final;
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(encode_visual_message_header(flagged)); },
+        "session end header with flags");
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { validate_visual_message_payload(valid, two); },
+        "session end payload size mismatch");
+    // The next type value is still unknown.
+    auto unknown = wire;
+    unknown.at(6) = std::byte{static_cast<std::uint8_t>(VisualMessageType::session_end) + 1U};
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(decode_visual_message_header(unknown)); },
+        "visual message type after session end");
+    for (const auto mode : {VisualRuntimeMode::h264, VisualRuntimeMode::hybrid,
+                            VisualRuntimeMode::exact_only})
+        RWN_CHECK(visual_message_allowed(mode, VisualMessageType::session_end));
+    // The wire byte is the host's EndReason value.
+    using rwn::host::EndReason;
+    RWN_CHECK(visual_session_end_idle == static_cast<std::uint8_t>(EndReason::idle));
+    RWN_CHECK(visual_session_end_revoked == static_cast<std::uint8_t>(EndReason::revoked));
+    RWN_CHECK(visual_session_end_busy == static_cast<std::uint8_t>(EndReason::busy));
+    RWN_CHECK(visual_session_end_rejected == static_cast<std::uint8_t>(EndReason::rejected));
+    RWN_CHECK(visual_session_end_host_disconnect ==
+              static_cast<std::uint8_t>(EndReason::host_disconnect));
+    RWN_CHECK(visual_session_end_viewer_closed ==
+              static_cast<std::uint8_t>(EndReason::viewer_closed));
+}
+
+void viewer_reconnects_only_after_ordinary_session_ends() {
+    using rwn::desktop::visual_session_end_allows_reconnect;
+    using rwn::host::EndReason;
+    const auto allows = [](const EndReason reason) {
+        return visual_session_end_allows_reconnect(static_cast<std::uint8_t>(reason));
+    };
+    // The host ended the session on purpose: reconnecting would only repeat it.
+    RWN_CHECK(!allows(EndReason::idle));
+    RWN_CHECK(!allows(EndReason::busy));
+    RWN_CHECK(!allows(EndReason::rejected));
+    RWN_CHECK(!allows(EndReason::revoked));
+    // The same as an ordinary drop, which keeps today's reconnect.
+    RWN_CHECK(allows(EndReason::host_disconnect));
+    RWN_CHECK(allows(EndReason::viewer_closed));
+    // Anything else is not a reason to reconnect.
+    for (const unsigned value : {0U, 7U, 0xffU})
+        RWN_CHECK(!visual_session_end_allows_reconnect(static_cast<std::uint8_t>(value)));
+}
+
 void pairing_gate_single_flight_and_60s_cooldown() {
     using namespace std::chrono_literals;
     const auto t0 = policy_t0();
@@ -6130,6 +6236,10 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("policy idle expiry cancels grace", policy_idle_expiry_cancels_grace);
     runner.run("policy activity extends 15min", policy_activity_extends_15min);
     runner.run("keyboard state and acks are not activity", keyboard_state_and_acks_are_not_activity);
+    runner.run("visual session end round-trips and rejects unknown reason",
+               visual_session_end_round_trips_and_rejects_unknown_reason);
+    runner.run("viewer reconnects only after ordinary session ends",
+               viewer_reconnects_only_after_ordinary_session_ends);
     runner.run("pairing gate single flight and 60s cooldown", pairing_gate_single_flight_and_60s_cooldown);
     runner.run("pairing gate cooldowns are bounded", pairing_gate_cooldowns_are_bounded);
     runner.run("policy record table overflow fails closed", policy_record_table_overflow_fails_closed);

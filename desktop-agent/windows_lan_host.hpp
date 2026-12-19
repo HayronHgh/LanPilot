@@ -4,6 +4,7 @@
 #include "rwn/core/content_hash.hpp"
 #include "rwn/core/enrollment_credentials.hpp"
 #include "rwn/core/enrollment_status.hpp"
+#include "rwn/host/session_policy.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/platform/windows/audio_runtime.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
@@ -16,15 +17,45 @@
 
 #include <bcrypt.h>
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
+#include <variant>
 
 namespace rwn::preview {
+
+static_assert(desktop::visual_session_end_idle == static_cast<std::uint8_t>(host::EndReason::idle) &&
+              desktop::visual_session_end_revoked == static_cast<std::uint8_t>(host::EndReason::revoked) &&
+              desktop::visual_session_end_busy == static_cast<std::uint8_t>(host::EndReason::busy) &&
+              desktop::visual_session_end_rejected == static_cast<std::uint8_t>(host::EndReason::rejected) &&
+              desktop::visual_session_end_host_disconnect ==
+                  static_cast<std::uint8_t>(host::EndReason::host_disconnect) &&
+              desktop::visual_session_end_viewer_closed ==
+                  static_cast<std::uint8_t>(host::EndReason::viewer_closed),
+              "session_end wire bytes are host::EndReason values");
+
+// What one session may use: the device's stored allow_input and allow_audio.
+// This host never grants the text clipboard.
+struct SessionGrants {
+    bool input{};
+    bool audio{};
+};
+
+// Admission of one connection: the grants to serve it with, or busy, rejected
+// or revoked to refuse it.
+using WindowsLanAdmission = std::variant<SessionGrants, host::EndReason>;
+
+// After a session_end the host keeps the channels open at most this long, so
+// the Viewer reads the message before it sees the close. The Viewer closes as
+// soon as it has read it.
+inline constexpr std::chrono::seconds session_end_linger{2};
 
 inline std::vector<std::byte> read_windows_host_der(const std::filesystem::path& path) {
     if (!path.is_absolute() || !std::filesystem::is_regular_file(path))
@@ -40,17 +71,79 @@ inline std::vector<std::byte> read_windows_host_der(const std::filesystem::path&
     return bytes;
 }
 
-inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener& listener,
-                                    const bool interactive, core::CancellationToken host_stop,
-                                    const std::chrono::milliseconds accept_timeout,
-                                    const bool allow_audio = false) {
+inline void send_windows_lan_session_end(transport::TlsStreamIo& visual_io,
+                                         const std::uint64_t generation, const std::uint64_t epoch,
+                                         const std::uint64_t sequence, const host::EndReason reason) {
+    using namespace std::chrono_literals;
+    const auto payload = desktop::encode_visual_session_end(static_cast<std::uint8_t>(reason));
+    const auto now_us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    // Sent before any frame, epoch is still 0; the header needs a nonzero one.
+    visual_io.write_all(desktop::encode_visual_message_header({
+        desktop::VisualMessageType::session_end, 0, static_cast<std::uint32_t>(payload.size()),
+        generation, std::max<std::uint64_t>(epoch, 1), sequence, 0, std::max<std::uint64_t>(now_us, 1),
+    }), 2s);
+    visual_io.write_all(payload, 2s);
+}
+
+// Serves one connection accepted from `listener` and reports how it ended.
+//
+// decide(tag) runs once, after TLS identified both channels' device and before
+// any channel admission or session data. Grants serve the session. busy,
+// rejected or revoked refuse it: the channels are admitted without capture,
+// input backend or audio, the Viewer receives session_end(reason), and the
+// host closes. Any other refusal reason is std::invalid_argument.
+//
+// on_activity runs for each granted control message that
+// host::counts_as_activity accepts (input_event and release_all_input;
+// text_clipboard, its third type, is never granted here) and for nothing
+// else, so keyboard_state reports, frame ACKs and snapshot requests never
+// extend the session, and input refused for a view-only device is not
+// activity. expired is polled by the visual loop, at least every
+// 4 s; true sends session_end(idle) and closes. This call runs the two under
+// one mutex, so they never overlap each other; they must not block.
+//
+// Result, and how a drop is reported:
+//  - idle, busy, rejected, revoked: session_end(reason) was sent, then closed.
+//  - viewer_closed: the Viewer closed its control channel in order.
+//  - host_disconnect: host_stop was requested after decide(). The caller knows
+//    why it stopped: a user Disconnect is on_session_end(host_disconnect), a
+//    helper restart is on_session_lost.
+//  - Anything else throws, as before: transport timeout or error, a protocol
+//    violation, an ACK timeout, input that was not granted, or a close that
+//    could not be told apart from a drop. A throw after decide() returned
+//    grants is an unexpected drop (SessionPolicy::on_session_lost). A throw
+//    before then, or from decide(), means no session started.
+inline host::EndReason serve_windows_lan_connection(
+    platform::windows::SchannelDesktopListener& listener,
+    const std::function<WindowsLanAdmission(const transport::PairingTag&)>& decide,
+    core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
+    const std::function<void()>& on_activity, const std::function<bool()>& expired) {
     using namespace std::chrono_literals;
     using namespace desktop;
     using Clock = std::chrono::steady_clock;
+    if (!decide || !on_activity || !expired)
+        throw std::invalid_argument("Windows desktop session needs admission and idle hooks");
     auto visual = listener.accept(accept_timeout, host_stop);
     core::CancellationCallback stop_visual(host_stop, [&]() noexcept { visual->cancel(); });
     auto control = listener.accept(10s, host_stop);
     core::CancellationCallback stop_control(host_stop, [&]() noexcept { control->cancel(); });
+    const auto tag = visual->pairing_tag();
+    if (control->pairing_tag() != tag)
+        throw std::runtime_error("Windows desktop channels belong to different pairings");
+    const auto decision = decide(tag);
+    std::optional<host::EndReason> refused;
+    SessionGrants session{};
+    if (const auto* granted = std::get_if<SessionGrants>(&decision)) {
+        session = *granted;
+    } else {
+        refused = std::get<host::EndReason>(decision);
+        if (*refused != host::EndReason::busy && *refused != host::EndReason::rejected &&
+            *refused != host::EndReason::revoked)
+            throw std::invalid_argument("Windows desktop refusal must be busy, rejected or revoked");
+    }
+    const bool interactive = session.input;
+    const bool allow_audio = session.audio;
     transport::TlsStreamIo visual_io(*visual);
     transport::TlsStreamIo control_io(*control);
     transport::ChannelSessionId id{};
@@ -58,12 +151,18 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         throw std::runtime_error("desktop session random generation failed");
     constexpr std::uint64_t generation = 1;
-    const auto expires = Clock::now() + 30min;
+    // Only bounds when the two or three channels may attach. How long the
+    // session lasts is decided by `expired`.
+    const auto attach_until = Clock::now() + 1min;
+    // A refused connection never reads a control message and never creates an
+    // input backend. Its admission offers input only so that an interactive
+    // Viewer passes admission and reads the session_end.
     const transport::ChannelGrants grants{
-        .visual = true, .control = true, .desktop_input = interactive, .system_audio = allow_audio,
+        .visual = true, .control = true, .desktop_input = refused || interactive,
+        .system_audio = allow_audio,
     };
     transport::TcpChannelSession admission(id, generation, visual->peer().certificate_sha256,
-                                           grants, expires);
+                                           grants, attach_until);
     visual_io.write_all(transport::encode_channel_hello(
         {transport::TcpChannel::visual, id, generation}), 5s);
     const auto admit = [&](transport::TlsStreamIo& io, transport::TlsByteChannel& channel,
@@ -79,6 +178,18 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
     };
     admit(visual_io, *visual, transport::TcpChannel::visual, 1, 5s);
     admit(control_io, *control, transport::TcpChannel::control, 2, 5s);
+    if (refused) {
+        control_io.write_all(transport::encode_channel_admission({id, generation, grants}), 5s);
+        send_windows_lan_session_end(visual_io, generation, 0, 1, *refused);
+        try {
+            // The Viewer sends nothing on the visual channel; this returns
+            // when it closes, or after the linger.
+            static_cast<void>(visual_io.wait_message_start(session_end_linger));
+        } catch (const transport::TlsTransportInterrupted&) {
+            // Closed or cancelled: the connection is being closed anyway.
+        }
+        return *refused;
+    }
     const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
     platform::windows::WindowsDesktopCaptureBackend capture;
     control_io.write_all(transport::encode_channel_admission({id, generation, grants}), 5s);
@@ -124,7 +235,20 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
     std::uint64_t acknowledged_frames{};
     bool recover = true;
     bool closed = false;
+    bool viewer_left = false;
     std::exception_ptr control_error;
+    // Set once the host has decided to end the session: the reader then
+    // applies nothing more and only waits for the Viewer to close.
+    std::atomic_bool ending{};
+    std::mutex hooks_mutex;
+    const auto note_activity = [&] {
+        std::lock_guard lock(hooks_mutex);
+        on_activity();
+    };
+    const auto idle_expired = [&] {
+        std::lock_guard lock(hooks_mutex);
+        return expired();
+    };
     std::jthread reader([&](const std::stop_token stop) {
         platform::windows::WindowsInputBackend backend(false);
         InputReceiver input(backend);
@@ -146,7 +270,7 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
         };
         try {
             std::uint64_t sequence{};
-            while (!stop.stop_requested() && !host_stop.stop_requested() && Clock::now() < expires) {
+            while (!stop.stop_requested() && !host_stop.stop_requested()) {
                 release_stuck_keys();
                 if (!control_io.wait_message_start(100ms)) continue;
                 std::array<std::byte, reverse_control_header_size> wire{};
@@ -157,11 +281,17 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                 std::vector<std::byte> payload(header.payload_size);
                 control_io.read_exact(payload, 2s);
                 validate_reverse_control_payload(header, payload);
-                if (stop.stop_requested() || host_stop.stop_requested() || Clock::now() >= expires) break;
+                if (stop.stop_requested() || host_stop.stop_requested()) break;
+                if (ending) continue;
                 if (header.type == ReverseControlType::input_event ||
                     header.type == ReverseControlType::release_all_input) {
                     if (!interactive || MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) != primary)
                         throw std::invalid_argument("Windows desktop input unavailable");
+                    // The only place the idle deadline moves: granted input
+                    // that counts_as_activity accepts. text_clipboard, the
+                    // allow-list's third type, is never granted here and ends
+                    // the session below; nothing else counts.
+                    if (host::counts_as_activity(header.type)) note_activity();
                     const bool release = header.type == ReverseControlType::release_all_input;
                     if (!input.accept_input_epoch(header.input_epoch, release)) continue;
                     if (release) {
@@ -201,9 +331,12 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                 changed.notify_one();
             }
         } catch (const transport::TlsTransportInterrupted& error) {
-            if (!stop.stop_requested() &&
-                error.reason() != transport::TlsTransportInterrupted::Reason::closed)
-                control_error = std::current_exception();
+            if (!stop.stop_requested()) {
+                if (error.reason() != transport::TlsTransportInterrupted::Reason::closed)
+                    control_error = std::current_exception();
+                else
+                    viewer_left = true;
+            }
         } catch (...) {
             if (!stop.stop_requested()) control_error = std::current_exception();
         }
@@ -251,8 +384,13 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
         previous_pointer = pointer;
         ++cursor_messages;
     };
+    std::optional<host::EndReason> ended;
     try {
-        while (!host_stop.stop_requested() && Clock::now() < expires) {
+        while (!host_stop.stop_requested()) {
+            if (idle_expired()) {
+                ended = host::EndReason::idle;
+                break;
+            }
             bool send_recovery{};
             {
                 std::unique_lock lock(mutex);
@@ -325,15 +463,70 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
             send(VisualMessageType::frame_commit, visual_flag_frame_final, encode_visual_frame_commit({0}));
             ++snapshots;
         }
+        if (ended) {
+            ending = true;
+            send_windows_lan_session_end(visual_io, generation, epoch, ++sequence, *ended);
+            std::unique_lock lock(mutex);
+            static_cast<void>(changed.wait_for(lock, session_end_linger, [&] { return closed; }));
+        }
     } catch (...) {
         stop_reader();
+        // The host had already ended the session as idle; only delivering
+        // the session_end failed, and the session is over either way.
+        if (ended) return *ended;
+        if (host_stop.stop_requested()) return host::EndReason::host_disconnect;
+        // The reader saw the Viewer close in order and cancelled this side.
+        if (viewer_left && !control_error) return host::EndReason::viewer_closed;
         throw;
     }
     stop_reader();
     std::cerr << "Windows desktop session snapshots=" << snapshots << " rects=" << rectangles
               << " cursor_messages=" << cursor_messages << " acknowledged_frames=" << acknowledged_frames << '\n';
+    if (ended) {
+        std::cerr << "Windows desktop session ended without activity\n";
+        return *ended;
+    }
+    if (host_stop.stop_requested()) return host::EndReason::host_disconnect;
     if (control_error) std::rethrow_exception(control_error);
-    return 0;
+    return host::EndReason::viewer_closed;
+}
+
+// serve_windows_lan_connection with fixed grants: every connection is served.
+inline host::EndReason serve_windows_lan_session(
+    platform::windows::SchannelDesktopListener& listener, const SessionGrants grants,
+    core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
+    const std::function<void()>& on_activity, const std::function<bool()>& expired) {
+    return serve_windows_lan_connection(
+        listener, [grants](const transport::PairingTag&) -> WindowsLanAdmission { return grants; },
+        host_stop, accept_timeout, on_activity, expired);
+}
+
+// The --host-windows paths (one pairing, no consent): every connection is
+// served with today's grants, and a session ends after 15 min without counted
+// activity, kept by `policy` across the listener's sessions.
+inline host::EndReason serve_paired_windows_lan_session(
+    platform::windows::SchannelDesktopListener& listener, const SessionGrants grants,
+    core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
+    host::SessionPolicy& policy) {
+    using Clock = std::chrono::steady_clock;
+    bool started = false;
+    try {
+        const auto reason = serve_windows_lan_connection(
+            listener,
+            [&](const transport::PairingTag& tag) -> WindowsLanAdmission {
+                policy.on_session_start(tag, Clock::now());
+                started = true;
+                return grants;
+            },
+            host_stop, accept_timeout, [&] { policy.on_activity(Clock::now()); },
+            [&] { return policy.expired(Clock::now()); });
+        policy.on_session_end(reason, Clock::now());
+        return reason;
+    } catch (...) {
+        // A started session that ended without a reason is an unexpected drop.
+        if (started) policy.on_session_lost(Clock::now());
+        throw;
+    }
 }
 
 inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOptions& credentials,
@@ -344,14 +537,22 @@ inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOpti
     legacy.legacy_no_selector = true;
     platform::windows::SchannelDesktopListener listener(legacy, bind, port);
     std::cerr << "LanPilot Windows host is listening on " << bind << ':' << port << '\n';
-    return serve_windows_lan_session(listener, interactive, {}, std::chrono::minutes{2}, allow_audio);
+    host::SessionPolicy policy;
+    static_cast<void>(serve_paired_windows_lan_session(
+        listener, {.input = interactive, .audio = allow_audio}, {}, std::chrono::minutes{2}, policy));
+    return 0;
 }
+
+// Serves one connection from the listener. Probes replace the default.
+using ServeWindowsLanConnection = std::function<host::EndReason(
+    platform::windows::SchannelDesktopListener&, core::CancellationToken)>;
 
 template<class OpenJournal>
 int stream_windows_lan_with_pairing(const bool interactive, const bool allow_audio,
     core::CancellationToken host_stop, OpenJournal open_journal,
     const std::uint16_t status_port,
-    const std::function<void(std::string_view, std::uint16_t)>& ready) {
+    const std::function<void(std::string_view, std::uint16_t)>& ready,
+    const ServeWindowsLanConnection& serve_one = {}) {
     namespace win = platform::windows;
     namespace e = core::enrollment;
     namespace tcp = platform::enrollment;
@@ -438,6 +639,9 @@ int stream_windows_lan_with_pairing(const bool interactive, const bool allow_aud
     if (ready) ready(ip, status_listener->port());
     std::cerr << "LanPilot Windows host is listening on " << ip << ':' << port << '\n';
     auto retry_after = std::chrono::steady_clock::time_point::min();
+    // Today's grants, and the 15 min activity expiry, across this listener.
+    host::SessionPolicy policy;
+    const SessionGrants grants{.input = interactive, .audio = allow_audio};
     while (!host_stop.stop_requested()) {
         const auto time = now();
         if (time >= installed.expires ||
@@ -454,7 +658,10 @@ int stream_windows_lan_with_pairing(const bool interactive, const bool allow_aud
             retry_after = std::chrono::steady_clock::now() + 1min;
         }
         try {
-            static_cast<void>(serve_windows_lan_session(desktop_listener, interactive, host_stop, 5s, allow_audio));
+            if (serve_one)
+                static_cast<void>(serve_one(desktop_listener, host_stop));
+            else
+                static_cast<void>(serve_paired_windows_lan_session(desktop_listener, grants, host_stop, 5s, policy));
         } catch (const transport::TlsTransportInterrupted& error) {
             if (host_stop.stop_requested()) break;
             if (error.reason() != transport::TlsTransportInterrupted::Reason::timeout &&
