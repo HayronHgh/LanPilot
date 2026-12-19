@@ -46,6 +46,154 @@ DXGI reports a separate visible pointer on the host display. When the pointer
 is captured in the desktop image or hidden, the Viewer suppresses that arrow.
 Windows pointer shapes and a separate view-only pointer overlay are pending.
 
+A Windows computer can host in two ways. The unattended host (the
+LanPilotHost service, below) runs whether or not anyone is at the computer
+and serves every device it trusts. The interactive preview host (the
+Windows LAN panel, or `--host-windows`) serves one pairing while its window
+is open. The Mac path is separate and unchanged by either.
+
+### Unattended host
+
+**Processes.** `rwn-desktop-agent --install-service` (administrator) copies
+the agent and its DLLs into the protected `%ProgramFiles%\LanPilot\host`,
+registers the LanPilotHost service (LocalSystem, delayed automatic start,
+restarted 5 s, 30 s and 60 s after a failure) to run that copy, adds the
+firewall rules, sets `SoftwareSASGeneration=1` for services, registers the
+event source and creates the host's device id. The service refuses to run
+when its program folder is not protected. `--uninstall-service` removes all
+of that and keeps the data in `%ProgramData%\LanPilot\host`
+(`trusted-devices.json` and the pairings). The service never creates a
+window. While hosting is on, it keeps one helper,
+`rwn-desktop-agent --host-session`, running as SYSTEM in the active console
+session (`winsta0\default`). It starts the helper again for a logon, logoff
+or console switch, and after an exit with a backoff from 1 s doubling to
+30 s. The service owns the session policy, the pairing gate and every
+write to `trusted-devices.json` (`HostServiceCore`), and serves them to that
+helper alone on `\\.\pipe\LanPilot.Helper`. A policy grace therefore
+survives a helper restart. The helper owns the sockets: TCP 45443 for the
+desktop channels and TCP 45444 for pairing and signed status, on every
+interface. It shows nothing itself. Every prompt goes to the signed-in
+user's tray, `rwn-viewer --tray` (started at sign-in by the HKCU `Run` value
+`LanPilot`; it has no notification-area icon), over
+`\\.\pipe\LanPilot.Consent.<session>`.
+
+**Pairing.** On TCP 45444, a connection that starts with `LPP1` is a
+pairing. The tray shows the comparison to the signed-in user, and the Viewer
+side is `--pair-windows-host <host-ip>`. One pairing runs at a time on the
+whole host. A source IPv4 whose pairing was rejected or timed out (120 s)
+is refused for 60 s. An approved pairing adds a trusted device (at most 64)
+with `allow_input` on and `always_accept` and `allow_audio` off. Anything else on
+45444 is a status request, answered only for the pairing it matches.
+
+**Selector and pins.** The desktop listener holds the credentials of every
+trusted device. Before TLS the Viewer sends a 16-byte selector, `LPH1`
+followed by the 12-byte pairing tag (the first 12 bytes of SHA-256 over the
+pairing root certificate). It only chooses which pairing's server
+certificate the host presents and carries no trust. Schannel then checks
+both sides against that pairing: the Viewer checks the host's pinned
+certificate under the pairing's exclusive root, with the paired address as
+the certificate label, and the host checks the Viewer's pinned client
+certificate. A tampered selector makes the host present another pairing's
+certificate, which the Viewer's pin rejects (`TlsPeerNotPinned`; the
+Viewer then asks for a new pairing). Credentials are renewed before expiry
+between sessions. A failed renewal is retried sooner and logged.
+
+**Consent and always-accept.** After TLS and the selector lookup, the
+service's `SessionPolicy` decides, in this order:
+
+1. another session is active → refused as busy ("another device is in
+   control");
+2. this device was refused less than 10 s ago → refused;
+3. `always_accept` is set, or the device's own session dropped less than
+   2 min ago → admitted without a prompt;
+4. no tray (nobody signed in, the tray not running, or the screen locked)
+   → refused ("nobody signed in to answer");
+5. otherwise → the tray shows a consent prompt.
+
+The prompt offers Accept, Reject and an **Always accept** checkbox. No
+answer within 30 s counts as Reject. A rejection starts the device's 10 s
+cooldown. **Always accept** is saved only once the admitted session has
+started. Input is granted only to a device with `allow_input`. Only then
+does the session offer Ctrl+Alt+Del, which the service sends with SendSAS.
+Audio is granted only with `allow_audio`.
+
+**Session policy.** One session at a time. While it runs, the tray shows a
+"being controlled" bar with **Disconnect**. A tray that starts during a
+session is shown the bar too. The session ends, and the Viewer is told why
+and does not reconnect, when:
+
+- 15 minutes pass without activity (input, release-all-input or text
+  clipboard; nothing else counts);
+- the device is removed from the trust list (a registry that cannot be
+  read is not a removal);
+- the Viewer closes;
+- the person at the host presses **Disconnect**.
+
+**Disconnect** is final. The device gets no grace and is refused for 10 s,
+even with `always_accept`. This holds even when the session fails
+(an ACK timeout or a transport error) after Disconnect was pressed and
+before the helper next checks it. A session that ends with no reason (a
+transport error, or the helper stopping for a logoff or restart) is an
+unexpected drop. The Viewer reconnects, and within 2 min the same device
+is admitted again without a prompt. The grace is used up by that next
+session. Idle, removal, Viewer close, Disconnect and a rejected prompt end
+it.
+
+**Management pipe.** `rwn-desktop-agent --host-admin <command>` sends one
+command to the service on `\\.\pipe\LanPilot.Host`. Only the user signed in
+at the console may use it. The commands are:
+
+- `list` (the trusted devices as JSON);
+- `set <id> always_accept|allow_input|allow_audio 0|1`;
+- `rename <id> <name>`;
+- `remove <id>` (it revokes the device at once: its running session ends
+  as revoked, then its pairing files, certificate and keys are deleted);
+- `hosting [0|1]`.
+
+`hosting 0` ends a running session in the service's policy as a disconnect
+on this computer, with no grace and the 10 s cooldown. It then stops the
+helper and withdraws DNS-SD. The Viewer sees a drop and cannot reconnect
+until hosting is on again. At start the service forgets pairings that no
+trusted device refers to.
+
+**Firewall scope.** Two inbound allow rules for TCP 45443 and 45444, in
+the group `LanPilot`:
+
+- "LanPilot Host 45443/45444", on the Private profile only;
+- "LanPilot Host 45443/45444 (Tailscale)", on the Tailscale interface only.
+
+The Tailscale rule follows the adapter. It is refreshed when the service
+starts and removed when there is no Tailscale interface, because a rule
+without an interface would open every interface. Public networks are never
+opened.
+
+**DNS-SD.** While hosting is on, the service registers
+`<computer name>._lanpilot._tcp.local` on each connected Private interface
+for port 45443. The TXT is exactly `v=2`, `id=<32 hex device id>` and
+`os=windows`. Discovery is only a route hint: a failure to advertise does
+not stop hosting, and what it reports never changes trust.
+
+**Event log.** The service writes to the Application log with source
+`LanPilot`:
+
+| Event | Meaning |
+| --- | --- |
+| 100 | connection request (the decision or the prompt answer follows) |
+| 101 | accepted |
+| 102 | rejected |
+| 110 | session start |
+| 111 | session end |
+| 120 | trust or hosting change |
+| 121 | paired |
+| 130 | refused to run |
+| 131 | service warning, including a failed credential renewal or a helper that cannot start |
+
+Entries hold the device name and a short reason, such as "no activity for
+15 minutes", "disconnected on this computer" or "rate-limited: rejected
+less than 10 seconds ago". They hold no keys, certificates or other secrets.
+
+### Interactive preview host
+
 1. Open **LanPilot → Windows to Windows** on both computers. With the portable build,
    open `rwn-viewer.exe`.
 2. On the host, choose its detected Wi-Fi or Ethernet IPv4 address and click
@@ -76,6 +224,8 @@ The host address is needed only for pairing. The CLI variants remain available:
 `--connect-windows view-only` on the Viewer. Use `interactive` for explicitly
 authorized input. To pair this computer as a Windows LAN host, use the
 Windows LAN panel.
+
+### Connecting to an unattended host
 
 A Windows computer running the LanPilotHost service is paired with
 `--pair-windows-host <host-ip>` on the Viewer. Each such pairing gets a record
