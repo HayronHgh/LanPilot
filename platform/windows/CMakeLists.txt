@@ -12,6 +12,7 @@ add_library(rwn_platform_windows
   src/enrollment_journal.cpp
   src/enrollment_status.cpp
   src/event_log.cpp
+  src/host_install.cpp
   src/host_paths.cpp
   src/host_service.cpp
   src/pairing_code.cpp

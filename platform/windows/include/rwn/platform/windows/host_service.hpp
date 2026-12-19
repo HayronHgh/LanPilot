@@ -50,14 +50,18 @@ inline constexpr std::size_t host_management_message_bytes = 64U * 1024U;
 // Returns the process exit code; fails when not started by the SCM.
 int run_host_service();
 
-// Needs an administrator. Creates or updates LanPilotHost to run
-// `"<agent_exe>" --service`, adds the firewall rules, sets
+// Needs an administrator. Copies `agent_exe` (rwn-desktop-agent.exe) and
+// the DLLs it loads from beside itself into the protected
+// %ProgramFiles%\LanPilot\host (host_install.hpp; the running service is
+// stopped first), creates or updates LanPilotHost to run that copy
+// (`"<copy>" --service`), adds the firewall rules, sets
 // SoftwareSASGeneration=1 (services), registers the event source and creates
 // the host device id. Idempotent; a failure undoes what this call created.
 void install_host_service(const std::filesystem::path& agent_exe);
 // Needs an administrator. Stops and deletes the service, removes the
-// firewall rules and the event source and restores SoftwareSASGeneration.
-// The data directory is kept. Idempotent.
+// firewall rules, the event source and the program folder (a file in use is
+// deleted at the next restart) and restores SoftwareSASGeneration. The data
+// directory is kept. Idempotent.
 void uninstall_host_service();
 
 // One Application log entry: the event id, the device name and a detail.
@@ -91,7 +95,8 @@ private:
 
 // `rwn-desktop-agent --host-admin ...`: sends one management command to the
 // running service and returns its reply. The service must be
-// rwn-desktop-agent.exe beside this executable, running as LocalSystem.
+// rwn-desktop-agent.exe in its protected program folder, running as
+// LocalSystem, wherever this executable is.
 [[nodiscard]] std::string send_host_admin_command(std::string_view command);
 // The same for one installation (the elevated probe's test instance).
 [[nodiscard]] std::string send_host_admin_command(std::string_view command, bool test_instance);
@@ -110,6 +115,9 @@ struct HostServiceNames {
     std::wstring management_pipe;
     std::wstring helper_pipe;
     std::wstring data_directory;           // under %ProgramData%\LanPilot
+    // Under %ProgramFiles%\LanPilot: the protected copy of the runtime the
+    // service is registered from (host_program_directory).
+    std::wstring program_directory;
     // Production only: the helper, discovery and the Tailscale rule refresh.
     // The test instance runs the pipes and the core, nothing on the network.
     bool run_helper{};
@@ -118,9 +126,10 @@ struct HostServiceNames {
 // LanPilotHostTest: rules "LanPilot Host Test 45443/45444", source LanPilotTest.
 [[nodiscard]] HostServiceNames test_service_names();
 [[nodiscard]] std::optional<HostServiceNames> service_names_for_argument(std::wstring_view argument);
-// `after_step` (the elevated probe) runs after "event_source", "service",
-// "sas" and "firewall"; a throw from it fails the install there, which then
-// rolls back.
+// `after_step` (the elevated probe) runs after "program_files",
+// "event_source", "service", "sas" and "firewall"; a throw from it fails the
+// install there, which then rolls back. The service refuses to run (event
+// 130, exit 4) when its image folder is not protected.
 void install_host_service(const std::filesystem::path& agent_exe, const HostServiceNames& names,
                           const std::function<void(std::string_view step)>& after_step = {});
 void uninstall_host_service(const HostServiceNames& names);

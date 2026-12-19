@@ -1,5 +1,7 @@
 #include "rwn/platform/windows/secure_pipe.hpp"
 
+#include "rwn/platform/windows/host_install.hpp"
+
 #include <aclapi.h>
 #include <sddl.h>
 #include <wtsapi32.h>
@@ -481,12 +483,7 @@ bool pipe_server_matches(const SecurePipe& pipe, const PipeServerExpectation& ex
 }
 
 PipeServerExpectation consent_server_expectation() {
-    std::wstring image(32768, L'\0');
-    const auto size = GetModuleFileNameW(nullptr, image.data(), static_cast<DWORD>(image.size()));
-    if (size == 0 || size >= image.size()) fail("own image path unavailable");
-    image.resize(size);
-    return {L"rwn-desktop-agent.exe", std::filesystem::path(image).parent_path(),
-            OwnedSid::well_known(WinLocalSystemSid)};
+    return {L"rwn-desktop-agent.exe", host_program_directory(), OwnedSid::well_known(WinLocalSystemSid)};
 }
 
 std::vector<OwnedSid> consent_pipe_allowed_sids(const DWORD session_id) {

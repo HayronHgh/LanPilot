@@ -27,6 +27,7 @@
 //                   accepting a server that is this probe running as this
 //                   user (match) or only one running as SYSTEM (system).
 #include "rwn/host/consent_wire.hpp"
+#include "rwn/platform/windows/host_install.hpp"
 #include "rwn/platform/windows/secure_pipe.hpp"
 #include "../viewer/host_tray.hpp"
 
@@ -348,11 +349,14 @@ int secure_pipe_probe() {
                   "the production expectation ignores this probe");
             check(!win::pipe_server_matches(*client, win::consent_server_expectation()),
                   "consent_server_expectation ignores this probe");
-            // The expectation the tray uses: rwn-desktop-agent.exe beside
-            // the tray executable, running as SYSTEM.
+            // The expectation the tray uses: rwn-desktop-agent.exe in the
+            // service's protected program folder (Task 9 fix I2), not beside
+            // the tray, running as SYSTEM.
             const auto production = win::consent_server_expectation();
             check(production.image_name == L"rwn-desktop-agent.exe", "production image name");
-            check(production.directory == image.parent_path(), "production directory is the tray's own");
+            check(production.directory == win::host_program_directory(),
+                  "production directory is the protected program folder");
+            check(production.directory != image.parent_path(), "production directory is not the tray's own");
             check(production.user == system, "production server user is SYSTEM");
         }
 

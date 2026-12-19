@@ -35,6 +35,8 @@ enum class HostEvent : std::uint16_t {
     session_ended = 111,
     trust_changed = 120,
     paired = 121,
+    // The service or helper would not run (its image is not protected).
+    refused = 130,
 };
 
 // One event: the device name as in the registry (UTF-8, empty for a change

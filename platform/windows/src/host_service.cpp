@@ -2,6 +2,7 @@
 // installation and the firewall rules. See host_service.hpp.
 #include "rwn/platform/windows/host_service.hpp"
 
+#include "rwn/platform/windows/host_install.hpp"
 #include "rwn/platform/windows/host_paths.hpp"
 
 #include <winsock2.h>
@@ -399,6 +400,23 @@ bool wait_for_state(const SC_HANDLE service, const DWORD state, const std::chron
     }
 }
 
+// Stops the installation's service if it exists and runs (within 30 s).
+void stop_service(const SC_HANDLE manager, const detail::HostServiceNames& names) {
+    const ServiceHandle service(OpenServiceW(manager, names.service.c_str(), SERVICE_STOP | SERVICE_QUERY_STATUS));
+    if (!service.value) {
+        if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) return;
+        fail("service lookup");
+    }
+    SERVICE_STATUS status{};
+    if (!ControlService(service.value, SERVICE_CONTROL_STOP, &status)) {
+        const auto stop_error = GetLastError();
+        if (stop_error != ERROR_SERVICE_NOT_ACTIVE && stop_error != ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
+            fail("service stop", stop_error);
+    }
+    if (!wait_for_state(service.value, SERVICE_STOPPED, std::chrono::seconds{30}))
+        throw std::runtime_error("the service did not stop within 30 s");
+}
+
 // Undoes, newest first, what an install created, unless it completed.
 class Rollback {
 public:
@@ -759,6 +777,16 @@ void WINAPI service_main(DWORD, LPWSTR*) {
     DWORD exit_code = NO_ERROR;
     try {
         detail::set_host_event_source(state.names.event_source);
+        // I2: LocalSystem never runs an image that someone else could have
+        // replaced, nor its DLLs, nor one under a replaceable folder.
+        if (const auto refused = detail::own_image_failure(); !refused.empty()) {
+            report_host_event(HostEvent::refused, L"",
+                              L"the service's program folder is not protected (" + widen(refused) +
+                                  L"); reinstall with --install-service");
+            state.exit_code = 4;
+            report_status(state, SERVICE_STOPPED, 4);
+            return;
+        }
         HostService service(state.names, state.stop.value, state.wake.value, [&state] {
             std::lock_guard lock(state.session_events_mutex);
             return std::exchange(state.session_events, {});
@@ -789,6 +817,7 @@ HostServiceNames production_service_names() {
             .management_pipe = std::wstring(host_management_pipe_name),
             .helper_pipe = std::wstring(host_helper_pipe_name),
             .data_directory = L"host",
+            .program_directory = L"host",
             .run_helper = true};
 }
 
@@ -802,6 +831,7 @@ HostServiceNames test_service_names() {
             .management_pipe = L"\\\\.\\pipe\\LanPilot.HostTest",
             .helper_pipe = L"\\\\.\\pipe\\LanPilot.HelperTest",
             .data_directory = L"host-test",
+            .program_directory = L"host-test",
             .run_helper = false};
 }
 
@@ -913,6 +943,9 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
     std::error_code error;
     if (!agent_exe.is_absolute() || !std::filesystem::is_regular_file(agent_exe, error))
         throw std::invalid_argument("agent executable");
+    // The pipes' clients expect this image name.
+    if (_wcsicmp(agent_exe.filename().c_str(), L"rwn-desktop-agent.exe") != 0)
+        throw std::invalid_argument("agent executable must be rwn-desktop-agent.exe");
     const ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE));
     if (!manager.value) fail("service control manager (run as administrator)");
     Rollback rollback;
@@ -921,10 +954,19 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
     const auto root = service_data_root(names);
     static_cast<void>(host_device_id_in_root(names, root));
 
+    // I2: LocalSystem runs only a protected copy, in
+    // %ProgramFiles%\LanPilot\<program_directory>, never the installer's
+    // own folder (user-writable for a per-user install). A running copy is
+    // stopped first so that its files can be replaced.
+    stop_service(manager.value, names);
+    const auto program = host_program_directory(names.program_directory);
+    if (install_program_files(agent_exe, program)) rollback.add([program] { remove_program_files(program); });
+    step("program_files");
+
     if (register_event_source(names)) rollback.add([names] { unregister_event_source(names); });
     step("event_source");
 
-    const auto command = service_command_line(agent_exe, names);
+    const auto command = service_command_line(program / agent_exe.filename(), names);
     ServiceHandle service(OpenServiceW(manager.value, names.service.c_str(), SERVICE_ALL_ACCESS));
     if (service.value) {
         if (!ChangeServiceConfigW(service.value, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
@@ -970,17 +1012,9 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
 void uninstall_host_service(const HostServiceNames& names) {
     const ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     if (!manager.value) fail("service control manager (run as administrator)");
-    const ServiceHandle service(
-        OpenServiceW(manager.value, names.service.c_str(), SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE));
+    stop_service(manager.value, names);
+    const ServiceHandle service(OpenServiceW(manager.value, names.service.c_str(), DELETE));
     if (service.value) {
-        SERVICE_STATUS status{};
-        if (!ControlService(service.value, SERVICE_CONTROL_STOP, &status)) {
-            const auto stop_error = GetLastError();
-            if (stop_error != ERROR_SERVICE_NOT_ACTIVE && stop_error != ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
-                fail("service stop", stop_error);
-        }
-        if (!wait_for_state(service.value, SERVICE_STOPPED, std::chrono::seconds{30}))
-            throw std::runtime_error("the service did not stop within 30 s");
         restore_software_sas(names);
         if (!DeleteService(service.value) && GetLastError() != ERROR_SERVICE_MARKED_FOR_DELETE) fail("service deletion");
     } else if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST) {
@@ -993,6 +1027,8 @@ void uninstall_host_service(const HostServiceNames& names) {
         firewall.remove(names.firewall_tailscale_rule);
     }
     unregister_event_source(names);
+    // The protected runtime copy (in use: deleted at the next restart).
+    remove_program_files(host_program_directory(names.program_directory));
 }
 
 int run_host_service(const HostServiceNames& names) {
@@ -1026,7 +1062,12 @@ std::string send_host_admin_command(const std::string_view command) {
 
 std::string send_host_admin_command(const std::string_view command, const bool test_instance) {
     const auto names = test_instance ? detail::test_service_names() : detail::production_service_names();
-    return detail::send_management_command(command, names.management_pipe, consent_server_expectation());
+    // The service runs from its protected program folder, wherever this
+    // executable is.
+    return detail::send_management_command(
+        command, names.management_pipe,
+        {L"rwn-desktop-agent.exe", host_program_directory(names.program_directory),
+         OwnedSid::well_known(WinLocalSystemSid)});
 }
 
 }  // namespace rwn::platform::windows

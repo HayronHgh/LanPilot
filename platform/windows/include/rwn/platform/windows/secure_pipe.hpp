@@ -168,10 +168,11 @@ struct PipeServerExpectation {
 // error, including access denied while querying the process or its token,
 // gives false (declared above).
 
-// The consent pipe server the tray accepts: rwn-desktop-agent.exe in the
-// directory of the running executable (the installed runtime directory,
-// where the installer puts the viewer and the agent side by side), running
-// as LocalSystem.
+// The LanPilotHost service and its helper, as their clients accept them:
+// rwn-desktop-agent.exe in the protected host_program_directory()
+// (%ProgramFiles%\LanPilot\host, where --install-service copies the
+// runtime), running as LocalSystem. The tray (consent pipe) and the helper
+// (helper pipe) use it; a copy anywhere else is never trusted.
 [[nodiscard]] PipeServerExpectation consent_server_expectation();
 
 // R7.2, for the helper: the consent pipe's allowed SIDs are LocalSystem and

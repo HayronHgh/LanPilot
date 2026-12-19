@@ -11,7 +11,13 @@ any step. If a step fails, stop and record what you saw.
 ## 0. Before you start
 
 - An administrator PowerShell window on the host, opened in the folder that
-  holds `rwn-desktop-agent.exe` (the installed runtime folder).
+  holds `rwn-desktop-agent.exe` (for example the per-user install,
+  `%LOCALAPPDATA%\Programs\LanPilot`). `--install-service` copies the agent
+  (and any DLL it loads from beside itself) to
+  `%ProgramFiles%\LanPilot\host` and registers that copy: the service runs
+  as LocalSystem, so it never runs from a folder a standard user can change.
+- No `%ProgramFiles%\LanPilot\host` folder yet, or one left by an earlier
+  install of this checklist.
 - The controller paired with this host, with keyboard and mouse allowed.
 
 Record:
@@ -29,6 +35,8 @@ Controller PC and Viewer version:
 Get-Service LanPilotHost | Format-List Name,Status,StartType
 sc.exe qc LanPilotHost
 sc.exe qfailure LanPilotHost
+icacls "$env:ProgramFiles\LanPilot\host"
+icacls "$env:ProgramFiles\LanPilot\host\rwn-desktop-agent.exe"
 reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v SoftwareSASGeneration
 .\rwn-desktop-agent.exe --install-service
 ```
@@ -37,12 +45,41 @@ Passes when:
 
 - `Status` is `Running` and `StartType` is `Automatic`.
 - `sc qc` shows `AUTO_START (DELAYED)`, `LocalSystem` and
-  `BINARY_PATH_NAME` ending in `--service`.
+  `BINARY_PATH_NAME` exactly
+  `"C:\Program Files\LanPilot\host\rwn-desktop-agent.exe" --service`
+  (not the folder the command ran from).
+- Both `icacls` lists show exactly `NT AUTHORITY\SYSTEM:(F)` and
+  `BUILTIN\Administrators:(F)` (with `(OI)(CI)` on the folder) and
+  `BUILTIN\Users:(RX)`, none of them `(I)` inherited, and nothing else.
 - `sc qfailure` shows `RESTART -- Delay = 5000`, `30000` and `60000`
   milliseconds.
 - `SoftwareSASGeneration` is `0x1` or `0x3`.
 - The second install prints `LanPilotHost service installed` again and
   changes nothing.
+
+### 1b. A weakened program folder is refused
+
+```powershell
+icacls "$env:ProgramFiles\LanPilot\host" /grant "*S-1-5-32-545:(OI)(CI)M"
+Restart-Service LanPilotHost
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='LanPilot'; Id=130} -MaxEvents 1 |
+  Format-List TimeCreated, LevelDisplayName, Message
+.\rwn-desktop-agent.exe --install-service
+Remove-Item -Recurse -Force "$env:ProgramFiles\LanPilot\host"
+.\rwn-desktop-agent.exe --install-service
+Get-Service LanPilotHost | Format-List Name,Status
+```
+
+Passes when:
+
+- `Restart-Service` fails: the service stops at once instead of running.
+- The newest event 130 is an `Error`, `Host refused to run: the service's
+  program folder is not protected (someone else may change the image
+  directory); reinstall with --install-service`, with no path in it.
+- The first `--install-service` fails with `the existing host program
+  directory is not protected (...); remove it and install again`.
+- After `Remove-Item`, the second `--install-service` succeeds and the
+  service is `Running`.
 
 ## 2. Firewall rules (R9.4)
 
@@ -147,7 +184,8 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='LanPilot'} 
 
 Passes when, for the connections above, the log has exactly one entry for each
 request (100), accept (101), reject (102), session start (110) and session end
-(111), and one entry for each trust change (120) and pairing (121). Each entry
+(111), and one entry for each trust change (120) and pairing (121). The
+only error entries are the event 130 entries from step 1b. Each entry
 names the device and holds no key, certificate, pairing code, password or
 path. Paste the output here.
 
@@ -160,6 +198,7 @@ Get-Service LanPilotHost
 netsh advfirewall firewall show rule name=all | Select-String "LanPilot Host"
 reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v SoftwareSASGeneration
 reg query "HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\LanPilot"
+Test-Path "$env:ProgramFiles\LanPilot\host"
 Test-Path C:\ProgramData\LanPilot\host\trusted-devices.json
 ```
 
@@ -170,6 +209,8 @@ Passes when:
 - No LanPilot Host firewall rule is left.
 - `SoftwareSASGeneration` is back to its value before step 1.
 - The event source key is gone.
+- `Test-Path "$env:ProgramFiles\LanPilot\host"` prints `False` (run it
+  too).
 - The data is kept: `Test-Path` prints `True`.
 
 ## 9. Automated elevated checks

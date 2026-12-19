@@ -12,6 +12,7 @@
 #include "../desktop-agent/windows_host_session.hpp"
 
 #include "rwn/platform/windows/desktop_runtime.hpp"
+#include "rwn/platform/windows/host_install.hpp"
 #include "rwn/platform/windows/host_service.hpp"
 
 #include <netfw.h>
@@ -26,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -534,6 +536,22 @@ std::optional<DWORD> service_state(const std::wstring& name) {
     return status.dwCurrentState;
 }
 
+// The service's registered command line (sc qc BINARY_PATH_NAME).
+std::wstring service_binary_path(const std::wstring& name) {
+    const Scm scm;
+    check(scm.value != nullptr);
+    const SC_HANDLE service = OpenServiceW(scm.value, name.c_str(), SERVICE_QUERY_CONFIG);
+    check(service != nullptr);
+    DWORD needed{};
+    QueryServiceConfigW(service, nullptr, 0, &needed);
+    std::vector<std::byte> buffer(needed);
+    const bool ok = needed > 0 && QueryServiceConfigW(service, reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data()),
+                                                      needed, &needed) != FALSE;
+    CloseServiceHandle(service);
+    check(ok);
+    return reinterpret_cast<const QUERY_SERVICE_CONFIGW*>(buffer.data())->lpBinaryPathName;
+}
+
 bool wait_gone(const std::wstring& name, const std::chrono::seconds limit) {
     const auto deadline = Clock::now() + limit;
     while (Clock::now() < deadline) {
@@ -625,6 +643,32 @@ RuleView read_rule(const std::wstring& name) {
     return view;
 }
 
+// ---- the protected program folder (Task 9 fix I2) --------------------------------
+
+void program_folder() {
+    const auto production = win::detail::production_service_names();
+    const auto test = win::detail::test_service_names();
+    check(production.program_directory == L"host" && test.program_directory == L"host-test");
+    const auto folder = win::host_program_directory();
+    check(folder.filename() == L"host" && folder.parent_path().filename() == L"LanPilot");
+    check(win::host_program_directory(L"host-test").parent_path() == folder.parent_path());
+    // The tray and the helper trust only the copy there, never one beside
+    // themselves.
+    const auto expected = win::consent_server_expectation();
+    check(expected.image_name == L"rwn-desktop-agent.exe" && expected.directory == folder);
+    check(expected.user == win::OwnedSid::well_known(WinLocalSystemSid));
+    check(expected.directory != own_executable().parent_path());
+    // This build folder is the user's: a service or helper started from it
+    // would refuse to run.
+    check(!win::detail::own_image_failure().empty());
+    // The owners the service accepts: SYSTEM, Administrators, TrustedInstaller.
+    check(win::detail::program_directory_owners().size() == 3U);
+    // The service and helper would refuse a runtime outside a protected folder.
+    check(!win::detail::program_directory_failure(own_executable().parent_path(),
+                                                  win::detail::program_directory_owners())
+               .empty());
+}
+
 int elevated_checks(const std::filesystem::path& agent) {
     if (!elevated()) {
         std::cout << "[SKIP] host service install: requires an elevated (administrator) process\n";
@@ -637,11 +681,15 @@ int elevated_checks(const std::filesystem::path& agent) {
     check(agent.is_absolute() && std::filesystem::is_regular_file(agent));
     const auto names = win::detail::test_service_names();
     const auto sas_before = sas_policy();
+    const auto program = win::host_program_directory(names.program_directory);
+    const auto owners = win::detail::program_directory_owners();
     // Leftovers of an interrupted run.
     static_cast<void>(run(agent, L"--uninstall-service --test-instance"));
+    check(!std::filesystem::exists(program));
 
-    // R9.5: a failed install rolls back everything it created.
-    for (const auto* failing : {"event_source", "service", "sas", "firewall"}) {
+    // R9.5: a failed install rolls back everything it created, the copied
+    // program folder included.
+    for (const auto* failing : {"program_files", "event_source", "service", "sas", "firewall"}) {
         check(!error_of([&] {
                   win::detail::install_host_service(agent, names, [&](const std::string_view step) {
                       if (step == failing) throw std::runtime_error("injected failure");
@@ -651,6 +699,7 @@ int elevated_checks(const std::filesystem::path& agent) {
         check(!event_source_registered(names.event_source));
         check(!read_rule(names.firewall_rule).present);
         check(!read_rule(names.firewall_tailscale_rule).present);
+        check(!std::filesystem::exists(program));
         check(sas_policy() == sas_before);
     }
 
@@ -660,6 +709,11 @@ int elevated_checks(const std::filesystem::path& agent) {
     installed = run(agent, L"--install-service --test-instance");
     check(installed.exit_code == 0);
     check(wait_running(names.service, std::chrono::seconds{10}));
+    // I2: registered from the protected copy, not from the build folder.
+    check(service_binary_path(names.service) ==
+          L"\"" + (program / L"rwn-desktop-agent.exe").wstring() + L"\" --service test");
+    check(win::detail::program_directory_failure(program, owners).empty());
+    check(win::detail::program_file_failure(program / L"rwn-desktop-agent.exe", owners).empty());
     check(event_source_registered(names.event_source));
     check(sas_policy().has_value() && (*sas_policy() & 1U) == 1U);
     const auto rule = read_rule(names.firewall_rule);
@@ -680,13 +734,14 @@ int elevated_checks(const std::filesystem::path& agent) {
     // Stop and uninstall, twice (idempotent); everything but the data is gone.
     check(run(agent, L"--uninstall-service --test-instance").exit_code == 0);
     check(run(agent, L"--uninstall-service --test-instance").exit_code == 0);
+    check(!std::filesystem::exists(program));
     check(wait_gone(names.service, std::chrono::seconds{10}));
     check(!event_source_registered(names.event_source));
     check(!read_rule(names.firewall_rule).present);
     check(!read_rule(names.firewall_tailscale_rule).present);
     check(sas_policy() == sas_before);
-    std::cout << "host_service_elevated=PASS rollback=4 install_idempotent=1 running_within_10s=1 "
-                 "admin_list_empty=1 uninstall_idempotent=1\n";
+    std::cout << "host_service_elevated=PASS rollback=5 install_idempotent=1 running_within_10s=1 "
+                 "protected_program_folder=1 admin_list_empty=1 uninstall_idempotent=1\n";
     return 0;
 }
 
@@ -710,8 +765,9 @@ int main(const int argc, char** argv) {
         stage("management pipe", management_pipe);
         stage("helper pipe policy", helper_pipe_policy);
         stage("desktop following", desktop_following);
+        stage("program folder", program_folder);
         std::cout << "host_service_probe=PASS fixed_strings=1 management_console_only=1 "
-                     "helper_policy_over_pipe=1 desktop_following=1\n";
+                     "helper_policy_over_pipe=1 desktop_following=1 program_folder=1\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "host service probe: " << error.what() << '\n';

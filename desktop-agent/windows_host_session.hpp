@@ -36,6 +36,7 @@
 #include "rwn/platform/windows/enrollment_identity.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
 #include "rwn/platform/windows/enrollment_key.hpp"
+#include "rwn/platform/windows/host_install.hpp"
 #include "rwn/platform/windows/host_paths.hpp"
 #include "rwn/platform/windows/host_service.hpp"
 #include "rwn/platform/windows/schannel_transport.hpp"
@@ -1705,10 +1706,27 @@ inline int serve_host_session(HostSessionSettings settings, const core::Cancella
 
 // `--host-session`. The release helper keeps no policy of its own: it holds
 // the LanPilotHost service's \\.\pipe\LanPilot.Helper (rwn-desktop-agent.exe
-// beside this one, as LocalSystem) or does not start, and stops when that
-// link breaks (exit 2), so the service restarts it. Fixture builds with
-// LANPILOT_HOST_DATA_ROOT use the in-process policy.
+// in the protected program folder, as LocalSystem) or does not start, and
+// stops when that link breaks (exit 2), so the service restarts it. It
+// refuses to run (exit 4, an event) from a folder that is not protected.
+// Fixture builds with LANPILOT_HOST_DATA_ROOT use the in-process policy.
 inline int run_host_session(const core::CancellationToken stop) {
+    bool fixture_requested = false;
+#if defined(LANPILOT_TEST_FIXTURES)
+    const auto* fixture_root = _wgetenv(L"LANPILOT_HOST_DATA_ROOT");
+    fixture_requested = fixture_root && *fixture_root;
+#endif
+    // I2: as the service, the helper (SYSTEM) never runs from a folder
+    // someone else could change.
+    if (const auto refused = fixture_requested ? std::string{} : platform::windows::detail::own_image_failure();
+        !refused.empty()) {
+        platform::windows::report_host_event(
+            platform::windows::HostEvent::refused, L"",
+            L"the helper's program folder is not protected (" +
+                std::wstring(refused.begin(), refused.end()) + L")");
+        std::cerr << "LanPilot host: the program folder is not protected: " << refused << '\n';
+        return 4;
+    }
     auto settings = host_session_settings();
     if (settings.fixture) return serve_host_session(std::move(settings), stop);
     core::CancellationSource local;

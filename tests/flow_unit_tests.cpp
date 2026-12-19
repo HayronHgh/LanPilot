@@ -74,6 +74,7 @@
 #include "rwn/platform/windows/durable_filesystem.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
 #include "rwn/platform/windows/enrollment_key.hpp"
+#include "rwn/platform/windows/host_install.hpp"
 #include "rwn/platform/windows/host_paths.hpp"
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/platform/windows/update_signature.hpp"
@@ -2907,6 +2908,111 @@ void trust_registry_save_survives_a_briefly_open_target() {
     }
     // Only the destination remains: no staging file is left behind.
     RWN_CHECK(directory.entry_count() == 1U);
+}
+
+// Task 9 fix I2: the LocalSystem service's image directory may be written by
+// no one outside its trusted owners, and no ancestor may let anyone else
+// delete, rename or re-ACL it. Unelevated, this user stands in for the
+// trusted Administrators (the service uses SYSTEM, Administrators and
+// TrustedInstaller).
+void host_program_directory_protection_is_checked() {
+    namespace win = rwn::platform::windows;
+    auto user = current_user_sid();
+    LPWSTR user_text{};
+    RWN_CHECK(ConvertSidToStringSidW(user.data(), &user_text));
+    const std::wstring user_sddl(user_text);
+    LocalFree(user_text);
+    auto trusted = win::detail::program_directory_owners();
+    const auto without_user = trusted;
+    trusted.emplace_back(user.data());
+    const TrustRegistryDirectory parent("program-directory");
+    const auto make = [&](const std::filesystem::path& path, const std::wstring& extra) {
+        const auto sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + user_sddl +
+                          L")(A;OICI;0x1200a9;;;BU)" + extra;
+        PSECURITY_DESCRIPTOR descriptor{};
+        RWN_CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor,
+                                                                      nullptr));
+        SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
+        const auto created = CreateDirectoryW(path.c_str(), &attributes);
+        LocalFree(descriptor);
+        RWN_CHECK(created);
+    };
+    // The walk starts at a protected base: what lies above a temporary
+    // directory differs between machines (the service walks from the root).
+    const auto base = parent.root() / "base";
+    make(base, L"");
+    const auto failure = [&](const std::filesystem::path& path) {
+        return win::detail::program_directory_failure(path, trusted, base);
+    };
+
+    // (a) Protected: trusted owners full control, Users read and execute.
+    const auto good = base / "good";
+    make(good, L"");
+    RWN_CHECK(failure(good).empty());
+    {
+        std::ofstream(good / "rwn-desktop-agent.exe") << "image";
+    }
+    RWN_CHECK(win::detail::program_file_failure(good / "rwn-desktop-agent.exe", trusted).empty());
+    // Its owner (this user) is not trusted by the production set.
+    RWN_CHECK(!win::detail::program_directory_failure(good, without_user, base).empty());
+
+    // (b) User-writable: Users may modify.
+    const auto writable = base / "writable";
+    make(writable, L"(A;OICI;0x1301bf;;;BU)");
+    RWN_CHECK(!failure(writable).empty());
+    {
+        std::ofstream(writable / "rwn-desktop-agent.exe") << "image";
+    }
+    RWN_CHECK(!win::detail::program_file_failure(writable / "rwn-desktop-agent.exe", trusted).empty());
+    // Each right alone that lets someone else plant, replace or re-ACL a
+    // file: write (add file), append (add folder), write EA, delete child,
+    // write attributes, delete, WRITE_DAC, WRITE_OWNER, generic all/write;
+    // and an inherit-only grant, which reaches every file put there later.
+    int round = 0;
+    for (const auto* grant : {L"(A;;0x2;;;WD)", L"(A;;0x4;;;WD)", L"(A;;0x10;;;WD)", L"(A;;0x40;;;WD)",
+                              L"(A;;0x100;;;WD)", L"(A;;0x10000;;;WD)", L"(A;;0x40000;;;WD)", L"(A;;0x80000;;;WD)",
+                              L"(A;;GA;;;WD)", L"(A;;GW;;;WD)", L"(A;OICIIO;FA;;;BU)"}) {
+        const auto one = base / ("one-" + std::to_string(++round));
+        make(one, grant);
+        RWN_CHECK(!failure(one).empty());
+    }
+
+    // An ancestor that lets everyone delete its children, change its DACL or
+    // take it over fails, though the directory itself is protected.
+    for (const auto* grant : {L"(A;;0x40;;;WD)", L"(A;;0x10000;;;WD)", L"(A;;0x40000;;;WD)", L"(A;;0x80000;;;WD)",
+                              L"(A;;GA;;;WD)"}) {
+        const auto ancestor = base / ("ancestor-" + std::to_string(++round));
+        make(ancestor, grant);
+        make(ancestor / "host", L"");
+        RWN_CHECK(!failure(ancestor / "host").empty());
+    }
+    // An ancestor where others may only add folders passes: the volume root
+    // grants Authenticated Users exactly that, and it cannot replace a
+    // component that already exists.
+    const auto adds = base / "adds";
+    make(adds, L"(A;;0x4;;;AU)");
+    make(adds / "host", L"");
+    RWN_CHECK(failure(adds / "host").empty());
+
+    // Missing, or a file where a directory belongs.
+    RWN_CHECK(!failure(base / "missing").empty());
+    // A walk start that is not above the directory.
+    RWN_CHECK(!win::detail::program_directory_failure(good, trusted, writable).empty());
+    RWN_CHECK(!failure(good / "rwn-desktop-agent.exe").empty());
+
+    // The DLLs the loader would take from beside an image: its own imports
+    // that exist there (any case), and theirs. A static image has none.
+    const auto imports = parent.root() / "imports";
+    std::filesystem::create_directory(imports);
+    wchar_t self[MAX_PATH]{};
+    RWN_CHECK(GetModuleFileNameW(nullptr, self, MAX_PATH) > 0);
+    std::filesystem::copy_file(self, imports / "image.exe");
+    RWN_CHECK(win::detail::local_imports(imports / "image.exe").empty());
+    wchar_t system[MAX_PATH]{};
+    RWN_CHECK(GetSystemDirectoryW(system, MAX_PATH) > 0);
+    std::filesystem::copy_file(std::filesystem::path(system) / "advapi32.dll", imports / "advapi32.dll");
+    const auto local = win::detail::local_imports(imports / "image.exe");
+    RWN_CHECK(local.size() == 1U && _wcsicmp(local.front().c_str(), L"advapi32.dll") == 0);
 }
 
 // Task 9 ruling 4: a save into a protected directory (the host data root,
@@ -7033,6 +7139,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("trust registry save survives a briefly open target",
                trust_registry_save_survives_a_briefly_open_target);
     runner.run("trust registry save keeps a protected DACL", trust_registry_save_keeps_a_protected_dacl);
+    runner.run("host program directory protection is checked", host_program_directory_protection_is_checked);
     runner.run("host device id is 32 lowercase hex and malformed is an error",
                host_device_id_is_32_lowercase_hex_and_malformed_is_an_error);
     runner.run("enrollment scopes keep user paths and fail closed unelevated",
