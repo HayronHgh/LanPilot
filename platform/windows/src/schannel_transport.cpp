@@ -1034,7 +1034,7 @@ private:
                 options_.allowed_server_certificate_sha256,
                 fingerprint) ==
             options_.allowed_server_certificate_sha256.end()) {
-            throw std::runtime_error(
+            throw transport::TlsPeerNotPinned(
                 "Schannel peer certificate is not paired");
         }
         validate_chain(remote);

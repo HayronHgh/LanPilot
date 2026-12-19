@@ -2595,6 +2595,43 @@ void connect_first_route_retries_only_before_the_host_is_verified() {
     RWN_CHECK(tried.size() == rwn::viewer::maximum_connect_candidates && error == "unreachable 10.0.1.8");
 }
 
+// Final review m7: a host that answers with another certificate than the
+// pairing's (the computer was reset, or another one now has its address) is
+// told apart, and wins over a later route that is merely unreachable: the
+// user is asked to pair again rather than shown a network error.
+void connect_first_route_reports_a_changed_identity() {
+    const std::vector<std::string> routes{"10.0.0.1", "10.0.0.2"};
+    std::vector<std::string> tried;
+    bool changed = false;
+    try {
+        static_cast<void>(rwn::viewer::connect_first_route(routes, [] { return false; },
+                                                           [&](const std::string& route, bool&) -> std::string {
+                                                               tried.push_back(route);
+                                                               if (route == "10.0.0.1")
+                                                                   throw rwn::transport::TlsPeerNotPinned(
+                                                                       "Schannel peer certificate is not paired");
+                                                               throw std::runtime_error("unreachable");
+                                                           }));
+    } catch (const rwn::transport::TlsPeerNotPinned&) {
+        changed = true;
+    }
+    RWN_CHECK(changed && tried == routes);
+    // A later route that connects still wins.
+    tried.clear();
+    const auto reached = rwn::viewer::connect_first_route(routes, [] { return false; },
+                                                          [&](const std::string& route, bool&) {
+                                                              tried.push_back(route);
+                                                              if (route == "10.0.0.1")
+                                                                  throw rwn::transport::TlsPeerNotPinned("not paired");
+                                                              return route;
+                                                          });
+    RWN_CHECK(reached == "10.0.0.2" && tried == routes);
+    RWN_CHECK(rwn::viewer::host_identity_changed_text(false) == "The remote computer's identity changed. Pair again.");
+    RWN_CHECK(rwn::viewer::host_identity_changed_text(true) ==
+              "\xe5\xb0\x8d\xe6\x96\xb9\xe8\xba\xab\xe5\x88\x86\xe5\xb7\xb2\xe6\x94\xb9\xe8\xae\x8a\xef\xbc\x8c"
+              "\xe8\xab\x8b\xe9\x87\x8d\xe6\x96\xb0\xe9\x85\x8d\xe5\xb0\x8d");
+}
+
 // Fix r1 M5: the routes come from hosts.json as it is at each connect.
 void paired_host_routes_reread_the_directory() {
     const TrustRegistryDirectory files("hosts-routes");
@@ -7388,6 +7425,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("host directory routes exclude link-local", host_directory_routes_exclude_link_local);
     runner.run("connect first route retries only before the host is verified",
                connect_first_route_retries_only_before_the_host_is_verified);
+    runner.run("connect first route reports a changed identity", connect_first_route_reports_a_changed_identity);
     runner.run("paired host routes reread the directory", paired_host_routes_reread_the_directory);
     runner.run("host directory save errors name the hosts file", host_directory_save_errors_name_the_hosts_file);
     runner.run("host storage rejects wider access, foreign owner and reparse points",

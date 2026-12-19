@@ -10,6 +10,7 @@
 // pairing id, label, name or device id.
 #include "rwn/platform/windows/dns_sd_discovery.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
+#include "rwn/transport/tls_byte_channel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -121,22 +122,35 @@ private:
 // with the pairing's pins succeeded). Only an error before that moves on to
 // the next route. An error after it (the host refused, granted less, ended
 // the session) is the host's answer and is final, as is any error once
-// stopped() is true. Otherwise the last route's error is rethrown.
+// stopped() is true. Otherwise the last route's error is rethrown, except
+// that a host with another identity than the pairing's
+// (transport::TlsPeerNotPinned) wins over the others (final review m7).
 template <typename Attempt, typename Stopped>
 auto connect_first_route(const std::vector<std::string>& routes, Stopped&& stopped, Attempt&& attempt) {
     if (routes.empty()) throw std::runtime_error("No address is known for this Windows host.");
     std::exception_ptr last;
+    std::exception_ptr not_pinned;
     const auto count = std::min(routes.size(), maximum_connect_candidates);
     for (std::size_t index = 0; index < count; ++index) {
         bool verified = false;
         try {
             return attempt(routes[index], verified);
+        } catch (const transport::TlsPeerNotPinned&) {
+            if (verified || stopped()) throw;
+            if (!not_pinned) not_pinned = std::current_exception();
         } catch (const std::exception&) {
             if (verified || stopped()) throw;
             last = std::current_exception();
         }
     }
-    std::rethrow_exception(last);
+    std::rethrow_exception(not_pinned ? not_pinned : last);
+}
+
+// Final review m7: what the Viewer shows (UTF-8) when a paired Windows host
+// answers with another identity.
+[[nodiscard]] inline std::string host_identity_changed_text(const bool chinese) {
+    return chinese ? "\u5c0d\u65b9\u8eab\u5206\u5df2\u6539\u8b8a\uff0c\u8acb\u91cd\u65b0\u914d\u5c0d"
+                   : "The remote computer's identity changed. Pair again.";
 }
 
 // The candidates for `pairing_id` from hosts.json as it is now, read again

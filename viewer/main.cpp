@@ -3405,18 +3405,28 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                             rwn::viewer::HostDirectory::load(rwn::viewer::hosts_file()),route.pairing_id);
                         const auto candidates=rwn::viewer::paired_host_routes(rwn::viewer::hosts_file(),
                             route.pairing_id,rwn::viewer::discover_hosts(std::chrono::milliseconds{1500}));
-                        auto routed=rwn::viewer::connect_paired_windows_host(options.tls_options,options.tls_endpoint,
-                            candidates,options.interactive,
-                            [&](const win::SchannelFallbackClientOptions& attempt,const rwn::transport::TransportEndpoint& via){
-                                // The status port is reached through the same
-                                // address; the record checked is the label's.
-                                const auto status=rwn::platform::enrollment::parse_private_ipv4(via.host);
-                                auto file=win::enrollment_journal_at(journal,win::EnrollmentScope::user);
-                                auto keys=win::enrollment_key_store();auto ids=win::enrollment_identity_store();
-                                auto verifier=win::enrollment_pairing_verifier();
-                                return win::refresh_native_credentials(attempt,options.tls_endpoint,*file,*keys,*ids,
-                                    *verifier,rwn::platform::enrollment::pairing_port,stop,status);
-                            });
+                        auto routed=[&]{
+                            try{
+                                return rwn::viewer::connect_paired_windows_host(options.tls_options,options.tls_endpoint,
+                                    candidates,options.interactive,
+                                    [&](const win::SchannelFallbackClientOptions& attempt,const rwn::transport::TransportEndpoint& via){
+                                        // The status port is reached through the same
+                                        // address; the record checked is the label's.
+                                        const auto status=rwn::platform::enrollment::parse_private_ipv4(via.host);
+                                        auto file=win::enrollment_journal_at(journal,win::EnrollmentScope::user);
+                                        auto keys=win::enrollment_key_store();auto ids=win::enrollment_identity_store();
+                                        auto verifier=win::enrollment_pairing_verifier();
+                                        return win::refresh_native_credentials(attempt,options.tls_endpoint,*file,*keys,*ids,
+                                            *verifier,rwn::platform::enrollment::pairing_port,stop,status);
+                                    });
+                            }catch(const rwn::transport::TlsPeerNotPinned&){
+                                // Final review m7: another identity answered for
+                                // this selector pairing. Not retried; the user is
+                                // told to pair again.
+                                if(!options.tls_options.pairing_tag)throw;
+                                throw std::runtime_error(rwn::viewer::host_identity_changed_text(chinese_ui()));
+                            }
+                        }();
                         // A verified connect: remember the address that worked.
                         try{rwn::viewer::remember_host_route(route.pairing_id,routed.address);}
                         catch(const std::exception& error){

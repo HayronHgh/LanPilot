@@ -219,8 +219,11 @@ int label_address_probe() {
             server.get();
             if (bytes != ping) throw std::runtime_error("label probe echo mismatch");
         };
+        // Final review m7: a pin mismatch is told apart by its type.
+        bool not_pinned = false;
         const auto refused = [&](const SchannelFallbackClientOptions& credentials,
                                  const transport::TransportEndpoint& endpoint) {
+            not_pinned = false;
             auto server = std::async(std::launch::async, [&] {
                 try { static_cast<void>(listener.accept(10s)); }
                 catch (const std::exception&) {
@@ -229,7 +232,10 @@ int label_address_probe() {
             });
             std::string reason;
             try { static_cast<void>(connect_dedicated_tls_channel(credentials, endpoint)); }
-            catch (const std::exception& error) { reason = error.what(); }
+            catch (const std::exception& error) {
+                reason = error.what();
+                not_pinned = dynamic_cast<const transport::TlsPeerNotPinned*>(&error) != nullptr;
+            }
             server.get();
             if (reason.empty()) throw std::runtime_error("label probe peer was accepted");
             return reason;
@@ -245,7 +251,7 @@ int label_address_probe() {
             throw std::runtime_error("label did not replace the connect name");
         auto wrong_pin = paired(L"127.0.0.1");
         wrong_pin.allowed_server_certificate_sha256 = {pairing.client_sha256};
-        if (refused(wrong_pin, by_name) != "Schannel peer certificate is not paired")
+        if (refused(wrong_pin, by_name) != "Schannel peer certificate is not paired" || !not_pinned)
             throw std::runtime_error("label bypassed the server pin");
         auto wrong_root = paired(L"127.0.0.1");
         wrong_root.exclusive_root_der = pairing.other_root;
@@ -556,6 +562,8 @@ int pairing_selector_probe() {
             }
             return false;
         };
+        // Final review m7: the client's pin mismatch is told apart by its type.
+        bool client_not_pinned = false;
         const auto refused = [&](const SchannelFallbackClientOptions& options) {
             auto server = std::async(std::launch::async, [&] {
                 try { static_cast<void>(listener.accept(10s)); }
@@ -563,8 +571,12 @@ int pairing_selector_probe() {
                 return std::string{};
             });
             std::string reason;
+            client_not_pinned = false;
             try { echo(options, endpoint); }
-            catch (const std::exception& error) { reason = error.what(); }
+            catch (const std::exception& error) {
+                reason = error.what();
+                client_not_pinned = dynamic_cast<const transport::TlsPeerNotPinned*>(&error) != nullptr;
+            }
             return std::pair{reason, server.get()};
         };
         constexpr std::string_view not_paired = "Schannel peer certificate is not paired";
@@ -578,7 +590,7 @@ int pairing_selector_probe() {
         expect_tag(server, tag_b, "tag B did not select credential set B");
 
         // Client B selecting B but pinning A's server certificate cannot finish.
-        if (refused(client(b, a, tag_b)).first != not_paired)
+        if (refused(client(b, a, tag_b)).first != not_paired || !client_not_pinned)
             throw std::runtime_error("client pin did not reject the selected set");
         // Tag A with B's client certificate: set A's client pin still applies.
         if (refused(client(b, a, tag_a)).second != not_paired)

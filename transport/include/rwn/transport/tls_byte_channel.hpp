@@ -26,6 +26,15 @@ public:
 private:Reason reason_;
 };
 
+// The peer completed the TLS handshake with a certificate that is not the
+// pinned one: another identity answered at that address (final review m7).
+// Never retried as an interruption; the caller may tell the user to pair
+// again.
+class TlsPeerNotPinned final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 // One instance owns ONE TCP socket / TLS context, not a multiplexed stream.
 // One reader and one writer may run concurrently. No application message
 // boundaries are implied by TLS records; callers must assemble bounded frames.
