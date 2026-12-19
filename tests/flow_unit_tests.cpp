@@ -93,6 +93,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <chrono>
 #include <cctype>
@@ -102,6 +103,7 @@
 #include <future>
 #include <iomanip>
 #include <iterator>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -2602,6 +2604,44 @@ void merge_device_lists_includes_mac_when_profile_present() {
     RWN_CHECK(rwn::app::merge_device_lists({}, false, {}).empty());
     const auto only_mac = rwn::app::merge_device_lists({}, true, {});
     RWN_CHECK(only_mac.size() == 1 && only_mac[0].kind == DeviceEntry::Kind::mac);
+}
+
+// M3: a pairing being promoted holds hosts.json; anything else in the
+// process (the app's refresh) waits or skips its turn, never writes over it.
+void promote_paired_host_waits_for_the_hosts_file_lock() {
+    const auto staging = std::filesystem::temp_directory_path() /
+                         ("lanpilot-promote-lock-" + std::to_string(GetCurrentProcessId()));
+    std::error_code ignored;
+    std::filesystem::create_directories(staging, ignored);
+    std::atomic_bool finished{false};
+    bool waited = false;
+    std::thread promoter;
+    {
+        const std::unique_lock held(rwn::viewer::hosts_file_mutex());
+        promoter = std::thread([&] {
+            try {
+                static_cast<void>(rwn::viewer::promote_paired_host(staging, {}));
+            } catch (const std::exception&) {
+            }
+            finished = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds{300});
+        waited = !finished;  // checked after the join: a check throws
+    }
+    promoter.join();
+    RWN_CHECK(waited);
+    RWN_CHECK(finished);
+    // A thread that must not wait sees the file busy while it is held.
+    {
+        const std::unique_lock held(rwn::viewer::hosts_file_mutex());
+        std::atomic_bool busy{false};
+        std::thread([&] {
+            const std::unique_lock attempt(rwn::viewer::hosts_file_mutex(), std::try_to_lock);
+            busy = !attempt.owns_lock();
+        }).join();
+        RWN_CHECK(busy);
+    }
+    std::filesystem::remove_all(staging, ignored);
 }
 
 // R3.3: only a LAN / Tailscale address is ever paired with; a literal is
@@ -7604,6 +7644,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
                merge_device_lists_includes_mac_when_profile_present);
     runner.run("pairing address refuses outside the admissible ranges",
                pairing_address_refuses_outside_admissible_ranges);
+    runner.run("promote paired host waits for the hosts.json lock", promote_paired_host_waits_for_the_hosts_file_lock);
     runner.run("connect first route retries only before the host is verified",
                connect_first_route_retries_only_before_the_host_is_verified);
     runner.run("connect first route reports a changed identity", connect_first_route_reports_a_changed_identity);

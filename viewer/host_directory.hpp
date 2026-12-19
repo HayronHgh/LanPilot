@@ -19,6 +19,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -192,6 +193,12 @@ AddRouteResult add_host_route(const std::filesystem::path& hosts_file, const std
 // After a verified connect: remembers `address` for `pairing_id` and, for a
 // pending import, moves the old slot's journal under hosts\.
 void remember_host_route(const std::string& pairing_id, const std::string& address);
+// In-process serialization of hosts.json: promote_paired_host and
+// remember_host_route hold it while they read, change and save the file;
+// open_host_directory() holds it too (it may save the one-time import). A
+// caller that must not wait (the app's periodic refresh) uses try_lock and
+// skips its turn while a pairing is being promoted.
+[[nodiscard]] std::recursive_mutex& hosts_file_mutex();
 // Moves a completed pairing from `staging` to hosts_root()/<id> and adds its
 // record; returns the id, or nullopt when `staging` holds no completed
 // pairing. Throws when a completed pairing cannot be moved into place.

@@ -19,7 +19,7 @@ using rwn::viewer::DiscoveredHost;
 using rwn::viewer::PairedHost;
 
 // Names were validated as UTF-8 when stored or discovered; a broken one is
-// shown as nothing rather than guessed at.
+// left empty rather than guessed at (the list names it 未命名的裝置).
 [[nodiscard]] std::wstring wide(const std::string_view text) {
     if (text.empty()) return {};
     const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),

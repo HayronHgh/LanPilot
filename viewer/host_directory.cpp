@@ -477,7 +477,13 @@ std::filesystem::path hosts_root() {
 
 std::filesystem::path hosts_file() { return hosts_root() / L"hosts.json"; }
 
+std::recursive_mutex& hosts_file_mutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
 HostDirectory open_host_directory() {
+    const std::lock_guard lock(hosts_file_mutex());
     const auto path = hosts_file();
     auto directory = HostDirectory::load(path);
     bool changed = settle_legacy(directory);
@@ -505,6 +511,7 @@ std::filesystem::path host_journal_directory(const HostDirectory& directory, con
 }
 
 void remember_host_route(const std::string& pairing_id, const std::string& address) {
+    const std::lock_guard lock(hosts_file_mutex());
     const auto path = hosts_file();
     auto directory = HostDirectory::load(path);
     if (!directory.find(pairing_id)) return;
@@ -533,6 +540,8 @@ void remember_host_route(const std::string& pairing_id, const std::string& addre
 }
 
 std::optional<std::string> promote_paired_host(const std::filesystem::path& staging, const std::vector<DiscoveredHost>& discovered) {
+    // Held until the record is saved and the pairing moved into place.
+    const std::lock_guard lock(hosts_file_mutex());
     std::optional<std::pair<std::string, std::string>> pairing;
     {
         auto file = win::enrollment_journal_at(staging, win::EnrollmentScope::user);

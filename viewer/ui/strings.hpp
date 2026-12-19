@@ -63,6 +63,8 @@ enum class Str : std::uint16_t {
     pairing_not_found,
     pairing_malformed,
     pairing_close,
+    unnamed_device,
+    status_separator,
     count_
 };
 
@@ -138,6 +140,10 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::pairing_malformed, L"請輸入 IPv4 位址（例如 192.168.1.20）或 Tailscale 名稱。",
      L"Enter an IPv4 address (such as 192.168.1.20) or a Tailscale name."},
     {Str::pairing_close, L"關閉", L"Close"},
+    // A device whose name is missing or not valid UTF-8; never a blank row.
+    {Str::unnamed_device, L"未命名的裝置", L"Unnamed device"},
+    // Between a row button's device and its status ("連線 Office-PC，離線").
+    {Str::status_separator, L"，", L", "},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

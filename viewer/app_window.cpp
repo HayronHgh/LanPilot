@@ -22,6 +22,7 @@
 #include <functional>
 #include <iterator>
 #include <mutex>
+#include <thread>
 #include <set>
 #include <string_view>
 #include <tuple>
@@ -789,6 +790,8 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             .launcher = state.options.launcher,
             .engine = state.options.pairing_engine,
             .resolver = state.options.resolver,
+            .hosts = {},    // hosts.json
+            .visible = {},  // IsWindowVisible(viewport)
             .changed =
                 [&state] {
                     state.layout_content();
@@ -1077,6 +1080,65 @@ std::vector<DeviceEntry> probe_entries(const std::wstring& long_name, const int 
     return control && (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
 }
 
+
+[[nodiscard]] std::wstring window_text(const HWND control) {
+    if (!control) return {};
+    std::wstring out(static_cast<std::size_t>(GetWindowTextLengthW(control)) + 1U, L'\0');
+    out.resize(static_cast<std::size_t>(GetWindowTextW(control, out.data(), static_cast<int>(out.size()))));
+    return out;
+}
+
+// M3: the timer reads hosts.json only while the window shows, and never
+// while a pairing is being promoted (hosts_file_mutex held elsewhere).
+void probe_connect_refresh(const Expect& expect) {
+    const HWND parent = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 200, 200, nullptr, nullptr,
+                                        GetModuleHandleW(nullptr), nullptr);
+    expect(parent != nullptr, "a window for the refresh probe");
+    if (!parent) return;
+    std::atomic_int reads{0};
+    bool shown = false;
+    {
+        const auto missing = std::filesystem::temp_directory_path() / L"lanpilot-refresh-probe-no-profile";
+        ConnectTab tab({.viewport = parent,
+                        .probe = true,
+                        .data_root = missing.wstring(),
+                        .launcher = {},
+                        .engine = {},
+                        .resolver = {},
+                        .hosts =
+                            [&] {
+                                ++reads;
+                                return std::vector<rwn::viewer::PairedHost>{};
+                            },
+                        .visible = [&] { return shown; },
+                        .changed = {}});
+        const auto ticks = [&tab](const int count) {
+            for (int i = 0; i < count; ++i) {
+                LRESULT result{};
+                static_cast<void>(tab.handle(WM_TIMER, ConnectTab::timer_id, 0, &result));
+            }
+        };
+        ticks(4);
+        expect(reads == 0, "a hidden window never reads hosts.json");
+        shown = true;
+        ticks(4);
+        expect(reads == 2, "a shown window reads hosts.json every second tick");
+        std::atomic_bool hold{true}, holding{false};
+        std::thread promoter([&] {
+            const std::unique_lock lock(rwn::viewer::hosts_file_mutex());
+            holding = true;
+            while (hold) Sleep(1);
+        });
+        while (!holding) Sleep(1);
+        ticks(4);
+        hold = false;
+        promoter.join();
+        expect(reads == 2, "no refresh while a pairing promotes hosts.json");
+        ticks(2);
+        expect(reads == 3, "the refresh resumes once the pairing is saved");
+    }
+    DestroyWindow(parent);
+}
 bool pump_until(const std::function<bool()>& done, const ULONGLONG milliseconds = 5000) {
     const auto deadline = GetTickCount64() + milliseconds;
     MSG message{};
@@ -1115,6 +1177,37 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     expect(tab.failed(std::string(mac_device_key)) && tab.rows().mine[2].state == DeviceRow::State::error,
            "a Mac connect that fails shows the error state on its row");
     expect(shows(tab.more_buttons()[2]), "the failed Mac row keeps its more button (diagnostics)");
+    // I1: a row button's accessible name is its action, device and status.
+    const auto status_of = [](const DeviceRow::State state) {
+        return std::wstring(rwn::ui::text(Str::status_separator)) +
+               std::wstring(status_label(state, rwn::ui::current_language()));
+    };
+    const auto row_name = [&](const Str action, const std::wstring& device, const DeviceRow::State state) {
+        return text(action) + L" " + device + status_of(state);
+    };
+    expect(window_text(buttons[0]) == row_name(Str::connect, L"Office-PC", DeviceRow::State::online) &&
+               window_text(buttons[1]) == row_name(Str::connect, long_name, DeviceRow::State::offline) &&
+               window_text(buttons[3]) == row_name(Str::pair, L"Sneaky-Name", DeviceRow::State::nearby),
+           "row buttons are named with their device and status");
+    expect(window_text(buttons[2]) == row_name(Str::connect, text(Str::device_mac), DeviceRow::State::error) &&
+               window_text(tab.more_buttons()[2]) ==
+                   row_name(Str::row_more_name, text(Str::device_mac), DeviceRow::State::error),
+           "a row's names follow its status (the failed Mac)");
+    // M7: a name that is missing or not UTF-8 reads as an unnamed device.
+    {
+        using Kind = DeviceEntry::Kind;
+        rwn::viewer::DiscoveredHost broken{.instance = "\xff\xfe-PC", .device_id = "00112233445566778899aabbccddee00",
+                                           .ipv4 = ipv4_of(192, 168, 0, 9), .port = 45443};
+        const auto merged = merge_device_lists({}, false, {broken});
+        const auto unnamed = connect_rows(
+            {{Kind::windows, "0123456789abcdef0123ffff", L"", true, false, std::string("192.168.0.8")},
+             merged.empty() ? DeviceEntry{} : merged.front()},
+            {});
+        expect(merged.size() == 1 && merged.front().name.empty() && unnamed.mine.size() == 1 &&
+                   unnamed.nearby.size() == 1 && unnamed.mine[0].name == text(Str::unnamed_device) &&
+                   unnamed.nearby[0].name == text(Str::unnamed_device),
+               "a device without a valid name is listed as unnamed, never blank");
+    }
     expect(mac_command(L"C:\\Program Files\\LanPilot\\LanPilot.exe", L"", false) ==
                    L"\"C:\\Program Files\\LanPilot\\LanPilot.exe\" --connection tls" &&
                mac_command(L"C:\\Program Files\\LanPilot\\LanPilot.exe", L"D:\\Lan Pilot", true) ==
@@ -1137,6 +1230,7 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
            "add by address opens the panel in place of the list");
     expect(GetWindow(edit, GW_HWNDPREV) == label && GetWindowTextLengthW(label) > 0,
            "the address field is named by the label before it");
+    expect(GetFocus() == edit, "the address field takes the focus");
     const auto submit = [&](const wchar_t* typed) {
         SetWindowTextW(edit, typed);
         click(tab.control(ConnectTab::pair_id));
@@ -1154,9 +1248,27 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     pump_until(panel_is(Panel::address));
     expect(tab.panel_message() == text(Str::pairing_malformed) && fake.calls == 0 && fake.resolves == 1,
            "a malformed address is refused without a lookup");
+    expect(GetFocus() == edit, "a refused name puts the focus back in the address field");
+    // M5: Enter in the address field submits it (the dialog keys reach it).
+    // Each check starts from the other refusal, so only a submit changes it.
+    submit(L"999.1.1.1");
+    SetWindowTextW(edit, L"8.8.8.8");
+    SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+    expect(tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_refused) && fake.calls == 0,
+           "Enter in the address field submits the address");
+    submit(L"8.8.8.8");
+    SetWindowTextW(edit, L"999.1.1.1");
+    SetFocus(edit);
+    MSG typed_enter{edit, WM_KEYDOWN, VK_RETURN, 0, 0, {}};
+    const bool dialog_key = IsDialogMessageW(window, &typed_enter) != FALSE;
+    expect(dialog_key && tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_malformed) &&
+               fake.calls == 0 && fake.resolves == 1,
+           "Enter through the dialog keys submits the address field");
 
     // R3.2 / R3.4: a typed LAN address; the comparison is the transcript's.
+    const HWND cancel = tab.control(ConnectTab::cancel_id);
     submit(L"192.168.0.15");
+    expect(tab.panel() == Panel::connecting && GetFocus() == cancel, "connecting puts the focus on cancel");
     expect(pump_until(panel_is(Panel::compare)), "the comparison appears in the window");
     auto model = fake.current();
     expect(fake.calls == 1 && fake.last_address() == ipv4_of(192, 168, 0, 15), "it pairs with the typed address");
@@ -1168,6 +1280,18 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
            "the panel shows all 16 groups, 8 per line");
     expect(shows(tab.control(ConnectTab::match_id)) && shows(tab.control(ConnectTab::cancel_id)) && !shows(edit),
            "the comparison offers match and cancel");
+    // I1: what the panel draws is what assistive technology reads; the
+    // focus is on 取消, never on 相符，配對.
+    const HWND code_line = tab.control(ConnectTab::code_first_id);
+    const HWND second_line = tab.control(ConnectTab::code_first_id + 1);
+    const HWND countdown = tab.control(ConnectTab::countdown_id);
+    expect(shows(code_line) && shows(second_line) && shows(countdown) &&
+               window_text(code_line) == lines[0] && window_text(second_line) == lines[1] &&
+               window_text(tab.control(ConnectTab::message_id)) == text(Str::pairing_compare) &&
+               window_text(tab.control(ConnectTab::heading_id)) == text(Str::pairing_title) &&
+               window_text(countdown) == rwn::ui::format(Str::pairing_countdown, L"120"),
+           "the comparison, message and countdown are named controls");
+    expect(GetFocus() == cancel, "the comparison puts the focus on cancel, never on match");
     // Enter (the dialog manager's IDOK) never approves; only a click does.
     const HWND match = tab.control(ConnectTab::match_id);
     SendMessageW(window, WM_COMMAND, IDOK, 0);
@@ -1180,9 +1304,13 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     expect(model && model->state(ProbeClock::now()) == ConsentState::awaiting_local && tab.panel() == Panel::compare,
            "Enter and IDOK never approve a pairing");
     click(match);
+    expect(tab.panel() == Panel::waiting && GetFocus() == cancel &&
+               window_text(tab.control(ConnectTab::message_id)) == text(Str::pairing_waiting_peer),
+           "waiting for the other computer keeps the focus on cancel");
     fake.release = true;
     expect(pump_until([&] { return tab.panel() == Panel::closed && !fake.running; }),
            "match, pair completes the pairing and closes the panel");
+    expect(GetFocus() == tab.add_button(), "a closed panel gives the focus back to add by address");
     expect(model && model->state(ProbeClock::now()) == ConsentState::ready_to_persist,
            "match, pair is the local approval");
 
@@ -1200,6 +1328,7 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     click(tab.control(ConnectTab::cancel_id));
     expect(tab.panel() == Panel::closed && model && model->state(ProbeClock::now()) == ConsentState::denied,
            "cancel is the local decline");
+    expect(GetFocus() == tab.row_buttons()[3], "a closed panel gives the focus back to the row it came from");
     pump_until([&] { return !fake.running; });
 
     // A link-local discovered address is admissible to a listener but never a route.
@@ -1207,7 +1336,9 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     click(tab.row_buttons()[4]);
     expect(tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_refused) && fake.calls == before,
            "a nearby device outside the routes is refused, nothing connects");
+    expect(GetFocus() == edit, "a refused nearby address puts the focus in the address field");
     click(tab.control(ConnectTab::cancel_id));
+    expect(GetFocus() == tab.row_buttons()[4], "cancel gives the focus back to the row");
 
     // The 120 s countdown; its end declines, and a late click cannot approve.
     click(tab.add_button());
@@ -1220,10 +1351,15 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
                    std::ranges::count(texts, rwn::ui::format(Str::pairing_countdown, L"59")) ==
                1,
            "the countdown shows the seconds left");
+    expect(window_text(countdown) == rwn::ui::format(Str::pairing_countdown, L"60") ||
+               window_text(countdown) == rwn::ui::format(Str::pairing_countdown, L"59"),
+           "the countdown control reads the seconds left");
     tab.tick(ProbeClock::now() + std::chrono::seconds{121});
     expect(tab.panel() == Panel::failed && tab.panel_message() == text(Str::pairing_failed) && !shows(match) &&
                shows(tab.control(ConnectTab::close_id)),
            "the end of the countdown declines the pairing");
+    expect(GetFocus() == tab.control(ConnectTab::close_id) && !shows(code_line) && !shows(countdown),
+           "a failed pairing puts the focus on close");
     const auto after_timeout = model ? model->state(ProbeClock::now()) : ConsentState::paired;
     click(match);
     expect(model && after_timeout != ConsentState::ready_to_persist && after_timeout != ConsentState::awaiting_local &&
@@ -1231,6 +1367,7 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
            "a late match click cannot approve");
     click(tab.control(ConnectTab::close_id));
     expect(tab.panel() == Panel::closed, "close returns to the list");
+    expect(GetFocus() == tab.add_button(), "close gives the focus back to add by address");
     pump_until([&] { return !fake.running; });
 
     // Scrolling: a long list scrolls, by wheel, bar and keyboard focus.
@@ -1565,13 +1702,15 @@ int check_app_layout() {
             expect(stop_names.size() == 9 && stop_names[0] == rwn::ui::format(Str::tab_selected, connect_name) &&
                        stop_names[1] == rwn::ui::text(Str::tab_this),
                    "the selected tab says so in its accessible name");
+            const auto mac_status = std::wstring(rwn::ui::text(Str::status_separator)) +
+                                    std::wstring(rwn::ui::text(Str::status_paired));
             expect(stop_names.size() == 9 &&
                        stop_names[4] == std::wstring(rwn::ui::text(Str::row_more_name)) + L" " +
-                                       std::wstring(rwn::ui::text(Str::device_mac)) &&
+                                       std::wstring(rwn::ui::text(Str::device_mac)) + mac_status &&
                        stop_names[5] == std::wstring(rwn::ui::text(Str::connect)) + L" " +
-                                       std::wstring(rwn::ui::text(Str::device_mac)) &&
+                                       std::wstring(rwn::ui::text(Str::device_mac)) + mac_status &&
                        stop_names[8] == rwn::ui::text(Str::add_by_address),
-                   "row buttons are named after their action and device");
+                   "row buttons are named after their action, device and status");
             app.show_tab(Tab::this_pc);
             expect(app.tab() == Tab::this_pc, "show_tab switches tabs");
             wchar_t tab_name[128]{};
@@ -1581,6 +1720,7 @@ int check_app_layout() {
                    "the selected state follows the tab");
             app.show_tab(Tab::connect);
             probe_connect_tab(app, *fake, long_name, expect);
+            probe_connect_refresh(expect);
             app.set_controlled(true, L"Office-PC");
             expect(app.controlled(), "controlled icon during a session");
             app.set_controlled(false, {});

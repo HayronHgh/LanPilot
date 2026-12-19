@@ -147,6 +147,47 @@ void draw_wrapped(const HDC dc, RECT rect, const std::wstring_view text, const H
     return Str::pairing_malformed;
 }
 
+[[nodiscard]] std::wstring window_text(const HWND control) {
+    if (!control) return {};
+    std::wstring out(static_cast<std::size_t>(GetWindowTextLengthW(control)) + 1U, L'\0');
+    out.resize(static_cast<std::size_t>(GetWindowTextW(control, out.data(), static_cast<int>(out.size()))));
+    return out;
+}
+
+// A row button's accessible name: its action, the device and the status
+// the row shows next to it ("連線 Office-PC，離線").
+[[nodiscard]] std::wstring row_control_name(const std::wstring_view action, const DeviceRow& row) {
+    return std::wstring(action) + L" " + row.name + std::wstring(ui::text(Str::status_separator)) +
+           std::wstring(status_label(row.state, ui::current_language()));
+}
+
+// The address field: Enter submits it (the dialog manager asks the field
+// first, so Enter never reaches IDOK from here). The original procedure is
+// kept in GWLP_USERDATA.
+LRESULT CALLBACK address_edit_proc(const HWND edit, const UINT message, const WPARAM wparam, const LPARAM lparam) {
+    const auto original = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(edit, GWLP_USERDATA));
+    switch (message) {
+    case WM_GETDLGCODE:
+        if (wparam == VK_RETURN) return CallWindowProcW(original, edit, message, wparam, lparam) | DLGC_WANTMESSAGE;
+        break;
+    case WM_KEYDOWN:
+        if (wparam == VK_RETURN) {
+            SendMessageW(GetParent(edit), ConnectTab::submit_message, 0, reinterpret_cast<LPARAM>(edit));
+            return 0;
+        }
+        break;
+    case WM_CHAR:
+        if (wparam == L'\r') return 0;  // the submit, without the edit's beep
+        break;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original));
+        break;
+    default:
+        break;
+    }
+    return CallWindowProcW(original, edit, message, wparam, lparam);
+}
+
 }  // namespace
 
 // ---- pure layout ------------------------------------------------------------
@@ -255,12 +296,17 @@ int pairing_seconds_left(const Clock::time_point shown_at, const Clock::time_poi
 
 ConnectRows connect_rows(const std::vector<DeviceEntry>& entries, const std::set<std::string>& failed) {
     ConnectRows out;
+    // A name that is missing or was not valid UTF-8 (merge_device_lists left
+    // it empty) reads as an unnamed device, never as a blank row.
+    const auto shown_name = [](const std::wstring& name) {
+        return name.empty() ? std::wstring(ui::text(Str::unnamed_device)) : name;
+    };
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const auto& entry = entries[i];
         DeviceRow row;
         if (entry.paired) {
             const bool mac = entry.kind == DeviceEntry::Kind::mac;
-            row.name = mac ? std::wstring(ui::text(Str::device_mac)) : entry.name;
+            row.name = mac ? std::wstring(ui::text(Str::device_mac)) : shown_name(entry.name);
             row.detail = detail_text(entry.address);
             row.state = failed.contains(entry.key) ? DeviceRow::State::error
                         : mac                       ? DeviceRow::State::paired
@@ -271,7 +317,7 @@ ConnectRows connect_rows(const std::vector<DeviceEntry>& entries, const std::set
             out.mine.push_back(std::move(row));
             out.mine_entry.push_back(i);
         } else {
-            row.name = entry.name;  // a discovered name: a hint in the list only
+            row.name = shown_name(entry.name);  // a discovered name: a hint in the list only
             row.detail = detail_text(entry.address);
             row.state = DeviceRow::State::nearby;
             row.action = std::wstring(ui::text(Str::pair));
@@ -354,6 +400,10 @@ struct ConnectTab::State {
     std::vector<HWND> row_buttons, more_buttons;  // more_buttons[i] is nullptr without one
     HWND add{};
     HWND label{}, edit{}, cancel{}, pair{}, match{}, close{};
+    // The panel's text (owner-drawn STATICs: their window text is what is drawn).
+    HWND heading{}, message_text{}, code[2]{}, countdown{};
+    // Where the panel was opened from: a row (its key) or, unset, the add button.
+    std::optional<std::string> origin;
     Panel panel{Panel::closed};
     std::wstring message;
     std::shared_ptr<rwn::core::PairingConsent> model;
@@ -417,9 +467,9 @@ struct ConnectTab::State {
         const auto make_row = [&](const DeviceRow& row) {
             const auto index = row_buttons.size();
             more_buttons.push_back(row.more ? button(more_first_id + static_cast<int>(index),
-                                                     std::wstring(ui::text(Str::row_more_name)) + L" " + row.name)
+                                                     row_control_name(ui::text(Str::row_more_name), row))
                                             : nullptr);
-            row_buttons.push_back(button(row_first_id + static_cast<int>(index), row.action + L" " + row.name));
+            row_buttons.push_back(button(row_first_id + static_cast<int>(index), row_control_name(row.action, row)));
         };
         for (const auto& row : rows.mine) make_row(row);
         for (const auto& row : rows.nearby) make_row(row);
@@ -441,6 +491,57 @@ struct ConnectTab::State {
         const auto entry = entry_of(row);
         return entry ? entries[*entry].key : std::string();
     }
+    [[nodiscard]] const DeviceRow& row_at(const std::size_t row) const {
+        return row < rows.mine.size() ? rows.mine[row] : rows.nearby[row - rows.mine.size()];
+    }
+
+    static void set_text(const HWND control, const std::wstring& text) {
+        if (!control || window_text(control) == text) return;
+        SetWindowTextW(control, text.c_str());
+        InvalidateRect(control, nullptr, FALSE);
+    }
+
+    void name_rows() const {
+        for (std::size_t i = 0; i < row_buttons.size(); ++i) {
+            const auto& row = row_at(i);
+            set_text(row_buttons[i], row_control_name(row.action, row));
+            if (more_buttons[i]) set_text(more_buttons[i], row_control_name(ui::text(Str::row_more_name), row));
+        }
+    }
+
+    // The panel's STATICs say what the panel shows (I1).
+    void sync_texts() const {
+        set_text(heading, std::wstring(ui::text(Str::pairing_title)));
+        set_text(message_text, message);
+        const bool comparing = (panel == Panel::compare || panel == Panel::waiting) && model;
+        const auto lines = comparing ? comparison_lines(model->binding()) : std::array<std::wstring, 2>{};
+        for (std::size_t i = 0; i < lines.size(); ++i) set_text(code[i], lines[i]);
+        set_text(countdown, comparing ? ui::format(Str::pairing_countdown, std::to_wstring(seconds_left)) : L"");
+    }
+
+    // After a mode change: the address field, 取消 (never 相符，配對), 關閉,
+    // or, once closed, the control the panel was opened from.
+    void focus_mode() const {
+        HWND target{};
+        switch (panel) {
+        case Panel::address: target = edit; break;
+        case Panel::connecting:
+        case Panel::compare:
+        case Panel::waiting: target = cancel; break;
+        case Panel::failed: target = close; break;
+        case Panel::closed:
+            target = add;
+            if (origin)
+                for (std::size_t i = 0; i < row_buttons.size(); ++i)
+                    if (row_key(i) == *origin) target = row_buttons[i];
+            break;
+        }
+        if (target && (GetWindowLongPtrW(target, GWL_STYLE) & WS_VISIBLE) != 0) SetFocus(target);
+    }
+
+    [[nodiscard]] bool shown() const {
+        return options.visible ? options.visible() : IsWindowVisible(options.viewport) != FALSE;
+    }
 
     void restate() {
         auto next = connect_rows(entries, failed);
@@ -453,14 +554,20 @@ struct ConnectTab::State {
                                     return a.name == b.name && a.action == b.action && a.more == b.more;
                                 });
         rows = std::move(next);
-        if (!same_shape) rebuild_buttons();
+        if (!same_shape)
+            rebuild_buttons();
+        else
+            name_rows();  // the status (in each name) may have changed
         changed();
     }
 
     void set_panel(const Panel next, std::wstring text) {
+        const bool moved = next != panel;
         panel = next;
         message = std::move(text);
-        changed();
+        sync_texts();
+        changed();  // lays out: this mode's controls show
+        if (moved) focus_mode();
     }
 
     void retire_session() {
@@ -537,6 +644,12 @@ ConnectTab::ConnectTab(Options options) : state_(std::make_unique<State>()) {
     if (!s.options.launcher && !s.options.probe) s.options.launcher = installed_launcher();
     // The panel's controls (hidden until a mode shows them), in visual order.
     const auto instance = GetModuleHandleW(nullptr);
+    const auto text_control = [&](const int id) {
+        return CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW, 0, 0, 1, 1, s.options.viewport,
+                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+    };
+    s.heading = text_control(heading_id);
+    s.message_text = text_control(message_id);
     s.label = CreateWindowExW(0, L"STATIC", std::wstring(ui::text(Str::address_label)).c_str(),
                               WS_CHILD | SS_LEFT | SS_NOPREFIX, 0, 0, 1, 1, s.options.viewport,
                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(label_id)), instance, nullptr);
@@ -545,10 +658,18 @@ ConnectTab::ConnectTab(Options options) : state_(std::make_unique<State>()) {
                              s.options.viewport, reinterpret_cast<HMENU>(static_cast<INT_PTR>(edit_id)), instance,
                              nullptr);
     if (s.edit) SendMessageW(s.edit, EM_LIMITTEXT, 253, 0);
+    if (s.edit) {
+        SetWindowLongPtrW(s.edit, GWLP_USERDATA, GetWindowLongPtrW(s.edit, GWLP_WNDPROC));
+        SetWindowLongPtrW(s.edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&address_edit_proc));
+    }
+    s.code[0] = text_control(code_first_id);
+    s.code[1] = text_control(code_first_id + 1);
+    s.countdown = text_control(countdown_id);
     s.cancel = s.button(cancel_id, std::wstring(ui::text(Str::pairing_cancel)));
     s.pair = s.button(pair_id, std::wstring(ui::text(Str::pair)));
     s.match = s.button(match_id, std::wstring(ui::text(Str::pairing_match)));
     s.close = s.button(close_id, std::wstring(ui::text(Str::pairing_close)));
+    s.sync_texts();
     s.rebuild_buttons();
     if (!s.options.probe) {
         try {
@@ -581,10 +702,14 @@ void ConnectTab::set_entries(std::vector<DeviceEntry> entries) {
 
 void ConnectTab::refresh() {
     auto& s = *state_;
-    if (s.options.probe) return;
+    if (s.options.probe && !s.options.hosts) return;
+    // M3: a pairing being promoted holds hosts.json; this turn is skipped
+    // (the UI never waits on it, nor saves over it).
+    const std::unique_lock busy(rwn::viewer::hosts_file_mutex(), std::try_to_lock);
+    if (!busy.owns_lock()) return;
     std::vector<rwn::viewer::PairedHost> paired;
     try {
-        paired = rwn::viewer::open_host_directory().hosts();
+        paired = s.options.hosts ? s.options.hosts() : rwn::viewer::open_host_directory().hosts();
         s.hosts_error = false;
     } catch (const std::exception&) {
         s.hosts_error = true;  // shown in 我的裝置; nothing is guessed
@@ -627,8 +752,14 @@ int ConnectTab::layout(const Scale scale, const int width, const int scroll, con
     place(s.add, s.list.add, list_shown, room);
     const auto& p = s.panel_layout;
     const bool panel = visible && s.panel != Panel::closed;
+    const bool comparing = panel && (s.panel == Panel::compare || s.panel == Panel::waiting);
+    place(s.heading, p.heading, panel, 0);
+    place(s.message_text, p.message, panel, 0);
     place(s.label, p.label, panel && s.panel == Panel::address, 0);
     place(s.edit, p.edit, panel && s.panel == Panel::address, 0);
+    place(s.code[0], p.code[0], comparing, 0);
+    place(s.code[1], p.code[1], comparing, 0);
+    place(s.countdown, p.countdown, comparing, 0);
     place(s.cancel, p.cancel, panel && s.panel != Panel::failed, room);
     place(s.pair, p.primary, panel && s.panel == Panel::address, room);
     place(s.match, p.primary, panel && s.panel == Panel::compare, room);
@@ -646,20 +777,8 @@ void ConnectTab::paint(const HDC dc, const Scale scale, const ui::Theme& theme, 
     if (s.panel != Panel::closed) {
         const auto p = layout_pairing_panel(scale, width);
         const auto at = [&](const RECT& r) { return shifted(r, 0, -scroll); };
+        // The card; its text is drawn by the panel's STATICs (draw_item).
         ui::draw_card(dc, at(p.card), theme, scale);
-        ui::draw_text(dc, at(p.heading), ui::text(Str::pairing_title), heading_font, theme.text);
-        // Address refusals and failures read as errors (text role, not colour alone).
-        const bool refusal = s.panel == Panel::address || s.panel == Panel::failed;
-        draw_wrapped(dc, at(p.message), s.message, pairing_message_font(scale), refusal ? theme.error_text : theme.text);
-        if (s.panel == Panel::compare || s.panel == Panel::waiting) {
-            if (s.model) {
-                const auto lines = comparison_lines(s.model->binding());
-                for (std::size_t i = 0; i < lines.size(); ++i)
-                    ui::draw_text(dc, at(p.code[i]), lines[i], pairing_code_font(scale), theme.text);
-            }
-            ui::draw_text(dc, at(p.countdown), ui::format(Str::pairing_countdown, std::to_wstring(s.seconds_left)),
-                          ui::font(scale, ui::FontRole::small), theme.muted);
-        }
         return;
     }
     const auto l = layout_connect_tab(s.rows.mine, s.rows.nearby, scale, width);
@@ -684,6 +803,24 @@ void ConnectTab::paint(const HDC dc, const Scale scale, const ui::Theme& theme, 
 bool ConnectTab::draw_item(const DRAWITEMSTRUCT& item, const Scale scale, const ui::Theme& theme) const {
     const auto& s = *state_;
     const auto id = static_cast<int>(item.CtlID);
+    if (item.CtlType == ODT_STATIC) {
+        if (id < heading_id || id > countdown_id) return false;
+        fill(item.hDC, item.rcItem, theme.surface);
+        const auto shown = window_text(item.hwndItem);
+        if (id == heading_id) {
+            ui::draw_text(item.hDC, item.rcItem, shown, ui::font(scale, 16, FW_SEMIBOLD), theme.text);
+        } else if (id == message_id) {
+            // Address refusals and failures read as errors (text role, not colour alone).
+            const bool refusal = s.panel == Panel::address || s.panel == Panel::failed;
+            draw_wrapped(item.hDC, item.rcItem, shown, pairing_message_font(scale),
+                         refusal ? theme.error_text : theme.text);
+        } else if (id == countdown_id) {
+            ui::draw_text(item.hDC, item.rcItem, shown, ui::font(scale, ui::FontRole::small), theme.muted);
+        } else {
+            ui::draw_text(item.hDC, item.rcItem, shown, pairing_code_font(scale), theme.text);
+        }
+        return true;
+    }
     std::wstring_view label;
     auto kind = ui::ButtonKind::secondary;
     COLORREF behind = theme.surface;
@@ -765,6 +902,11 @@ bool ConnectTab::handle(const UINT message, const WPARAM wparam, const LPARAM lp
             return false;
         return true;
     }
+    if (message == submit_message) {
+        // M5: Enter in the address field (address_edit_proc); never an approval.
+        if (reinterpret_cast<HWND>(lparam) == s.edit && s.edit && s.panel == Panel::address) submit_address();
+        return true;
+    }
     if (message == comparison_message) {
         std::unique_ptr<std::shared_ptr<rwn::core::PairingConsent>> owned(
             reinterpret_cast<std::shared_ptr<rwn::core::PairingConsent>*>(lparam));
@@ -802,9 +944,10 @@ bool ConnectTab::handle(const UINT message, const WPARAM wparam, const LPARAM lp
     if (message == WM_TIMER && wparam == timer_id) {
         tick(Clock::now());
         poll_processes();
+        // M3: hosts.json and discovery only while the window shows.
         if (++s.refresh_ticks >= 2) {
             s.refresh_ticks = 0;
-            refresh();
+            if (s.shown()) refresh();
         }
         return true;
     }
@@ -815,8 +958,8 @@ void ConnectTab::open_address_entry() {
     auto& s = *state_;
     if (s.panel != Panel::closed && s.panel != Panel::failed) return;
     if (s.edit) SetWindowTextW(s.edit, L"");
-    s.set_panel(Panel::address, {});
-    if (s.edit) SetFocus(s.edit);
+    s.origin.reset();  // closing returns the focus to "＋ 用位址新增"
+    s.set_panel(Panel::address, {});  // the focus goes to the address field
 }
 
 void ConnectTab::submit_address() {
@@ -877,6 +1020,7 @@ void ConnectTab::tick(const Clock::time_point now) {
     const int left = pairing_seconds_left(s.shown_at, now);
     if (left != s.seconds_left) {
         s.seconds_left = left;
+        s.sync_texts();
         s.changed();
     }
     if (left > 0) return;
@@ -898,6 +1042,7 @@ void ConnectTab::activate_row(const std::size_t row) {
         // one; the discovered name never reaches the panel (R3.2).
         if (!entry.address) return;
         const auto typed = wide_ascii(*entry.address);
+        s.origin = entry.key;  // closing returns the focus to this row
         const auto chosen = choose_pairing_address(typed, {});
         if (s.edit) SetWindowTextW(s.edit, typed.c_str());
         if (chosen.outcome != PairAddress::Outcome::accepted) {
@@ -974,20 +1119,13 @@ ConnectTab::Panel ConnectTab::panel() const { return state_->panel; }
 std::wstring ConnectTab::panel_message() const { return state_->message; }
 
 std::vector<std::wstring> ConnectTab::panel_texts() const {
+    // The panel's shown controls, as assistive technology reads them.
     const auto& s = *state_;
-    if (s.panel == Panel::closed) return {};
-    std::vector<std::wstring> out{std::wstring(ui::text(Str::pairing_title)), s.message};
-    if (s.panel == Panel::address) out.emplace_back(ui::text(Str::address_label));
-    if ((s.panel == Panel::compare || s.panel == Panel::waiting) && s.model) {
-        for (auto& line : comparison_lines(s.model->binding())) out.push_back(std::move(line));
-        out.push_back(ui::format(Str::pairing_countdown, std::to_wstring(s.seconds_left)));
-    }
-    for (const auto handle : {s.cancel, s.pair, s.match, s.close})
-        if (handle && (GetWindowLongPtrW(handle, GWL_STYLE) & WS_VISIBLE)) {
-            wchar_t name[128]{};
-            GetWindowTextW(handle, name, 128);
-            out.emplace_back(name);
-        }
+    std::vector<std::wstring> out;
+    if (s.panel == Panel::closed) return out;
+    for (const auto handle : {s.heading, s.message_text, s.label, s.edit, s.code[0], s.code[1], s.countdown, s.cancel,
+                              s.pair, s.match, s.close})
+        if (handle && (GetWindowLongPtrW(handle, GWL_STYLE) & WS_VISIBLE) != 0) out.push_back(window_text(handle));
     return out;
 }
 
@@ -1001,6 +1139,11 @@ HWND ConnectTab::control(const int id) const {
     case pair_id: return s.pair;
     case match_id: return s.match;
     case close_id: return s.close;
+    case heading_id: return s.heading;
+    case message_id: return s.message_text;
+    case code_first_id: return s.code[0];
+    case code_first_id + 1: return s.code[1];
+    case countdown_id: return s.countdown;
     default: return nullptr;
     }
 }

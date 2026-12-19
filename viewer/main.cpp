@@ -3650,7 +3650,8 @@ int check_ui_kit() {
                     case Str::controlled_bar: value = format(key, L"DESKTOP-ABC"); spec = {360, 14, FW_SEMIBOLD, 1}; break;
                     // Task 3 (app_connect_tab.cpp). Accessible names only (never drawn) get a wide box.
                     case Str::tab_selected: case Str::row_more_name: spec = {400, 14, FW_NORMAL, 1}; break;
-                    case Str::device_mac: spec = {200, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::device_mac: case Str::unnamed_device: spec = {200, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::status_separator: spec = {400, 14, FW_NORMAL, 1}; break;  // in accessible names only
                     case Str::status_paired: spec = {64, 13, FW_NORMAL, 1}; break;
                     case Str::nearby_empty: case Str::hosts_unreadable: case Str::address_label: spec = {400, 14, FW_NORMAL, 1}; break;
                     case Str::detail_tailscale: case Str::pairing_countdown: spec = {240, 13, FW_NORMAL, 1}; break;

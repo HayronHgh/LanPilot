@@ -105,11 +105,17 @@ class ConnectTab {
 public:
     struct Options {
         HWND viewport{};          // parent of every control of the tab
-        bool probe{};             // no hosts.json, discovery or menus
+        bool probe{};             // no discovery or menus; hosts.json only through `hosts`
         std::wstring data_root;   // empty = %LOCALAPPDATA%\LanPilot
         std::optional<std::filesystem::path> launcher;  // default: installed_launcher()
         PairingEngine engine;     // default: run_pairing_enrollment(unattended_host)
         NameResolver resolver;    // default: resolve_ipv4
+        // The paired records (default: hosts.json, read under
+        // hosts_file_mutex(); a probe without it reads nothing).
+        std::function<std::vector<rwn::viewer::PairedHost>()> hosts;
+        // Whether the window shows (default: IsWindowVisible(viewport)); the
+        // timer refreshes the lists only then.
+        std::function<bool()> visible;
         std::function<void()> changed;  // content changed: re-layout, redraw
     };
     enum class Panel { closed, address, connecting, compare, waiting, failed };
@@ -149,7 +155,7 @@ public:
 
     [[nodiscard]] Panel panel() const;
     [[nodiscard]] std::wstring panel_message() const;
-    [[nodiscard]] std::vector<std::wstring> panel_texts() const;  // everything the panel draws
+    [[nodiscard]] std::vector<std::wstring> panel_texts() const;  // the shown panel controls' text
     [[nodiscard]] HWND control(int id) const;
     [[nodiscard]] std::shared_ptr<rwn::core::PairingConsent> pairing_model() const;
     [[nodiscard]] bool failed(const std::string& key) const;
@@ -165,10 +171,15 @@ public:
     static constexpr int add_id = 300;
     static constexpr int label_id = 310, edit_id = 311, cancel_id = 312, pair_id = 313, match_id = 314,
                          close_id = 315;
+    // The panel's text, as named (owner-drawn) STATIC children: what it draws
+    // is what assistive technology reads.
+    static constexpr int heading_id = 316, message_id = 317, code_first_id = 318 /* and 319 */, countdown_id = 320;
     static constexpr int row_first_id = 200, more_first_id = 400;
     // Messages the worker posts to the viewport.
     static constexpr UINT comparison_message = WM_APP + 71, done_message = WM_APP + 72,
                           refused_message = WM_APP + 73;
+    // The address field's Enter (lParam: the field): submits the address.
+    static constexpr UINT submit_message = WM_APP + 74;
     static constexpr UINT_PTR timer_id = 71;
 
 private:
