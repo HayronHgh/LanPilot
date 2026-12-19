@@ -1165,58 +1165,53 @@ bool follow_input_desktop() {
     return true;
 }
 
-bool WindowsInputBackend::prepare() {
-    if (!follow_) return true;
-    return follower_.before_event(InputDesktopFollower::Clock::now(), [] { return follow_input_desktop(); });
-}
+WindowsInputBackend::WindowsInputBackend(const bool virtual_desktop, const bool follow)
+    : virtual_desktop_(virtual_desktop),
+      follow_(follow),
+      following_([] { return follow_input_desktop(); },
+                 [](INPUT& input) { return SendInput(1, &input, sizeof(input)) == 1; }) {}
 
-bool WindowsInputBackend::send(INPUT& input) {
-    if (SendInput(1, &input, sizeof(input)) == 1) {
-        if (follow_) follower_.after_send_succeeded();
-        return true;
-    }
-    if (!follow_) throw std::runtime_error("SendInput failed");
-    // Following: the desktop may have switched since the last check.
-    follower_.after_send_failed(InputDesktopFollower::Clock::now());
-    return false;
+bool WindowsInputBackend::deliver(INPUT input) {
+    if (follow_) return following_.deliver(input, FollowingInput::Clock::now());
+    if (SendInput(1, &input, sizeof(input)) != 1) throw std::runtime_error("SendInput failed");
+    return true;
 }
 
 void WindowsInputBackend::raw_key(
     const std::uint32_t hid_usage, const bool pressed) {
     const auto keyboard = make_windows_raw_key_input(hid_usage, pressed);
     if (!keyboard) throw std::invalid_argument("unsupported HID keyboard usage");
-    if (!prepare()) return;
     INPUT input{};
     input.type = INPUT_KEYBOARD;
     input.ki = *keyboard;
-    static_cast<void>(send(input));
+    static_cast<void>(deliver(input));
 }
 
 void WindowsInputBackend::text_commit(const std::string_view utf8) {
     const auto code_units = utf8_to_utf16(utf8);
-    if (!prepare()) return;
+    // Follows even for empty text; nothing is typed while unreachable.
+    if (follow_ && !following_.reachable(FollowingInput::Clock::now())) return;
     for (const auto code_unit : code_units) {
         INPUT down{};
         down.type = INPUT_KEYBOARD;
         down.ki.wScan = code_unit;
         down.ki.dwFlags = KEYEVENTF_UNICODE;
-        if (!send(down)) return;
+        if (!deliver(down)) return;
         INPUT up = down;
         up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        if (!send(up)) return;
+        if (!deliver(up)) return;
     }
 }
 
 void WindowsInputBackend::pointer_move(
     const std::uint16_t normalized_x, const std::uint16_t normalized_y) {
-    if (!prepare()) return;
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dx = normalized_x;
     input.mi.dy = normalized_y;
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
     if (virtual_desktop_) input.mi.dwFlags |= MOUSEEVENTF_VIRTUALDESK;
-    static_cast<void>(send(input));
+    static_cast<void>(deliver(input));
 }
 
 void WindowsInputBackend::pointer_button(
@@ -1229,11 +1224,10 @@ void WindowsInputBackend::pointer_button(
         case 3: down = MOUSEEVENTF_MIDDLEDOWN; up = MOUSEEVENTF_MIDDLEUP; break;
         default: throw std::invalid_argument("unsupported pointer button");
     }
-    if (!prepare()) return;
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dwFlags = pressed ? down : up;
-    static_cast<void>(send(input));
+    static_cast<void>(deliver(input));
 }
 
 void WindowsInputBackend::pointer_wheel(
@@ -1241,12 +1235,11 @@ void WindowsInputBackend::pointer_wheel(
     if (delta == 0) {
         throw std::invalid_argument("pointer wheel delta is zero");
     }
-    if (!prepare()) return;
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.mouseData = static_cast<DWORD>(delta);
     input.mi.dwFlags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
-    static_cast<void>(send(input));
+    static_cast<void>(deliver(input));
 }
 
 std::string WindowsClipboardBackend::read_utf8_text() {

@@ -5,12 +5,16 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 namespace rwn::platform::windows {
 
@@ -119,6 +123,132 @@ private:
     bool reachable_{};
 };
 
+// Task 9 fix N2: presses delivered and not yet released, each kept as the
+// release that undoes it, so a desktop switch never leaves a key or button
+// held (Ctrl stuck on the lock screen). At most `maximum` entries.
+class HeldInputs {
+public:
+    static constexpr std::size_t maximum = 256;
+    enum class Kind { press, release, other };
+
+    [[nodiscard]] static Kind kind(const INPUT& event) noexcept {
+        if (event.type == INPUT_KEYBOARD)
+            return (event.ki.dwFlags & KEYEVENTF_KEYUP) != 0 ? Kind::release : Kind::press;
+        if (event.type != INPUT_MOUSE) return Kind::other;
+        if ((event.mi.dwFlags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP)) != 0)
+            return Kind::release;
+        if ((event.mi.dwFlags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN)) != 0)
+            return Kind::press;
+        return Kind::other;
+    }
+
+    // An event was delivered: remember a press, forget what a release undoes.
+    void delivered(const INPUT& event) {
+        const auto which = kind(event);
+        if (which == Kind::other) return;
+        const auto release = which == Kind::press ? release_of(event) : event;
+        const auto found = std::find_if(held_.begin(), held_.end(),
+                                        [&](const INPUT& held) { return same(held, release); });
+        if (which == Kind::release) {
+            if (found != held_.end()) held_.erase(found);
+        } else if (found == held_.end() && held_.size() < maximum) {
+            held_.push_back(release);
+        }
+    }
+    // Keeps a release that could not be delivered.
+    void keep(const INPUT& release) {
+        if (held_.size() < maximum) held_.push_back(release);
+    }
+    // Every release still owed, oldest first; none is held afterwards.
+    [[nodiscard]] std::vector<INPUT> take() { return std::exchange(held_, {}); }
+    [[nodiscard]] std::size_t size() const noexcept { return held_.size(); }
+
+private:
+    [[nodiscard]] static INPUT release_of(const INPUT& press) noexcept {
+        INPUT release{};
+        release.type = press.type;
+        if (press.type == INPUT_KEYBOARD) {
+            release.ki = press.ki;
+            release.ki.dwFlags |= KEYEVENTF_KEYUP;
+            release.ki.time = 0;
+            return release;
+        }
+        const auto down = press.mi.dwFlags;
+        release.mi.dwFlags = (down & MOUSEEVENTF_LEFTDOWN) != 0    ? MOUSEEVENTF_LEFTUP
+                             : (down & MOUSEEVENTF_RIGHTDOWN) != 0 ? MOUSEEVENTF_RIGHTUP
+                                                                   : MOUSEEVENTF_MIDDLEUP;
+        return release;
+    }
+    [[nodiscard]] static bool same(const INPUT& a, const INPUT& b) noexcept {
+        if (a.type != b.type) return false;
+        if (a.type == INPUT_KEYBOARD)
+            return a.ki.wVk == b.ki.wVk && a.ki.wScan == b.ki.wScan && a.ki.dwFlags == b.ki.dwFlags;
+        return a.mi.dwFlags == b.mi.dwFlags;
+    }
+    std::vector<INPUT> held_;
+};
+
+// How WindowsInputBackend delivers one event while following the input
+// desktop (M4, N1, N2). `follow` is follow_input_desktop (true: the thread
+// moved), `send` is one SendInput (true: delivered). While the input desktop
+// cannot be reached a press or a move is dropped, but a release is still
+// sent, and one that fails is kept. After a check that moved the thread, or
+// that succeeds while a release is owed, everything held is released first.
+class FollowingInput {
+public:
+    using Clock = InputDesktopFollower::Clock;
+    FollowingInput(std::function<bool()> follow, std::function<bool(INPUT&)> send)
+        : follow_(std::move(follow)), send_(std::move(send)) {}
+
+    // Follows the input desktop (at most every 100 ms). False while it
+    // cannot be reached. Throws std::system_error past the failure budget.
+    [[nodiscard]] bool reachable(const Clock::time_point now) {
+        bool checked = false;
+        bool moved = false;
+        const bool reached = follower_.before_event(now, [&] {
+            checked = true;
+            moved = follow_();
+            return moved;
+        });
+        if (reached && checked && (moved || release_owed_)) release_held();
+        return reached;
+    }
+
+    // One event. True when it was delivered.
+    [[nodiscard]] bool deliver(INPUT event, const Clock::time_point now) {
+        const auto which = HeldInputs::kind(event);
+        if (!reachable(now) && which != HeldInputs::Kind::release) return false;
+        if (send_(event)) {
+            held_.delivered(event);
+            follower_.after_send_succeeded();
+            return true;
+        }
+        if (which == HeldInputs::Kind::release) release_owed_ = true;
+        follower_.after_send_failed(now);
+        return false;
+    }
+
+    [[nodiscard]] std::size_t held() const noexcept { return held_.size(); }
+
+private:
+    void release_held() {
+        release_owed_ = false;
+        for (auto release : held_.take()) {
+            const auto kept = release;
+            if (!send_(release)) {
+                held_.keep(kept);
+                release_owed_ = true;
+            }
+        }
+    }
+
+    std::function<bool()> follow_;
+    std::function<bool(INPUT&)> send_;
+    InputDesktopFollower follower_;
+    HeldInputs held_;
+    bool release_owed_{};
+};
+
 class WindowsDesktopCaptureBackend final : public desktop::CaptureBackend {
 public:
     // With follow_input_desktop, every capture first checks (at most every
@@ -173,22 +303,22 @@ private:
 class WindowsInputBackend final : public desktop::InputBackend {
 public:
     // With follow_input_desktop, events first move the calling thread to the
-    // input desktop when that changed (InputDesktopFollower: at most every
-    // 100 ms), so input reaches the lock screen; during a switch events are
-    // dropped, and only 10 s of failures end the session.
-    explicit WindowsInputBackend(bool virtual_desktop = true, bool follow_input_desktop = false)
-        : virtual_desktop_(virtual_desktop), follow_(follow_input_desktop) {}
+    // input desktop when that changed (FollowingInput: at most every
+    // 100 ms), so input reaches the lock screen; during a switch presses are
+    // dropped but releases are not, whatever is held is released after it,
+    // and only 10 s of failures end the session.
+    explicit WindowsInputBackend(bool virtual_desktop = true, bool follow_input_desktop = false);
     void raw_key(std::uint32_t hid_usage, bool pressed) override;
     void text_commit(std::string_view utf8) override;
     void pointer_move(std::uint16_t normalized_x, std::uint16_t normalized_y) override;
     void pointer_button(std::uint8_t button, bool pressed) override;
     void pointer_wheel(std::int32_t delta, bool horizontal) override;
 private:
-    [[nodiscard]] bool prepare();
-    [[nodiscard]] bool send(INPUT& input);
+    // True when delivered; without following, a failure throws.
+    bool deliver(INPUT input);
     bool virtual_desktop_;
     bool follow_;
-    InputDesktopFollower follower_;
+    FollowingInput following_;
 };
 
 class WindowsClipboardBackend final : public desktop::ClipboardBackend {

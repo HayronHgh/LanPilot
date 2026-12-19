@@ -2980,6 +2980,85 @@ void input_desktop_follower_rate_limits_and_budgets_failures() {
     RWN_CHECK(!throws([&] { delivered.after_send_failed(t0 + 11s); }));
 }
 
+// Task 9 fix N2: a release (key-up, button-up) is never dropped on a desktop
+// switch, and after a switch everything still held is released on the new
+// desktop, so a down/up pair split by the switch cannot leave Ctrl held on
+// the lock screen.
+void following_input_never_leaves_input_held() {
+    using rwn::platform::windows::FollowingInput;
+    using namespace std::chrono_literals;
+    const auto t0 = FollowingInput::Clock::time_point{} + 1h;
+    bool switching = false, moved = false, sending = true;
+    std::vector<INPUT> sent;
+    FollowingInput input(
+        [&] {
+            if (switching) throw std::system_error(ERROR_ACCESS_DENIED, std::system_category(), "switching");
+            return std::exchange(moved, false);
+        },
+        [&](INPUT& event) {
+            if (!sending) return false;
+            sent.push_back(event);
+            return true;
+        });
+    const auto key = [](const WORD vk, const bool up) {
+        INPUT event{};
+        event.type = INPUT_KEYBOARD;
+        event.ki.wVk = vk;
+        event.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+        return event;
+    };
+    const auto button = [](const DWORD flags) {
+        INPUT event{};
+        event.type = INPUT_MOUSE;
+        event.mi.dwFlags = flags;
+        return event;
+    };
+    const auto is = [](const INPUT& event, const WORD vk, const bool up) {
+        return event.type == INPUT_KEYBOARD && event.ki.wVk == vk && ((event.ki.dwFlags & KEYEVENTF_KEYUP) != 0) == up;
+    };
+    // Ctrl and the left button go down on the user's desktop.
+    RWN_CHECK(input.deliver(key(VK_CONTROL, false), t0));
+    RWN_CHECK(input.deliver(button(MOUSEEVENTF_LEFTDOWN), t0 + 1ms));
+    RWN_CHECK(input.held() == 2U);
+    // The desktop switches to Winlogon. While it cannot be reached a press
+    // is dropped, but a release is still sent.
+    switching = true;
+    RWN_CHECK(!input.deliver(key('A', false), t0 + 200ms));
+    RWN_CHECK(input.deliver(key('A', true), t0 + 210ms));
+    RWN_CHECK(is(sent.back(), 'A', true));
+    RWN_CHECK(input.held() == 2U);
+    // Ctrl's release fails on the old desktop: it is kept, not lost.
+    sending = false;
+    RWN_CHECK(!input.deliver(key(VK_CONTROL, true), t0 + 220ms));
+    RWN_CHECK(input.held() == 2U);
+    // The switch completes: before the next event, Ctrl and the button are
+    // released on the new desktop.
+    switching = false;
+    sending = true;
+    moved = true;
+    const auto before = sent.size();
+    RWN_CHECK(input.deliver(key('B', false), t0 + 400ms));
+    RWN_CHECK(sent.size() == before + 3U);
+    RWN_CHECK(is(sent[before], VK_CONTROL, true) || is(sent[before + 1], VK_CONTROL, true));
+    RWN_CHECK(sent[before].type == INPUT_MOUSE || sent[before + 1].type == INPUT_MOUSE);
+    RWN_CHECK(std::any_of(sent.begin() + static_cast<std::ptrdiff_t>(before), sent.end(), [](const INPUT& event) {
+        return event.type == INPUT_MOUSE && event.mi.dwFlags == MOUSEEVENTF_LEFTUP;
+    }));
+    RWN_CHECK(is(sent.back(), 'B', false));
+    // Only B is held now; its release clears it.
+    RWN_CHECK(input.held() == 1U);
+    RWN_CHECK(input.deliver(key('B', true), t0 + 410ms));
+    RWN_CHECK(input.held() == 0U);
+    // A down/up pair dropped whole is never sent and leaves nothing held.
+    switching = true;
+    const auto quiet = sent.size();
+    RWN_CHECK(!input.deliver(key('C', false), t0 + 600ms));
+    static_cast<void>(input.deliver(key('C', true), t0 + 610ms));
+    RWN_CHECK(std::none_of(sent.begin() + static_cast<std::ptrdiff_t>(quiet), sent.end(),
+                           [&](const INPUT& event) { return is(event, 'C', false); }));
+    RWN_CHECK(input.held() == 0U);
+}
+
 // Task 9 fix I2: the LocalSystem service's image directory may be written by
 // no one outside its trusted owners, and no ancestor may let anyone else
 // delete, rename or re-ACL it. Unelevated, this user stands in for the
@@ -7217,6 +7296,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("host program directory protection is checked", host_program_directory_protection_is_checked);
     runner.run("input desktop follower rate-limits and budgets failures",
                input_desktop_follower_rate_limits_and_budgets_failures);
+    runner.run("following input never leaves input held", following_input_never_leaves_input_held);
     runner.run("host device id is 32 lowercase hex and malformed is an error",
                host_device_id_is_32_lowercase_hex_and_malformed_is_an_error);
     runner.run("enrollment scopes keep user paths and fail closed unelevated",
