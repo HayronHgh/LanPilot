@@ -38,6 +38,7 @@
 #include "rwn/desktop/snapshot_upload.hpp"
 #include "rwn/desktop/visual_evidence.hpp"
 #include "rwn/desktop/visual_trace.hpp"
+#include "rwn/host/session_policy.hpp"
 #include "rwn/host/trust_registry.hpp"
 #include "rwn/node/control_service.hpp"
 #include "rwn/node/build_service.hpp"
@@ -1503,6 +1504,382 @@ void trust_registry_load_is_strict() {
     RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices().size() == 1U);
     write_trust_file(directory.file(), R"({"version":1,"devices":[]})");
     RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices().empty());
+}
+
+// Session policy tests use an arbitrary steady_clock origin with room on
+// both sides, so "time went backwards" can be injected too.
+[[nodiscard]] rwn::host::SessionPolicy::time_point policy_t0() {
+    return rwn::host::SessionPolicy::time_point{} + std::chrono::hours{1};
+}
+
+[[nodiscard]] rwn::host::TrustedDevice policy_device(const unsigned seed,
+                                                     const bool always_accept = false) {
+    auto device = trusted_device(seed, "Device " + std::to_string(seed));
+    device.always_accept = always_accept;
+    return device;
+}
+
+// Distinct tags for any n below 65536 (trust_tag repeats after 256 seeds).
+[[nodiscard]] rwn::transport::PairingTag policy_tag(const unsigned n) {
+    rwn::transport::PairingTag tag{};
+    tag[0] = static_cast<std::byte>(n & 0xffU);
+    tag[1] = static_cast<std::byte>((n >> 8U) & 0xffU);
+    tag[11] = std::byte{0xa5};
+    return tag;
+}
+
+void policy_rejects_second_session_as_busy() {
+    using rwn::host::Admission;
+    using namespace std::chrono_literals;
+    const auto t0 = policy_t0();
+    rwn::host::SessionPolicy policy;
+    const auto a = policy_device(1, true);
+    const auto b = policy_device(2, true);
+    const auto c = policy_device(3);
+    RWN_CHECK(!policy.active());
+    RWN_CHECK(policy.decide(a, true, t0) == Admission::admit);
+    policy.on_session_start(a.tag, t0);
+    RWN_CHECK(policy.active());
+
+    // Step 1 comes before everything: another always-accept device, the same
+    // device, a device in cooldown and a device with no tray are all busy.
+    RWN_CHECK(policy.decide(b, true, t0 + 1s) == Admission::reject_busy);
+    RWN_CHECK(policy.decide(a, true, t0 + 1s) == Admission::reject_busy);
+    RWN_CHECK(policy.decide(c, false, t0 + 1s) == Admission::reject_busy);
+    policy.on_consent(c.tag, false, t0 + 1s);
+    RWN_CHECK(policy.decide(c, true, t0 + 2s) == Admission::reject_busy);
+
+    // A second start is refused and leaves the first session in place.
+    bool second_refused = false;
+    try { policy.on_session_start(b.tag, t0 + 2s); } catch (const std::logic_error&) { second_refused = true; }
+    RWN_CHECK(second_refused);
+    RWN_CHECK(policy.active());
+    RWN_CHECK(!policy.expired(t0 + 2s));
+
+    policy.on_session_end(rwn::host::EndReason::viewer_closed, t0 + 3s);
+    RWN_CHECK(!policy.active());
+    RWN_CHECK(policy.decide(b, true, t0 + 3s) == Admission::admit);
+    // A device whose consent was rejected cannot start a session during its
+    // cooldown even if the caller tries.
+    bool cooled_refused = false;
+    try { policy.on_session_start(c.tag, t0 + 3s); } catch (const std::logic_error&) { cooled_refused = true; }
+    RWN_CHECK(cooled_refused);
+    RWN_CHECK(!policy.active());
+}
+
+void policy_rejected_device_cools_down_10s() {
+    using rwn::host::Admission;
+    using namespace std::chrono_literals;
+    const auto t0 = policy_t0();
+    rwn::host::SessionPolicy policy;
+    const auto a = policy_device(1);
+    const auto b = policy_device(2);
+    RWN_CHECK(policy.decide(a, true, t0) == Admission::ask);
+    policy.on_consent(a.tag, false, t0);
+    RWN_CHECK(policy.decide(a, true, t0) == Admission::reject_cooldown);
+    RWN_CHECK(policy.decide(a, true, t0 + 9s) == Admission::reject_cooldown);
+    RWN_CHECK(policy.decide(a, true, t0 + 10s) == Admission::ask);
+    RWN_CHECK(policy.decide(a, true, t0 + 11s) == Admission::ask);
+    // Step 2 comes before steps 3 and 4.
+    auto a_always = a;
+    a_always.always_accept = true;
+    RWN_CHECK(policy.decide(a_always, true, t0 + 9s) == Admission::reject_cooldown);
+    RWN_CHECK(policy.decide(a_always, true, t0 + 10s) == Admission::admit);
+    RWN_CHECK(policy.decide(a, false, t0 + 9s) == Admission::reject_cooldown);
+    RWN_CHECK(policy.decide(a, false, t0 + 10s) == Admission::reject_no_tray);
+    // The cooldown is per device.
+    RWN_CHECK(policy.decide(b, true, t0 + 1s) == Admission::ask);
+    // An injected time before the rejection is still inside the cooldown.
+    RWN_CHECK(policy.decide(a, true, t0 - 1s) == Admission::reject_cooldown);
+
+    // An accepted consent clears the cooldown.
+    policy.on_consent(b.tag, false, t0 + 20s);
+    RWN_CHECK(policy.decide(b, true, t0 + 21s) == Admission::reject_cooldown);
+    policy.on_consent(b.tag, true, t0 + 22s);
+    RWN_CHECK(policy.decide(b, true, t0 + 23s) == Admission::ask);
+
+    // A rejection cancels a grace the device still had.
+    policy.on_session_start(a.tag, t0 + 30s);
+    policy.on_session_lost(t0 + 40s);
+    RWN_CHECK(policy.decide(a, false, t0 + 41s) == Admission::admit);
+    policy.on_consent(a.tag, false, t0 + 42s);
+    RWN_CHECK(policy.decide(a, false, t0 + 51s) == Admission::reject_cooldown);
+    RWN_CHECK(policy.decide(a, false, t0 + 52s) == Admission::reject_no_tray);
+    RWN_CHECK(policy.decide(a, true, t0 + 52s) == Admission::ask);
+}
+
+void policy_grace_admits_reconnect_within_2min_without_tray() {
+    using rwn::host::Admission;
+    using rwn::host::EndReason;
+    using namespace std::chrono_literals;
+    const auto t0 = policy_t0();
+    rwn::host::SessionPolicy policy;
+    const auto a = policy_device(1);
+    const auto b = policy_device(2);
+    RWN_CHECK(policy.decide(a, true, t0) == Admission::ask);
+    // An accepted consent alone is not a grace; only a dropped session is.
+    policy.on_consent(a.tag, true, t0);
+    RWN_CHECK(policy.decide(a, false, t0 + 1s) == Admission::reject_no_tray);
+    policy.on_session_start(a.tag, t0 + 1s);
+    // The helper restarts (logon/logoff): the session is lost, not ended.
+    const auto drop = t0 + 60s;
+    policy.on_session_lost(drop);
+    RWN_CHECK(!policy.active());
+    RWN_CHECK(policy.decide(a, false, drop) == Admission::admit);
+    RWN_CHECK(policy.decide(a, false, drop + 119s) == Admission::admit);
+    RWN_CHECK(policy.decide(a, false, drop + 120s) == Admission::reject_no_tray);
+    RWN_CHECK(policy.decide(a, false, drop + 121s) == Admission::reject_no_tray);
+    RWN_CHECK(policy.decide(a, true, drop + 121s) == Admission::ask);
+    // An injected time before the drop is not inside the grace.
+    RWN_CHECK(policy.decide(a, false, drop - 1s) == Admission::reject_no_tray);
+    // Device A's grace never admits device B.
+    RWN_CHECK(policy.decide(b, false, drop + 1s) == Admission::reject_no_tray);
+    RWN_CHECK(policy.decide(b, true, drop + 1s) == Admission::ask);
+
+    // The reconnect consumes the grace; a deliberate end leaves none.
+    policy.on_session_start(a.tag, drop + 10s);
+    policy.on_session_end(EndReason::viewer_closed, drop + 20s);
+    RWN_CHECK(policy.decide(a, false, drop + 21s) == Admission::reject_no_tray);
+
+    // A session admitted through a grace drops again: grace again.
+    policy.on_consent(b.tag, true, drop + 29s);
+    policy.on_session_start(b.tag, drop + 30s);
+    policy.on_session_lost(drop + 40s);
+    policy.on_session_start(b.tag, drop + 50s);
+    policy.on_session_lost(drop + 60s);
+    RWN_CHECK(policy.decide(b, false, drop + 179s) == Admission::admit);
+    RWN_CHECK(policy.decide(b, false, drop + 180s) == Admission::reject_no_tray);
+
+    // An always-accept session creates a grace that still holds after the
+    // device stops being always-accept.
+    rwn::host::SessionPolicy always;
+    auto c = policy_device(3, true);
+    RWN_CHECK(always.decide(c, false, t0) == Admission::admit);
+    always.on_session_start(c.tag, t0);
+    always.on_session_lost(t0 + 5s);
+    c.always_accept = false;
+    RWN_CHECK(always.decide(c, false, t0 + 124s) == Admission::admit);
+    RWN_CHECK(always.decide(c, false, t0 + 125s) == Admission::reject_no_tray);
+
+    // busy and rejected are "other" end reasons and keep the grace.
+    for (const auto reason : {EndReason::busy, EndReason::rejected}) {
+        rwn::host::SessionPolicy kept;
+        kept.on_session_start(a.tag, t0);
+        kept.on_session_end(reason, t0 + 1s);
+        RWN_CHECK(kept.decide(a, false, t0 + 120s) == Admission::admit);
+        RWN_CHECK(kept.decide(a, false, t0 + 121s) == Admission::reject_no_tray);
+    }
+    // Ending or losing a session that is not active creates nothing.
+    rwn::host::SessionPolicy idle_policy;
+    idle_policy.on_session_lost(t0);
+    idle_policy.on_session_end(EndReason::busy, t0);
+    RWN_CHECK(idle_policy.decide(a, false, t0 + 1s) == Admission::reject_no_tray);
+}
+
+void policy_idle_expiry_cancels_grace() {
+    using rwn::host::Admission;
+    using rwn::host::EndReason;
+    using namespace std::chrono_literals;
+    const auto t0 = policy_t0();
+    const auto a = policy_device(1);
+    {
+        rwn::host::SessionPolicy policy;
+        policy.on_consent(a.tag, true, t0);
+        policy.on_session_start(a.tag, t0);
+        RWN_CHECK(policy.expired(t0 + 15min));
+        policy.on_session_end(EndReason::idle, t0 + 15min);
+        RWN_CHECK(policy.decide(a, true, t0 + 15min + 1s) == Admission::ask);
+        RWN_CHECK(policy.decide(a, false, t0 + 15min + 1s) == Admission::reject_no_tray);
+    }
+    // An earlier unexpected drop's grace is cancelled too: drop, reconnect
+    // through the grace, then end by idle.
+    {
+        rwn::host::SessionPolicy policy;
+        policy.on_session_start(a.tag, t0);
+        policy.on_session_lost(t0 + 1s);
+        policy.on_session_start(a.tag, t0 + 2s);
+        policy.on_session_end(EndReason::idle, t0 + 3s);
+        RWN_CHECK(policy.decide(a, false, t0 + 4s) == Admission::reject_no_tray);
+        RWN_CHECK(policy.decide(a, true, t0 + 4s) == Admission::ask);
+    }
+    // host_disconnect, viewer_closed and revoked cancel as well, and so does
+    // any value that is not an enumerator.
+    for (const auto reason : {EndReason::host_disconnect, EndReason::viewer_closed, EndReason::revoked,
+                              static_cast<EndReason>(0), static_cast<EndReason>(7),
+                              static_cast<EndReason>(255)}) {
+        rwn::host::SessionPolicy policy;
+        policy.on_session_start(a.tag, t0);
+        policy.on_session_end(reason, t0 + 1s);
+        RWN_CHECK(!policy.active());
+        RWN_CHECK(policy.decide(a, false, t0 + 2s) == Admission::reject_no_tray);
+        RWN_CHECK(policy.decide(a, true, t0 + 2s) == Admission::ask);
+    }
+}
+
+void policy_activity_extends_15min() {
+    using namespace std::chrono_literals;
+    const auto t0 = policy_t0();
+    rwn::host::SessionPolicy policy;
+    // No session: nothing is alive, so the answer fails closed.
+    RWN_CHECK(policy.expired(t0));
+    policy.on_activity(t0);
+    RWN_CHECK(!policy.active());
+
+    // Without activity the deadline is start + 15 min.
+    policy.on_session_start(policy_tag(1), t0);
+    RWN_CHECK(!policy.expired(t0));
+    RWN_CHECK(!policy.expired(t0 + 14min + 59s));
+    RWN_CHECK(policy.expired(t0 + 15min));
+    RWN_CHECK(policy.expired(t0 + 15min + 1s));
+
+    // Activity at 10 min moves the deadline to 25 min.
+    policy.on_activity(t0 + 10min);
+    RWN_CHECK(!policy.expired(t0 + 15min));
+    RWN_CHECK(!policy.expired(t0 + 24min + 59s));
+    RWN_CHECK(policy.expired(t0 + 25min));
+    RWN_CHECK(policy.expired(t0 + 25min + 1s));
+    // A stale, reordered activity timestamp does not move the deadline back.
+    policy.on_activity(t0 + 5min);
+    RWN_CHECK(!policy.expired(t0 + 24min + 59s));
+    RWN_CHECK(policy.expired(t0 + 25min));
+    // Later activity extends it again.
+    policy.on_activity(t0 + 20min);
+    RWN_CHECK(!policy.expired(t0 + 34min + 59s));
+    RWN_CHECK(policy.expired(t0 + 35min));
+
+    policy.on_session_end(rwn::host::EndReason::idle, t0 + 35min);
+    RWN_CHECK(policy.expired(t0 + 35min));
+    // Activity reported with no session does not carry into the next one.
+    policy.on_activity(t0 + 40min);
+    policy.on_session_start(policy_tag(1), t0 + 36min);
+    RWN_CHECK(!policy.expired(t0 + 50min + 59s));
+    RWN_CHECK(policy.expired(t0 + 51min));
+}
+
+void keyboard_state_and_acks_are_not_activity() {
+    using rwn::desktop::ReverseControlType;
+    using rwn::host::counts_as_activity;
+    RWN_CHECK(counts_as_activity(ReverseControlType::input_event));
+    RWN_CHECK(counts_as_activity(ReverseControlType::release_all_input));
+    RWN_CHECK(counts_as_activity(ReverseControlType::text_clipboard));
+    RWN_CHECK(!counts_as_activity(ReverseControlType::keyboard_state));
+    RWN_CHECK(!counts_as_activity(ReverseControlType::frame_commit_ack));
+    RWN_CHECK(!counts_as_activity(ReverseControlType::request_full_snapshot));
+    RWN_CHECK(!counts_as_activity(ReverseControlType::ping));
+    // Every other byte value, including future types, is not activity.
+    for (unsigned value = 0; value <= 0xffU; ++value) {
+        const bool listed = value == 1U || value == 2U || value == 6U;
+        RWN_CHECK(counts_as_activity(static_cast<ReverseControlType>(value)) == listed);
+    }
+}
+
+void pairing_gate_single_flight_and_60s_cooldown() {
+    using namespace std::chrono_literals;
+    const auto t0 = policy_t0();
+    const auto source = [](const unsigned last) {
+        return rwn::host::PairingGate::Source{std::byte{192}, std::byte{168}, std::byte{1},
+                                              static_cast<std::byte>(last)};
+    };
+    const auto a = source(10);
+    const auto b = source(11);
+    const auto c = source(12);
+    rwn::host::PairingGate gate;
+
+    // One pairing at a time, globally.
+    RWN_CHECK(gate.try_begin(a, t0));
+    RWN_CHECK(!gate.try_begin(b, t0));
+    RWN_CHECK(!gate.try_begin(a, t0));
+    // end() for a source that is not in flight changes nothing.
+    gate.end(b, false, t0);
+    RWN_CHECK(!gate.try_begin(c, t0));
+    RWN_CHECK(gate.try_begin(b, t0 + 61s) == false);
+
+    // Rejected (or timed out): A cools down for 60 s; others may pair.
+    gate.end(a, false, t0);
+    RWN_CHECK(!gate.try_begin(a, t0));
+    RWN_CHECK(!gate.try_begin(a, t0 + 59s));
+    RWN_CHECK(!gate.try_begin(a, t0 - 1s));
+    RWN_CHECK(gate.try_begin(b, t0 + 1s));
+    // A second end() for the same pairing is ignored.
+    gate.end(b, true, t0 + 2s);
+    gate.end(b, false, t0 + 2s);
+    // Approval applies no cooldown.
+    RWN_CHECK(gate.try_begin(b, t0 + 3s));
+    gate.end(b, true, t0 + 3s);
+    RWN_CHECK(gate.try_begin(c, t0 + 4s));
+    gate.end(c, true, t0 + 4s);
+
+    // The cooldown is over at exactly 60 s.
+    RWN_CHECK(!gate.try_begin(a, t0 + 59s));
+    RWN_CHECK(gate.try_begin(a, t0 + 60s));
+    gate.end(a, false, t0 + 60s);
+    RWN_CHECK(!gate.try_begin(a, t0 + 119s));
+    RWN_CHECK(gate.try_begin(a, t0 + 121s));
+    gate.end(a, true, t0 + 121s);
+    RWN_CHECK(gate.try_begin(a, t0 + 122s));
+    gate.end(a, false, t0 + 122s);
+}
+
+void pairing_gate_cooldowns_are_bounded() {
+    using namespace std::chrono_literals;
+    const auto t0 = policy_t0();
+    const auto source = [](const unsigned n) {
+        return rwn::host::PairingGate::Source{std::byte{10}, std::byte{0},
+                                              static_cast<std::byte>(n >> 8U),
+                                              static_cast<std::byte>(n & 0xffU)};
+    };
+    rwn::host::PairingGate gate;
+    for (unsigned n = 0; n < rwn::host::maximum_pairing_cooldowns - 1U; ++n) {
+        RWN_CHECK(gate.try_begin(source(n), t0 + std::chrono::milliseconds{n}));
+        gate.end(source(n), false, t0 + std::chrono::milliseconds{n});
+    }
+    // 255 live entries: one more source may still pair, and its rejection
+    // fills the table.
+    const auto last = source(rwn::host::maximum_pairing_cooldowns - 1U);
+    RWN_CHECK(gate.try_begin(last, t0 + 30s));
+    gate.end(last, false, t0 + 30s);
+    // Full of live entries: every new source is refused rather than an
+    // entry being dropped early.
+    const auto fresh = source(1000);
+    RWN_CHECK(!gate.try_begin(fresh, t0 + 31s));
+    RWN_CHECK(!gate.try_begin(fresh, t0 + 59s));
+    // Once the older 255 entries pass 60 s they are pruned and new sources
+    // pair again, while the newest entry still cools down.
+    RWN_CHECK(gate.try_begin(fresh, t0 + 61s));
+    gate.end(fresh, true, t0 + 61s);
+    RWN_CHECK(!gate.try_begin(last, t0 + 89s));
+    RWN_CHECK(gate.try_begin(last, t0 + 90s));
+    gate.end(last, true, t0 + 90s);
+    // A pruned source pairs again.
+    RWN_CHECK(gate.try_begin(source(0), t0 + 91s));
+    gate.end(source(0), true, t0 + 91s);
+}
+
+void policy_record_table_overflow_fails_closed() {
+    using rwn::host::Admission;
+    using namespace std::chrono_literals;
+    const auto t0 = policy_t0();
+    rwn::host::SessionPolicy policy;
+    for (unsigned n = 0; n < rwn::host::maximum_session_policy_records; ++n)
+        policy.on_consent(policy_tag(n), false, t0);
+    auto other = policy_device(1);
+    other.tag = policy_tag(5000);
+    RWN_CHECK(policy.decide(other, true, t0 + 1s) == Admission::ask);
+    // No room for one more rejection: every device is refused for the
+    // cooldown instead of the rejection being forgotten.
+    auto overflow = policy_device(2);
+    overflow.tag = policy_tag(rwn::host::maximum_session_policy_records);
+    policy.on_consent(overflow.tag, false, t0 + 1s);
+    RWN_CHECK(policy.decide(overflow, true, t0 + 2s) == Admission::reject_cooldown);
+    RWN_CHECK(policy.decide(other, true, t0 + 2s) == Admission::reject_cooldown);
+    // The older entries expire at t0 + 10 s; the overflow cooldown at t0 + 11 s.
+    RWN_CHECK(policy.decide(other, true, t0 + 10s) == Admission::reject_cooldown);
+    RWN_CHECK(policy.decide(other, true, t0 + 11s) == Admission::ask);
+    RWN_CHECK(policy.decide(overflow, true, t0 + 11s) == Admission::ask);
+    // Expired records are pruned, so new rejections fit again.
+    policy.on_consent(overflow.tag, false, t0 + 20s);
+    RWN_CHECK(policy.decide(overflow, true, t0 + 29s) == Admission::reject_cooldown);
+    RWN_CHECK(policy.decide(other, true, t0 + 21s) == Admission::ask);
 }
 
 #if defined(RWN_TEST_WINDOWS_PLATFORM)
@@ -5746,6 +6123,16 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("trust registry missing file is empty", trust_registry_missing_file_is_empty);
     runner.run("trust registry defaults and name bounds", trust_registry_defaults_and_name_bounds);
     runner.run("trust registry load is strict", trust_registry_load_is_strict);
+    runner.run("policy rejects second session as busy", policy_rejects_second_session_as_busy);
+    runner.run("policy rejected device cools down 10s", policy_rejected_device_cools_down_10s);
+    runner.run("policy grace admits reconnect within 2min without tray",
+               policy_grace_admits_reconnect_within_2min_without_tray);
+    runner.run("policy idle expiry cancels grace", policy_idle_expiry_cancels_grace);
+    runner.run("policy activity extends 15min", policy_activity_extends_15min);
+    runner.run("keyboard state and acks are not activity", keyboard_state_and_acks_are_not_activity);
+    runner.run("pairing gate single flight and 60s cooldown", pairing_gate_single_flight_and_60s_cooldown);
+    runner.run("pairing gate cooldowns are bounded", pairing_gate_cooldowns_are_bounded);
+    runner.run("policy record table overflow fails closed", policy_record_table_overflow_fails_closed);
     runner.run("envelope preserves unknown fields", envelope_round_trip_preserves_unknown_fields);
     runner.run("protocol and release security gates accept valid corpora", protocol_mutation_and_release_security_gates_pass_valid_corpora);
     runner.run("release compatibility verifies signed package binding", release_compatibility_and_signed_update_bind_real_package);
