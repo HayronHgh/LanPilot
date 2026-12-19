@@ -154,6 +154,11 @@ struct HostSessionSettings {
     // session at the time.
     DWORD session_id{};
     bool require_console_session{true};
+    // The active console session; empty means WTSGetActiveConsoleSessionId.
+    std::function<DWORD()> console_session;
+    // How long a prompt waits for the user before it counts as a reject.
+    std::chrono::seconds consent_prompt_timeout{host::consent_prompt_timeout};
+    std::chrono::seconds pairing_prompt_timeout{host::pairing_prompt_timeout};
     // Empty: no tray (nobody signed in), so every prompt counts as a reject.
     std::wstring consent_pipe;
     std::vector<platform::windows::OwnedSid> consent_clients;
@@ -473,9 +478,14 @@ enum class ConsentAnswer { accept, accept_always, reject, no_tray, busy, cancell
 // sent to it.
 class ConsentBroker {
 public:
-    ConsentBroker(std::wstring pipe_name, const std::vector<platform::windows::OwnedSid>& clients,
-                  const DWORD session, const bool require_console)
-        : server_(std::move(pipe_name), sids(clients)), session_(session), require_console_(require_console) {}
+    explicit ConsentBroker(const HostSessionSettings& settings)
+        : server_(settings.consent_pipe, sids(settings.consent_clients)), session_(settings.session_id),
+          require_console_(settings.require_console_session), console_(settings.console_session),
+          consent_timeout_(settings.consent_prompt_timeout), pairing_timeout_(settings.pairing_prompt_timeout) {
+        if (!console_) console_ = [] { return WTSGetActiveConsoleSessionId(); };
+        if (consent_timeout_ <= std::chrono::seconds::zero() || pairing_timeout_ <= std::chrono::seconds::zero())
+            throw std::invalid_argument("consent prompts need a positive timeout");
+    }
 
     void on_disconnect(std::function<void()> action) { disconnect_ = std::move(action); }
 
@@ -531,6 +541,13 @@ public:
             std::lock_guard lock(mutex_);
             if (!pipe_) return ConsentAnswer::no_tray;
             if (pending_) return ConsentAnswer::busy;
+            // Ruling 4, again for every prompt: a tray whose session is no
+            // longer the console (switched user, disconnected) is dropped
+            // before it is sent anything.
+            if (!in_session(*pipe_)) {
+                drop_locked();
+                return ConsentAnswer::no_tray;
+            }
             request.id = ++next_id_;
             pending_.emplace(Pending{request.id, {}, false});
             pipe = pipe_;
@@ -550,7 +567,7 @@ public:
             drop(pipe);
             return ConsentAnswer::no_tray;
         }
-        const auto deadline = std::chrono::steady_clock::now() + host::consent_prompt_timeout;
+        const auto deadline = std::chrono::steady_clock::now() + consent_timeout_;
         std::unique_lock lock(mutex_);
         for (;;) {
             if (pending_->reply)
@@ -568,6 +585,7 @@ public:
         std::shared_ptr<platform::windows::SecurePipe> pipe;
         {
             std::lock_guard lock(mutex_);
+            if (pipe_ && !in_session(*pipe_)) drop_locked();  // ruling 4, as for prompts
             pipe = pipe_;
         }
         if (!pipe) return;
@@ -593,8 +611,7 @@ private:
 
     [[nodiscard]] bool in_session(const platform::windows::SecurePipe& client) const noexcept {
         try {
-            return client.client_session_id() == session_ &&
-                   (!require_console_ || WTSGetActiveConsoleSessionId() == session_);
+            return client.client_session_id() == session_ && (!require_console_ || console_() == session_);
         } catch (const std::exception&) {
             return false;
         }
@@ -627,6 +644,9 @@ private:
     platform::windows::SecurePipeServer server_;
     const DWORD session_;
     const bool require_console_;
+    std::function<DWORD()> console_;
+    const std::chrono::seconds consent_timeout_;
+    const std::chrono::seconds pairing_timeout_;
     std::function<void()> disconnect_;
     std::mutex mutex_;
     std::condition_variable changed_;
@@ -794,9 +814,7 @@ public:
                 try {
                     // The tray talks only to a helper it can verify.
                     if (settings_.tray_user) platform::windows::allow_process_verification(*settings_.tray_user);
-                    broker_ = std::make_unique<ConsentBroker>(settings_.consent_pipe, settings_.consent_clients,
-                                                              settings_.session_id,
-                                                              settings_.require_console_session);
+                    broker_ = std::make_unique<ConsentBroker>(settings_);
                     broker_->on_disconnect([this] { disconnect_active(); });
                 } catch (const std::exception& error) {
                     // No tray: every prompt counts as rejected.

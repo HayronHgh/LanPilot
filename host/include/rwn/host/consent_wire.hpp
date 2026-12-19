@@ -36,6 +36,9 @@ inline constexpr std::size_t maximum_consent_frame_bytes = 512;
 // A consent prompt that gets no answer is a reject after this long. The
 // tray's countdown and the helper's wait both use it.
 inline constexpr std::chrono::seconds consent_prompt_timeout{30};
+// The same for a pairing comparison (pairing=true): the length of a pairing
+// attempt, after which the source cools down like after a reject.
+inline constexpr std::chrono::seconds pairing_prompt_timeout{120};
 
 // The pairing comparison: the full 256-bit binding that both devices show,
 // as 16 groups of 2 binding bytes. Each group is 4 lower-case hex digits and

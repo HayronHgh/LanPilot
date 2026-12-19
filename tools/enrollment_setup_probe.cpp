@@ -589,8 +589,12 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
 // The user's side of the consent pipe: answers every request as scripted and
 // records what the helper sent.
 struct ScriptedTray {
-    enum class Answer { accept, accept_always, reject };
+    // hold: record the request and answer it only once the answer changes.
+    enum class Answer { accept, accept_always, reject, hold };
     std::atomic<Answer> answer{Answer::accept};
+    // The helper is expected to close the pipe (ruling 4): not a failure.
+    std::atomic_bool drop_expected{};
+    std::atomic_bool dropped{};
     std::mutex mutex;
     std::vector<rwn::host::ConsentRequest> requests;
     std::vector<rwn::host::SessionNotice> notices;
@@ -608,8 +612,25 @@ struct ScriptedTray {
                 check(pipe != nullptr);
                 signalled = true;
                 connected.set_value();
+                std::vector<rwn::host::ConsentRequest> held;
+                const auto reply = [&](const rwn::host::ConsentRequest& request, const Answer mode) {
+                    pipe->write(rwn::host::encode_consent_message(rwn::host::ConsentReply{
+                        .id = request.id, .accept = mode != Answer::reject,
+                        .always_accept = mode == Answer::accept_always && !request.pairing}));
+                };
                 while (!stop.stop_requested()) {
-                    const auto frame = pipe->read(100ms);
+                    if (const auto mode = answer.load(); mode != Answer::hold) {
+                        for (const auto& request : held) reply(request, mode);
+                        held.clear();
+                    }
+                    std::optional<std::vector<std::byte>> frame;
+                    try {
+                        frame = pipe->read(100ms);
+                    } catch (const std::exception&) {
+                        if (!drop_expected) throw;
+                        dropped = true;
+                        return;
+                    }
                     if (!frame) continue;
                     const auto message = rwn::host::decode_consent_message(*frame);
                     if (const auto* request = std::get_if<rwn::host::ConsentRequest>(&message)) {
@@ -618,9 +639,10 @@ struct ScriptedTray {
                             std::lock_guard lock(mutex);
                             requests.push_back(*request);
                         }
-                        pipe->write(rwn::host::encode_consent_message(rwn::host::ConsentReply{
-                            .id = request->id, .accept = mode != Answer::reject,
-                            .always_accept = mode == Answer::accept_always && !request->pairing}));
+                        if (mode == Answer::hold)
+                            held.push_back(*request);
+                        else
+                            reply(*request, mode);
                     } else if (const auto* notice = std::get_if<rwn::host::SessionNotice>(&message)) {
                         std::lock_guard lock(mutex);
                         notices.push_back(*notice);
@@ -655,6 +677,14 @@ struct ScriptedTray {
         std::lock_guard lock(mutex);
         check(!requests.empty());
         return requests.back();
+    }
+    // Waits until the helper has sent more than `before` requests.
+    void wait_count(const std::size_t before) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+        while (count() <= before) {
+            check(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
     }
     ~ScriptedTray() {
         worker.request_stop();
@@ -747,10 +777,12 @@ int host_session_loopback(const bool capture) {
     std::mutex reload_mutex;
     std::condition_variable reloaded;
     std::optional<std::size_t> served;
+    std::size_t reloads{};
     settings.reloaded = [&](const std::size_t devices) {
         {
             std::lock_guard lock(reload_mutex);
             served = devices;
+            ++reloads;
         }
         reloaded.notify_all();
     };
@@ -758,6 +790,28 @@ int host_session_loopback(const bool capture) {
         std::unique_lock lock(reload_mutex);
         check(reloaded.wait_for(lock, 15s, [&] { return served == devices; }));
     };
+    const auto reload_count = [&] {
+        std::lock_guard lock(reload_mutex);
+        return reloads;
+    };
+    // Waits for a reload after `before` and returns how many it served.
+    const auto wait_reload = [&](const std::size_t before) {
+        std::unique_lock lock(reload_mutex);
+        check(reloaded.wait_for(lock, 15s, [&] { return reloads > before; }));
+        return *served;
+    };
+    // Ruling 4 in the fixture: the console session is scripted.
+    const DWORD own_session = settings.session_id;
+    std::atomic<DWORD> console{own_session};
+    settings.require_console_session = true;
+    settings.console_session = [&] { return console.load(); };
+    // The product's prompt timeouts, shortened with the same order: a pairing
+    // comparison waits longer than a desktop prompt.
+    check(rwn::preview::HostSessionSettings{}.consent_prompt_timeout == rwn::host::consent_prompt_timeout &&
+          rwn::preview::HostSessionSettings{}.pairing_prompt_timeout == rwn::host::pairing_prompt_timeout &&
+          rwn::host::consent_prompt_timeout == 30s && rwn::host::pairing_prompt_timeout == 120s);
+    settings.consent_prompt_timeout = 2s;
+    settings.pairing_prompt_timeout = 6s;
     std::promise<std::pair<std::uint16_t, std::uint16_t>> ready;
     auto ports_ready = ready.get_future();
     settings.ready = [&](const std::uint16_t desktop, const std::uint16_t pairing) {
@@ -948,6 +1002,28 @@ int host_session_loopback(const bool capture) {
             }
         }
 
+        std::size_t devices = 2;
+
+        // Ruling 4 (fix M6): the tray must still be in the active console
+        // session when each prompt is sent. Otherwise it is dropped unasked
+        // and the prompt counts as no tray (no consent cooldown).
+        {
+            scripted.answer = ScriptedTray::Answer::reject;
+            scripted.drop_expected = true;
+            const auto before = scripted.count();
+            console = own_session + 1;
+            expect_end(*b, visual_session_end_rejected);
+            check(scripted.count() == before);
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (!scripted.dropped) {
+                check(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::sleep_for(20ms);
+            }
+            console = own_session;
+        }
+        ScriptedTray tray2;
+        tray2.start(pipe_name);
+
         // R8.7: removing a device stops its next connection at the selector,
         // with no prompt, after one registry reload.
         {
@@ -955,13 +1031,14 @@ int host_session_loopback(const bool capture) {
             check(registry.remove(b->tag()));
             registry.save(registry_path);
         }
-        wait_served(1);
+        wait_served(--devices);
         {
-            const auto before = scripted.count();
+            const auto before = tray2.count();
             reject([&] { static_cast<void>(connect(*b, true)); });
-            check(scripted.count() == before);
+            check(tray2.count() == before);
             ++removed_closed;
         }
+        tray2.stop();
         scripted.stop();
         host_stop.request_stop();
         check(host.get() == 0);
@@ -969,7 +1046,7 @@ int host_session_loopback(const bool capture) {
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
-                  << " busy_while_active=" << (capture ? 1 : 0) << '\n';
+                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1" << '\n';
     } catch (...) {
         stop = true;
         host_stop.request_stop();
