@@ -21,14 +21,20 @@ void rounded(HDC dc, RECT r, int radius, COLORREF fill, COLORREF line) {
     SelectObject(dc, old_brush);
 }
 
+// Ring OUTSIDE the control: 2 DIP outset, 2 DIP wide, in a colour with >= 3:1 against
+// the background beneath (accent where it qualifies, else text colour).
 void focus_ring(HDC dc, RECT r, const Theme& theme, Scale scale) {
-    InflateRect(&r, -scale.px(2), -scale.px(2));
-    SetDCPenColor(dc, theme.dark ? theme.text : theme.accent);
-    const auto old_pen = SelectObject(dc, GetStockObject(DC_PEN));
+    const int outset = scale.px(2), width = std::max(1, scale.px(2));
+    InflateRect(&r, outset, outset);
+    const COLORREF color = contrast_ratio(theme.accent, theme.background) >= 3.0 ? theme.accent : theme.text;
+    const HPEN pen = CreatePen(PS_SOLID, width, color);
+    const auto old_pen = SelectObject(dc, pen);
     const auto old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, scale.px(corner_radius_dip) * 2, scale.px(corner_radius_dip) * 2);
+    const int diameter = (scale.px(corner_radius_dip) + outset) * 2;
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, diameter, diameter);
     SelectObject(dc, old_brush);
     SelectObject(dc, old_pen);
+    DeleteObject(pen);
 }
 }  // namespace
 
@@ -77,12 +83,21 @@ void draw_card(HDC dc, RECT rect, const Theme& theme, Scale scale) {
     rounded(dc, rect, scale.px(corner_radius_dip), theme.surface, theme.border);
 }
 
-void draw_button(HDC dc, RECT rect, std::wstring_view label, ButtonKind kind, bool hot,
-                 bool focused, const Theme& theme, Scale scale) {
+void draw_button(HDC dc, RECT rect, std::wstring_view label, ButtonKind kind, ButtonState state,
+                 const Theme& theme, Scale scale) {
     COLORREF fill = theme.surface, line = theme.border, text_color = theme.text;
     if (kind == ButtonKind::primary) { fill = theme.accent; line = fill; text_color = theme.accent_text; }
     if (kind == ButtonKind::danger) { fill = theme.error; line = fill; text_color = RGB(255, 255, 255); }
-    if (hot) fill = mix(fill, theme.dark ? RGB(255, 255, 255) : RGB(0, 0, 0), kind == ButtonKind::secondary ? 6 : 12);
+    const COLORREF shade = theme.dark ? RGB(255, 255, 255) : RGB(0, 0, 0);
+    if (state.disabled) {
+        fill = line = theme.disabled_fill;
+        text_color = theme.disabled_text;
+    } else if (state.pressed) {
+        fill = kind == ButtonKind::primary ? theme.accent_pressed : mix(fill, shade, 16);
+        if (kind != ButtonKind::secondary) line = fill;
+    } else if (state.hot) {
+        fill = mix(fill, shade, kind == ButtonKind::secondary ? 6 : 12);
+    }
     rounded(dc, rect, scale.px(corner_radius_dip), fill, line);
     RECT inner = rect;
     InflateRect(&inner, -scale.px(grid_dip), 0);
@@ -94,17 +109,34 @@ void draw_button(HDC dc, RECT rect, std::wstring_view label, ButtonKind kind, bo
     SetTextColor(dc, old_color);
     SetBkMode(dc, old_mode);
     SelectObject(dc, old_font);
-    if (focused) focus_ring(dc, rect, theme, scale);
+    if (state.focused && !state.disabled) focus_ring(dc, rect, theme, scale);
 }
 
-void draw_toggle(HDC dc, RECT rect, bool on, bool focused, const Theme& theme, Scale scale) {
+void draw_toggle(HDC dc, RECT rect, bool on, bool focused, bool disabled, const Theme& theme, Scale scale) {
     const int height = rect.bottom - rect.top;
-    rounded(dc, rect, height / 2, on ? theme.accent : theme.border, on ? theme.accent : theme.muted);
+    const COLORREF track = disabled ? theme.disabled_fill : on ? theme.accent : theme.border;
+    const COLORREF edge = disabled ? theme.disabled_fill : on ? theme.accent : theme.muted;
+    rounded(dc, rect, height / 2, track, edge);
     const int pad = scale.px(3), knob = height - pad * 2;
     const int left = on ? rect.right - pad - knob : rect.left + pad;
     RECT k{left, rect.top + pad, left + knob, rect.top + pad + knob};
-    rounded(dc, k, knob / 2, on ? theme.accent_text : theme.background, on ? theme.accent_text : theme.muted);
-    if (focused) focus_ring(dc, rect, theme, scale);
+    const COLORREF knob_color = disabled ? theme.disabled_text : on ? theme.accent_text : theme.background;
+    rounded(dc, k, knob / 2, knob_color, disabled ? theme.disabled_text : on ? theme.accent_text : theme.muted);
+    if (focused && !disabled) focus_ring(dc, rect, theme, scale);
+}
+
+bool fits(HDC dc, std::wstring_view value, const FitSpec& spec, Scale scale) {
+    const HFONT use = font(scale, spec.dip_size, spec.weight);
+    const int width = scale.px(spec.width_dip);
+    if (spec.max_lines <= 1) return measure_text(dc, use, value).cx <= width;
+    const auto old = SelectObject(dc, use);
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc, &metrics);
+    RECT box{0, 0, width, 0};
+    DrawTextW(dc, value.data(), static_cast<int>(value.size()), &box,
+              DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT);
+    SelectObject(dc, old);
+    return box.right <= width && box.bottom <= metrics.tmHeight * spec.max_lines;
 }
 
 void draw_status_dot(HDC dc, RECT rect, COLORREF color) {

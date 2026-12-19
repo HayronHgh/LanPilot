@@ -3544,7 +3544,7 @@ int check_ui_kit() {
         if (!condition) { ok = false; std::printf("ui_kit FAIL: %s\n", what); }
     };
     // R1.2: WCAG AA (4.5:1) for every text pair, both themes.
-    for (const Theme& t : {Theme::light(), Theme::darkTheme(), Theme::legacy_setup()}) {
+    for (const Theme& t : {Theme::light(), Theme::dark_theme(), Theme::legacy_setup()}) {
         const char* name = t.dark ? "dark" : "light";
         expect(contrast_ratio(t.text, t.background) >= 4.5, name);
         expect(contrast_ratio(t.text, t.surface) >= 4.5, name);
@@ -3554,7 +3554,30 @@ int check_ui_kit() {
         expect(contrast_ratio(t.accent, t.background) >= 4.5, name);
         expect(contrast_ratio(RGB(255, 255, 255), t.error) >= 4.5, name);
     }
-    const auto light = Theme::light(), dark = Theme::darkTheme();
+    const auto light = Theme::light(), dark = Theme::dark_theme(), legacy = Theme::legacy_setup();
+    // I2: status TEXT roles reach 4.5:1 on background and surface (dots are always paired with text).
+    for (const Theme* tp : {&light, &dark, &legacy}) {
+        for (const COLORREF c : {tp->online_text, tp->offline_text, tp->error_text}) {
+            expect(contrast_ratio(c, tp->background) >= 4.5, "status text on background");
+            expect(contrast_ratio(c, tp->surface) >= 4.5, "status text on surface");
+        }
+    }
+    // I4/R1.5: legacy_setup pins setup.cpp's colours.
+    expect(legacy.background == RGB(255, 255, 255) && legacy.surface == RGB(245, 247, 250) &&
+           legacy.text == RGB(22, 36, 57) && legacy.muted == RGB(68, 83, 105) &&
+           legacy.accent == RGB(30, 64, 112) && legacy.accent_pressed == RGB(21, 47, 83) &&
+           legacy.disabled_fill == RGB(220, 226, 235) && legacy.disabled_text == RGB(91, 105, 126) &&
+           legacy.error == RGB(170, 45, 45) && legacy.online == RGB(28, 112, 78), "legacy_setup pins setup.cpp colours");
+    for (const UINT dpi : {96u, 144u, 192u}) {
+        const Scale scale{dpi};
+        LOGFONTW lf{};
+        const std::pair<FontRole, int> roles[] = {{FontRole::heading, 28}, {FontRole::body, 16}, {FontRole::small, 13}};
+        for (const auto& [role, size] : roles) {
+            GetObjectW(font(scale, role), sizeof(lf), &lf);
+            expect(lf.lfHeight == -scale.px(size), "font role size matches setup.cpp");
+        }
+        expect(GetObjectW(font(scale, FontRole::heading), sizeof(lf), &lf) && lf.lfWeight == FW_SEMIBOLD, "heading weight");
+    }
     expect(light.accent == RGB(0x25, 0x63, 0xEB) && dark.accent == RGB(0x60, 0xA5, 0xFA), "accent");
     expect(light.online == RGB(0x16, 0xA3, 0x4A) && light.offline == RGB(0x9C, 0xA3, 0xAF) &&
            light.error == RGB(0xDC, 0x26, 0x26), "status colors");
@@ -3595,20 +3618,83 @@ int check_ui_kit() {
     const auto old_bitmap = SelectObject(dc, bitmap);
     for (const UINT dpi : {96u, 144u, 192u}) {
         const Scale scale{dpi};
+        // I3/G3: every key, both languages, boxed by the width its role implies.
+        // Role -> box (DIP): button 96 min (label width 80 after 8+8 padding), may grow to 160
+        // (pairing_match only needs the grown one); tab label 240; section title 360 @16 semibold;
+        // row label / link / checkbox 360 @14; tray menu item 240; consent title wraps in 360 (2 lines);
+        // controlled bar one line in 360 with an 11-character device name.
         for (const Language language : {Language::zh_tw, Language::en}) {
-            RECT button{scale.px(8), scale.px(8), scale.px(8) + scale.px(96), scale.px(8) + scale.px(32)};
-            for (const Str key : {Str::connect, Str::pair, Str::consent_accept, Str::consent_deny,
-                                  Str::controlled_disconnect, Str::pairing_cancel}) {
-                const auto size_text = measure_text(dc, font(scale, 14, FW_SEMIBOLD), text(key, language));
-                expect(size_text.cx <= button.right - button.left - scale.px(16) &&
-                       size_text.cy <= button.bottom - button.top, "button label fits 96x32 DIP");
+            for (std::size_t i = 0; i < string_count; ++i) {
+                const auto key = static_cast<Str>(i);
+                std::wstring value(text(key, language));
+                FitSpec spec{};
+                switch (key) {
+                    case Str::connect: case Str::pair: case Str::consent_deny: case Str::consent_accept:
+                    case Str::controlled_disconnect: case Str::pairing_cancel:
+                        spec = {80, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::pairing_match: spec = {144, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::tab_connect: case Str::tab_this: spec = {240, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::section_my_devices: case Str::section_nearby: spec = {360, 16, FW_SEMIBOLD, 1}; break;
+                    case Str::add_by_address: case Str::allow_remote: case Str::trusted_devices:
+                    case Str::always_accept: case Str::keyboard_mouse: case Str::sound:
+                    case Str::share_system_audio: case Str::consent_always: spec = {360, 14, FW_NORMAL, 1}; break;
+                    case Str::tray_quit: spec = {240, 14, FW_NORMAL, 1}; break;
+                    case Str::consent_title: value = format(key, L"DESKTOP-ABC"); spec = {360, 16, FW_SEMIBOLD, 2}; break;
+                    case Str::controlled_bar: value = format(key, L"DESKTOP-ABC"); spec = {360, 14, FW_SEMIBOLD, 1}; break;
+                    default: expect(false, "string key has no layout role in the probe"); continue;
+                }
+                if (!fits(dc, value, spec, scale)) {
+                    expect(false, "string clipped in its role box");
+                    std::printf("  clipped: key=%zu lang=%s dpi=%u\n", i, language == Language::en ? "en" : "zh-TW", dpi);
+                }
             }
         }
         RECT r{scale.px(8), scale.px(8), scale.px(96), scale.px(40)};
-        draw_button(dc, r, text(Str::connect, Language::zh_tw), ButtonKind::primary, false, false, light, scale);
+        draw_button(dc, r, text(Str::connect, Language::zh_tw), ButtonKind::primary, ButtonState{}, light, scale);
         expect(GetPixel(dc, r.left + scale.px(12), r.top + scale.px(4)) == light.accent, "primary fill is accent");
+        for (const Theme* tp : {&light, &legacy}) {
+            draw_button(dc, r, L"x", ButtonKind::primary, ButtonState{.pressed = true}, *tp, scale);
+            expect(GetPixel(dc, r.left + scale.px(12), r.top + scale.px(4)) == tp->accent_pressed, "pressed fill");
+            draw_button(dc, r, L"x", ButtonKind::primary, ButtonState{.disabled = true}, *tp, scale);
+            expect(GetPixel(dc, r.left + scale.px(12), r.top + scale.px(4)) == tp->disabled_fill, "disabled fill");
+        }
         draw_card(dc, r, light, scale);
         expect(GetPixel(dc, r.left + scale.px(40), r.top + scale.px(16)) == light.surface, "card fill is surface");
+    }
+    // C1 (G5): the focus ring sits OUTSIDE every control and has >= 3:1 against the background.
+    for (const Theme* theme_ptr : {&light, &dark}) {
+        const Theme& t = *theme_ptr;
+        for (const UINT dpi : {96u, 144u, 192u}) {
+            const Scale scale{dpi};
+            const auto ring_visible = [&](RECT r, const char* what) {
+                const int x = (r.left + r.right) / 2;
+                bool seen = false;
+                for (int y = r.top - scale.px(4); y < r.top; ++y)
+                    seen = seen || contrast_ratio(GetPixel(dc, x, y), t.background) >= 3.0;
+                expect(seen, what);
+            };
+            for (const ButtonKind kind : {ButtonKind::primary, ButtonKind::secondary, ButtonKind::danger}) {
+                SetDCBrushColor(dc, t.background);
+                RECT all{0, 0, 800, 400};
+                FillRect(dc, &all, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                const RECT r{scale.px(24), scale.px(24), scale.px(24) + scale.px(96), scale.px(24) + scale.px(32)};
+                draw_button(dc, r, text(Str::connect, Language::en), kind, ButtonState{.focused = true}, t, scale);
+                ring_visible(r, "focus ring visible outside button");
+            }
+            for (const bool on : {false, true}) {
+                SetDCBrushColor(dc, t.background);
+                RECT all{0, 0, 800, 400};
+                FillRect(dc, &all, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                const RECT r{scale.px(24), scale.px(24), scale.px(24) + scale.px(44), scale.px(24) + scale.px(24)};
+                draw_toggle(dc, r, on, true, false, t, scale);
+                ring_visible(r, "focus ring visible outside toggle");
+            }
+        }
+    }
+    {   // fits() really detects clipping.
+        const Scale s{96};
+        expect(!fits(dc, text(Str::tab_connect, Language::zh_tw), {20, 14, FW_SEMIBOLD, 1}, s), "fits rejects a 20 DIP box");
+        expect(!fits(dc, L"WWWWWWWWWW WWWWWWWWWW WWWWWWWWWW WWWWWWWWWW", {100, 14, FW_NORMAL, 1}, s), "fits rejects overflow");
     }
     const auto gdi_before = [] { return GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS); };
     for (const UINT dpi : {96u, 144u, 192u}) { font(Scale{dpi}, 14, FW_NORMAL); font(Scale{dpi}, 14, FW_SEMIBOLD); }  // warm the cache
@@ -3618,8 +3704,8 @@ int check_ui_kit() {
         const Scale scale{static_cast<UINT>(96 + 48 * (i % 3))};
         RECT r{scale.px(8), scale.px(8), scale.px(96), scale.px(40)};
         const std::wstring_view label = text(Str::connect, (i & 2) ? Language::en : Language::zh_tw);
-        draw_button(dc, r, label, static_cast<ButtonKind>(i % 3), i % 5 == 0, i % 7 == 0, t, scale);
-        draw_toggle(dc, {scale.px(120), scale.px(8), scale.px(164), scale.px(32)}, i & 1, i % 11 == 0, t, scale);
+        draw_button(dc, r, label, static_cast<ButtonKind>(i % 3), ButtonState{.hot = i % 5 == 0, .pressed = i % 13 == 0, .disabled = i % 17 == 0, .focused = i % 7 == 0}, t, scale);
+        draw_toggle(dc, {scale.px(120), scale.px(8), scale.px(164), scale.px(32)}, i & 1, i % 11 == 0, i % 19 == 0, t, scale);
         draw_card(dc, {scale.px(8), scale.px(60), scale.px(300), scale.px(120)}, t, scale);
         draw_status_dot(dc, {scale.px(200), scale.px(10), scale.px(210), scale.px(20)}, t.online);
         draw_text(dc, {scale.px(8), scale.px(130), scale.px(100), scale.px(150)}, label, font(scale, 14, FW_NORMAL), t.text);

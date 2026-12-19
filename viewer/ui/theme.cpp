@@ -10,20 +10,27 @@ namespace rwn::ui {
 Theme Theme::light() {
     return {RGB(255, 255, 255), RGB(243, 244, 246), RGB(17, 24, 39), RGB(75, 85, 99),
             RGB(0x25, 0x63, 0xEB), RGB(255, 255, 255), RGB(209, 213, 219),
-            RGB(0x16, 0xA3, 0x4A), RGB(0x9C, 0xA3, 0xAF), RGB(0xDC, 0x26, 0x26), false};
+            RGB(0x16, 0xA3, 0x4A), RGB(0x9C, 0xA3, 0xAF), RGB(0xDC, 0x26, 0x26),
+            RGB(0x15, 0x80, 0x3D), RGB(0x4B, 0x55, 0x63), RGB(0xB9, 0x1C, 0x1C),
+            RGB(0x1D, 0x4E, 0xD8), RGB(0xE5, 0xE7, 0xEB), RGB(0x6B, 0x72, 0x80), false};
 }
 
-Theme Theme::darkTheme() {
+Theme Theme::dark_theme() {
     return {RGB(17, 24, 39), RGB(31, 41, 55), RGB(243, 244, 246), RGB(156, 163, 175),
             RGB(0x60, 0xA5, 0xFA), RGB(11, 18, 32), RGB(55, 65, 81),
-            RGB(0x16, 0xA3, 0x4A), RGB(0x9C, 0xA3, 0xAF), RGB(0xDC, 0x26, 0x26), true};
+            RGB(0x16, 0xA3, 0x4A), RGB(0x9C, 0xA3, 0xAF), RGB(0xDC, 0x26, 0x26),
+            RGB(0x4A, 0xDE, 0x80), RGB(0x9C, 0xA3, 0xAF), RGB(0xF8, 0x71, 0x71),
+            RGB(0x3B, 0x82, 0xF6), RGB(0x37, 0x41, 0x51), RGB(0x9C, 0xA3, 0xAF), true};
 }
 
-// setup.cpp today: white page, #F5F7FA footer, navy mark/buttons, slate text.
+// setup.cpp today: white page, #F5F7FA footer, navy mark/buttons (pressed 21,47,83),
+// disabled 220,226,235 / 91,105,126, slate text, green/red status text.
 Theme Theme::legacy_setup() {
     return {RGB(255, 255, 255), RGB(245, 247, 250), RGB(22, 36, 57), RGB(68, 83, 105),
             RGB(30, 64, 112), RGB(255, 255, 255), RGB(220, 226, 235),
-            RGB(28, 112, 78), RGB(91, 105, 126), RGB(170, 45, 45), false};
+            RGB(28, 112, 78), RGB(91, 105, 126), RGB(170, 45, 45),
+            RGB(28, 112, 78), RGB(91, 105, 126), RGB(170, 45, 45),
+            RGB(21, 47, 83), RGB(220, 226, 235), RGB(91, 105, 126), false};
 }
 
 Theme Theme::current() {
@@ -31,7 +38,7 @@ Theme Theme::current() {
     const auto status = RegGetValueW(HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
         L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size);
-    return (status == ERROR_SUCCESS && value == 0) ? darkTheme() : light();
+    return (status == ERROR_SUCCESS && value == 0) ? dark_theme() : light();
 }
 
 bool is_theme_change(UINT message, LPARAM lparam) {
@@ -85,6 +92,7 @@ HFONT font(Scale scale, int dip_size, int weight) {
     if (const auto it = cache.find(key); it != cache.end()) return it->second;
     HFONT created = CreateFontW(-scale.px(dip_size), 0, 0, 0, weight, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, font_face());
+    if (!created) return static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));  // never cached
     cache.emplace(key, created);
     return created;
 }
@@ -100,4 +108,15 @@ double contrast_ratio(COLORREF a, COLORREF b) {
     return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
 }
 
+}  // namespace rwn::ui
+
+namespace rwn::ui {
+HFONT font(Scale scale, FontRole role) {
+    switch (role) {
+        case FontRole::heading: return font(scale, 28, FW_SEMIBOLD);
+        case FontRole::small: return font(scale, 13, FW_NORMAL);
+        case FontRole::body: break;
+    }
+    return font(scale, 16, FW_NORMAL);
+}
 }  // namespace rwn::ui

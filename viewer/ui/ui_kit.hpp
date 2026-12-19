@@ -11,11 +11,15 @@ namespace rwn::ui {
 struct Theme {
     COLORREF background{}, surface{}, text{}, muted{}, accent{}, accent_text{}, border{},
         online{}, offline{}, error{};
+    // Status TEXT roles (>= 4.5:1 on background and surface). The raw online/offline/error
+    // colours above are the spec's exact values and are for dots/fills only.
+    COLORREF online_text{}, offline_text{}, error_text{};
+    COLORREF accent_pressed{}, disabled_fill{}, disabled_text{};
     bool dark{};
     static Theme current();                // re-reads AppsUseLightTheme every call
     static Theme light();
-    static Theme darkTheme();
-    static Theme legacy_setup();           // the look setup.cpp has today (R1.5)
+    static Theme dark_theme();
+    static Theme legacy_setup();           // the colours setup.cpp has today (R1.5)
 };
 
 // True for the WM_SETTINGCHANGE that announces a light/dark switch ("ImmersiveColorSet").
@@ -38,16 +42,28 @@ void release_fonts();
 
 double contrast_ratio(COLORREF a, COLORREF b); // WCAG 2.x relative-luminance ratio
 
-enum class ButtonKind { primary, secondary, danger };
+// Kit rule (status colours): online/offline/error dots and fills use the spec colours
+// as given, which do not reach 3:1 everywhere. A status dot must therefore ALWAYS be
+// paired with a text label, drawn in the matching *_text role, never colour alone.
+enum class FontRole { heading, body, small };   // setup.cpp's 28 / 16 / 13 px Segoe UI
+HFONT font(Scale scale, FontRole role);
 
-void draw_button(HDC dc, RECT rect, std::wstring_view label, ButtonKind kind, bool hot,
-                 bool focused, const Theme& theme, Scale scale);
-void draw_toggle(HDC dc, RECT rect, bool on, bool focused, const Theme& theme, Scale scale);
+enum class ButtonKind { primary, secondary, danger };
+struct ButtonState { bool hot = false, pressed = false, disabled = false, focused = false; };
+
+// The focus ring is drawn OUTSIDE `rect` (2 DIP outset, 2 DIP wide): callers keep 4 DIP free.
+void draw_button(HDC dc, RECT rect, std::wstring_view label, ButtonKind kind, ButtonState state,
+                 const Theme& theme, Scale scale);
+void draw_toggle(HDC dc, RECT rect, bool on, bool focused, bool disabled, const Theme& theme, Scale scale);
 void draw_card(HDC dc, RECT rect, const Theme& theme, Scale scale);
 void draw_status_dot(HDC dc, RECT rect, COLORREF color);
 // Single-line text, left aligned, vertically centred, trailing ellipsis.
 void draw_text(HDC dc, RECT rect, std::wstring_view text, HFONT font, COLORREF color);
 SIZE measure_text(HDC dc, HFONT font, std::wstring_view text);
 
-}  // namespace rwn::ui
+// G3: does `text` fit a box `width_dip` wide in at most `max_lines` lines (word/char wrap
+// when max_lines > 1) at this scale, font size and weight?
+struct FitSpec { int width_dip; int dip_size; int weight; int max_lines = 1; };
+bool fits(HDC dc, std::wstring_view text, const FitSpec& spec, Scale scale);
 
+}  // namespace rwn::ui
