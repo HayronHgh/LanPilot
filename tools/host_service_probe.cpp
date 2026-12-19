@@ -8,7 +8,8 @@
 //                                               production service is installed
 //
 // The unelevated part never touches the service control manager, the
-// firewall, HKLM or the event log.
+// firewall, HKLM or the event log (it creates and removes one scratch key
+// under HKCU\Software).
 #include "../desktop-agent/windows_host_session.hpp"
 
 #include "rwn/platform/windows/desktop_runtime.hpp"
@@ -643,6 +644,53 @@ RuleView read_rule(const std::wstring& name) {
     return view;
 }
 
+// ---- event source registration (Task 9 fix M2) -----------------------------------
+
+// The undo of a newly created event source key is registered before any of
+// its values is written, so a failure after the create cannot leave it
+// behind; an existing key registers none. Run under HKCU (a scratch key),
+// never HKLM.
+void event_source_undo_registered_at_create() {
+    const auto scratch = L"Software\\LanPilot.Probe." + std::to_wstring(GetCurrentProcessId());
+    const auto path = scratch + L"\\Source";
+    const auto values = [&] {
+        HKEY key{};
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return -1;
+        DWORD count{};
+        const auto status =
+            RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &count, nullptr, nullptr,
+                             nullptr, nullptr);
+        RegCloseKey(key);
+        return status == ERROR_SUCCESS ? static_cast<int>(count) : -1;
+    };
+    struct Cleanup {
+        std::wstring key;
+        ~Cleanup() {
+            RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
+            RegDeleteKeyW(HKEY_CURRENT_USER, key.c_str());
+        }
+    } cleanup{scratch};
+    int undo = 0;
+    int values_at_undo = -2;
+    win::detail::register_event_source_key(HKEY_CURRENT_USER, path, [&] {
+        ++undo;
+        values_at_undo = values();
+    });
+    check(undo == 1 && values_at_undo == 0);
+    check(values() >= 1);
+    // Already there: nothing to undo.
+    win::detail::register_event_source_key(HKEY_CURRENT_USER, path, [&] { ++undo; });
+    check(undo == 1);
+    // A failure in the undo registration itself still fails the call.
+    check(RegDeleteKeyW(HKEY_CURRENT_USER, path.c_str()) == ERROR_SUCCESS);
+    check(!error_of([&] {
+              win::detail::register_event_source_key(HKEY_CURRENT_USER, path,
+                                                     [] { throw std::runtime_error("injected failure"); });
+          }).empty());
+    // ... and removes the key it created, since nothing else will.
+    check(values() == -1);
+}
+
 // ---- the protected program folder (Task 9 fix I2) --------------------------------
 
 void program_folder() {
@@ -766,8 +814,10 @@ int main(const int argc, char** argv) {
         stage("helper pipe policy", helper_pipe_policy);
         stage("desktop following", desktop_following);
         stage("program folder", program_folder);
+        stage("event source undo", event_source_undo_registered_at_create);
         std::cout << "host_service_probe=PASS fixed_strings=1 management_console_only=1 "
-                     "helper_policy_over_pipe=1 desktop_following=1 program_folder=1\n";
+                     "helper_policy_over_pipe=1 desktop_following=1 program_folder=1 "
+                     "event_source_undo_at_create=1\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "host service probe: " << error.what() << '\n';

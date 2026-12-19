@@ -295,14 +295,32 @@ void delete_value(const HKEY root, const std::wstring& path, const wchar_t* valu
         fail("registry value not deleted", static_cast<DWORD>(status));
 }
 
-// Returns true when it created the key.
-bool register_event_source(const detail::HostServiceNames& names) {
+// `created` registers the undo, called as soon as the key is newly created.
+void register_event_source(const detail::HostServiceNames& names, const std::function<void()>& created) {
+    detail::register_event_source_key(HKEY_LOCAL_MACHINE, event_source_key(names), created);
+}
+
+}  // namespace
+
+namespace detail {
+
+void register_event_source_key(const HKEY root, const std::wstring& path, const std::function<void()>& created) {
     RegistryKey key;
     DWORD disposition{};
-    const auto path = event_source_key(names);
-    auto status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key.value,
-                                  &disposition);
+    auto status =
+        RegCreateKeyExW(root, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key.value, &disposition);
     if (status != ERROR_SUCCESS) fail("event source not registered", static_cast<DWORD>(status));
+    // M2: the undo of a new key is in place before anything else can fail.
+    if (disposition == REG_CREATED_NEW_KEY && created) {
+        try {
+            created();
+        } catch (const std::exception&) {
+            // No undo could be registered: remove the key here, then fail.
+            RegCloseKey(std::exchange(key.value, nullptr));
+            static_cast<void>(RegDeleteKeyW(root, path.c_str()));
+            throw;
+        }
+    }
     // The .NET message file renders every id as its inserted string.
     wchar_t windows[MAX_PATH]{};
     const auto length = GetSystemWindowsDirectoryW(windows, MAX_PATH);
@@ -322,8 +340,11 @@ bool register_event_source(const detail::HostServiceNames& names) {
     status = RegSetValueExW(key.value, L"TypesSupported", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&types),
                             sizeof(types));
     if (status != ERROR_SUCCESS) fail("event source not registered", static_cast<DWORD>(status));
-    return disposition == REG_CREATED_NEW_KEY;
 }
+
+}  // namespace detail
+
+namespace {
 
 void unregister_event_source(const detail::HostServiceNames& names) {
     const auto status = RegDeleteTreeW(HKEY_LOCAL_MACHINE, event_source_key(names).c_str());
@@ -963,7 +984,7 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
     if (install_program_files(agent_exe, program)) rollback.add([program] { remove_program_files(program); });
     step("program_files");
 
-    if (register_event_source(names)) rollback.add([names] { unregister_event_source(names); });
+    register_event_source(names, [&] { rollback.add([names] { unregister_event_source(names); }); });
     step("event_source");
 
     const auto command = service_command_line(program / agent_exe.filename(), names);

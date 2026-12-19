@@ -149,6 +149,11 @@ int run_host_service(const HostServiceNames& names);
 [[nodiscard]] std::wstring format_host_event(HostEvent event, std::wstring_view device, std::wstring_view detail);
 // The source report_host_event writes as (the running service's).
 void set_host_event_source(std::wstring_view source);
+// Creates or updates the event source key `path` under `root` (the service:
+// HKLM\...\EventLog\Application\<source>). When it creates the key, it
+// calls `created` (which registers the undo) before writing any value; if
+// that throws, it deletes the key and rethrows.
+void register_event_source_key(HKEY root, const std::wstring& path, const std::function<void()>& created);
 // The friendly name of the first adapter whose description contains
 // "Tailscale" (any case), from (description, friendly name) pairs.
 [[nodiscard]] std::optional<std::wstring> tailscale_interface(
