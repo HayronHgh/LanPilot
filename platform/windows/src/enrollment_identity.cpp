@@ -68,7 +68,7 @@ bool chain(PCCERT_CONTEXT leaf,PCCERT_CONTEXT root,const e::Bytes& crl,bool serv
     return CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL,result,&policy,&status) && status.dwError==0;
 }
 std::wstring key_name(const e::KeyReference& reference){const auto n=e::key_reference_name(reference);return {n.begin(),n.end()};}
-bool provider_matches(PCCERT_CONTEXT cert,const e::KeyReference& reference){
+bool provider_matches(PCCERT_CONTEXT cert,const e::KeyReference& reference,bool* legacy=nullptr){
     DWORD size{};if(!CertGetCertificateContextProperty(cert,CERT_KEY_PROV_INFO_PROP_ID,nullptr,&size) || size<sizeof(CRYPT_KEY_PROV_INFO) || size>16384)return false;
     std::vector<BYTE> bytes(size);if(!CertGetCertificateContextProperty(cert,CERT_KEY_PROV_INFO_PROP_ID,bytes.data(),&size))return false;
     const auto* info=reinterpret_cast<const CRYPT_KEY_PROV_INFO*>(bytes.data());
@@ -77,8 +77,19 @@ bool provider_matches(PCCERT_CONTEXT cert,const e::KeyReference& reference){
         if(!pointer || address<begin || address-begin>size || (address-begin)%alignof(wchar_t)!=0)return false;
         const auto available=(size-(address-begin))/sizeof(wchar_t);return expected.size()<available && pointer[expected.size()]==0 && std::equal(expected.begin(),expected.end(),pointer);
     };
-    return info->dwProvType==0 && info->dwFlags==0 && info->cProvParam==0 && info->dwKeySpec==CERT_NCRYPT_KEY_SPEC &&
+    if (legacy) *legacy = info->dwKeySpec == CERT_NCRYPT_KEY_SPEC;
+    return info->dwProvType==0 && info->dwFlags==0 && info->cProvParam==0 &&
+        (info->dwKeySpec==0 || info->dwKeySpec==CERT_NCRYPT_KEY_SPEC) &&
         text(info->pwszProvName,MS_KEY_STORAGE_PROVIDER) && text(info->pwszContainerName,key_name(reference));
+}
+bool set_cng_binding(PCCERT_CONTEXT cert, const e::KeyReference& reference) {
+    auto container = key_name(reference);
+    CRYPT_KEY_PROV_INFO info{};
+    info.pwszContainerName = container.data();
+    info.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
+    // A persisted CNG key has no legacy key spec. CERT_NCRYPT_KEY_SPEC is
+    // an acquisition result, not the key spec Schannel should use to open it.
+    return CertSetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, 0, &info) != FALSE;
 }
 bool possession(PCCERT_CONTEXT cert,const e::PublicKey& expected){
     HCRYPTPROV_OR_NCRYPT_KEY_HANDLE handle{};DWORD specification{};BOOL caller_free{};
@@ -152,7 +163,13 @@ public:
     }
     bool ready(const e::AssociatedIdentity& r)override{
         try {auto keys=enrollment_key_store();auto key=keys->open(r.key);if(!key || key->public_key()!=r.subject_key)return false;
-            auto cert=find(r.native_reference);if(!cert)return false;Certificate owned(cert);return matches(cert,r) && CertVerifyTimeValidity(nullptr,cert->pCertInfo)==0 && possession(cert,r.subject_key);}
+            auto cert=find(r.native_reference);if(!cert)return false;Certificate owned(cert);
+            bool legacy{};
+            if (!matches(cert,r,&legacy) || CertVerifyTimeValidity(nullptr,cert->pCertInfo)!=0 ||
+                !possession(cert,r.subject_key)) return false;
+            // Repair only the exact enrolled certificate after proving that
+            // the existing association owns the expected non-exportable key.
+            return !legacy || (set_cng_binding(cert,r.key) && possession(cert,r.subject_key));}
         catch(...){return false;}
     }
     bool remove_created(const e::AssociatedIdentity& r)override{
@@ -167,8 +184,7 @@ private:
         live();e::AssociatedIdentity receipt{ref,key,core::sha256(encoded(local)),ip,reference(local),e::Bytes(encoded(local).begin(),encoded(local).end()),false};
         auto current=find(receipt.native_reference);
         if(current){Certificate existing(current);require(matches(existing.value,receipt) && possession(existing.value,receipt.subject_key));live();return receipt;}
-        auto container=key_name(ref);CRYPT_KEY_PROV_INFO info{};info.pwszContainerName=container.data();info.pwszProvName=const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);info.dwKeySpec=CERT_NCRYPT_KEY_SPEC;
-        require(CertSetCertificateContextProperty(local,CERT_KEY_PROV_INFO_PROP_ID,0,&info) && provider_matches(local,ref) && possession(local,receipt.subject_key));live();
+        require(set_cng_binding(local,ref) && provider_matches(local,ref) && possession(local,receipt.subject_key));live();
         PCCERT_CONTEXT added{};require(CertAddCertificateContextToStore(open_store(),local,CERT_STORE_ADD_NEW,&added));Certificate held(added);receipt.created=true;
         try{require(matches(added,receipt) && possession(added,receipt.subject_key));live();}catch(...){CertDeleteCertificateFromStore(CertDuplicateCertificateContext(added));throw;}return receipt;
     }
@@ -182,10 +198,10 @@ private:
         CRYPT_HASH_BLOB blob{20,reinterpret_cast<BYTE*>(const_cast<std::byte*>(hash.data()))};
         return CertFindCertificateInStore(store_,X509_ASN_ENCODING,0,CERT_FIND_SHA1_HASH,&blob,nullptr);
     }
-    bool matches(PCCERT_CONTEXT cert,const e::AssociatedIdentity& r){
+    bool matches(PCCERT_CONTEXT cert,const e::AssociatedIdentity& r,bool* legacy=nullptr){
         if(r.key.purpose!=e::KeyPurpose::server && r.key.purpose!=e::KeyPurpose::client)return false;
         e::require_identity_certificate_profile(encoded(cert),r.key.purpose,r.server_ipv4);
-        return std::ranges::equal(encoded(cert),r.certificate_der) && core::sha256(encoded(cert))==r.certificate_sha256 && point(cert)==r.subject_key && provider_matches(cert,r.key);
+        return std::ranges::equal(encoded(cert),r.certificate_der) && core::sha256(encoded(cert))==r.certificate_sha256 && point(cert)==r.subject_key && provider_matches(cert,r.key,legacy);
     }
     HCERTSTORE store_{};
 };

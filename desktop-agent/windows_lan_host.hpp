@@ -121,6 +121,7 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
     std::mutex mutex;
     std::condition_variable changed;
     std::optional<FrameCommitAck> expected_ack;
+    std::uint64_t acknowledged_frames{};
     bool recover = true;
     bool closed = false;
     std::exception_ptr control_error;
@@ -174,7 +175,8 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
                             throw std::invalid_argument("cross-session Windows framebuffer ACK");
                         if (expected_ack && ack.frame_id == expected_ack->frame_id &&
                             ack.representation_epoch == expected_ack->representation_epoch) {
-                            recover |= (ack != *expected_ack);
+                            if (ack == *expected_ack) ++acknowledged_frames;
+                            else recover = true;
                             expected_ack.reset();
                         }
                     }
@@ -312,7 +314,7 @@ inline int serve_windows_lan_session(platform::windows::SchannelDesktopListener&
     }
     stop_reader();
     std::cerr << "Windows desktop session snapshots=" << snapshots << " rects=" << rectangles
-              << " cursor_messages=" << cursor_messages << '\n';
+              << " cursor_messages=" << cursor_messages << " acknowledged_frames=" << acknowledged_frames << '\n';
     if (control_error) std::rethrow_exception(control_error);
     return 0;
 }
@@ -325,17 +327,18 @@ inline int stream_windows_lan(const platform::windows::SchannelDesktopServerOpti
     return serve_windows_lan_session(listener, interactive, {}, std::chrono::minutes{2}, allow_audio);
 }
 
-inline int stream_paired_windows_lan(const bool interactive, const bool allow_audio,
-                                    core::CancellationToken host_stop = {},
-                                    const std::function<void(std::string_view)>& ready = {}) {
+template<class OpenJournal>
+int stream_windows_lan_with_pairing(const bool interactive, const bool allow_audio,
+    core::CancellationToken host_stop, OpenJournal open_journal,
+    const std::uint16_t status_port,
+    const std::function<void(std::string_view, std::uint16_t)>& ready) {
     namespace win = platform::windows;
     namespace e = core::enrollment;
     namespace tcp = platform::enrollment;
     using namespace std::chrono_literals;
-    constexpr auto slot = win::EnrollmentSlot::windows_host;
     const auto now = [] { return std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()); };
     const auto saved = [&] {
-        auto file = win::enrollment_journal(slot);
+        auto file = open_journal();
         auto verifier = win::enrollment_pairing_verifier();
         auto record = e::DurablePairing::inspect(*file, *verifier);
         if (!record || record->staged.role != e::PairRole::host ||
@@ -347,7 +350,7 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
     const auto address = saved.transcript.host.desktop_ipv4;
     const auto port = saved.transcript.host.desktop_port;
     const auto renew = [&] {
-        auto file = win::enrollment_journal(slot);
+        auto file = open_journal();
         auto keys = win::enrollment_key_store();
         auto identities = win::enrollment_identity_store();
         auto verifier = win::enrollment_pairing_verifier();
@@ -375,7 +378,7 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
         if (!ip.empty()) ip += '.';
         ip += std::to_string(std::to_integer<unsigned>(octet));
     }
-    auto status_listener = tcp::listen(address, tcp::pairing_port);
+    auto status_listener = tcp::listen(address, status_port);
     win::SchannelDesktopListener desktop_listener(credentials, ip, port);
     std::mutex status_mutex;
     std::atomic_bool cancelled{};
@@ -395,7 +398,7 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
                     std::lock_guard lock(status_mutex);
                     if (now() >= installed.expires)
                         throw std::runtime_error("Windows host status expired");
-                    auto file = win::enrollment_journal(slot);
+                    auto file = open_journal();
                     auto verifier = win::enrollment_pairing_verifier();
                     const auto current = e::DurablePairing::inspect(*file, *verifier);
                     if (!current || e::status_request(*current) != request)
@@ -409,7 +412,7 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
             }
         }
     });
-    if (ready) ready(ip);
+    if (ready) ready(ip, status_listener->port());
     std::cerr << "LanPilot Windows host is listening on " << ip << ':' << port << '\n';
     auto retry_after = std::chrono::steady_clock::time_point::min();
     while (!host_stop.stop_requested()) {
@@ -440,6 +443,16 @@ inline int stream_paired_windows_lan(const bool interactive, const bool allow_au
         }
     }
     return 0;
+}
+
+inline int stream_paired_windows_lan(const bool interactive, const bool allow_audio,
+                                    core::CancellationToken host_stop = {},
+                                    const std::function<void(std::string_view)>& ready = {}) {
+    return stream_windows_lan_with_pairing(interactive, allow_audio, host_stop, [] {
+        return platform::windows::enrollment_journal(platform::windows::EnrollmentSlot::windows_host);
+    }, platform::enrollment::pairing_port, [&](std::string_view ip, std::uint16_t) {
+        if (ready) ready(ip);
+    });
 }
 
 } // namespace rwn::preview

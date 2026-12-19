@@ -1,5 +1,6 @@
 // Explicit isolated runtime probe. Synthetic comparison exists ONLY here;
-// production native UIs never accept an auto-approve flag. No desktop/input.
+// production native UIs never accept an auto-approve flag. The optional
+// Windows stream probe discards captured pixels and never injects input.
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "enrollment_journal_fixture.hpp"
 #include "rwn/core/enrollment_status.hpp"
@@ -15,6 +16,9 @@
 #if defined(_WIN32)
 #include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/windows/enrollment_identity.hpp"
+#include "rwn/platform/windows/enrollment_status.hpp"
+#include "../desktop-agent/windows_lan_host.hpp"
+#include "../viewer/tls_preview.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
@@ -75,7 +79,87 @@ void cleanup(const std::filesystem::path& root,e::KeyStore& keys,e::IdentityStor
     for(const auto& key:r.keys)if(!key.existed){auto actual=keys.open(key.reference);if(actual){const auto point=actual->public_key();actual.reset();check(keys.remove_if_matches(key.reference,point));}}
 }
 #if defined(_WIN32)
-int windows_pairing_test() {
+void verify_fixture_key_spec(const e::Bytes& native_reference, bool make_legacy = false) {
+    struct LocalStore {
+        HCERTSTORE value = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+            CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_OPEN_EXISTING_FLAG, L"MY");
+        ~LocalStore() { if (value) CertCloseStore(value, 0); }
+    } store;
+    check(store.value && native_reference.size() == 20);
+    CRYPT_HASH_BLOB hash{20, reinterpret_cast<BYTE*>(const_cast<std::byte*>(native_reference.data()))};
+    struct LocalCertificate {
+        PCCERT_CONTEXT value;
+        ~LocalCertificate() { if (value) CertFreeCertificateContext(value); }
+    } cert{CertFindCertificateInStore(store.value, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &hash, nullptr)};
+    check(cert.value);
+    DWORD size{};
+    check(CertGetCertificateContextProperty(cert.value, CERT_KEY_PROV_INFO_PROP_ID, nullptr, &size) &&
+        size >= sizeof(CRYPT_KEY_PROV_INFO) && size <= 16384);
+    std::vector<std::byte> property(size);
+    check(CertGetCertificateContextProperty(cert.value, CERT_KEY_PROV_INFO_PROP_ID, property.data(), &size));
+    auto& info = *reinterpret_cast<CRYPT_KEY_PROV_INFO*>(property.data());
+    if (info.dwProvType != 0 || info.dwKeySpec != 0)
+        throw std::runtime_error("fixture certificate still has the legacy CNG key spec");
+    if (make_legacy) {
+        info.dwKeySpec = CERT_NCRYPT_KEY_SPEC;
+        check(CertSetCertificateContextProperty(cert.value, CERT_KEY_PROV_INFO_PROP_ID, 0, &info));
+    }
+}
+
+void receive_first_windows_snapshot(rwn::viewer::TlsPreviewConnection& client) {
+    using namespace rwn::desktop;
+    VisualSequenceTracker tracker;
+    std::optional<VisualMessageHeader> first;
+    rwn::core::Sha256Accumulator digest;
+    std::uint32_t offset{}, total{};
+    for (unsigned count = 0; count < 600; ++count) {
+        std::array<std::byte, visual_message_header_size> raw{};
+        client.read(raw);
+        const auto header = decode_visual_message_header(raw);
+        check(tracker.receive(header) != VisualSequenceResult::gap);
+        std::vector<std::byte> payload(header.payload_size);
+        client.read(payload);
+        validate_visual_message_payload(header, payload);
+        if (count == 0) {
+            check(header.type == VisualMessageType::state_reset);
+            continue;
+        }
+        if (header.type == VisualMessageType::full_snapshot) {
+            const auto chunk = decode_visual_full_snapshot_chunk(payload);
+            if (!first) {
+                first = header;
+                total = chunk.total_bytes;
+            }
+            check(header.frame_id == first->frame_id &&
+                header.session_generation == first->session_generation &&
+                header.representation_epoch == first->representation_epoch &&
+                chunk.total_bytes == total && chunk.chunk_offset == offset);
+            digest.update(chunk.chunk);
+            offset += static_cast<std::uint32_t>(chunk.chunk.size());
+            continue;
+        }
+        check(header.type == VisualMessageType::frame_commit && first && offset == total);
+        check(header.frame_id == first->frame_id &&
+            header.representation_epoch == first->representation_epoch &&
+            header.session_generation == first->session_generation &&
+            decode_visual_frame_commit(payload).base_frame_id == 0);
+        const auto ack = encode_frame_commit_ack({
+            header.session_generation, header.representation_epoch, header.frame_id, digest.finish(),
+        });
+        const auto control = encode_reverse_control_header({
+            .type = ReverseControlType::frame_commit_ack,
+            .payload_size = static_cast<std::uint32_t>(ack.size()),
+            .input_epoch = 1, .sequence = 1,
+            .occurred_at_us = 1,
+        });
+        client.write(control);
+        client.write(ack);
+        return;
+    }
+    throw std::runtime_error("paired Windows snapshot exceeded the chunk budget");
+}
+
+int windows_pairing_test(bool stream) {
     using namespace std::chrono_literals;
     using Slot=rwn::platform::windows::EnrollmentSlot;
     struct Peer {
@@ -83,14 +167,24 @@ int windows_pairing_test() {
         NativeStores native;
         std::unique_ptr<e::FileEnrollmentJournal> file;
         std::unique_ptr<e::KeyStore> keys=native.keys();
-        std::unique_ptr<e::IdentityStore> ids=native.identities();
+        std::unique_ptr<e::IdentityStore> ids;
         std::unique_ptr<e::PairProofVerifier> verifier=native.verifier();
-        explicit Peer(Slot slot) {directory.slot=slot;file=directory.open();}
-        ~Peer() {if(file)try{cleanup(directory.root,*keys,*ids,*verifier);}catch(...){}}
-        void finish() {cleanup(directory.root,*keys,*ids,*verifier);file.reset();}
-    } host(Slot::windows_host),client(Slot::windows_client);
+        bool finished{};
+        Peer(Slot slot, bool stream)
+            : ids(stream ? rwn::platform::windows::enrollment_identity_store() : native.identities()) {
+            directory.slot=slot;file=directory.open();
+        }
+        ~Peer() {if(!finished)try{finish();}catch(const std::exception& error){std::cerr<<"fixture cleanup failed: "<<error.what()<<'\n';}}
+        void finish() {
+            if (!file) file=directory.open();
+            cleanup(directory.root,*keys,*ids,*verifier);
+            file.reset();
+            finished=true;
+        }
+    } host(Slot::windows_host,stream),client(Slot::windows_client,stream);
     const auto ip=tcp::parse_private_ipv4("127.0.0.1");
     auto listener=tcp::listen(ip,0);
+    const auto desktop_port = stream ? tcp::listen(ip,0)->port() : static_cast<std::uint16_t>(45443);
     const auto time=std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
     std::atomic_bool stop{};
     e::EnrollmentSetupCallbacks cb;
@@ -107,16 +201,20 @@ int windows_pairing_test() {
     };
     auto worker=std::async(std::launch::async,[&]{
         auto channel=accept();
-        (void)e::enroll_host(*channel,*host.file,*host.keys,*host.ids,*host.verifier,{ip,45443},cb,stop);
-        channel=accept();
-        e::serve_status(*channel,*host.file,*host.keys,*host.ids,*host.verifier,time,stop);
+        (void)e::enroll_host(*channel,*host.file,*host.keys,*host.ids,*host.verifier,{ip,desktop_port},cb,stop);
+        if (!stream) {
+            channel=accept();
+            e::serve_status(*channel,*host.file,*host.keys,*host.ids,*host.verifier,time,stop);
+        }
     });
     try {
         auto channel=tcp::connect(ip,listener->port(),3s,stop);
         (void)e::enroll_client(*channel,*client.file,*client.keys,*client.ids,*client.verifier,ip,cb,stop);
-        channel=tcp::connect(ip,listener->port(),3s,stop);
-        const auto status=e::fetch_status(*channel,*client.file,*client.ids,*client.verifier,time,stop);
-        check(!status.bundle.crl.empty());
+        if (!stream) {
+            channel=tcp::connect(ip,listener->port(),3s,stop);
+            const auto status=e::fetch_status(*channel,*client.file,*client.ids,*client.verifier,time,stop);
+            check(!status.bundle.crl.empty());
+        }
         worker.get();
         for(auto* peer:{&host,&client}){
             const bool is_host=peer==&host;
@@ -131,9 +229,75 @@ int windows_pairing_test() {
             check(text.find(is_host?"\"clientFingerprint\"":"\"visual\":\"exact-only\"")!=std::string::npos);
             check(!std::filesystem::exists(peer->directory.root/"connections"/"default.json"));
         }
+        if (stream) {
+            const auto client_status = [&] {
+                const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+                return e::EnrollmentStatus::cached(*client.file, *client.ids, *client.verifier, now);
+            };
+            check(!client_status());
+            const auto get_reference = [&](Peer& peer, const bool is_host) {
+                const auto record = e::DurablePairing::inspect(*peer.file, *peer.verifier);
+                check(record.has_value());
+                const auto& bundle = record->staged.bundle;
+                return peer.ids->describe(record->staged.keys.back().reference,
+                    is_host ? bundle.server : bundle.client, ip);
+            };
+            const auto host_reference = get_reference(host, true);
+            const auto client_reference = get_reference(client, false);
+            verify_fixture_key_spec(host_reference, true);
+            verify_fixture_key_spec(client_reference, true);
+            host.file.reset();
+            rwn::core::CancellationSource sharing;
+            std::promise<std::uint16_t> ready;
+            auto ready_port = ready.get_future();
+            auto desktop = std::async(std::launch::async,[&] {
+                bool notified = false;
+                try {
+                    return rwn::preview::stream_windows_lan_with_pairing(false, false, sharing.token(),
+                        [&] { return host.directory.open(); }, 0, [&](std::string_view, std::uint16_t port) {
+                            ready.set_value(port);
+                            notified = true;
+                        });
+                } catch (...) {
+                    if (!notified) ready.set_exception(std::current_exception());
+                    throw;
+                }
+            });
+            rwn::core::CancellationSource session;
+            try {
+                check(ready_port.wait_for(10s) == std::future_status::ready);
+                const auto status_port = ready_port.get();
+                verify_fixture_key_spec(host_reference);
+                namespace win = rwn::platform::windows;
+                for (unsigned cycle = 0; cycle < 2; ++cycle) {
+                    // The Viewer opens its native stores per connection. The
+                    // old fixture handle can cache the pre-upgrade properties.
+                    client.ids = win::enrollment_identity_store();
+                    const auto connection = win::saved_windows_lan_connection(*client.file, *client.ids, *client.verifier);
+                    const auto active = win::refresh_native_credentials(connection.options, connection.endpoint,
+                        *client.file, *client.keys, *client.ids, *client.verifier, status_port, session.token());
+                    check(client_status().has_value());
+                    verify_fixture_key_spec(client_reference);
+                    rwn::viewer::TlsPreviewConnection viewer(active, connection.endpoint);
+                    receive_first_windows_snapshot(viewer);
+                }
+                sharing.request_stop();
+                check(desktop.get() == 0);
+            } catch (...) {
+                sharing.request_stop();
+                if (desktop.valid()) desktop.wait();
+                throw;
+            }
+            host.file = host.directory.open();
+            check(get_reference(host, true) == host_reference &&
+                get_reference(client, false) == client_reference);
+            verify_fixture_key_spec(host_reference);
+            verify_fixture_key_spec(client_reference);
+        }
         host.finish();
         client.finish();
-        std::cout<<"windows_lan_pairing=PASS native_keys=1 saved_both=1 signed_status=1 installed_changes=0\n";
+        std::cout<<"windows_lan_pairing=PASS native_keys=1 saved_both=1 signed_status=1 installed_changes=0"
+                 <<" snapshot_acks_sent="<<(stream?2:0)<<" repaired_legacy_bindings="<<(stream?2:0)<<" input_injected=0\n";
         return 0;
     }catch(...){stop=true;throw;}
 }
@@ -168,7 +332,8 @@ void same_identity(const e::EnrollmentCommitRecord& before,const e::EnrollmentCo
 int main(int argc,char** argv){try{
     if(argc==1)return socket_test();
 #if defined(_WIN32)
-    if(argc==2 && std::string_view(argv[1])=="--windows-lan")return windows_pairing_test();
+    if(argc==2 && std::string_view(argv[1])=="--windows-lan")return windows_pairing_test(false);
+    if(argc==2 && std::string_view(argv[1])=="--windows-lan-stream")return windows_pairing_test(true);
 #endif
     check(argc>=4);const std::string mode(argv[1]);const auto ip=tcp::parse_private_ipv4(argv[2]);unsigned port{};const auto number=std::string_view(argv[3]);
     const auto parsed=std::from_chars(number.data(),number.data()+number.size(),port);check(parsed.ec==std::errc{} && parsed.ptr==number.data()+number.size() && port<=65535);

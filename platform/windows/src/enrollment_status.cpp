@@ -8,22 +8,31 @@
 
 namespace rwn::platform::windows {
 SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackClientOptions& options,const transport::TransportEndpoint& endpoint,core::CancellationToken stop,EnrollmentSlot slot){
+    if(stop.stop_requested())throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,"credential refresh cancelled");
+    auto file=enrollment_journal(slot);auto keys=enrollment_key_store();auto ids=enrollment_identity_store();auto verifier=enrollment_pairing_verifier();
+    return refresh_native_credentials(options,endpoint,*file,*keys,*ids,*verifier,platform::enrollment::pairing_port,stop);
+}
+
+SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackClientOptions& options,
+    const transport::TransportEndpoint& endpoint, core::enrollment::FileEnrollmentJournal& file,
+    core::enrollment::KeyStore& keys, core::enrollment::IdentityStore& ids,
+    const core::enrollment::PairProofVerifier& verifier, const std::uint16_t status_port,
+    core::CancellationToken stop) {
     namespace e=core::enrollment;namespace tcp=platform::enrollment;
     auto check_stop=[&]{if(stop.stop_requested())throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,"credential refresh cancelled");};
     check_stop();std::atomic_bool cancelled{stop.stop_requested()};
     core::CancellationCallback cancellation(stop,[&]()noexcept{cancelled.store(true);});
-    auto file=enrollment_journal(slot);auto keys=enrollment_key_store();auto ids=enrollment_identity_store();auto verifier=enrollment_pairing_verifier();
-    const auto saved=e::DurablePairing::inspect(*file,*verifier);const auto address=tcp::parse_private_ipv4(endpoint.host);
+    const auto saved=e::DurablePairing::inspect(file,verifier);const auto address=tcp::parse_private_ipv4(endpoint.host);
     if(!saved || saved->transcript.host.desktop_ipv4!=address || saved->transcript.host.desktop_port!=endpoint.port || options.allowed_server_certificate_sha256.size()!=1)
         throw std::runtime_error("saved native connection does not match this endpoint");
     const auto now=std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
-    const auto snapshot=e::EnrollmentStatus::connection_credentials(*file,*keys,*ids,*verifier,options.exclusive_root_der,
+    const auto snapshot=e::EnrollmentStatus::connection_credentials(file,keys,ids,verifier,options.exclusive_root_der,
         std::as_bytes(std::span{options.allowed_server_certificate_sha256.front()}),std::as_bytes(std::span{options.client_certificate_sha1}),now,[&]{
-            check_stop();auto channel=tcp::connect(address,tcp::pairing_port,std::chrono::seconds{1},cancelled);
+            check_stop();auto channel=tcp::connect(address,status_port,std::chrono::seconds{1},cancelled);
             return e::exchange_status(*channel,e::status_request(*saved),cancelled);
         });
     check_stop();
-    const auto local=e::CredentialInstaller::install(*file,*keys,*ids,*verifier,now);if(local.native_reference.size()!=20)throw std::runtime_error("renewed native client reference unavailable");
+    const auto local=e::CredentialInstaller::install(file,keys,ids,verifier,now);if(local.native_reference.size()!=20)throw std::runtime_error("renewed native client reference unavailable");
     check_stop();
     auto active=options;active.exclusive_root_der=snapshot.bundle.root;active.exclusive_crl_der=snapshot.bundle.crl;
     for(std::size_t i=0;i<20;++i)active.client_certificate_sha1[i]=std::to_integer<std::uint8_t>(local.native_reference[i]);
@@ -31,11 +40,17 @@ SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackC
 }
 
 WindowsLanConnection saved_windows_lan_connection() {
-    namespace e = core::enrollment;
     auto file = enrollment_journal(EnrollmentSlot::windows_client);
     auto ids = enrollment_identity_store();
     auto verifier = enrollment_pairing_verifier();
-    const auto saved = e::DurablePairing::inspect(*file, *verifier);
+    return saved_windows_lan_connection(*file, *ids, *verifier);
+}
+
+WindowsLanConnection saved_windows_lan_connection(
+    core::enrollment::FileEnrollmentJournal& file, core::enrollment::IdentityStore& ids,
+    const core::enrollment::PairProofVerifier& verifier) {
+    namespace e = core::enrollment;
+    const auto saved = e::DurablePairing::inspect(file, verifier);
     if (!saved || saved->staged.role != e::PairRole::client ||
         saved->receipts[4].empty() || !saved->receipts[5].empty())
         throw std::runtime_error("Pair with a Windows computer first");
@@ -46,7 +61,7 @@ WindowsLanConnection saved_windows_lan_connection() {
         ip += std::to_string(std::to_integer<unsigned>(octet));
     }
     const auto& evidence = saved->staged.bundle;
-    const auto local = ids->describe(saved->staged.keys.back().reference, evidence.client, address);
+    const auto local = ids.describe(saved->staged.keys.back().reference, evidence.client, address);
     WindowsLanConnection result;
     result.endpoint = {ip, saved->transcript.host.desktop_port, transport::NetworkPath::lan};
     if (local.size() != result.options.client_certificate_sha1.size())
