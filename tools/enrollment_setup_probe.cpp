@@ -941,6 +941,10 @@ int host_session_loopback(const bool capture) {
     std::atomic<DWORD> console{own_session};
     settings.require_console_session = true;
     settings.console_session = [&] { return console.load(); };
+    // Final review m10: the input desktop (Default, or the lock screen /
+    // Winlogon) is scripted too.
+    std::atomic_bool desktop_locked{};
+    settings.input_desktop_is_default = [&] { return !desktop_locked.load(); };
     // The product's prompt timeouts, shortened with the same order: a pairing
     // comparison waits longer than a desktop prompt.
     check(rwn::preview::HostSessionSettings{}.consent_prompt_timeout == rwn::host::consent_prompt_timeout &&
@@ -979,6 +983,7 @@ int host_session_loopback(const bool capture) {
     std::atomic_bool stop{};
     std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
     std::size_t forgotten{}, tray_disconnect_final{}, prompt_cancelled_by_session{}, unreadable_registry_dropped{};
+    std::size_t locked_refused{};
     try {
         check(ports_ready.wait_for(15s) == std::future_status::ready);
         const auto [desktop_port, pairing_port] = ports_ready.get();
@@ -1079,6 +1084,17 @@ int host_session_loopback(const bool capture) {
             check(tray.count() == before + 1);
             ++pairing_rejected;
         }
+        // Final review m10: a locked screen (the input desktop is not
+        // Default) counts as no tray: pairing is refused unasked.
+        desktop_locked = true;
+        {
+            const auto before = tray.count();
+            d.emplace();
+            check(!pair(*d, "127.0.0.3"));
+            check(tray.count() == before);
+            ++locked_refused;
+        }
+        desktop_locked = false;
         // With no tray, pairing is refused without a prompt.
         tray.stop();
         d.emplace();
@@ -1107,6 +1123,13 @@ int host_session_loopback(const bool capture) {
         ScriptedTray scripted;
         scripted.answer = ScriptedTray::Answer::reject;
         scripted.start(pipe_name);
+        // Final review m10: with the screen locked, a prompt would not be
+        // seen: rejected unasked, with no cooldown (it is prompted next).
+        desktop_locked = true;
+        expect_end(*a, visual_session_end_rejected);
+        check(scripted.count() == 0);
+        desktop_locked = false;
+        ++locked_refused;
         // R8.1: the prompt comes after TLS and the selector lookup, and a
         // declined prompt admits nothing. A rejected device is rejected
         // again within 10 s without a prompt.
@@ -1123,7 +1146,9 @@ int host_session_loopback(const bool capture) {
 
         std::size_t snapshots{};
         if (capture) {
-            // Sessions capture the real desktop; run by hand (not in ctest).
+            // Sessions capture the real desktop; run by hand (not in ctest),
+            // unlocked: the real input desktop is then Default (m10).
+            check(rwn::platform::windows::input_desktop_is_default());
             std::this_thread::sleep_for(rwn::host::consent_reject_cooldown);
             scripted.answer = ScriptedTray::Answer::accept_always;
             auto first = connect(*a, true);
@@ -1637,6 +1662,7 @@ int host_session_loopback(const bool capture) {
                   << " bar_replayed_to_late_tray=" << bar_replayed
                   << " prompt_cancelled_by_session=" << prompt_cancelled_by_session
                   << " unreadable_registry_dropped=" << unreadable_registry_dropped
+                  << " locked_screen_no_tray=" << locked_refused
                   << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1 integrity_failure_not_served=1" << '\n';
     } catch (...) {
         stop = true;

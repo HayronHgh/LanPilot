@@ -71,6 +71,10 @@ struct WindowsH264QueueDepths {
 // desktop, or during a switch) or the thread cannot move (it owns a window
 // or a hook on its desktop).
 bool follow_input_desktop();
+// Whether the input desktop is the interactive Default desktop. False on the
+// lock screen or another secure desktop (Winlogon, UAC), and when the input
+// desktop cannot be opened or named.
+[[nodiscard]] bool input_desktop_is_default() noexcept;
 
 // Task 9 fix M4: how the input thread follows the input desktop. It checks
 // (follow_input_desktop) at most every 100 ms. While a check or a send

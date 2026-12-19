@@ -246,6 +246,10 @@ struct HostSessionSettings {
     bool require_console_session{true};
     // The active console session; empty means WTSGetActiveConsoleSessionId.
     std::function<DWORD()> console_session;
+    // Final review m10: whether the input desktop is Default (not the lock
+    // screen or another secure desktop, where the tray's prompt would not be
+    // seen). Empty means platform::windows::input_desktop_is_default.
+    std::function<bool()> input_desktop_is_default;
     // How long a prompt waits for the user before it counts as a reject.
     std::chrono::seconds consent_prompt_timeout{host::consent_prompt_timeout};
     std::chrono::seconds pairing_prompt_timeout{host::pairing_prompt_timeout};
@@ -1290,6 +1294,20 @@ private:
         throw std::runtime_error("trusted devices unconfirmed: session dropped");
     }
 
+    // A prompt can be answered: a tray is connected and the input desktop
+    // is Default. On the lock screen (or another secure desktop) the tray's
+    // prompt would not be seen, so it counts as no tray: a device that is
+    // not always-accept is rejected at once, with no cooldown (m10).
+    [[nodiscard]] bool tray_available() {
+        if (!broker_ || !broker_->available()) return false;
+        try {
+            return settings_.input_desktop_is_default ? settings_.input_desktop_is_default()
+                                                      : platform::windows::input_desktop_is_default();
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
     // ---- desktop sessions ----
 
     void accept_desktop() noexcept {
@@ -1414,7 +1432,7 @@ private:
         // session starts, on any path (always-accept and grace included), so
         // a controller's input can never reach the pairing comparison.
         if (pairing_running_) return host::EndReason::busy;
-        const bool tray = broker_ && broker_->available();
+        const bool tray = tray_available();
         auto admission = policy_->decide(*device, tray);
         bool remember_always = false;
         if (admission == host::Admission::ask) {
@@ -1596,7 +1614,8 @@ private:
         if (pairing_worker_.joinable()) pairing_worker_.join();
         auto slot = PairingSlot::begin(*policy_, peer.source);
         if (!slot) return;  // one at a time, or this source is cooling down
-        if (!broker_ || !broker_->available()) return;  // no tray: refused, no cooldown
+        // No tray, or the screen is locked: refused, no cooldown.
+        if (!tray_available()) return;
         pairing_running_ = true;
         try {
             pairing_worker_ = std::jthread([this, peer = std::move(peer), head = std::move(head),

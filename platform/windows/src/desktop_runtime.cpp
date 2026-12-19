@@ -1165,6 +1165,19 @@ bool follow_input_desktop() {
     return true;
 }
 
+bool input_desktop_is_default() noexcept {
+    const HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!input) return false;
+    bool result = false;
+    try {
+        result = same_desktop_name(desktop_object_name(input), L"Default");
+    } catch (...) {
+        result = false;
+    }
+    CloseDesktop(input);
+    return result;
+}
+
 WindowsInputBackend::WindowsInputBackend(const bool virtual_desktop, const bool follow)
     : virtual_desktop_(virtual_desktop),
       follow_(follow),
