@@ -626,8 +626,14 @@ public:
                     continue;
                 }
                 if (!client || !in_session(*client)) continue;  // dropped before anything is sent
-                std::lock_guard lock(mutex_);
-                pipe_ = std::move(client);
+                std::shared_ptr<platform::windows::SecurePipe> installed = std::move(client);
+                {
+                    std::lock_guard lock(mutex_);
+                    pipe_ = installed;
+                }
+                // A tray that connects while a session runs (it started
+                // late, or this helper restarted) shows the bar at once.
+                replay_notice(installed);
                 continue;
             }
             try {
@@ -693,20 +699,22 @@ public:
         }
     }
 
-    // Best effort: the bar is a notice, not a decision.
+    // Best effort: the bar is a notice, not a decision. The session it
+    // describes is remembered, so a tray that connects later is sent it.
     void notice(const host::SessionNotice& message) noexcept {
+        std::lock_guard serial(notice_mutex_);
         std::shared_ptr<platform::windows::SecurePipe> pipe;
-        {
+        try {
             std::lock_guard lock(mutex_);
+            active_notice_.reset();
+            if (message.started) active_notice_ = message;
             if (pipe_ && !in_session(*pipe_)) drop_locked();  // ruling 4, as for prompts
             pipe = pipe_;
+        } catch (const std::exception&) {
+            return;  // out of memory: no bar
         }
         if (!pipe) return;
-        try {
-            pipe->write(host::encode_consent_message(message), std::chrono::seconds{2});
-        } catch (const std::exception&) {
-            drop(pipe);
-        }
+        send_notice(pipe, message);
     }
 
 private:
@@ -715,6 +723,30 @@ private:
         std::optional<host::ConsentReply> reply;
         bool dropped{};
     };
+
+    void send_notice(const std::shared_ptr<platform::windows::SecurePipe>& pipe,
+                     const host::SessionNotice& message) noexcept {
+        try {
+            pipe->write(host::encode_consent_message(message), std::chrono::seconds{2});
+        } catch (const std::exception&) {
+            drop(pipe);
+        }
+    }
+
+    // The running session's bar, for a tray that has just connected. Under
+    // notice_mutex_, so it never lands after the session's end notice.
+    void replay_notice(const std::shared_ptr<platform::windows::SecurePipe>& pipe) noexcept {
+        std::lock_guard serial(notice_mutex_);
+        std::optional<host::SessionNotice> message;
+        try {
+            std::lock_guard lock(mutex_);
+            if (pipe_ != pipe) return;  // already dropped
+            message = active_notice_;
+        } catch (const std::exception&) {
+            return;
+        }
+        if (message) send_notice(pipe, *message);
+    }
 
     static std::vector<PSID> sids(const std::vector<platform::windows::OwnedSid>& clients) {
         std::vector<PSID> result;
@@ -766,6 +798,10 @@ private:
     std::shared_ptr<platform::windows::SecurePipe> pipe_;
     std::optional<Pending> pending_;
     std::uint64_t next_id_{};
+    // Serialises notices and the replay to a new tray, so a replayed
+    // "started" never follows the session's "ended".
+    std::mutex notice_mutex_;
+    std::optional<host::SessionNotice> active_notice_;  // under mutex_
 };
 
 // ---- Desktop channel routing ----------------------------------------------------

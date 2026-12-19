@@ -850,6 +850,45 @@ int host_session_loopback(const bool capture) {
         check(rwn::host::TrustRegistry::load(path).devices().empty());
         std::filesystem::remove(path);
     }
+    std::size_t bar_replayed{};
+    // Final review C2: a tray that connects while a session is already
+    // running (the tray started late, or the helper restarted) is sent the
+    // "being controlled" bar at once; one that connects with no session is
+    // sent nothing.
+    {
+        rwn::preview::HostSessionSettings bar;
+        DWORD own{};
+        check(ProcessIdToSessionId(GetCurrentProcessId(), &own));
+        bar.session_id = own;
+        bar.require_console_session = false;
+        bar.consent_pipe = L"\\\\.\\pipe\\LanPilot.Consent.Fixture.Bar." + std::to_wstring(GetCurrentProcessId());
+        bar.consent_clients.push_back(rwn::platform::windows::OwnedSid::current_user());
+        rwn::preview::detail::ConsentBroker broker(bar);
+        rwn::core::CancellationSource broker_stop;
+        std::jthread broker_thread([&] { broker.run(broker_stop.token()); });
+        struct StopBroker {
+            rwn::core::CancellationSource& stop;
+            ~StopBroker() { stop.request_stop(); }
+        } stop_broker{broker_stop};
+        broker.notice({.device_name = "Probe bar", .started = true});
+        {
+            ScriptedTray late;
+            late.start(bar.consent_pipe);
+            const auto shown = late.wait_notice(0);
+            check(shown.started && shown.device_name == "Probe bar");
+            broker.notice({.device_name = "Probe bar", .started = false});
+            const auto hidden = late.wait_notice(1);
+            check(!hidden.started && late.notices_seen().size() == 2U);
+            late.stop();
+        }
+        {
+            ScriptedTray idle;
+            idle.start(bar.consent_pipe);
+            check(idle.notices_seen().empty());
+            idle.stop();
+        }
+        ++bar_replayed;
+    }
     check(_wputenv_s(L"LANPILOT_HOST_DATA_ROOT", root.c_str()) == 0);
     auto settings = rwn::preview::host_session_settings();
     check(settings.fixture && settings.data_root == root && settings.bind_ipv4 == "127.0.0.1");
@@ -1183,7 +1222,28 @@ int host_session_loopback(const bool capture) {
         }
         std::optional<ScriptedTray> tray2;
         tray2.emplace();
+        // Final review C2, end to end: a session admitted with no tray
+        // (always-accept), then the tray connects: the bar is shown at once.
+        std::unique_ptr<rwn::viewer::TlsPreviewConnection> late_viewer;
+        ProbeStream late_wire;
+        if (capture) {
+            set_always_accept(*b, true);
+            late_viewer = connect(*b, true);
+            check(!pump_windows_stream(*late_viewer, late_wire, true));
+            ++snapshots;
+        }
         tray2->start(pipe_name);
+        if (capture) {
+            const auto name = rwn::host::TrustRegistry::load(registry_path).find_by_tag(b->tag())->name;
+            const auto shown = tray2->wait_notice(0);
+            check(shown.started && shown.device_name == name);
+            send_windows_control(*late_viewer, late_wire, ReverseControlType::session_close);
+            reject([&] { static_cast<void>(pump_windows_stream(*late_viewer, late_wire, false)); });
+            late_viewer.reset();
+            check(!tray2->wait_notice(1).started);
+            set_always_accept(*b, false);
+            ++bar_replayed;
+        }
 
         // Fix I1 (ruling 3): no session starts while a pairing is in
         // progress, not even for an always-accept device, whose input could
@@ -1499,6 +1559,7 @@ int host_session_loopback(const bool capture) {
                   << " removed_pairing_forgotten=" << forgotten
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
                   << " tray_disconnect_final=" << tray_disconnect_final
+                  << " bar_replayed_to_late_tray=" << bar_replayed
                   << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1 integrity_failure_not_served=1" << '\n';
     } catch (...) {
         stop = true;
