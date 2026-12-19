@@ -695,6 +695,34 @@ private:
     void supervise() {
         host::HelperBackoff backoff;
         auto next_launch = Clock::now();
+        // m6: a helper that cannot start or stops at once (a port in use)
+        // is reported once per failure run, never with a path or an error.
+        host::HelperFailureReport failures;
+        using Outcome = host::HelperFailureReport::Outcome;
+        const auto record = [&](const Outcome outcome, const std::optional<std::uint32_t> exit_code) noexcept {
+            if (!failures.record(outcome)) return;
+            try {
+                report_host_event(HostEvent::service_warning, L"",
+                                  widen(host::helper_failure_detail(outcome, exit_code)));
+            } catch (const std::exception&) {
+                // The event log is a convenience; the retry goes on.
+            }
+        };
+        // The helper's exit, with how long it ran: a short run is a failure.
+        const auto helper_ended = [&](const bool exited) {
+            const auto ran = Clock::now() - helper_->started;
+            std::optional<std::uint32_t> exit_code;
+            DWORD code{};
+            if (exited && GetExitCodeProcess(helper_->process.value, &code)) exit_code = code;
+            stop_helper();
+            if (ran >= helper_healthy_after) {
+                backoff.reset();
+                record(Outcome::ran_long_enough, std::nullopt);
+            } else {
+                record(Outcome::exited_early, exit_code);
+            }
+            next_launch = Clock::now() + backoff.next();
+        };
         while (!stopping_) {
             const bool hosting = core_.hosting();
             const auto console = WTSGetActiveConsoleSessionId();
@@ -710,12 +738,14 @@ private:
                 // user changed: the helper follows the console at once.
                 stop_helper();
                 backoff.reset();
+                record(Outcome::stopped, std::nullopt);
                 next_launch = Clock::now();
             }
             if (wanted && !helper_ && Clock::now() >= next_launch) {
                 try {
                     launch_helper(console);
                 } catch (const std::exception&) {
+                    record(Outcome::launch_failed, std::nullopt);
                     next_launch = Clock::now() + backoff.next();
                 }
             }
@@ -732,15 +762,9 @@ private:
             if (signalled == WAIT_OBJECT_0) break;
             if (signalled == WAIT_OBJECT_0 + 2 && helper_) {
                 // Its pipe broke: restart it with the backoff.
-                const auto ran = Clock::now() - helper_->started;
-                stop_helper();
-                if (ran >= helper_healthy_after) backoff.reset();
-                next_launch = Clock::now() + backoff.next();
+                helper_ended(false);
             } else if (signalled == WAIT_OBJECT_0 + 3 && helper_) {
-                const auto ran = Clock::now() - helper_->started;
-                stop_helper();
-                if (ran >= helper_healthy_after) backoff.reset();
-                next_launch = Clock::now() + backoff.next();
+                helper_ended(true);
             } else if (signalled == WAIT_FAILED) {
                 fail("service wait");
             }

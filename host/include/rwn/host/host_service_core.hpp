@@ -312,6 +312,24 @@ private:
     std::chrono::seconds next_{first};
 };
 
+// Final review m6: one service_warning per failure run of the helper. A
+// failure is a launch that throws or a helper that stops by itself within
+// a minute of starting (a port in use, say); a helper that ran long enough,
+// or one the service stopped on purpose, ends the run. record() is true
+// when this outcome is the run's first failure, to be reported.
+class HelperFailureReport {
+public:
+    enum class Outcome { launch_failed, exited_early, ran_long_enough, stopped };
+    [[nodiscard]] bool record(Outcome outcome) noexcept;
+
+private:
+    bool reported_{};
+};
+
+// The warning's text: fixed, with only the helper's exit code.
+[[nodiscard]] std::string helper_failure_detail(HelperFailureReport::Outcome outcome,
+                                                std::optional<std::uint32_t> exit_code);
+
 // Final review I2: the helper's next reload after a pairing's credentials
 // could not be renewed: 30 s, doubling to 5 min (the hourly reload
 // otherwise). reset() once every pairing renews.

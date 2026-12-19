@@ -693,4 +693,26 @@ inline void renewal_failure_logs_a_warning() {
     RWN_CHECK(events.count(HostEvent::service_warning) == 1U);
 }
 
+// m6: a helper that cannot start, or stops within a minute of starting (a
+// port in use, say), is reported once per failure run, not on every retry.
+// A helper that ran long enough, or a deliberate stop, ends the run.
+inline void helper_failures_report_once_per_run() {
+    using Outcome = rwn::host::HelperFailureReport::Outcome;
+    rwn::host::HelperFailureReport report;
+    RWN_CHECK(report.record(Outcome::launch_failed));
+    RWN_CHECK(!report.record(Outcome::launch_failed));
+    RWN_CHECK(!report.record(Outcome::exited_early));
+    RWN_CHECK(!report.record(Outcome::exited_early));
+    RWN_CHECK(!report.record(Outcome::ran_long_enough));
+    RWN_CHECK(report.record(Outcome::exited_early));
+    RWN_CHECK(!report.record(Outcome::stopped));
+    RWN_CHECK(report.record(Outcome::launch_failed));
+    RWN_CHECK(!report.record(Outcome::launch_failed));
+    // The event text names no path or error, only the exit code.
+    RWN_CHECK(rwn::host::helper_failure_detail(Outcome::launch_failed, std::nullopt) ==
+              "the desktop helper could not be started; retrying");
+    RWN_CHECK(rwn::host::helper_failure_detail(Outcome::exited_early, 3U) ==
+              "the desktop helper stopped within a minute of starting (exit code 3); retrying");
+}
+
 }  // namespace host_service_tests

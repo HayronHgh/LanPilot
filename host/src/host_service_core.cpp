@@ -719,6 +719,22 @@ bool should_restart_helper(const SessionEventQueue::Drained& drained, const std:
     });
 }
 
+bool HelperFailureReport::record(const Outcome outcome) noexcept {
+    if (outcome == Outcome::ran_long_enough || outcome == Outcome::stopped) {
+        reported_ = false;
+        return false;
+    }
+    return !std::exchange(reported_, true);
+}
+
+std::string helper_failure_detail(const HelperFailureReport::Outcome outcome,
+                                  const std::optional<std::uint32_t> exit_code) {
+    if (outcome == HelperFailureReport::Outcome::launch_failed) return "the desktop helper could not be started; retrying";
+    std::string detail = "the desktop helper stopped within a minute of starting";
+    if (exit_code) detail += " (exit code " + std::to_string(*exit_code) + ")";
+    return detail + "; retrying";
+}
+
 std::chrono::seconds RenewalBackoff::next() noexcept {
     const auto delay = next_;
     next_ = std::min(next_ * 2, maximum);
