@@ -63,12 +63,24 @@
 
 #if defined(RWN_TEST_WINDOWS_PLATFORM)
 #include "socket_io_retry_tests.hpp"
+#include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/platform/windows/command_executor.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/directory_watcher.hpp"
 #include "rwn/platform/windows/durable_filesystem.hpp"
+#include "rwn/platform/windows/enrollment_journal.hpp"
+#include "rwn/platform/windows/enrollment_key.hpp"
+#include "rwn/platform/windows/host_paths.hpp"
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/platform/windows/update_signature.hpp"
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <ncrypt.h>
+#include <sddl.h>
+#include <winioctl.h>
 #endif
 
 #include <algorithm>
@@ -76,6 +88,7 @@
 #include <cstddef>
 #include <chrono>
 #include <cctype>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -1067,6 +1080,495 @@ void pairing_selector_round_trips_and_rejects_bad_magic() {
     catch (const std::invalid_argument&) { empty_rejected = true; }
     RWN_CHECK(empty_rejected);
 }
+
+#if defined(RWN_TEST_WINDOWS_PLATFORM)
+[[nodiscard]] std::array<std::byte, 4> ipv4(const unsigned a, const unsigned b,
+                                             const unsigned c, const unsigned d) {
+    return {static_cast<std::byte>(a), static_cast<std::byte>(b),
+            static_cast<std::byte>(c), static_cast<std::byte>(d)};
+}
+
+void admissible_source_accepts_private_and_tailscale_only() {
+    using rwn::platform::enrollment::admissible_source_ipv4;
+    for (const auto& address : {
+             ipv4(10, 1, 2, 3), ipv4(172, 31, 0, 1), ipv4(192, 168, 0, 15),
+             ipv4(169, 254, 9, 9), ipv4(100, 96, 8, 10), ipv4(127, 0, 0, 1),
+             // First and last address of every admissible range.
+             ipv4(10, 0, 0, 0), ipv4(10, 255, 255, 255), ipv4(172, 16, 0, 0),
+             ipv4(172, 31, 255, 255), ipv4(192, 168, 0, 0), ipv4(192, 168, 255, 255),
+             ipv4(169, 254, 0, 0), ipv4(169, 254, 255, 255), ipv4(100, 64, 0, 0),
+             ipv4(100, 127, 255, 255), ipv4(127, 0, 0, 0), ipv4(127, 255, 255, 255)})
+        RWN_CHECK(admissible_source_ipv4(address));
+    for (const auto& address : {
+             ipv4(172, 32, 0, 1), ipv4(100, 128, 0, 1), ipv4(8, 8, 8, 8), ipv4(0, 0, 0, 0),
+             // Just outside every range.
+             ipv4(172, 15, 255, 255), ipv4(172, 32, 0, 0), ipv4(100, 63, 255, 255),
+             ipv4(100, 128, 0, 0), ipv4(9, 255, 255, 255), ipv4(11, 0, 0, 0),
+             ipv4(126, 255, 255, 255), ipv4(128, 0, 0, 0), ipv4(169, 253, 255, 255),
+             ipv4(169, 255, 0, 0), ipv4(192, 167, 255, 255), ipv4(192, 169, 0, 0),
+             ipv4(224, 0, 0, 251), ipv4(255, 255, 255, 255)})
+        RWN_CHECK(!admissible_source_ipv4(address));
+}
+
+[[nodiscard]] bool process_is_elevated() {
+    HANDLE token{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        throw std::runtime_error("process token unavailable");
+    TOKEN_ELEVATION elevation{};
+    DWORD size{};
+    const auto queried = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
+    CloseHandle(token);
+    if (!queried) throw std::runtime_error("process elevation unavailable");
+    return elevation.TokenIsElevated != 0;
+}
+
+struct LocalFreeDeleter {
+    void operator()(void* value) const noexcept { LocalFree(value); }
+};
+using LocalSecurity = std::unique_ptr<void, LocalFreeDeleter>;
+
+struct ScopeExit {
+    std::function<void()> action;
+    ~ScopeExit() { action(); }
+};
+
+[[nodiscard]] std::filesystem::path unique_host_fixture(const std::string_view name) {
+    static unsigned sequence{};
+    return std::filesystem::canonical(std::filesystem::temp_directory_path()) /
+        ("lanpilot-host-store-" + std::string(name) + "-" + std::to_string(GetCurrentProcessId()) +
+         "-" + std::to_string(++sequence));
+}
+
+[[nodiscard]] LocalSecurity read_security(const std::filesystem::path& path) {
+    PSECURITY_DESCRIPTOR raw{};
+    RWN_CHECK(GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+                                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                    nullptr, nullptr, nullptr, nullptr, &raw) == ERROR_SUCCESS);
+    return LocalSecurity(raw);
+}
+
+[[nodiscard]] LocalSecurity security_from_sddl(const std::wstring& sddl) {
+    PSECURITY_DESCRIPTOR raw{};
+    RWN_CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &raw, nullptr));
+    return LocalSecurity(raw);
+}
+
+[[nodiscard]] std::vector<std::byte> well_known_sid(const WELL_KNOWN_SID_TYPE type) {
+    std::vector<std::byte> sid(SECURITY_MAX_SID_SIZE);
+    DWORD size = static_cast<DWORD>(sid.size());
+    RWN_CHECK(CreateWellKnownSid(type, nullptr, sid.data(), &size));
+    sid.resize(size);
+    return sid;
+}
+
+[[nodiscard]] PACL dacl_of(void* security) {
+    BOOL present{}, defaulted{};
+    PACL dacl{};
+    RWN_CHECK(GetSecurityDescriptorDacl(security, &present, &dacl, &defaulted) && present && dacl);
+    return dacl;
+}
+
+[[nodiscard]] bool dacl_protected(void* security) {
+    SECURITY_DESCRIPTOR_CONTROL control{};
+    DWORD revision{};
+    RWN_CHECK(GetSecurityDescriptorControl(security, &control, &revision));
+    return (control & SE_DACL_PROTECTED) != 0;
+}
+
+// Exactly two full-control allow ACEs, SYSTEM and Administrators, with
+// inheritance from the parent turned off.
+void require_system_and_administrators_only(void* security, const bool directory) {
+    RWN_CHECK(dacl_protected(security));
+    const auto* dacl = dacl_of(security);
+    RWN_CHECK(dacl->AceCount == 2);
+    auto system = well_known_sid(WinLocalSystemSid);
+    auto administrators = well_known_sid(WinBuiltinAdministratorsSid);
+    bool saw_system = false, saw_administrators = false, saw_other = false;
+    for (DWORD index = 0; index < dacl->AceCount; ++index) {
+        void* raw{};
+        RWN_CHECK(GetAce(const_cast<PACL>(dacl), index, &raw));
+        auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        RWN_CHECK(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE);
+        RWN_CHECK(ace->Mask == FILE_ALL_ACCESS);
+        RWN_CHECK(ace->Header.AceFlags ==
+                  (directory ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : 0));
+        if (EqualSid(&ace->SidStart, system.data())) saw_system = true;
+        else if (EqualSid(&ace->SidStart, administrators.data())) saw_administrators = true;
+        else saw_other = true;
+    }
+    RWN_CHECK(saw_system && saw_administrators && !saw_other);
+}
+
+void require_owner_system_or_administrators(void* security) {
+    PSID owner{};
+    BOOL defaulted{};
+    RWN_CHECK(GetSecurityDescriptorOwner(security, &owner, &defaulted) && owner);
+    auto system = well_known_sid(WinLocalSystemSid);
+    auto administrators = well_known_sid(WinBuiltinAdministratorsSid);
+    RWN_CHECK(EqualSid(owner, system.data()) || EqualSid(owner, administrators.data()));
+}
+
+// Gives the (non-administrative) owner back full control so the test can
+// delete a fixture whose DACL it narrowed itself.
+void reclaim_and_remove(const std::filesystem::path& path) {
+    PSECURITY_DESCRIPTOR raw{};
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;OW)", SDDL_REVISION_1, &raw, nullptr)) {
+        const LocalSecurity owned(raw);
+        BOOL present{}, defaulted{};
+        PACL dacl{};
+        if (GetSecurityDescriptorDacl(raw, &present, &dacl, &defaulted))
+            static_cast<void>(SetNamedSecurityInfoW(const_cast<wchar_t*>(path.c_str()), SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr));
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+// A directory junction (mount point), which a standard user may create.
+void make_junction(const std::filesystem::path& link, const std::filesystem::path& target) {
+    RWN_CHECK(CreateDirectoryW(link.c_str(), nullptr));
+    const HANDLE handle = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    RWN_CHECK(handle != INVALID_HANDLE_VALUE);
+    const std::wstring substitute = L"\\??\\" + target.wstring();
+    const auto name_bytes = static_cast<std::uint16_t>(substitute.size() * sizeof(wchar_t));
+    // Tag, data length, reserved; substitute offset/length, print offset/
+    // length; then the substitute name and an empty print name, each NUL-ended.
+    std::vector<std::byte> buffer(16U + name_bytes + 2U + 2U);
+    const auto put16 = [&](const std::size_t at, const std::uint16_t value) {
+        std::memcpy(buffer.data() + at, &value, sizeof(value));
+    };
+    const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+    std::memcpy(buffer.data(), &tag, sizeof(tag));
+    put16(4, static_cast<std::uint16_t>(buffer.size() - 8U));
+    put16(10, name_bytes);
+    put16(12, static_cast<std::uint16_t>(name_bytes + 2U));
+    std::memcpy(buffer.data() + 16, substitute.data(), name_bytes);
+    DWORD returned{};
+    const auto set = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer.data(),
+        static_cast<DWORD>(buffer.size()), nullptr, 0, &returned, nullptr);
+    CloseHandle(handle);
+    RWN_CHECK(set);
+}
+
+[[nodiscard]] std::string runtime_error_message(const std::function<void()>& action) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        return error.what();
+    }
+    return {};
+}
+
+[[nodiscard]] std::vector<std::byte> current_user_sid() {
+    HANDLE token{};
+    RWN_CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token));
+    std::vector<std::byte> user(512);
+    DWORD size{};
+    const auto queried = GetTokenInformation(token, TokenUser, user.data(), static_cast<DWORD>(user.size()), &size);
+    CloseHandle(token);
+    RWN_CHECK(queried);
+    const auto sid = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
+    std::vector<std::byte> copy(GetLengthSid(sid));
+    RWN_CHECK(CopySid(static_cast<DWORD>(copy.size()), copy.data(), sid));
+    return copy;
+}
+
+void set_dacl(const std::filesystem::path& path, PACL dacl) {
+    RWN_CHECK(SetNamedSecurityInfoW(const_cast<wchar_t*>(path.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr,
+        dacl, nullptr) == ERROR_SUCCESS);
+}
+
+[[nodiscard]] bool working_tpm_present() {
+    NCRYPT_PROV_HANDLE provider{};
+    if (NCryptOpenStorageProvider(&provider, MS_PLATFORM_CRYPTO_PROVIDER, 0) != ERROR_SUCCESS) return false;
+    std::array<BYTE, 1024> platform{};
+    DWORD size{};
+    const auto status = NCryptGetProperty(provider, L"PCP_PLATFORM_TYPE", platform.data(),
+                                          static_cast<DWORD>(platform.size()), &size, 0);
+    NCryptFreeObject(provider);
+    return status == ERROR_SUCCESS;
+}
+
+void host_storage_rejects_wider_access_foreign_owner_and_reparse_points() {
+    namespace host = rwn::platform::windows::detail;
+    const bool elevated = process_is_elevated();
+
+    // The security every host directory and file is created with.
+    for (const bool directory : {true, false}) {
+        const auto security = security_from_sddl(host::protected_object_sddl(directory));
+        require_system_and_administrators_only(security.get(), directory);
+        require_owner_system_or_administrators(security.get());
+    }
+
+    // A pre-existing directory with wider access is an error and is left as is.
+    const auto wide = unique_host_fixture("wide");
+    const ScopeExit remove_wide{[&] { std::error_code ignored; std::filesystem::remove(wide, ignored); }};
+    RWN_CHECK(std::filesystem::create_directory(wide));
+    const auto before = dacl_of(read_security(wide).get())->AceCount;
+    RWN_CHECK(runtime_error_message([&] { host::ensure_protected_directory(wide); })
+                  .find("beyond SYSTEM and Administrators") != std::string::npos);
+    const auto after = read_security(wide);
+    RWN_CHECK(!dacl_protected(after.get()) && dacl_of(after.get())->AceCount == before);
+
+    // A missing (NULL) DACL grants everyone everything, even when protected.
+    const auto open_to_all = unique_host_fixture("null-dacl");
+    const ScopeExit remove_open{[&] { std::error_code ignored; std::filesystem::remove(open_to_all, ignored); }};
+    RWN_CHECK(std::filesystem::create_directory(open_to_all));
+    set_dacl(open_to_all, nullptr);
+    {
+        const auto security = read_security(open_to_all);
+        BOOL present{}, defaulted{};
+        PACL dacl{};
+        RWN_CHECK(GetSecurityDescriptorDacl(security.get(), &present, &dacl, &defaulted) && dacl == nullptr);
+    }
+    RWN_CHECK(runtime_error_message([&] { host::ensure_protected_directory(open_to_all); })
+                  .find("beyond SYSTEM and Administrators") != std::string::npos);
+
+    // Deny entries do not excuse an allow for anyone else: protected, with
+    // SYSTEM and Administrators, a deny for Guests and an allow for this user.
+    const auto denied = unique_host_fixture("deny-dacl");
+    const ScopeExit remove_denied{[&] { std::error_code ignored; std::filesystem::remove(denied, ignored); }};
+    RWN_CHECK(std::filesystem::create_directory(denied));
+    {
+        auto user_sid = current_user_sid();
+        LPWSTR text{};
+        RWN_CHECK(ConvertSidToStringSidW(user_sid.data(), &text));
+        const LocalSecurity text_owner(text);
+        const auto security = security_from_sddl(
+            std::wstring(L"D:P(D;OICI;FA;;;BG)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;") + text + L")");
+        set_dacl(denied, dacl_of(security.get()));
+    }
+    RWN_CHECK(runtime_error_message([&] { host::ensure_protected_directory(denied); })
+                  .find("beyond SYSTEM and Administrators") != std::string::npos);
+
+    // Reparse points anywhere in the path are rejected and nothing is created
+    // through them.
+    const auto target = unique_host_fixture("target");
+    const auto junction = unique_host_fixture("junction");
+    const ScopeExit remove_junction{[&] {
+        RemoveDirectoryW(junction.c_str());
+        std::error_code ignored;
+        std::filesystem::remove(target / "child", ignored);
+        std::filesystem::remove(target, ignored);
+    }};
+    RWN_CHECK(std::filesystem::create_directory(target));
+    make_junction(junction, target);
+    RWN_CHECK(runtime_error_message([&] { host::ensure_protected_directory(junction); })
+                  .find("reparse point") != std::string::npos);
+    RWN_CHECK(runtime_error_message([&] { host::ensure_protected_directory(junction / "child"); })
+                  .find("reparse point") != std::string::npos);
+    RWN_CHECK(!std::filesystem::exists(target / "child"));
+
+    const auto fresh = unique_host_fixture("fresh");
+    if (!elevated) {
+        // A standard user's directory with the exact DACL fails closed. (A
+        // standard user cannot even open it; the owner rule itself is
+        // checked in the elevated --machine-scope run.)
+        const auto squat = unique_host_fixture("owner");
+        const ScopeExit remove_squat{[&] { reclaim_and_remove(squat); }};
+        RWN_CHECK(std::filesystem::create_directory(squat));
+        const auto narrow = security_from_sddl(host::protected_object_sddl(true));
+        set_dacl(squat, dacl_of(narrow.get()));
+        RWN_CHECK(!runtime_error_message([&] { host::ensure_protected_directory(squat); }).empty());
+        // Creation needs an administrative owner, so it fails closed and
+        // leaves nothing behind.
+        RWN_CHECK(!runtime_error_message([&] { host::ensure_protected_directory(fresh); }).empty());
+        RWN_CHECK(!std::filesystem::exists(fresh));
+    } else {
+        const ScopeExit remove_fresh{[&] { std::error_code ignored; std::filesystem::remove(fresh, ignored); }};
+        host::ensure_protected_directory(fresh);
+        host::ensure_protected_directory(fresh);
+        const auto created = read_security(fresh);
+        require_system_and_administrators_only(created.get(), true);
+        require_owner_system_or_administrators(created.get());
+    }
+}
+
+[[nodiscard]] std::vector<std::byte> ascii_bytes(const std::string_view text) {
+    std::vector<std::byte> bytes;
+    for (const auto character : text) bytes.push_back(static_cast<std::byte>(character));
+    return bytes;
+}
+
+void host_device_id_is_32_lowercase_hex_and_malformed_is_an_error() {
+    namespace host = rwn::platform::windows::detail;
+    std::array<std::byte, 16> raw{};
+    for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<std::byte>(i * 0x11U);
+    constexpr std::string_view id = "00112233445566778899aabbccddeeff";
+    RWN_CHECK(host::format_host_device_id(raw) == id);
+    RWN_CHECK(host::parse_host_device_id(ascii_bytes(id)) == id);
+    for (const auto& malformed : {
+             std::string{}, std::string(id.substr(1)), std::string(id) + "0",
+             std::string("00112233445566778899AABBCCDDEEFF"),
+             std::string("0011223344556677889gaabbccddeeff"), std::string(id) + "\n",
+             std::string(" 0112233445566778899aabbccddeeff"),
+             std::string("0011223344556677\0" "899aabbccddeeff", 32)})
+        rwn::test::require_throws<std::runtime_error>(
+            [&] { static_cast<void>(host::parse_host_device_id(ascii_bytes(malformed))); },
+            "malformed host device id rejected");
+}
+
+void enrollment_scopes_keep_user_paths_and_fail_closed_unelevated() {
+    using rwn::platform::windows::EnrollmentScope;
+    // User scope: the protected per-user layout used today (current user and
+    // SYSTEM only, inheritance off).
+    const auto user = unique_host_fixture("user-journal");
+    const ScopeExit remove_user{[&] {
+        std::error_code ignored;
+        std::filesystem::remove(user / "owner.lock", ignored);
+        std::filesystem::remove(user, ignored);
+    }};
+    {
+        auto journal = rwn::platform::windows::enrollment_journal_at(user, EnrollmentScope::user);
+        RWN_CHECK(!journal->load().has_value());
+        const auto security = read_security(user);
+        RWN_CHECK(dacl_protected(security.get()) && dacl_of(security.get())->AceCount == 2);
+    }
+    if (process_is_elevated()) {
+        std::cout << "[INFO] unelevated machine-scope checks not applicable; run with --machine-scope\n";
+        return;
+    }
+    // Machine scope needs an administrator: without one nothing is created.
+    const auto machine = unique_host_fixture("machine-journal");
+    RWN_CHECK(!runtime_error_message([&] {
+        static_cast<void>(rwn::platform::windows::enrollment_journal_at(machine, EnrollmentScope::machine));
+    }).empty());
+    RWN_CHECK(!std::filesystem::exists(machine));
+    rwn::core::enrollment::KeyReference reference{rwn::core::enrollment::KeyPurpose::server, {}};
+    rwn::platform::enrollment::secure_random(reference.id);
+    auto keys = rwn::platform::windows::enrollment_key_store(EnrollmentScope::machine);
+    RWN_CHECK(!runtime_error_message([&] {
+        auto key = keys->create_new(reference);
+        static_cast<void>(keys->remove_if_matches(reference, key->public_key()));
+    }).empty());
+    // Lookups always consult the TPM. Where a working TPM is present but this
+    // process may not read its machine keys, open() fails closed instead of
+    // reporting the key absent.
+    if (working_tpm_present())
+        RWN_CHECK(!runtime_error_message([&] { static_cast<void>(keys->open(reference)); }).empty());
+    else
+        std::cout << "[INFO] no working TPM: TPM lookup check not applicable\n";
+}
+
+// Elevated only (`rwn_flow_unit_tests --machine-scope`).
+void enrollment_journal_at_machine_scope_dacl() {
+    using rwn::platform::windows::EnrollmentScope;
+    namespace host = rwn::platform::windows::detail;
+    const auto root = unique_host_fixture("machine-journal");
+    const ScopeExit remove_root{[&] {
+        std::error_code ignored;
+        std::filesystem::remove(root / "owner.lock", ignored);
+        std::filesystem::remove(root, ignored);
+    }};
+    {
+        auto journal = rwn::platform::windows::enrollment_journal_at(root, EnrollmentScope::machine);
+        RWN_CHECK(!journal->load().has_value());
+        const auto directory = read_security(root);
+        require_system_and_administrators_only(directory.get(), true);
+        require_owner_system_or_administrators(directory.get());
+        const auto lock = read_security(root / "owner.lock");
+        require_system_and_administrators_only(lock.get(), false);
+        require_owner_system_or_administrators(lock.get());
+    }
+    // Reopening the same protected directory works.
+    static_cast<void>(rwn::platform::windows::enrollment_journal_at(root, EnrollmentScope::machine));
+
+    // A pre-existing directory with wider access is a hard error.
+    const auto wide = unique_host_fixture("machine-wide");
+    const ScopeExit remove_wide{[&] { std::error_code ignored; std::filesystem::remove(wide, ignored); }};
+    RWN_CHECK(std::filesystem::create_directory(wide));
+    RWN_CHECK(runtime_error_message([&] {
+        static_cast<void>(rwn::platform::windows::enrollment_journal_at(wide, EnrollmentScope::machine));
+    }).find("beyond SYSTEM and Administrators") != std::string::npos);
+    RWN_CHECK(!std::filesystem::exists(wide / "owner.lock"));
+
+    // The exact DACL with an owner other than SYSTEM or Administrators (here
+    // this user's own SID, which can rewrite the DACL) is rejected.
+    const auto owned = unique_host_fixture("machine-owner");
+    const ScopeExit remove_owned{[&] { std::error_code ignored; std::filesystem::remove(owned, ignored); }};
+    host::ensure_protected_directory(owned);
+    {
+        auto user_sid = current_user_sid();
+        RWN_CHECK(SetNamedSecurityInfoW(const_cast<wchar_t*>(owned.c_str()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+            user_sid.data(), nullptr, nullptr, nullptr) == ERROR_SUCCESS);
+    }
+    RWN_CHECK(runtime_error_message([&] { host::ensure_protected_directory(owned); })
+                  .find("owner is not SYSTEM or Administrators") != std::string::npos);
+    RWN_CHECK(runtime_error_message([&] {
+        static_cast<void>(rwn::platform::windows::enrollment_journal_at(owned, EnrollmentScope::machine));
+    }).find("owner is not SYSTEM or Administrators") != std::string::npos);
+
+    // The host device id is created once, then read back unchanged; a
+    // malformed file is an error and is never regenerated.
+    const auto data = unique_host_fixture("machine-host");
+    const ScopeExit remove_data{[&] {
+        std::error_code ignored;
+        std::filesystem::remove(data / "device-id", ignored);
+        std::filesystem::remove(data, ignored);
+    }};
+    host::ensure_protected_directory(data);
+    const auto id = host::host_device_id_in(data);
+    RWN_CHECK(host::parse_host_device_id(ascii_bytes(id)) == id);
+    RWN_CHECK(host::host_device_id_in(data) == id);
+    const auto file = read_security(data / "device-id");
+    require_system_and_administrators_only(file.get(), false);
+    require_owner_system_or_administrators(file.get());
+    {
+        std::ofstream corrupt(data / "device-id", std::ios::binary | std::ios::trunc);
+        corrupt << "not a device id";
+    }
+    RWN_CHECK(runtime_error_message([&] { static_cast<void>(host::host_device_id_in(data)); })
+                  .find("malformed") != std::string::npos);
+    {
+        std::ifstream kept(data / "device-id", std::ios::binary);
+        const std::string content{std::istreambuf_iterator<char>(kept), {}};
+        RWN_CHECK(content == "not a device id");
+    }
+
+    // Machine-scope key: machine flag, never exportable, separate from user keys.
+    rwn::core::enrollment::KeyReference reference{rwn::core::enrollment::KeyPurpose::server, {}};
+    rwn::platform::enrollment::secure_random(reference.id);
+    auto keys = rwn::platform::windows::enrollment_key_store(EnrollmentScope::machine);
+    RWN_CHECK(keys->open(reference) == nullptr);
+    auto key = keys->create_new(reference);
+    const auto public_key = key->public_key();
+    const ScopeExit remove_key{[&] {
+        try { static_cast<void>(keys->remove_if_matches(reference, public_key)); } catch (...) {}
+    }};
+    const auto provider = rwn::platform::windows::enrollment_key_provider(reference, EnrollmentScope::machine);
+    RWN_CHECK(provider == MS_PLATFORM_CRYPTO_PROVIDER || provider == MS_KEY_STORAGE_PROVIDER);
+    {
+        NCRYPT_PROV_HANDLE storage{};
+        RWN_CHECK(NCryptOpenStorageProvider(&storage, provider.c_str(), 0) == ERROR_SUCCESS);
+        const auto label = rwn::core::enrollment::key_reference_name(reference);
+        const std::wstring name(label.begin(), label.end());
+        NCRYPT_KEY_HANDLE native{};
+        const auto opened = NCryptOpenKey(storage, &native, name.c_str(), 0,
+                                          NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
+        DWORD type{}, policy{}, size{};
+        const bool typed = opened == ERROR_SUCCESS &&
+            NCryptGetProperty(native, NCRYPT_KEY_TYPE_PROPERTY, reinterpret_cast<PBYTE>(&type), sizeof(type), &size, 0) == ERROR_SUCCESS;
+        const bool exported = opened == ERROR_SUCCESS &&
+            NCryptGetProperty(native, NCRYPT_EXPORT_POLICY_PROPERTY, reinterpret_cast<PBYTE>(&policy), sizeof(policy), &size, 0) == ERROR_SUCCESS;
+        if (native) NCryptFreeObject(native);
+        NCryptFreeObject(storage);
+        RWN_CHECK(typed && (type & NCRYPT_MACHINE_KEY_FLAG) != 0);
+        RWN_CHECK(exported && policy == 0);
+    }
+    RWN_CHECK(rwn::platform::windows::enrollment_key_store()->open(reference) == nullptr);
+    auto reopened = keys->open(reference);
+    RWN_CHECK(reopened && reopened->public_key() == public_key);
+    const std::array message{std::byte{'L'}, std::byte{'P'}, std::byte{'H'}, std::byte{'1'}};
+    RWN_CHECK(rwn::platform::windows::enrollment_pairing_verifier()->verify(
+        public_key, message, reopened->sign_sha256(message)));
+    reopened.reset();
+    key.reset();
+    RWN_CHECK(keys->remove_if_matches(reference, public_key));
+    RWN_CHECK(keys->open(reference) == nullptr);
+}
+#endif
 
 [[nodiscard]] std::vector<std::byte> bytes_from_hex(
     const std::string_view value) {
@@ -4721,8 +5223,22 @@ void visual_evidence_compares_latency_quality_and_exact_residency() {
 
 }  // namespace
 
-int main() {
+int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     rwn::test::Runner runner;
+#if defined(RWN_TEST_WINDOWS_PLATFORM)
+    // Machine-scope stores need an administrator. ctest reports exit 77 as
+    // skipped (SKIP_RETURN_CODE), so an unelevated run is never a silent pass.
+    if (argc == 2 && std::string_view(argv[1]) == "--machine-scope") {
+        if (!process_is_elevated()) {
+            std::cout << "[SKIP] enrollment_journal_at_machine_scope_dacl: "
+                         "requires an elevated (administrator) process\n";
+            return 77;
+        }
+        runner.run("enrollment journal at machine scope has SYSTEM and Administrators DACL",
+                   enrollment_journal_at_machine_scope_dacl);
+        return runner.exit_code();
+    }
+#endif
     runner.run("pairing requires both confirmations and durable completion", pairing_consent_tests::workflow);
     runner.run("independent TCP channels bind and revoke together", channel_tests::workflow);
     runner.run("text clipboard epoch and concurrent copy convergence",text_clipboard_tests::workflow);
@@ -4808,6 +5324,16 @@ int main() {
     runner.run("Windows NV12 repack preserves padded chroma origin", windows_nv12_repack_preserves_padded_chroma_origin);
     runner.run("Windows Raw Input maps full standard keyboard", windows_raw_keyboard_maps_full_standard_layout);
     runner.run("Windows CNG verifies P-256 update signatures", windows_cng_verifies_rfc6979_p256_signature);
+    runner.run("admissible source accepts private and Tailscale only", admissible_source_accepts_private_and_tailscale_only);
+    runner.run("host storage rejects wider access, foreign owner and reparse points",
+               host_storage_rejects_wider_access_foreign_owner_and_reparse_points);
+    runner.run("host device id is 32 lowercase hex and malformed is an error",
+               host_device_id_is_32_lowercase_hex_and_malformed_is_an_error);
+    runner.run("enrollment scopes keep user paths and fail closed unelevated",
+               enrollment_scopes_keep_user_paths_and_fail_closed_unelevated);
+    if (!process_is_elevated())
+        std::cout << "[SKIP] enrollment_journal_at_machine_scope_dacl: requires an elevated "
+                     "process (ctest lanpilot-machine-scope-stores)\n";
 #endif
     runner.run("preview frames scale and header round-trip", preview_frames_scale_and_header_round_trip);
     runner.run("visual lifecycle trace observes tail progress", visual_lifecycle_trace_observes_tail_progress_without_scheduling);

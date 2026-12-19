@@ -10,6 +10,7 @@ add_library(rwn_platform_windows
   src/enrollment_identity.cpp
   src/enrollment_journal.cpp
   src/enrollment_status.cpp
+  src/host_paths.cpp
   src/pairing_code.cpp
   src/schannel_fallback.cpp
   src/schannel_transport.cpp

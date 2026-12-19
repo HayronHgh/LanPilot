@@ -68,7 +68,10 @@ bool chain(PCCERT_CONTEXT leaf,PCCERT_CONTEXT root,const e::Bytes& crl,bool serv
     return CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL,result,&policy,&status) && status.dwError==0;
 }
 std::wstring key_name(const e::KeyReference& reference){const auto n=e::key_reference_name(reference);return {n.begin(),n.end()};}
-bool provider_matches(PCCERT_CONTEXT cert,const e::KeyReference& reference,bool* legacy=nullptr){
+// Where a certificate's private key lives: the CNG provider and the
+// CRYPT_KEY_PROV_INFO flags (CRYPT_MACHINE_KEYSET for machine-scope keys).
+struct KeyBinding {std::wstring provider;DWORD flags{};};
+bool provider_matches(PCCERT_CONTEXT cert,const e::KeyReference& reference,const KeyBinding& binding,bool* legacy=nullptr){
     DWORD size{};if(!CertGetCertificateContextProperty(cert,CERT_KEY_PROV_INFO_PROP_ID,nullptr,&size) || size<sizeof(CRYPT_KEY_PROV_INFO) || size>16384)return false;
     std::vector<BYTE> bytes(size);if(!CertGetCertificateContextProperty(cert,CERT_KEY_PROV_INFO_PROP_ID,bytes.data(),&size))return false;
     const auto* info=reinterpret_cast<const CRYPT_KEY_PROV_INFO*>(bytes.data());
@@ -78,15 +81,17 @@ bool provider_matches(PCCERT_CONTEXT cert,const e::KeyReference& reference,bool*
         const auto available=(size-(address-begin))/sizeof(wchar_t);return expected.size()<available && pointer[expected.size()]==0 && std::equal(expected.begin(),expected.end(),pointer);
     };
     if (legacy) *legacy = info->dwKeySpec == CERT_NCRYPT_KEY_SPEC;
-    return info->dwProvType==0 && info->dwFlags==0 && info->cProvParam==0 &&
+    return info->dwProvType==0 && info->dwFlags==binding.flags && info->cProvParam==0 &&
         (info->dwKeySpec==0 || info->dwKeySpec==CERT_NCRYPT_KEY_SPEC) &&
-        text(info->pwszProvName,MS_KEY_STORAGE_PROVIDER) && text(info->pwszContainerName,key_name(reference));
+        text(info->pwszProvName,binding.provider) && text(info->pwszContainerName,key_name(reference));
 }
-bool set_cng_binding(PCCERT_CONTEXT cert, const e::KeyReference& reference) {
+bool set_cng_binding(PCCERT_CONTEXT cert, const e::KeyReference& reference, const KeyBinding& binding) {
     auto container = key_name(reference);
+    auto provider = binding.provider;
     CRYPT_KEY_PROV_INFO info{};
     info.pwszContainerName = container.data();
-    info.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
+    info.pwszProvName = provider.data();
+    info.dwFlags = binding.flags;
     // A persisted CNG key has no legacy key spec. CERT_NCRYPT_KEY_SPEC is
     // an acquisition result, not the key spec Schannel should use to open it.
     return CertSetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, 0, &info) != FALSE;
@@ -108,7 +113,7 @@ bool possession(PCCERT_CONTEXT cert,const e::PublicKey& expected){
 e::Bytes reference(PCCERT_CONTEXT cert){e::Bytes out(20);DWORD size=20;require(CertGetCertificateContextProperty(cert,CERT_HASH_PROP_ID,out.data(),&size) && size==20);return out;}
 class Store final:public e::IdentityStore {
 public:
-    explicit Store(HCERTSTORE store):store_(store?CertDuplicateStore(store):nullptr){}
+    Store(HCERTSTORE store,EnrollmentScope scope):store_(store?CertDuplicateStore(store):nullptr),scope_(scope){}
     ~Store(){if(store_)CertCloseStore(store_,0);}
     bool verify_revocation(const e::PublicIdentityBundle& b,std::array<std::byte,4> ip,e::Time when={})override{
         try{Certificate root(decode(b.root)),server(decode(b.server)),client(decode(b.client));
@@ -117,7 +122,7 @@ public:
     }
     e::AssociatedIdentity associate(const e::ApprovedPairing& approval,const e::KeyReference& ref,e::PublicIdentityBundle bundle,core::PairingConsent::Clock::time_point now)override{
         require(approval.valid_at(std::max(now,core::PairingConsent::Clock::now())));
-        auto keys=enrollment_key_store();auto key=keys->open(ref);require(key!=nullptr);
+        auto keys=enrollment_key_store(scope_);auto key=keys->open(ref);require(key!=nullptr);
         e::require_approved_identity_bundle(approval,ref,bundle,key->public_key(),now);
         Certificate root(decode(bundle.root)),server(decode(bundle.server)),client(decode(bundle.client));const auto& t=approval.transcript();
         require(point(root.value)==t.host.authority_key && point(server.value)==t.host.identity_key && point(client.value)==t.client.identity_key);
@@ -126,18 +131,18 @@ public:
         return attach_certificate(ref,local,t.host.desktop_ipv4,key->public_key(),[&]{require(approval.valid_at(std::max(now,core::PairingConsent::Clock::now())));});
     }
     e::AssociatedIdentity associate_renewed(const e::RenewedIdentity& proof,const e::KeyReference& ref)override{
-        auto keys=enrollment_key_store();auto key=keys->open(ref);require(key!=nullptr);
+        auto keys=enrollment_key_store(scope_);auto key=keys->open(ref);require(key!=nullptr);
         const auto& b=proof.bundle();const auto ip=proof.transcript().host.desktop_ipv4;
         e::require_renewed_identity(proof,ref,key->public_key(),std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
         require(verify_revocation(b,ip));Certificate local(decode(proof.role()==e::PairRole::host?b.server:b.client));
         return attach_certificate(ref,local.value,ip,key->public_key(),[&]{require(proof.valid_at(std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now())));});
     }
     e::Bytes describe(const e::KeyReference& ref,e::Bytes bytes,std::array<std::byte,4> ip)override{
-        e::require_identity_certificate_profile(bytes,ref.purpose,ip);auto keys=enrollment_key_store();auto key=keys->open(ref);require(key!=nullptr);
+        e::require_identity_certificate_profile(bytes,ref.purpose,ip);auto keys=enrollment_key_store(scope_);auto key=keys->open(ref);require(key!=nullptr);
         Certificate cert(decode(bytes));require(point(cert.value)==key->public_key());return reference(cert.value);
     }
     bool key_ready(const e::KeyReference& ref,const e::PublicKey& expected)override{
-        try{auto keys=enrollment_key_store();auto key=keys->open(ref);if(!key || key->public_key()!=expected)return false;
+        try{auto keys=enrollment_key_store(scope_);auto key=keys->open(ref);if(!key || key->public_key()!=expected)return false;
             std::array<std::byte,64> challenge{};constexpr std::string_view domain="LanPilot config key proof v1";std::memcpy(challenge.data(),domain.data(),domain.size());
             if(BCryptGenRandom(nullptr,reinterpret_cast<PUCHAR>(challenge.data()+32),32,BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)return false;
             return enrollment_pairing_verifier()->verify(expected,challenge,key->sign_sha256(challenge));
@@ -146,7 +151,7 @@ public:
     std::optional<e::AssociatedIdentity> locate(const e::KeyReference& ref,e::Bytes bytes,std::array<std::byte,4> ip)override{
         try {
             if(ref.purpose!=e::KeyPurpose::server && ref.purpose!=e::KeyPurpose::client)return {};
-            e::require_identity_certificate_profile(bytes,ref.purpose,ip);auto keys=enrollment_key_store();auto key=keys->open(ref);if(!key)return {};
+            e::require_identity_certificate_profile(bytes,ref.purpose,ip);auto keys=enrollment_key_store(scope_);auto key=keys->open(ref);if(!key)return {};
             Certificate cert(decode(bytes));e::AssociatedIdentity out{ref,key->public_key(),core::sha256(bytes),ip,reference(cert.value),std::move(bytes),false};
             auto found=find(out.native_reference);if(!found)return {};Certificate stored(found);if(!matches(found,out))return {};return out;
         }catch(...){return {};}
@@ -162,14 +167,14 @@ public:
         }catch(...){return false;}
     }
     bool ready(const e::AssociatedIdentity& r)override{
-        try {auto keys=enrollment_key_store();auto key=keys->open(r.key);if(!key || key->public_key()!=r.subject_key)return false;
+        try {auto keys=enrollment_key_store(scope_);auto key=keys->open(r.key);if(!key || key->public_key()!=r.subject_key)return false;
             auto cert=find(r.native_reference);if(!cert)return false;Certificate owned(cert);
             bool legacy{};
             if (!matches(cert,r,&legacy) || CertVerifyTimeValidity(nullptr,cert->pCertInfo)!=0 ||
                 !possession(cert,r.subject_key)) return false;
             // Repair only the exact enrolled certificate after proving that
             // the existing association owns the expected non-exportable key.
-            return !legacy || (set_cng_binding(cert,r.key) && possession(cert,r.subject_key));}
+            return !legacy || (set_cng_binding(cert,r.key,binding(r.key)) && possession(cert,r.subject_key));}
         catch(...){return false;}
     }
     bool remove_created(const e::AssociatedIdentity& r)override{
@@ -184,12 +189,14 @@ private:
         live();e::AssociatedIdentity receipt{ref,key,core::sha256(encoded(local)),ip,reference(local),e::Bytes(encoded(local).begin(),encoded(local).end()),false};
         auto current=find(receipt.native_reference);
         if(current){Certificate existing(current);require(matches(existing.value,receipt) && possession(existing.value,receipt.subject_key));live();return receipt;}
-        require(set_cng_binding(local,ref) && provider_matches(local,ref) && possession(local,receipt.subject_key));live();
+        const auto key_binding=binding(ref);
+        require(set_cng_binding(local,ref,key_binding) && provider_matches(local,ref,key_binding) && possession(local,receipt.subject_key));live();
         PCCERT_CONTEXT added{};require(CertAddCertificateContextToStore(open_store(),local,CERT_STORE_ADD_NEW,&added));Certificate held(added);receipt.created=true;
         try{require(matches(added,receipt) && possession(added,receipt.subject_key));live();}catch(...){CertDeleteCertificateFromStore(CertDuplicateCertificateContext(added));throw;}return receipt;
     }
     HCERTSTORE open_store(bool create=true){
-        if(!store_)store_=CertOpenStore(CERT_STORE_PROV_SYSTEM_W,0,0,CERT_SYSTEM_STORE_CURRENT_USER|(create?0:CERT_STORE_OPEN_EXISTING_FLAG),L"MY");
+        const DWORD location=scope_==EnrollmentScope::machine?CERT_SYSTEM_STORE_LOCAL_MACHINE:CERT_SYSTEM_STORE_CURRENT_USER;
+        if(!store_)store_=CertOpenStore(CERT_STORE_PROV_SYSTEM_W,0,0,location|(create?0:CERT_STORE_OPEN_EXISTING_FLAG),L"MY");
         if(create)require(store_!=nullptr);
         return store_;
     }
@@ -201,10 +208,15 @@ private:
     bool matches(PCCERT_CONTEXT cert,const e::AssociatedIdentity& r,bool* legacy=nullptr){
         if(r.key.purpose!=e::KeyPurpose::server && r.key.purpose!=e::KeyPurpose::client)return false;
         e::require_identity_certificate_profile(encoded(cert),r.key.purpose,r.server_ipv4);
-        return std::ranges::equal(encoded(cert),r.certificate_der) && core::sha256(encoded(cert))==r.certificate_sha256 && point(cert)==r.subject_key && provider_matches(cert,r.key,legacy);
+        return std::ranges::equal(encoded(cert),r.certificate_der) && core::sha256(encoded(cert))==r.certificate_sha256 && point(cert)==r.subject_key && provider_matches(cert,r.key,binding(r.key),legacy);
     }
-    HCERTSTORE store_{};
+    KeyBinding binding(const e::KeyReference& ref)const{
+        if(scope_==EnrollmentScope::machine)return {enrollment_key_provider(ref,scope_),CRYPT_MACHINE_KEYSET};
+        return {MS_KEY_STORAGE_PROVIDER,0};
+    }
+    HCERTSTORE store_{};EnrollmentScope scope_{};
 };
 }
-std::unique_ptr<core::enrollment::IdentityStore> enrollment_identity_store(HCERTSTORE local_store){return std::make_unique<Store>(local_store);}
+std::unique_ptr<core::enrollment::IdentityStore> enrollment_identity_store(EnrollmentScope scope){return std::make_unique<Store>(nullptr,scope);}
+std::unique_ptr<core::enrollment::IdentityStore> enrollment_identity_store(HCERTSTORE local_store){return std::make_unique<Store>(local_store,EnrollmentScope::user);}
 }

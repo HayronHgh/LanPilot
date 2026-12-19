@@ -1,5 +1,6 @@
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/platform/windows/socket_io_retry.hpp"
+#include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/core/enrollment_pairing.hpp"
 
 #ifndef SECURITY_WIN32
@@ -1967,11 +1968,22 @@ public:
         const auto deadline = deadline_after(timeout);
         for (;;) {
             wait_socket(listener_.get(), false, deadline, false, stop);
-            SocketHandle accepted(::accept(listener_.get(), nullptr, nullptr));
+            sockaddr_in peer{};
+            int peer_length = sizeof(peer);
+            SocketHandle accepted(::accept(listener_.get(), reinterpret_cast<sockaddr*>(&peer), &peer_length));
             if (accepted.get() == INVALID_SOCKET) {
                 const auto error = WSAGetLastError();
                 if (error == WSAEWOULDBLOCK || error == WSAEINTR) continue;
                 fail_winsock("desktop TLS accept");
+            }
+            // Source admission comes first, in selector and legacy mode
+            // alike: nothing is read from a peer outside the private and
+            // Tailscale ranges, and it gets the same reset as a bad selector.
+            if (peer_length != static_cast<int>(sizeof(peer)) || peer.sin_family != AF_INET ||
+                !platform::enrollment::admissible_source_ipv4(
+                    std::bit_cast<std::array<std::byte, 4>>(peer.sin_addr))) {
+                reset_connection(std::move(accepted));
+                continue;
             }
             std::optional<transport::PairingTag> selected;
             if (!legacy_) {

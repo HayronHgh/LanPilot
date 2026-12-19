@@ -97,8 +97,13 @@ if(WIN32)
   target_compile_definitions(rwn_security_tests PRIVATE
     RWN_GIT_EXECUTABLE="${RWN_GIT_EXECUTABLE}"
   )
-  target_link_libraries(rwn_flow_unit_tests PRIVATE rwn::platform_windows)
+  target_link_libraries(rwn_flow_unit_tests PRIVATE rwn::platform_windows ncrypt)
   target_compile_definitions(rwn_flow_unit_tests PRIVATE RWN_TEST_WINDOWS_PLATFORM=1)
+  # Machine-scope CNG keys and the SYSTEM/Administrators DACL need an
+  # administrator; an unelevated run exits 77 and is reported as skipped.
+  add_test(NAME lanpilot-machine-scope-stores COMMAND rwn_flow_unit_tests --machine-scope)
+  set_tests_properties(lanpilot-machine-scope-stores PROPERTIES
+    LABELS "workflow;security" TIMEOUT 60 SKIP_RETURN_CODE 77)
   target_link_libraries(rwn_security_tests PRIVATE rwn::platform_windows)
   target_compile_definitions(rwn_security_tests PRIVATE RWN_TEST_WINDOWS_PLATFORM=1)
 endif()

@@ -1,4 +1,5 @@
 #include "rwn/platform/windows/enrollment_journal.hpp"
+#include "rwn/platform/windows/host_paths.hpp"
 #include "rwn/core/enrollment_configuration.hpp"
 #include "rwn/core/enrollment_status.hpp"
 #define WIN32_LEAN_AND_MEAN
@@ -18,18 +19,29 @@ struct Handle {
     Handle(Handle&& o)noexcept:value(o.value){o.value=INVALID_HANDLE_VALUE;}
 };
 struct Local {void* value{};~Local(){if(value)LocalFree(value);}};
+// User scope: the current user and SYSTEM (today's protection). Machine
+// scope: exactly SYSTEM and Administrators, checked by the host storage rules.
 struct User {
-    std::vector<std::byte> token;PSID sid{};PSECURITY_DESCRIPTOR security{};
-    User(){HANDLE raw{};if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&raw))fail();Handle h(raw);DWORD size{};
+    std::vector<std::byte> token;PSID sid{};PSECURITY_DESCRIPTOR security{},directory_security{};bool machine{};
+    explicit User(EnrollmentScope scope=EnrollmentScope::user):machine(scope==EnrollmentScope::machine){
+        if(machine){
+            if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(detail::protected_object_sddl(false).c_str(),SDDL_REVISION_1,&security,nullptr) ||
+               !ConvertStringSecurityDescriptorToSecurityDescriptorW(detail::protected_object_sddl(true).c_str(),SDDL_REVISION_1,&directory_security,nullptr))fail();
+            return;
+        }
+        HANDLE raw{};if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&raw))fail();Handle h(raw);DWORD size{};
         GetTokenInformation(raw,TokenUser,nullptr,0,&size);if(size<sizeof(TOKEN_USER) || size>65536)fail();token.resize(size);
         if(!GetTokenInformation(raw,TokenUser,token.data(),size,&size))fail();
         sid=reinterpret_cast<TOKEN_USER*>(token.data())->User.Sid;
         LPWSTR text{};if(!ConvertSidToStringSidW(sid,&text))fail();Local owner{text};
         std::wstring sddl=L"O:";sddl+=text;sddl+=L"D:P(A;;FA;;;";sddl+=text;sddl+=L")(A;;FA;;;SY)";
         if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(),SDDL_REVISION_1,&security,nullptr))fail();}
-    ~User(){if(security)LocalFree(security);}
+    ~User(){if(security)LocalFree(security);if(directory_security)LocalFree(directory_security);}
+    User(const User&)=delete;User& operator=(const User&)=delete;
     SECURITY_ATTRIBUTES attributes(){return {sizeof(SECURITY_ATTRIBUTES),security,FALSE};}
+    SECURITY_ATTRIBUTES directory_attributes(){return {sizeof(SECURITY_ATTRIBUTES),machine?directory_security:security,FALSE};}
     void check(HANDLE handle,bool directory,bool private_object){
+        if(machine){if(!private_object)fail();detail::verify_protected_object(handle,directory);return;}
         BY_HANDLE_FILE_INFORMATION info{};if(handle==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(handle,&info) ||
             (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) || ((info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0)!=directory || (!directory && info.nNumberOfLinks!=1))fail();
         PSID owner{};PACL acl{};PSECURITY_DESCRIPTOR raw{};
@@ -59,15 +71,15 @@ std::string utf8(const std::filesystem::path& path){const auto& w=path.native();
 class Journal final:public e::FileEnrollmentJournal {
 public:
     Journal(std::filesystem::path root,std::filesystem::path operation={},std::filesystem::path product={},
-            EnrollmentSlot slot=EnrollmentSlot::mac_client)
-        :root_(std::move(root)),product_(product.empty()?root_:std::move(product)),slot_(slot){
+            EnrollmentSlot slot=EnrollmentSlot::mac_client,EnrollmentScope scope=EnrollmentScope::user)
+        :user_(scope),root_(std::move(root)),product_(product.empty()?root_:std::move(product)),slot_(slot){
         if(!root_.is_absolute() || root_!=root_.lexically_normal() || root_.wstring().starts_with(L"\\\\"))fail();
         if(product_!=root_ && product_!=root_.parent_path())fail();
         // Pin all ancestors against rename; reject every junction/symlink.
         auto current=root_.root_path();for(const auto& part:root_.relative_path()){
             if(part==L"." || part==L".." || part.empty())fail();
             current/=part;
-            if(current==root_){auto sa=user_.attributes();if(!CreateDirectoryW(current.c_str(),&sa) && GetLastError()!=ERROR_ALREADY_EXISTS)fail();}
+            if(current==root_){auto sa=user_.directory_attributes();if(!CreateDirectoryW(current.c_str(),&sa) && GetLastError()!=ERROR_ALREADY_EXISTS)fail();}
             Handle h(CreateFileW(current.c_str(),FILE_READ_ATTRIBUTES|READ_CONTROL,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
             BY_HANDLE_FILE_INFORMATION info{};if(h.value==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h.value,&info) || (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) || !(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))fail();
             if(current==root_)user_.check(h.value,true,true);
@@ -83,7 +95,7 @@ public:
         if(exists_local(staging) && !DeleteFileW(staging.c_str()))fail();
     }
 private:
-    Handle directory(const std::filesystem::path& path,bool private_object){auto sa=user_.attributes();if(!CreateDirectoryW(path.c_str(),&sa) && GetLastError()!=ERROR_ALREADY_EXISTS)fail();
+    Handle directory(const std::filesystem::path& path,bool private_object){auto sa=user_.directory_attributes();if(!CreateDirectoryW(path.c_str(),&sa) && GetLastError()!=ERROR_ALREADY_EXISTS)fail();
         Handle h(CreateFileW(path.c_str(),READ_CONTROL|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));user_.check(h.value,true,private_object);return h;}
     std::optional<e::Bytes> read_file(const std::filesystem::path& path,std::size_t cap){
         if(!exists_local(path))return {};
@@ -199,6 +211,13 @@ private:
 std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal_fixture(
     const std::filesystem::path& root,EnrollmentSlot slot){
     return std::make_unique<Journal>(root,std::filesystem::path{},std::filesystem::path{},slot);
+}
+std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal_at(
+    const std::filesystem::path& directory,EnrollmentScope scope){
+    // A machine-scope journal is a host pairing; a user-scope one is the
+    // controller side of a pairing.
+    const auto slot=scope==EnrollmentScope::machine?EnrollmentSlot::windows_host:EnrollmentSlot::windows_client;
+    return std::make_unique<Journal>(directory,std::filesystem::path{},std::filesystem::path{},slot,scope);
 }
 std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal(EnrollmentSlot slot){
     PWSTR raw{};if(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&raw)!=S_OK || !raw)fail();const std::filesystem::path local(raw);CoTaskMemFree(raw);
