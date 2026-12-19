@@ -103,8 +103,12 @@ void validate_message_cap(const std::size_t maximum) {
     return OwnedSid(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid);
 }
 
-// Volume serial number and 128-bit file id of a directory, opened without
-// following a final reparse point.
+// Volume serial number and 128-bit file id of a directory. CreateFileW is
+// called without FILE_FLAG_OPEN_REPARSE_POINT, so it FOLLOWS reparse points:
+// a junction or symbolic link yields the identity of its target. Comparing
+// two such identities therefore compares the directories they resolve to,
+// which is what the image-directory check wants (the process image path is
+// already resolved); it does not detect a link on either path.
 [[nodiscard]] std::optional<FILE_ID_INFO> directory_identity(const std::filesystem::path& directory) {
     Handle handle(CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
