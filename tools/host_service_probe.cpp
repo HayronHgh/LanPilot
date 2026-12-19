@@ -20,7 +20,9 @@
 #include <oleauto.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
+#include <memory>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -644,6 +646,110 @@ RuleView read_rule(const std::wstring& name) {
     return view;
 }
 
+// ---- DNS-SD registration lifetime (Task 9 fix M3) --------------------------------
+
+// Stands in for the Windows DNS-SD calls. Completions run on the calling
+// thread and, as Windows does, hand the registered instance back.
+struct FakeDns {
+    enum class OnRegister { complete, stay_pending };
+    enum class OnCancel { cancelled, raced_success };
+    OnRegister on_register{OnRegister::complete};
+    OnCancel on_cancel{OnCancel::cancelled};
+    int fail_construct_at{-1};
+    int constructed{};
+    int registered{};
+    int cancelled{};
+    int deregistered{};
+    PDNS_SERVICE_REGISTER_REQUEST pending{};
+    std::vector<std::unique_ptr<DNS_SERVICE_INSTANCE>> owned;
+    std::vector<PDNS_SERVICE_INSTANCE> freed;
+
+    static void complete(const PDNS_SERVICE_REGISTER_REQUEST request, const DWORD status) {
+        request->pRegisterCompletionCallback(status, request->pQueryContext, request->pServiceInstance);
+    }
+    win::detail::DnsSdApi api() {
+        win::detail::DnsSdApi api;
+        api.construct = [this](PCWSTR, PCWSTR, IP4_ADDRESS, WORD, DWORD, PCWSTR*, PCWSTR*) -> PDNS_SERVICE_INSTANCE {
+            if (constructed++ == fail_construct_at) return nullptr;
+            owned.push_back(std::make_unique<DNS_SERVICE_INSTANCE>());
+            return owned.back().get();
+        };
+        api.register_service = [this](const PDNS_SERVICE_REGISTER_REQUEST request, PDNS_SERVICE_CANCEL) -> DWORD {
+            ++registered;
+            if (on_register == OnRegister::complete) complete(request, ERROR_SUCCESS);
+            else pending = request;
+            return DNS_REQUEST_PENDING;
+        };
+        api.cancel = [this](PDNS_SERVICE_CANCEL) -> DWORD {
+            ++cancelled;
+            if (pending)
+                complete(std::exchange(pending, nullptr),
+                         on_cancel == OnCancel::raced_success ? ERROR_SUCCESS : ERROR_CANCELLED);
+            return ERROR_SUCCESS;
+        };
+        api.deregister = [this](const PDNS_SERVICE_REGISTER_REQUEST request) -> DWORD {
+            ++deregistered;
+            complete(request, ERROR_SUCCESS);
+            return DNS_REQUEST_PENDING;
+        };
+        api.free_instance = [this](const PDNS_SERVICE_INSTANCE instance) { freed.push_back(instance); };
+        api.interface_ipv4 = [](std::uint32_t) -> std::optional<IP4_ADDRESS> { return IP4_ADDRESS{0x0100007fU}; };
+        api.wait_milliseconds = 50;
+        return api;
+    }
+    // Every built instance freed, and none twice.
+    [[nodiscard]] bool freed_once_each() const {
+        auto sorted = freed;
+        std::sort(sorted.begin(), sorted.end());
+        return std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end() && sorted.size() == owned.size();
+    }
+};
+
+void dns_sd_registration_lifetime() {
+    const std::vector<std::pair<std::wstring, std::wstring>> txt{{L"v", L"2"}};
+    {
+        // Registered and then deregistered: each instance freed once.
+        FakeDns dns;
+        {
+            const win::DnsSdAdvertiser advertiser(L"Probe", 45443, txt, {1, 2}, dns.api());
+            check(advertiser.interfaces() == std::vector<std::uint32_t>{1, 2});
+        }
+        check(dns.registered == 2 && dns.deregistered == 2 && dns.cancelled == 0);
+        check(dns.freed_once_each());
+    }
+    {
+        // Not done within the wait: cancelled. A completion that raced the
+        // cancel is deregistered, never left advertising.
+        FakeDns dns;
+        dns.on_register = FakeDns::OnRegister::stay_pending;
+        dns.on_cancel = FakeDns::OnCancel::raced_success;
+        {
+            const win::DnsSdAdvertiser advertiser(L"Probe", 45443, txt, {1}, dns.api());
+            check(advertiser.interfaces().empty());
+            check(dns.cancelled == 1 && dns.deregistered == 1);
+        }
+        check(dns.deregistered == 1 && dns.freed_once_each());
+    }
+    {
+        // Cancelled in time: nothing to deregister.
+        FakeDns dns;
+        dns.on_register = FakeDns::OnRegister::stay_pending;
+        {
+            const win::DnsSdAdvertiser advertiser(L"Probe", 45443, txt, {1}, dns.api());
+            check(advertiser.interfaces().empty() && dns.cancelled == 1);
+        }
+        check(dns.deregistered == 0 && dns.freed_once_each());
+    }
+    {
+        // A throw part-way through the constructor deregisters what it had
+        // already registered.
+        FakeDns dns;
+        dns.fail_construct_at = 1;
+        check(!error_of([&] { win::DnsSdAdvertiser advertiser(L"Probe", 45443, txt, {1, 2}, dns.api()); }).empty());
+        check(dns.registered == 1 && dns.deregistered == 1 && dns.freed_once_each());
+    }
+}
+
 // ---- event source registration (Task 9 fix M2) -----------------------------------
 
 // The undo of a newly created event source key is registered before any of
@@ -815,9 +921,10 @@ int main(const int argc, char** argv) {
         stage("desktop following", desktop_following);
         stage("program folder", program_folder);
         stage("event source undo", event_source_undo_registered_at_create);
+        stage("DNS-SD registration lifetime", dns_sd_registration_lifetime);
         std::cout << "host_service_probe=PASS fixed_strings=1 management_console_only=1 "
                      "helper_policy_over_pipe=1 desktop_following=1 program_folder=1 "
-                     "event_source_undo_at_create=1\n";
+                     "event_source_undo_at_create=1 dns_sd_lifetime=1\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "host service probe: " << error.what() << '\n';

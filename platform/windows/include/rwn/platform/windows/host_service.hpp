@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <windns.h>
 
 namespace rwn::platform::windows {
 
@@ -68,6 +69,25 @@ void uninstall_host_service();
 // Never throws; a failed write is dropped.
 void report_host_event(HostEvent event, std::wstring_view device, std::wstring_view detail) noexcept;
 
+namespace detail {
+// The DNS-SD calls DnsSdAdvertiser makes: system_dns_sd_api() in the
+// service, fakes in the probe. Each callback follows the Windows call it
+// names; interface_ipv4 gives an interface's first IPv4 address.
+struct DnsSdApi {
+    std::function<PDNS_SERVICE_INSTANCE(PCWSTR service, PCWSTR host, IP4_ADDRESS address, WORD port, DWORD count,
+                                        PCWSTR* keys, PCWSTR* values)>
+        construct;
+    std::function<DWORD(PDNS_SERVICE_REGISTER_REQUEST, PDNS_SERVICE_CANCEL)> register_service;
+    std::function<DWORD(PDNS_SERVICE_REGISTER_REQUEST)> deregister;
+    std::function<DWORD(PDNS_SERVICE_CANCEL)> cancel;
+    std::function<void(PDNS_SERVICE_INSTANCE)> free_instance;
+    std::function<std::optional<IP4_ADDRESS>(std::uint32_t)> interface_ipv4;
+    // How long a registration or deregistration may take.
+    DWORD wait_milliseconds{5000};
+};
+[[nodiscard]] DnsSdApi system_dns_sd_api();
+}  // namespace detail
+
 // Registers `<computer name>._lanpilot._tcp.local` (or the given instance)
 // on every Private interface for as long as it exists. The TXT holds only
 // what the caller passes (the service: v, id and os; see host_dns_sd_txt).
@@ -77,6 +97,9 @@ public:
     // The same on the given interface indices (tests and manual probes).
     DnsSdAdvertiser(std::wstring instance, std::uint16_t port, std::vector<std::pair<std::wstring, std::wstring>> txt,
                     std::vector<std::uint32_t> interfaces);
+    // The same through `api` (the probe's fakes).
+    DnsSdAdvertiser(std::wstring instance, std::uint16_t port, std::vector<std::pair<std::wstring, std::wstring>> txt,
+                    std::vector<std::uint32_t> interfaces, detail::DnsSdApi api);
     ~DnsSdAdvertiser();
     DnsSdAdvertiser(const DnsSdAdvertiser&) = delete;
     DnsSdAdvertiser& operator=(const DnsSdAdvertiser&) = delete;
@@ -86,6 +109,7 @@ public:
 
 private:
     struct Registration;
+    std::shared_ptr<const detail::DnsSdApi> api_;
     std::vector<std::uint32_t> interfaces_;
     std::vector<std::unique_ptr<Registration>> registrations_;
 };

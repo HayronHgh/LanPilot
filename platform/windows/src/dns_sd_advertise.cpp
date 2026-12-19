@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -75,17 +76,68 @@ std::wstring computer_dns_name() {
 
 }  // namespace
 
+// One registration on one interface. Its context (this object) must stay
+// alive while a completion callback may still come: deregister() and
+// abandon() keep (leak) it rather than free it under a late callback.
 struct DnsSdAdvertiser::Registration {
+    std::shared_ptr<const detail::DnsSdApi> api;
     DNS_SERVICE_REGISTER_REQUEST request{};
+    DNS_SERVICE_CANCEL cancel{};
     PDNS_SERVICE_INSTANCE instance{};
     HANDLE done{};
     DWORD status{ERROR_IO_PENDING};
 
+    explicit Registration(std::shared_ptr<const detail::DnsSdApi> calls) : api(std::move(calls)) {
+        done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!done) throw std::runtime_error("DNS-SD event unavailable");
+    }
+    // `instance` is ours (DnsServiceConstructInstance): freed once, here.
+    ~Registration() {
+        if (instance) api->free_instance(instance);
+        CloseHandle(done);
+    }
+    Registration(const Registration&) = delete;
+    Registration& operator=(const Registration&) = delete;
+
     static void WINAPI completed(const DWORD status, PVOID context, PDNS_SERVICE_INSTANCE instance) {
         auto* self = static_cast<Registration*>(context);
-        if (instance) DnsServiceFreeInstance(instance);
+        // M3: Windows may hand back our own instance; only a copy of its own
+        // is freed here, so ours is never freed twice.
+        if (instance && instance != self->instance) self->api->free_instance(instance);
         self->status = status;
         SetEvent(self->done);
+    }
+
+    [[nodiscard]] bool wait() const { return WaitForSingleObject(done, api->wait_milliseconds) == WAIT_OBJECT_0; }
+
+    // Ends a registration that completed successfully: deregistered, then
+    // freed once its callback came (kept alive if it did not).
+    static void deregister(std::unique_ptr<Registration> registration) noexcept {
+        ResetEvent(registration->done);
+        registration->status = ERROR_IO_PENDING;
+        try {
+            if (registration->api->deregister(&registration->request) == DNS_REQUEST_PENDING && !registration->wait())
+                static_cast<void>(registration.release());
+        } catch (const std::exception&) {
+            // The fake or std::function failed before calling Windows: no
+            // callback is pending, so the context is freed normally.
+        }
+    }
+
+    // M3: ends a registration still pending after the wait. It is cancelled;
+    // one that completed anyway (racing the cancel) is deregistered, never
+    // left advertising. If neither callback came, the context is kept.
+    static void abandon(std::unique_ptr<Registration> registration) noexcept {
+        try {
+            static_cast<void>(registration->api->cancel(&registration->cancel));
+        } catch (const std::exception&) {
+            // Still pending: the wait below decides.
+        }
+        if (!registration->wait()) {
+            static_cast<void>(registration.release());
+            return;
+        }
+        if (registration->status == ERROR_SUCCESS) deregister(std::move(registration));
     }
 };
 
@@ -95,7 +147,13 @@ DnsSdAdvertiser::DnsSdAdvertiser(std::wstring instance, const std::uint16_t port
 
 DnsSdAdvertiser::DnsSdAdvertiser(std::wstring instance, const std::uint16_t port,
                                  std::vector<std::pair<std::wstring, std::wstring>> txt,
-                                 std::vector<std::uint32_t> interfaces) {
+                                 std::vector<std::uint32_t> interfaces)
+    : DnsSdAdvertiser(std::move(instance), port, std::move(txt), std::move(interfaces), detail::system_dns_sd_api()) {}
+
+DnsSdAdvertiser::DnsSdAdvertiser(std::wstring instance, const std::uint16_t port,
+                                 std::vector<std::pair<std::wstring, std::wstring>> txt,
+                                 std::vector<std::uint32_t> interfaces, detail::DnsSdApi api)
+    : api_(std::make_shared<const detail::DnsSdApi>(std::move(api))) {
     if (interfaces.size() > maximum_advertised_interfaces) interfaces.resize(maximum_advertised_interfaces);
     const auto service = detail::dns_sd_instance_name(instance);
     const auto host = computer_dns_name() + L".local";
@@ -105,58 +163,39 @@ DnsSdAdvertiser::DnsSdAdvertiser(std::wstring instance, const std::uint16_t port
         keys.push_back(key.c_str());
         values.push_back(value.c_str());
     }
-    for (const auto index : interfaces) {
-        auto address = interface_ipv4(index);
-        if (!address) continue;
-        auto registration = std::make_unique<Registration>();
-        registration->done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!registration->done) throw std::runtime_error("DNS-SD event unavailable");
-        registration->instance = DnsServiceConstructInstance(
-            service.c_str(), host.c_str(), &*address, nullptr, port, 0, 0, static_cast<DWORD>(keys.size()),
-            keys.data(), values.data());
-        if (!registration->instance) {
-            CloseHandle(registration->done);
-            throw std::runtime_error("DNS-SD instance could not be built");
-        }
-        registration->request.Version = DNS_QUERY_REQUEST_VERSION1;
-        registration->request.InterfaceIndex = index;
-        registration->request.pServiceInstance = registration->instance;
-        registration->request.pRegisterCompletionCallback = &Registration::completed;
-        registration->request.pQueryContext = registration.get();
-        const auto status = DnsServiceRegister(&registration->request, nullptr);
-        bool registered = false;
-        if (status == DNS_REQUEST_PENDING &&
-            WaitForSingleObject(registration->done, registration_wait_milliseconds) == WAIT_OBJECT_0)
-            registered = registration->status == ERROR_SUCCESS;
-        if (!registered) {
-            if (status == DNS_REQUEST_PENDING && registration->status == ERROR_IO_PENDING) {
-                // The callback may still run: keep its context alive.
-                static_cast<void>(registration.release());
+    // M3: a throw part-way (no event, no instance, out of memory) ends what
+    // was already registered; the destructor would not run.
+    try {
+        for (const auto index : interfaces) {
+            auto address = api_->interface_ipv4(index);
+            if (!address) continue;
+            auto registration = std::make_unique<Registration>(api_);
+            registration->instance = api_->construct(service.c_str(), host.c_str(), *address, port,
+                                                     static_cast<DWORD>(keys.size()), keys.data(), values.data());
+            if (!registration->instance) throw std::runtime_error("DNS-SD instance could not be built");
+            registration->request.Version = DNS_QUERY_REQUEST_VERSION1;
+            registration->request.InterfaceIndex = index;
+            registration->request.pServiceInstance = registration->instance;
+            registration->request.pRegisterCompletionCallback = &Registration::completed;
+            registration->request.pQueryContext = registration.get();
+            // Anything but pending: refused at once, and no callback comes.
+            if (api_->register_service(&registration->request, &registration->cancel) != DNS_REQUEST_PENDING) continue;
+            if (!registration->wait()) {
+                Registration::abandon(std::move(registration));
                 continue;
             }
-            DnsServiceFreeInstance(registration->instance);
-            CloseHandle(registration->done);
-            continue;
+            if (registration->status != ERROR_SUCCESS) continue;
+            interfaces_.push_back(index);
+            registrations_.push_back(std::move(registration));
         }
-        interfaces_.push_back(index);
-        registrations_.push_back(std::move(registration));
+    } catch (const std::exception&) {
+        for (auto& registration : registrations_) Registration::deregister(std::move(registration));
+        throw;
     }
 }
 
 DnsSdAdvertiser::~DnsSdAdvertiser() {
-    for (auto& registration : registrations_) {
-        ResetEvent(registration->done);
-        registration->status = ERROR_IO_PENDING;
-        const auto status = DnsServiceDeRegister(&registration->request, nullptr);
-        if (status == DNS_REQUEST_PENDING &&
-            WaitForSingleObject(registration->done, registration_wait_milliseconds) != WAIT_OBJECT_0) {
-            // Still pending: the callback owns the context now.
-            static_cast<void>(registration.release());
-            continue;
-        }
-        DnsServiceFreeInstance(registration->instance);
-        CloseHandle(registration->done);
-    }
+    for (auto& registration : registrations_) Registration::deregister(std::move(registration));
 }
 
 std::vector<std::uint32_t> private_interface_indices() {
@@ -221,5 +260,22 @@ std::optional<std::wstring> tailscale_interface(const std::vector<std::pair<std:
     return std::nullopt;
 }
 
+
+DnsSdApi system_dns_sd_api() {
+    DnsSdApi api;
+    api.construct = [](const PCWSTR service, const PCWSTR host, IP4_ADDRESS address, const WORD port,
+                       const DWORD count, PCWSTR* keys, PCWSTR* values) {
+        return DnsServiceConstructInstance(service, host, &address, nullptr, port, 0, 0, count, keys, values);
+    };
+    api.register_service = [](const PDNS_SERVICE_REGISTER_REQUEST request, const PDNS_SERVICE_CANCEL cancel) {
+        return DnsServiceRegister(request, cancel);
+    };
+    api.deregister = [](const PDNS_SERVICE_REGISTER_REQUEST request) { return DnsServiceDeRegister(request, nullptr); };
+    api.cancel = [](const PDNS_SERVICE_CANCEL cancel) { return DnsServiceRegisterCancel(cancel); };
+    api.free_instance = [](const PDNS_SERVICE_INSTANCE instance) { DnsServiceFreeInstance(instance); };
+    api.interface_ipv4 = [](const std::uint32_t index) { return interface_ipv4(index); };
+    api.wait_milliseconds = registration_wait_milliseconds;
+    return api;
+}
 }  // namespace detail
 }  // namespace rwn::platform::windows
