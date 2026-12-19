@@ -1774,6 +1774,41 @@ void keyboard_state_and_acks_are_not_activity() {
     }
 }
 
+void reverse_control_session_close_round_trips() {
+    using namespace rwn::desktop;
+    // The Viewer's deliberate close: type 8, an empty payload, any session.
+    RWN_CHECK(static_cast<std::uint8_t>(ReverseControlType::session_close) == 8U);
+    const ReverseControlHeader close{
+        .type = ReverseControlType::session_close,
+        .flags = 0,
+        .payload_size = 0,
+        .input_epoch = 1,
+        .sequence = 3,
+        .occurred_at_us = 1,
+    };
+    const auto wire = encode_reverse_control_header(close);
+    const auto decoded = decode_reverse_control_header(wire);
+    RWN_CHECK(decoded.type == ReverseControlType::session_close && decoded.sequence == 3U &&
+              decoded.payload_size == 0U);
+    validate_reverse_control_payload(decoded, {});
+    const std::array payload{std::byte{0}};
+    auto with_payload = close;
+    with_payload.payload_size = 1;
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { validate_reverse_control_payload(with_payload, payload); },
+        "session_close with a payload");
+    // It is not activity: it never extends a session.
+    RWN_CHECK(!rwn::host::counts_as_activity(ReverseControlType::session_close));
+    // The next value is still unknown. The type byte follows the 4-byte
+    // magic and the 2-byte version.
+    RWN_CHECK(wire.at(6) == std::byte{8});
+    auto forged = wire;
+    forged.at(6) = std::byte{9};
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(decode_reverse_control_header(forged)); },
+        "reverse control type 9");
+}
+
 void visual_session_end_round_trips_and_rejects_unknown_reason() {
     using namespace rwn::desktop;
     const VisualMessageHeader valid{
@@ -6424,6 +6459,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("policy idle expiry cancels grace", policy_idle_expiry_cancels_grace);
     runner.run("policy activity extends 15min", policy_activity_extends_15min);
     runner.run("keyboard state and acks are not activity", keyboard_state_and_acks_are_not_activity);
+    runner.run("reverse control session_close round-trips", reverse_control_session_close_round_trips);
     runner.run("visual session end round-trips and rejects unknown reason",
                visual_session_end_round_trips_and_rejects_unknown_reason);
     runner.run("viewer reconnects only after ordinary session ends",

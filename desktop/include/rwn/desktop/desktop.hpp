@@ -405,6 +405,10 @@ enum class ReverseControlType : std::uint8_t {
     ping = 5,
     text_clipboard = 6,
     keyboard_state = 7,
+    // The Viewer ends the session on purpose (its window closed or the user
+    // disconnected). Empty payload. Sent only to a Windows host chosen by
+    // selector; any other close of the channel is an unexpected drop.
+    session_close = 8,
 };
 
 struct ReverseControlHeader {

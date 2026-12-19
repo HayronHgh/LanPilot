@@ -111,13 +111,15 @@ inline void send_windows_lan_session_end(transport::TlsStreamIo& visual_io,
 //
 // Result, and how a drop is reported:
 //  - idle, busy, rejected, revoked: session_end(reason) was sent, then closed.
-//  - viewer_closed: the Viewer closed its control channel in order.
+//  - viewer_closed: the Viewer sent session_close (its user closed the window
+//    or ended the session). Only that message; a plain close of a channel,
+//    an orderly TLS close included, is a drop and throws.
 //  - host_disconnect: host_stop was requested after decide(). The caller knows
 //    why it stopped: a user Disconnect is on_session_end(host_disconnect), a
 //    helper restart is on_session_lost.
 //  - Anything else throws, as before: transport timeout or error, a protocol
-//    violation, an ACK timeout, input that was not granted, or a close that
-//    could not be told apart from a drop. A throw after decide() returned
+//    violation, an ACK timeout, input that was not granted, or a close
+//    without session_close. A throw after decide() returned
 //    grants is an unexpected drop (SessionPolicy::on_session_lost). A throw
 //    before then, or from decide(), means no session started.
 inline host::EndReason serve_windows_lan_connection(
@@ -308,6 +310,11 @@ inline host::EndReason serve_windows_lan_connection(
                 validate_reverse_control_payload(header, payload);
                 if (stop.stop_requested() || host_stop.stop_requested()) break;
                 if (ending) continue;
+                if (header.type == ReverseControlType::session_close) {
+                    // The Viewer ended the session on purpose. Not activity.
+                    viewer_left = true;
+                    break;
+                }
                 if (header.type == ReverseControlType::input_event ||
                     header.type == ReverseControlType::release_all_input) {
                     if (!interactive || MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) != primary)
@@ -355,14 +362,9 @@ inline host::EndReason serve_windows_lan_connection(
                 }
                 changed.notify_one();
             }
-        } catch (const transport::TlsTransportInterrupted& error) {
-            if (!stop.stop_requested()) {
-                if (error.reason() != transport::TlsTransportInterrupted::Reason::closed)
-                    control_error = std::current_exception();
-                else
-                    viewer_left = true;
-            }
         } catch (...) {
+            // Every close or reset that did not follow session_close, an
+            // orderly TLS close or a plain FIN included, is an unexpected drop.
             if (!stop.stop_requested()) control_error = std::current_exception();
         }
         auto release = input.close();
@@ -497,8 +499,11 @@ inline host::EndReason serve_windows_lan_connection(
         // the session_end failed, and the session is over either way.
         if (ended) return *ended;
         if (host_stop.stop_requested()) return host::EndReason::host_disconnect;
-        // The reader saw the Viewer close in order and cancelled this side.
+        // The reader read session_close and cancelled this side.
         if (viewer_left && !control_error) return host::EndReason::viewer_closed;
+        // The reader's failure, such as the Viewer's channel closing, is the
+        // cause; this side then only saw its own channel cancelled.
+        if (control_error) std::rethrow_exception(control_error);
         throw;
     }
     stop_reader();
@@ -512,7 +517,8 @@ inline host::EndReason serve_windows_lan_connection(
     }
     if (host_stop.stop_requested()) return host::EndReason::host_disconnect;
     if (control_error) std::rethrow_exception(control_error);
-    return host::EndReason::viewer_closed;
+    if (viewer_left) return host::EndReason::viewer_closed;
+    throw std::runtime_error("Windows desktop session closed without a reason");
 }
 
 // serve_windows_lan_connection with fixed grants: every connection is served.

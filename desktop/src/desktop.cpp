@@ -227,7 +227,7 @@ void validate_visual_header(const VisualMessageHeader& header) {
 void validate_reverse_control_header(const ReverseControlHeader& header) {
     const auto type = static_cast<std::uint8_t>(header.type);
     if (type < static_cast<std::uint8_t>(ReverseControlType::input_event) ||
-        type > static_cast<std::uint8_t>(ReverseControlType::keyboard_state) ||
+        type > static_cast<std::uint8_t>(ReverseControlType::session_close) ||
         header.flags != 0 || header.input_epoch == 0 || header.sequence == 0 ||
         header.occurred_at_us == 0 ||
         header.payload_size > maximum_reverse_control_payload) {
@@ -535,6 +535,7 @@ void validate_reverse_control_payload(
         case ReverseControlType::release_all_input:
         case ReverseControlType::request_full_snapshot:
         case ReverseControlType::ping:
+        case ReverseControlType::session_close:
             if (!payload.empty()) {
                 throw std::invalid_argument(
                     "reverse control message requires an empty payload");

@@ -472,6 +472,90 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                 check(probe.take() == "reason=2");
                 probe.revoke = false;
             });
+            // Grace through the owner's SessionPolicy, with no tray: outside a
+            // grace every device that is not always-accept is rejected. The
+            // first connection stands in for an accepted consent prompt. A
+            // plain close is an unexpected drop that keeps the grace; only
+            // session_close ends the session as viewer_closed and cancels it.
+            rwn::host::SessionPolicy policy;
+            std::atomic_bool consent{};
+            std::atomic_uint consents{};
+            SessionEndProbe grace;
+            const rwn::preview::ServeWindowsLanConnection serve_with_policy =
+                [&](win::SchannelDesktopListener& desktop_listener, rwn::core::CancellationToken sharing_stop) {
+                    using rwn::host::Admission;
+                    using rwn::host::EndReason;
+                    using Clock = std::chrono::steady_clock;
+                    bool started = false;
+                    try {
+                        const auto reason = rwn::preview::serve_windows_lan_connection(desktop_listener,
+                            [&](const rwn::transport::PairingTag& tag) -> rwn::preview::WindowsLanAdmission {
+                                const rwn::host::TrustedDevice device{.tag = tag, .name = "Probe controller"};
+                                const auto now = Clock::now();
+                                auto admission = policy.decide(device, false, now);
+                                if (admission == Admission::reject_no_tray && consent.exchange(false)) {
+                                    policy.on_consent(tag, true, now);
+                                    ++consents;
+                                    admission = Admission::admit;
+                                }
+                                if (admission != Admission::admit) return EndReason::rejected;
+                                policy.on_session_start(tag, now);
+                                started = true;
+                                return rwn::preview::SessionGrants{.input = true, .audio = false};
+                            }, sharing_stop, 5s,
+                            [&] { policy.on_activity(Clock::now()); },
+                            [&]() -> std::optional<EndReason> {
+                                if (policy.expired(Clock::now())) return EndReason::idle;
+                                return std::nullopt;
+                            });
+                        policy.on_session_end(reason, Clock::now());
+                        grace.record("reason=" + std::to_string(static_cast<unsigned>(reason)));
+                        return reason;
+                    } catch (const std::exception& error) {
+                        // An accept that saw no Viewer is not a session.
+                        const auto* interrupted = dynamic_cast<const rwn::transport::TlsTransportInterrupted*>(&error);
+                        if (started) {
+                            policy.on_session_lost(Clock::now());
+                            grace.record("dropped");
+                        } else if (!interrupted ||
+                                   interrupted->reason() != rwn::transport::TlsTransportInterrupted::Reason::timeout) {
+                            grace.record(error.what());
+                        }
+                        throw;
+                    }
+                };
+            const auto expect_end = [&](const std::string_view expected) {
+                const auto ended = grace.take();
+                if (ended != expected) std::cerr << "grace probe: expected " << expected << ", got " << ended << '\n';
+                check(ended == expected);
+            };
+            with_host(serve_with_policy, [&](const std::uint16_t status_port) {
+                using namespace rwn::desktop;
+                consent = true;
+                {
+                    auto viewer = connect(status_port, true);
+                    ProbeStream wire;
+                    check(!pump_windows_stream(*viewer, wire, true));
+                }  // closed without session_close
+                expect_end("dropped");
+                {
+                    // Within the grace: admitted again without consent.
+                    auto viewer = connect(status_port, true);
+                    ProbeStream wire;
+                    check(!pump_windows_stream(*viewer, wire, true));
+                    send_windows_control(*viewer, wire, ReverseControlType::session_close);
+                    reject([&] { static_cast<void>(pump_windows_stream(*viewer, wire, false)); });
+                }
+                expect_end("reason=6");
+                {
+                    // session_close cancelled the grace: rejected, no prompt.
+                    auto viewer = connect(status_port, true);
+                    ProbeStream wire;
+                    check(pump_windows_stream(*viewer, wire, false) == visual_session_end_rejected);
+                }
+                expect_end("reason=4");
+                check(consents.load() == 1 && !consent.load());
+            });
             host.file = host.directory.open();
             check(get_reference(host, true) == host_reference &&
                 get_reference(client, false) == client_reference);
@@ -484,7 +568,7 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                  <<" snapshot_acks_sent="<<(stream?2:0)<<" repaired_legacy_bindings="<<(stream?2:0)<<" input_injected=0";
         if (stream)
             std::cout<<" session_end_idle=1 keyboard_state_activity=0 session_end_busy=1 view_only_input_rejected=1"
-                     <<" session_end_revoked=1";
+                     <<" session_end_revoked=1 drop_keeps_grace=1 session_close_cancels_grace=1";
         std::cout<<'\n';
         return 0;
     }catch(...){stop=true;throw;}

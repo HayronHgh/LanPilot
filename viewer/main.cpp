@@ -569,6 +569,9 @@ struct ViewerState {
     bool user_closed{};
     // Windows LAN host only; a Mac host never sends session_end.
     bool windows_host{};
+    // A Windows host chosen by selector: closing the window on purpose sends
+    // session_close, so the host ends the session instead of keeping a grace.
+    bool send_session_close{};
     // A session_end reason that forbids reconnecting; 0 while none arrived.
     std::atomic<std::uint8_t> final_session_end{};
     std::atomic_bool retry_forbidden{};
@@ -1013,6 +1016,16 @@ struct ViewerState {
                 if (interactive) reliable_control.push_back({
                     .type = rwn::desktop::ReverseControlType::
                         release_all_input,
+                    .payload = {},
+                    .occurred_at_us = steady_timestamp_us(),
+                    .order = ++next_control_order,
+                    .input_epoch = input_epoch,
+                });
+                // Only a deliberate close (the window, or the local escape
+                // that closes it) ends a Windows selector session for good;
+                // stops for a drop, a reconnect or a host session_end do not.
+                if (tls && send_session_close && user_closed) reliable_control.push_back({
+                    .type = rwn::desktop::ReverseControlType::session_close,
                     .payload = {},
                     .occurred_at_us = steady_timestamp_us(),
                     .order = ++next_control_order,
@@ -3207,6 +3220,8 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
         state.interactive = options.interactive;
         state.windows_lan_pointer = options.windows_lan;
         state.windows_host = options.windows_lan;
+        state.send_session_close = options.tls && options.windows_lan &&
+                                   options.tls_options.pairing_tag.has_value();
         state.video_liveness_enabled.store(
             !options.exact_only, std::memory_order_relaxed);
         state.verify_exact_pixels = options.verify_exact_pixels;

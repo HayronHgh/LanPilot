@@ -339,6 +339,13 @@ int stream_h264_stdio(
                     if (!read_stdin_exact(wire, stop, !cancel_network)) break;
                     const auto header =
                         rwn::desktop::decode_reverse_control_header(wire);
+                    // session_close is for Windows hosts only. This host
+                    // rejects it as it rejected every unknown type before.
+                    if (header.type ==
+                        rwn::desktop::ReverseControlType::session_close) {
+                        throw std::invalid_argument(
+                            "invalid reverse control header");
+                    }
                     if (header.sequence != last_sequence + 1U) {
                         throw std::invalid_argument(
                             "reverse control sequence has a gap");
@@ -440,6 +447,10 @@ int stream_h264_stdio(
                                 rwn::desktop::decode_keyboard_state(payload),
                                 monotonic_timestamp_us()));
                             break;
+                        case rwn::desktop::ReverseControlType::session_close:
+                            // Rejected right after decoding; never reached.
+                            throw std::invalid_argument(
+                                "invalid reverse control header");
                         case rwn::desktop::ReverseControlType::ping:
                             if (cancel_network) break; // TLS keepalive must not request a snapshot.
                             [[fallthrough]];
