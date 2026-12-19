@@ -596,6 +596,8 @@ struct ScriptedTray {
     // The helper is expected to close the pipe (ruling 4): not a failure.
     std::atomic_bool drop_expected{};
     std::atomic_bool dropped{};
+    // Runs in the tray just before it answers a desktop prompt.
+    std::function<void()> before_reply;
     std::mutex mutex;
     std::vector<rwn::host::ConsentRequest> requests;
     std::vector<rwn::host::SessionNotice> notices;
@@ -615,6 +617,14 @@ struct ScriptedTray {
                 connected.set_value();
                 std::vector<rwn::host::ConsentRequest> held;
                 const auto reply = [&](const rwn::host::ConsentRequest& request, const Answer mode) {
+                    if (!request.pairing) {
+                        std::function<void()> hook;
+                        {
+                            std::lock_guard lock(mutex);
+                            hook = before_reply;
+                        }
+                        if (hook) hook();
+                    }
                     pipe->write(rwn::host::encode_consent_message(rwn::host::ConsentReply{
                         .id = request.id, .accept = mode != Answer::reject,
                         .always_accept = mode == Answer::accept_always && !request.pairing}));
@@ -770,6 +780,35 @@ int host_session_loopback(const bool capture) {
             std::filesystem::remove_all(root, error);
         }
     } remove_root{root};
+    // Fix M4: remembering Always accept writes only that flag, into the
+    // registry as it is now. An entry edited meanwhile keeps the edits, and
+    // one removed meanwhile stays removed.
+    {
+        const auto path = root / "policy-registry.json";
+        rwn::host::TrustedDevice device{.tag = {}, .name = "Probe X", .always_accept = false, .allow_input = true,
+                                        .allow_audio = false,
+                                        .paired_at = std::chrono::floor<std::chrono::seconds>(
+                                            std::chrono::system_clock::now())};
+        tcp::secure_random(device.tag);
+        rwn::host::TrustRegistry registry;
+        registry.upsert(device);
+        registry.save(path);
+        auto policy = rwn::preview::make_in_process_policy(path);
+        auto edited = device;
+        edited.name = "Edited X";
+        edited.allow_input = false;
+        registry.upsert(edited);
+        registry.save(path);
+        check(policy->remember_always_accept(device.tag));
+        const auto remembered = rwn::host::TrustRegistry::load(path);
+        const auto* entry = remembered.find_by_tag(device.tag);
+        check(entry && entry->always_accept && entry->name == "Edited X" && !entry->allow_input);
+        check(registry.remove(device.tag));
+        registry.save(path);
+        check(!policy->remember_always_accept(device.tag));
+        check(rwn::host::TrustRegistry::load(path).devices().empty());
+        std::filesystem::remove(path);
+    }
     check(_wputenv_s(L"LANPILOT_HOST_DATA_ROOT", root.c_str()) == 0);
     auto settings = rwn::preview::host_session_settings();
     check(settings.fixture && settings.data_root == root && settings.bind_ipv4 == "127.0.0.1");
@@ -1019,6 +1058,37 @@ int host_session_loopback(const bool capture) {
                 send_windows_control(*viewer, wire, ReverseControlType::session_close);
                 reject([&] { static_cast<void>(pump_windows_stream(*viewer, wire, false)); });
             }
+            // Fix M4, end to end: the device is removed while its prompt is
+            // open and the user then ticks Always accept. The removal wins:
+            // the registry does not get the device back, and its session
+            // ends as revoked at the next reload.
+            set_always_accept(*a, false);
+            const auto original = *rwn::host::TrustRegistry::load(registry_path).find_by_tag(a->tag());
+            {
+                std::lock_guard lock(scripted.mutex);
+                scripted.before_reply = [&] {
+                    auto registry = rwn::host::TrustRegistry::load(registry_path);
+                    check(registry.remove(a->tag()));
+                    registry.save(registry_path);
+                };
+            }
+            scripted.answer = ScriptedTray::Answer::accept_always;
+            {
+                auto viewer = connect(*a, true);
+                ProbeStream wire;
+                check(pump_windows_stream(*viewer, wire, false) == visual_session_end_revoked);
+            }
+            {
+                std::lock_guard lock(scripted.mutex);
+                scripted.before_reply = {};
+            }
+            check(!rwn::host::TrustRegistry::load(registry_path).find_by_tag(a->tag()));
+            wait_served(devices - 1);
+            auto registry = rwn::host::TrustRegistry::load(registry_path);
+            registry.upsert(original);
+            registry.save(registry_path);
+            wait_served(devices);
+            scripted.answer = ScriptedTray::Answer::accept;
         }
 
         // Ruling 4 (fix M6): the tray must still be in the active console
@@ -1158,7 +1228,7 @@ int host_session_loopback(const bool capture) {
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
-                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1" << '\n';
+                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1" << '\n';
     } catch (...) {
         stop = true;
         host_stop.request_stop();

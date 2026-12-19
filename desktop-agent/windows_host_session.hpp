@@ -83,7 +83,12 @@ public:
     // The session ended without a reason (transport error, helper stopping):
     // the unexpected drop that keeps the device's grace.
     virtual void on_session_lost() = 0;
+    // A new pairing's entry.
     virtual void upsert_device(host::TrustedDevice device) = 0;
+    // The tray's "Always accept": sets only that flag, on the registry as it
+    // is now. False (nothing written) when the device is no longer there, so
+    // a removal made meanwhile is never undone.
+    [[nodiscard]] virtual bool remember_always_accept(const transport::PairingTag& tag) = 0;
 };
 
 namespace detail {
@@ -127,6 +132,18 @@ public:
         auto registry = host::TrustRegistry::load(registry_path_);
         registry.upsert(std::move(device));
         registry.save(registry_path_);
+    }
+    bool remember_always_accept(const transport::PairingTag& tag) override {
+        std::lock_guard lock(mutex_);
+        auto registry = host::TrustRegistry::load(registry_path_);
+        const auto* current = registry.find_by_tag(tag);
+        if (!current) return false;
+        if (current->always_accept) return true;
+        auto device = *current;
+        device.always_accept = true;
+        registry.upsert(std::move(device));
+        registry.save(registry_path_);
+        return true;
     }
 
 private:
@@ -1232,7 +1249,7 @@ private:
             // Removed while the prompt was open.
             device = served_device(tag);
             if (!device) return host::EndReason::revoked;
-            if (answer == ConsentAnswer::accept_always) remember_always_accept(*device);
+            if (answer == ConsentAnswer::accept_always) remember_always_accept(tag);
             admission = host::Admission::admit;
         }
         if (admission == host::Admission::reject_busy) return host::EndReason::busy;
@@ -1257,10 +1274,12 @@ private:
         return SessionGrants{.input = device->allow_input, .audio = device->allow_audio};
     }
 
-    void remember_always_accept(host::TrustedDevice device) {
-        device.always_accept = true;
+    void remember_always_accept(const transport::PairingTag& tag) {
         try {
-            policy_->upsert_device(std::move(device));
+            // Not the served copy, which may be a reload behind: a device
+            // removed or edited meanwhile must stay removed or edited.
+            if (!policy_->remember_always_accept(tag))
+                std::cerr << "LanPilot host: always-accept not saved: device no longer trusted\n";
         } catch (const std::exception& error) {
             // The user admitted this session; only the setting is lost.
             std::cerr << "LanPilot host: always-accept not saved: " << error.what() << '\n';
