@@ -738,6 +738,21 @@ int tray_prompt_probe(const bool visible) {
                   "pairing approval never sets always_accept");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
+        // A pairing comparison counts down the pairing timeout, four times
+        // the desktop prompt's (12 s in this fixture, 120 s in the product).
+        {
+            host::PairingBinding binding{};
+            for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(0xb0U + i);
+            static_cast<void>(ask({.id = 6, .device_name = "New Laptop", .wants_input = false, .pairing = true,
+                                   .comparison = host::format_pairing_comparison(binding)}));
+            const auto shown = std::chrono::steady_clock::now();
+            const auto reply = next_reply(*pipe, 20s);
+            const auto waited = std::chrono::steady_clock::now() - shown;
+            check(reply && *reply == host::ConsentReply{.id = 6, .accept = false, .always_accept = false},
+                  "pairing timeout sends a reject");
+            check(waited >= 11s && waited < 15s, "pairing timeout follows the pairing countdown");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes on timeout");
+        }
         // One prompt at a time: a second request is refused, not stacked.
         {
             const auto shown =
@@ -838,6 +853,8 @@ int fixture_tray(const std::wstring& pipe, const std::wstring& mutex, const std:
         .server = {image.filename().wstring(), image.parent_path(),
                    mode == L"match" ? win::OwnedSid::current_user() : win::OwnedSid::well_known(WinLocalSystemSid)},
         .countdown = std::chrono::seconds{seconds},
+        // As in the product (30 s and 120 s): four times the desktop prompt.
+        .pairing_countdown = std::chrono::seconds{4 * seconds},
     };
     return run_host_tray_fixture(fixture);
 }

@@ -531,9 +531,9 @@ public:
         drop_locked();
     }
 
-    // One prompt, at most consent_prompt_timeout. no_tray when no tray could
-    // be sent the prompt; once shown, no answer in time, a tray that goes
-    // away, or a reply that is not an accept, is reject.
+    // One prompt, at most the consent or the pairing timeout. no_tray when
+    // no tray could be sent the prompt; once shown, no answer in time, a
+    // tray that goes away, or a reply that is not an accept, is reject.
     [[nodiscard]] ConsentAnswer ask(host::ConsentRequest request, const core::CancellationToken stop) {
         using namespace std::chrono_literals;
         std::shared_ptr<platform::windows::SecurePipe> pipe;
@@ -567,7 +567,10 @@ public:
             drop(pipe);
             return ConsentAnswer::no_tray;
         }
-        const auto deadline = std::chrono::steady_clock::now() + consent_timeout_;
+        // A pairing comparison is the length of the pairing attempt (120 s);
+        // a desktop prompt is 30 s. The tray counts down the same.
+        const auto deadline =
+            std::chrono::steady_clock::now() + (request.pairing ? pairing_timeout_ : consent_timeout_);
         std::unique_lock lock(mutex_);
         for (;;) {
             if (pending_->reply)

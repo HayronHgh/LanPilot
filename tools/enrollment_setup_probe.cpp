@@ -1024,6 +1024,24 @@ int host_session_loopback(const bool capture) {
         ScriptedTray tray2;
         tray2.start(pipe_name);
 
+        // Fix M1: an unanswered desktop prompt is a reject after the consent
+        // timeout (2 s here, 30 s in the product), an unanswered pairing
+        // comparison only after the pairing timeout (6 s here, 120 s).
+        {
+            tray2.answer = ScriptedTray::Answer::hold;
+            const auto before = tray2.count();
+            auto started = std::chrono::steady_clock::now();
+            expect_end(*b, visual_session_end_rejected);
+            auto waited = std::chrono::steady_clock::now() - started;
+            check(tray2.count() == before + 1 && !tray2.last().pairing && waited >= 1500ms && waited < 5s);
+            HostSessionController unanswered;
+            started = std::chrono::steady_clock::now();
+            check(!pair(unanswered, "127.0.0.6"));
+            waited = std::chrono::steady_clock::now() - started;
+            check(tray2.count() == before + 2 && tray2.last().pairing && waited >= 5500ms && waited < 20s);
+            tray2.answer = ScriptedTray::Answer::accept;  // late answers: ignored
+        }
+
         // R8.7: removing a device stops its next connection at the selector,
         // with no prompt, after one registry reload.
         {

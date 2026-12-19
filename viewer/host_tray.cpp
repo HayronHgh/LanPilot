@@ -61,6 +61,8 @@ struct TrayOptions {
     std::wstring mutex_name;
     win::PipeServerExpectation server;
     std::chrono::seconds countdown{host::consent_prompt_timeout};
+    // A pairing comparison (request.pairing) counts down this instead.
+    std::chrono::seconds pairing_countdown{host::pairing_prompt_timeout};
     bool register_startup{};
 };
 
@@ -454,7 +456,7 @@ private:
         prompt_->window = window;
         const auto dpi = GetDpiForWindow(window);
         prompt_->fonts.create(dpi);
-        prompt_->deadline = Clock::now() + options_.countdown;
+        prompt_->deadline = Clock::now() + (pairing ? options_.pairing_countdown : options_.countdown);
         prompt_->armed_tick = GetTickCount() + prompt_arm_delay_ms;
         const auto width = px(prompt_width, dpi);
         const auto height = px(pairing ? pairing_prompt_height : prompt_height, dpi);
@@ -792,6 +794,7 @@ int run_host_tray() {
                          .mutex_name = tray_mutex_name,
                          .server = win::consent_server_expectation(),
                          .countdown = host::consent_prompt_timeout,
+                         .pairing_countdown = host::pairing_prompt_timeout,
                          .register_startup = true});
     } catch (const std::exception&) {
         return 1;
@@ -804,6 +807,7 @@ int run_host_tray_fixture(const HostTrayFixture& fixture) {
                      .mutex_name = fixture.mutex_name,
                      .server = fixture.server,
                      .countdown = fixture.countdown,
+                     .pairing_countdown = fixture.pairing_countdown,
                      .register_startup = false});
 }
 

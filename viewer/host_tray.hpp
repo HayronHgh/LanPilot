@@ -31,6 +31,7 @@ struct HostTrayFixture {
     std::wstring mutex_name;
     rwn::platform::windows::PipeServerExpectation server;
     std::chrono::seconds countdown{30};
+    std::chrono::seconds pairing_countdown{120};
 };
 int run_host_tray_fixture(const HostTrayFixture& fixture);
 
