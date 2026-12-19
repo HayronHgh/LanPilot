@@ -706,16 +706,18 @@ int pairing_selector_probe() {
         // The host listener waits in short accept windows. A connection that
         // arrives late in a window still gets the whole selector and
         // handshake time: here its handshake only starts after the window.
+        // The connection and its selector are queued before the window
+        // opens, so how long they take to arrive does not matter.
         {
             host.update_credentials(std::vector{credentials(a)});
             const transport::TransportEndpoint host_endpoint{
                 "127.0.0.1", host.listen_port(), transport::NetworkPath::lan};
             HoldingRelay relay(host_endpoint.port);
             const transport::TransportEndpoint relayed{"127.0.0.1", relay.port(), transport::NetworkPath::lan};
-            const auto window = std::chrono::steady_clock::now() + 1s;
-            auto late = serve(host, 1s);
             auto in_flight = std::async(std::launch::async, [&] { echo(client(a, a, tag_a), relayed); });
             relay.wait_selector_forwarded();
+            const auto window = std::chrono::steady_clock::now() + 1s;
+            auto late = serve(host, 1s);
             std::this_thread::sleep_until(window + 500ms);
             relay.release();
             in_flight.get();
