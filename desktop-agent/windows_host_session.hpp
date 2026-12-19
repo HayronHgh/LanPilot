@@ -471,7 +471,11 @@ inline std::string paired_device_name(const std::array<std::byte, 4>& source, co
 
 // ---- Consent pipe -------------------------------------------------------------
 
-enum class ConsentAnswer { accept, accept_always, reject, no_tray, busy, cancelled };
+// reject is the user's Decline; timeout is no answer in time; dropped is a tray
+// that went away while the prompt was shown. A desktop prompt treats all
+// three as a reject; a pairing cools its source down only after the first
+// two (a human decision or the full pairing time).
+enum class ConsentAnswer { accept, accept_always, reject, timeout, dropped, no_tray, busy, cancelled };
 
 // The helper's end of the consent pipe: one tray at a time, one prompt at a
 // time. A tray that is not in this session is dropped before anything is
@@ -532,8 +536,8 @@ public:
     }
 
     // One prompt, at most the consent or the pairing timeout. no_tray when
-    // no tray could be sent the prompt; once shown, no answer in time, a
-    // tray that goes away, or a reply that is not an accept, is reject.
+    // no tray could be sent the prompt; once shown: the reply, or timeout
+    // (no answer in time), or dropped (the tray went away).
     [[nodiscard]] ConsentAnswer ask(host::ConsentRequest request, const core::CancellationToken stop) {
         using namespace std::chrono_literals;
         std::shared_ptr<platform::windows::SecurePipe> pipe;
@@ -576,9 +580,9 @@ public:
             if (pending_->reply)
                 return !pending_->reply->accept ? ConsentAnswer::reject
                      : pending_->reply->always_accept ? ConsentAnswer::accept_always : ConsentAnswer::accept;
-            if (pending_->dropped) return ConsentAnswer::reject;
+            if (pending_->dropped) return ConsentAnswer::dropped;
             if (stop.stop_requested()) return ConsentAnswer::cancelled;
-            if (std::chrono::steady_clock::now() >= deadline) return ConsentAnswer::reject;
+            if (std::chrono::steady_clock::now() >= deadline) return ConsentAnswer::timeout;
             changed_.wait_for(lock, 100ms);
         }
     }
@@ -757,8 +761,11 @@ private:
     bool completed_{};
 };
 
-// Holds PairingGate's one in-flight slot; every exit ends it, as a reject
-// unless approve() was called.
+// Holds PairingGate's one in-flight slot; every exit ends it. Only reject()
+// (the user declined, or the pairing time ran out) starts the source's
+// cooldown; an approval, or a pairing that ended for any other reason
+// (another prompt open, no tray, the tray or the controller went away), does
+// not.
 class PairingSlot {
 public:
     using Clock = std::chrono::steady_clock;
@@ -769,16 +776,17 @@ public:
         return PairingSlot(mutex, gate, source);
     }
     PairingSlot(PairingSlot&& other) noexcept
-        : mutex_(other.mutex_), gate_(other.gate_), source_(other.source_), approved_(other.approved_),
+        : mutex_(other.mutex_), gate_(other.gate_), source_(other.source_), rejected_(other.rejected_),
           active_(std::exchange(other.active_, false)) {}
     PairingSlot& operator=(PairingSlot&&) = delete;
     PairingSlot(const PairingSlot&) = delete;
     ~PairingSlot() {
         if (!active_) return;
         std::lock_guard lock(*mutex_);
-        gate_->end(source_, approved_, Clock::now());
+        // PairingGate::end's `approved` only decides the cooldown.
+        gate_->end(source_, !rejected_, Clock::now());
     }
-    void approve() noexcept { approved_ = true; }
+    void reject() noexcept { rejected_ = true; }
 
 private:
     PairingSlot(std::mutex& mutex, host::PairingGate& gate, const host::PairingGate::Source source)
@@ -786,7 +794,7 @@ private:
     std::mutex* mutex_;
     host::PairingGate* gate_;
     host::PairingGate::Source source_{};
-    bool approved_{};
+    bool rejected_{};
     bool active_{true};
 };
 
@@ -1317,7 +1325,7 @@ private:
         if (pairing_worker_.joinable()) pairing_worker_.join();
         auto slot = PairingSlot::begin(gate_mutex_, gate_, peer.source);
         if (!slot) return;  // one at a time, or this source is cooling down
-        if (!broker_ || !broker_->available()) return;  // no tray: rejected (the slot ends as a reject)
+        if (!broker_ || !broker_->available()) return;  // no tray: refused, no cooldown
         pairing_running_ = true;
         try {
             pairing_worker_ = std::jthread([this, peer = std::move(peer), head = std::move(head),
@@ -1347,6 +1355,7 @@ private:
         std::mutex decision_mutex;
         std::shared_ptr<core::PairingConsent> shown;
         std::optional<ConsentAnswer> decided;
+        std::shared_ptr<core::PairingConsent> seen;  // the comparison shown, to tell its expiry
         // Declared last: joined before anything it refers to goes away.
         std::jthread prompt;
         try {
@@ -1382,7 +1391,7 @@ private:
                 const auto now = core::PairingConsent::Clock::now();
                 if (answer == ConsentAnswer::accept || answer == ConsentAnswer::accept_always)
                     static_cast<void>(model->local_decision(model->binding(), true, now));
-                else if (answer == ConsentAnswer::reject)
+                else if (answer == ConsentAnswer::reject || answer == ConsentAnswer::timeout)
                     static_cast<void>(model->local_decision(model->binding(), false, now));
                 else
                     model->cancel(now);
@@ -1399,16 +1408,17 @@ private:
                 const auto binding = model->binding();
                 {
                     std::lock_guard lock(decision_mutex);
+                    seen = model;
                     shown = std::move(model);
                 }
                 prompt = std::jthread([&, binding, stop = prompt_stop.token()] {
-                    auto answer = ConsentAnswer::reject;
+                    auto answer = ConsentAnswer::dropped;
                     try {
                         answer = broker_->ask({.id = 0, .device_name = source, .wants_input = false, .pairing = true,
                                                .comparison = host::format_pairing_comparison(binding)},
                                               stop);
                     } catch (const std::exception&) {
-                        answer = ConsentAnswer::reject;
+                        answer = ConsentAnswer::dropped;  // not the user's reject
                     }
                     std::lock_guard lock(decision_mutex);
                     decided = answer;
@@ -1421,11 +1431,20 @@ private:
             if (!completed_pairing(*file, *verifier)) throw std::runtime_error("pairing did not complete");
             file.reset();
             const auto tag = promote(staging, peer.source);
-            slot.approve();
             std::cerr << "LanPilot host: paired " << source << " as " << transport::pairing_id(tag) << '\n';
         } catch (const std::exception& error) {
             prompt_stop.request_stop();
             if (prompt.joinable()) prompt.join();
+            // The source cools down only after the user's Decline, the tray's
+            // countdown, or the comparison's own 120 s running out.
+            bool rejected{};
+            {
+                std::lock_guard lock(decision_mutex);
+                rejected = decided && (*decided == ConsentAnswer::reject || *decided == ConsentAnswer::timeout);
+            }
+            if (seen && seen->state(core::PairingConsent::Clock::now()) == core::PairingConsent::State::expired)
+                rejected = true;
+            if (rejected) slot.reject();
             std::cerr << "LanPilot host: pairing from " << source << " did not complete: " << error.what() << '\n';
         }
     }

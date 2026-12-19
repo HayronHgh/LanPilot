@@ -811,8 +811,8 @@ int host_session_loopback(const bool capture) {
     check(rwn::preview::HostSessionSettings{}.consent_prompt_timeout == rwn::host::consent_prompt_timeout &&
           rwn::preview::HostSessionSettings{}.pairing_prompt_timeout == rwn::host::pairing_prompt_timeout &&
           rwn::host::consent_prompt_timeout == 30s && rwn::host::pairing_prompt_timeout == 120s);
-    settings.consent_prompt_timeout = 2s;
-    settings.pairing_prompt_timeout = 6s;
+    settings.consent_prompt_timeout = 4s;
+    settings.pairing_prompt_timeout = 10s;
     std::promise<std::pair<std::uint16_t, std::uint16_t>> ready;
     auto ports_ready = ready.get_future();
     settings.ready = [&](const std::uint16_t desktop, const std::uint16_t pairing) {
@@ -1037,8 +1037,9 @@ int host_session_loopback(const bool capture) {
             }
             console = own_session;
         }
-        ScriptedTray tray2;
-        tray2.start(pipe_name);
+        std::optional<ScriptedTray> tray2;
+        tray2.emplace();
+        tray2->start(pipe_name);
 
         // Fix I1 (ruling 3): no session starts while a pairing is in
         // progress, not even for an always-accept device, whose input could
@@ -1046,36 +1047,74 @@ int host_session_loopback(const bool capture) {
         // pairing then completes normally.
         {
             set_always_accept(*b, true);
-            tray2.answer = ScriptedTray::Answer::hold;
+            tray2->answer = ScriptedTray::Answer::hold;
             g.emplace();
-            const auto before = tray2.count();
+            const auto before = tray2->count();
             auto pairing = std::async(std::launch::async, [&] { return pair(*g, "127.0.0.7"); });
-            tray2.wait_count(before);
-            check(tray2.last().pairing);
+            tray2->wait_count(before);
+            check(tray2->last().pairing);
             expect_end(*b, visual_session_end_busy);
-            check(tray2.count() == before + 1);
-            tray2.answer = ScriptedTray::Answer::accept;
+            check(tray2->count() == before + 1);
+            tray2->answer = ScriptedTray::Answer::accept;
             check(pairing.get());
             wait_served(++devices);
             set_always_accept(*b, false);
         }
 
-        // Fix M1: an unanswered desktop prompt is a reject after the consent
-        // timeout (2 s here, 30 s in the product), an unanswered pairing
-        // comparison only after the pairing timeout (6 s here, 120 s).
+        // Fix M3: only the user's reject, or the pairing timeout, cools a
+        // source down. A pairing refused because another prompt was open
+        // (busy), or because the tray went away, may be tried again at once.
         {
-            tray2.answer = ScriptedTray::Answer::hold;
-            const auto before = tray2.count();
+            tray2->answer = ScriptedTray::Answer::hold;
+            auto before = tray2->count();
+            auto prompt = std::async(std::launch::async, [&] { expect_end(*g, visual_session_end_rejected); });
+            tray2->wait_count(before);
+            check(!tray2->last().pairing);
+            HostSessionController busy, after_busy;
+            check(!pair(busy, "127.0.0.8"));
+            check(tray2->count() == before + 1);
+            tray2->answer = ScriptedTray::Answer::reject;
+            prompt.get();
+            check(!pair(after_busy, "127.0.0.8"));
+            check(tray2->count() == before + 2 && tray2->last().pairing);
+
+            ScriptedTray leaving;
+            leaving.answer = ScriptedTray::Answer::hold;
+            tray2->stop();
+            leaving.start(pipe_name);
+            HostSessionController dropped, after_drop;
+            auto pairing = std::async(std::launch::async, [&] { return pair(dropped, "127.0.0.9"); });
+            leaving.wait_count(0);
+            check(leaving.last().pairing);
+            leaving.stop();
+            check(!pairing.get());
+            tray2.emplace();
+            tray2->answer = ScriptedTray::Answer::reject;
+            tray2->start(pipe_name);
+            check(!pair(after_drop, "127.0.0.9"));
+            check(tray2->count() == 1 && tray2->last().pairing);
+        }
+
+        // Fix M1: an unanswered desktop prompt is a reject after the consent
+        // timeout (4 s here, 30 s in the product), an unanswered pairing
+        // comparison only after the pairing timeout (10 s here, 120 s).
+        {
+            tray2->answer = ScriptedTray::Answer::hold;
+            const auto before = tray2->count();
             auto started = std::chrono::steady_clock::now();
             expect_end(*b, visual_session_end_rejected);
             auto waited = std::chrono::steady_clock::now() - started;
-            check(tray2.count() == before + 1 && !tray2.last().pairing && waited >= 1500ms && waited < 5s);
+            check(tray2->count() == before + 1 && !tray2->last().pairing && waited >= 3500ms && waited < 8s);
             HostSessionController unanswered;
             started = std::chrono::steady_clock::now();
             check(!pair(unanswered, "127.0.0.6"));
             waited = std::chrono::steady_clock::now() - started;
-            check(tray2.count() == before + 2 && tray2.last().pairing && waited >= 5500ms && waited < 20s);
-            tray2.answer = ScriptedTray::Answer::accept;  // late answers: ignored
+            check(tray2->count() == before + 2 && tray2->last().pairing && waited >= 9500ms && waited < 25s);
+            tray2->answer = ScriptedTray::Answer::accept;  // late answers: ignored
+            // The pairing timeout, like a Decline, cools the source down.
+            HostSessionController after_timeout;
+            check(!pair(after_timeout, "127.0.0.6"));
+            check(tray2->count() == before + 2);
         }
 
         // R8.7: removing a device stops its next connection at the selector,
@@ -1087,12 +1126,12 @@ int host_session_loopback(const bool capture) {
         }
         wait_served(--devices);
         {
-            const auto before = tray2.count();
+            const auto before = tray2->count();
             reject([&] { static_cast<void>(connect(*b, true)); });
-            check(tray2.count() == before);
+            check(tray2->count() == before);
             ++removed_closed;
         }
-        tray2.stop();
+        tray2->stop();
         scripted.stop();
         host_stop.request_stop();
         check(host.get() == 0);
@@ -1100,7 +1139,7 @@ int host_session_loopback(const bool capture) {
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
-                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1" << '\n';
+                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1" << '\n';
     } catch (...) {
         stop = true;
         host_stop.request_stop();
