@@ -1166,6 +1166,39 @@ int host_session_loopback(const bool capture) {
             check(tray2->count() == 1 && tray2->last().pairing);
         }
 
+        // A controller that leaves once its comparison is on screen counts
+        // like a reject: the source cools down, and a retry within 60 s is
+        // closed without a prompt.
+        {
+            tray2->answer = ScriptedTray::Answer::hold;
+            const auto before = tray2->count();
+            HostSessionController leaver, returning;
+            std::atomic_bool leave{};
+            auto pairing = std::async(std::launch::async, [&] {
+                e::EnrollmentSetupCallbacks callbacks;
+                callbacks.random = tcp::secure_random;
+                callbacks.show_comparison = [&](auto model) {
+                    static_cast<void>(model->local_decision(model->binding(), true, e::PairingSession::Clock::now()));
+                };
+                try {
+                    auto channel = connect_pairing_port("127.0.0.10", pairing_port);
+                    static_cast<void>(e::enroll_client(*channel, *leaver.file, *leaver.keys, *leaver.ids,
+                                                       *leaver.verifier, loopback, callbacks, leave));
+                    return true;
+                } catch (const std::exception&) {
+                    return false;  // closes the connection
+                }
+            });
+            tray2->wait_count(before);
+            check(tray2->last().pairing);
+            leave = true;
+            check(!pairing.get());
+            std::this_thread::sleep_for(1500ms);  // the host notices and ends its attempt
+            tray2->answer = ScriptedTray::Answer::accept;  // the late answer is ignored
+            check(!pair(returning, "127.0.0.10"));
+            check(tray2->count() == before + 1);
+        }
+
         // Fix M1: an unanswered desktop prompt is a reject after the consent
         // timeout (4 s here, 30 s in the product), an unanswered pairing
         // comparison only after the pairing timeout (10 s here, 120 s).
@@ -1228,7 +1261,7 @@ int host_session_loopback(const bool capture) {
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
-                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1" << '\n';
+                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1" << '\n';
     } catch (...) {
         stop = true;
         host_stop.request_stop();

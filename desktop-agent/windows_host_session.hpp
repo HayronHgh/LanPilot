@@ -779,10 +779,9 @@ private:
 };
 
 // Holds PairingGate's one in-flight slot; every exit ends it. Only reject()
-// (the user declined, or the pairing time ran out) starts the source's
-// cooldown; an approval, or a pairing that ended for any other reason
-// (another prompt open, no tray, the tray or the controller went away), does
-// not.
+// starts the source's cooldown: pair() calls it for an attempt that ended
+// without a pairing after its comparison was put to the user, and not when
+// no person saw a prompt (busy, no tray, or the helper stopping).
 class PairingSlot {
 public:
     using Clock = std::chrono::steady_clock;
@@ -1478,15 +1477,19 @@ private:
         } catch (const std::exception& error) {
             prompt_stop.request_stop();
             if (prompt.joinable()) prompt.join();
-            // The source cools down only after the user's Decline, the tray's
-            // countdown, or the comparison's own 120 s running out.
-            bool rejected{};
+            // Once the comparison was put to the user, an attempt that ends
+            // without a pairing counts like a reject and the source cools
+            // down: the user's Decline, the timeout, and also a controller
+            // that left or failed while the prompt was up. It does not when
+            // no person saw a prompt: no comparison yet, the tray was busy,
+            // there was no tray (or it went away), or this helper is stopping.
+            bool rejected = seen != nullptr && !stopping();
             {
                 std::lock_guard lock(decision_mutex);
-                rejected = decided && (*decided == ConsentAnswer::reject || *decided == ConsentAnswer::timeout);
+                if (decided && (*decided == ConsentAnswer::busy || *decided == ConsentAnswer::no_tray ||
+                                *decided == ConsentAnswer::dropped))
+                    rejected = false;
             }
-            if (seen && seen->state(core::PairingConsent::Clock::now()) == core::PairingConsent::State::expired)
-                rejected = true;
             if (rejected) slot.reject();
             std::cerr << "LanPilot host: pairing from " << source << " did not complete: " << error.what() << '\n';
         }
