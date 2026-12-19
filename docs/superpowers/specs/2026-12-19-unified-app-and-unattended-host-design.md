@@ -186,26 +186,25 @@
 - 系統匣以 `GetNamedPipeServerProcessId` 加上服務查詢，確認對端是 LanPilot helper。
 - 管理 pipe `\\.\pipe\LanPilot.Host` 由服務建立。服務以 `GetNamedPipeClientSessionId` 與 `ImpersonateNamedPipeClient` 確認呼叫者是主控台工作階段的互動使用者，才允許修改設定（開關被控、信任清單、一律接受）。
 
-### 5.4 配對 v2（Windows 被控端）
+### 5.4 配對與身分（Windows 被控端）
 
-- 沿用 LPP1 訊息與流程：兩邊簽 transcript、比對完整綁定值、雙方各自按允許。
-- 變更：
-  - 版本改為 2。
-  - transcript 的 host endpoint 改為「無位址」標記（固定 0.0.0.0、port 45443）。
-  - 驗證端不再比對 IP。
-  - 簽發的憑證不含 IP SAN；身分即憑證 SHA-256 釘選。
-- **身分模型（建構者檢查後決定）：**
-  - 被控端只有**一個**全機 authority（root）和**一個**伺服器身分金鑰。Schannel 在知道對方是誰之前就得送出伺服器憑證，所以不能每台控制端各一個 root。
-  - 每台控制端在配對時拿到一張由這個 root 簽的 client leaf。
-  - 釘選對象是**身分公鑰的 SPKI SHA-256**，不是憑證 SHA-256。這樣 180 天 leaf 續期（LPS2）不會讓釘選失效。控制端釘選被控端的伺服器公鑰；被控端信任清單記每台控制端的 client 公鑰。
-  - DNS-SD 的 `id` 也用伺服器公鑰 SPKI SHA-256 的前 16 bytes。
-  - 單一 root 可以只發一份 CRL，撤銷某台控制端即把其 leaf 列入 CRL 並從清單刪除。
-  - 45444 的 status 與續期改成依控制端身分分流；伺服器 leaf 續期一次，所有控制端共用。
+> 寫實作計畫時修訂：讀過程式碼後發現 IP 深嵌在憑證設定檔、撤銷檢查與續期流程裡。重寫這套密碼學核心風險太高，所以改用下面兩個較小的改動，達到同樣的目標。
+
+- **沿用 LPP1 配對與既有 enrollment，不改 transcript 版本。** 每次配對照舊產生該配對自己的 root、伺服器 leaf、client leaf，續期（LPS2）和 CRL 也照舊。
+- **IP 只當標籤，不當信任依據：**
+  - 憑證裡的 IP SAN 是「配對時的位址」，只當名稱標籤。
+  - 控制端連線時，實際連到哪個位址（LAN、Tailscale、DHCP 換過的新位址）與驗證用的名稱分開：Schannel 以標籤名稱驗證憑證，同時照舊釘選伺服器憑證 SHA-256 並只信任該配對的 root。
+  - 信任完全來自配對 root 和釘選，與實際位址無關。換網路、換 IP 都不用重配。
+- **一個監聽埠服務多台控制端：**
+  - 控制端在 TLS 之前先送 16 bytes 的配對選擇碼：`LPH1` 加該配對 root SHA-256 的前 12 bytes。
+  - 被控端依選擇碼挑出那一組配對的伺服器憑證、CRL 和釘選來握手。選擇碼不明就直接關閉。
+  - 中間人竄改選擇碼，只會讓被控端拿出另一組憑證，控制端的釘選會失敗並中止，所以不影響防中間人。
+  - Mac 被控端不認得選擇碼，所以只在連 Windows 被控端時才送。
 - 被控端信任清單（多台）：
-  - 每台控制端一筆紀錄，含裝置名稱、client 公鑰 SPKI SHA-256、配對時間、是否一律接受、是否允許鍵鼠、是否允許聲音。
-  - 存在 `%ProgramData%\LanPilot\host\trusted-devices.json`，DACL 只允許 SYSTEM 與 Administrators。
-  - `SchannelDesktopServerOptions.paired_client_sha256` 改為公鑰集合。
-- **控制端也要多台（建構者檢查後決定）：** 現有 `windows_client`、`mac_client` 單一 slot 改為每台被控端一筆，各自保存公鑰釘選、名稱和位址歷史。現有 Mac 連線匯入為其中一筆。
+  - 每台控制端一筆紀錄，含配對 ID、裝置名稱、選擇碼、配對時間、是否一律接受、是否允許鍵鼠、是否允許聲音。
+  - 存在 `%ProgramData%\LanPilot\host\trusted-devices.json`；每筆配對的 journal 存在 `%ProgramData%\LanPilot\host\pairings\<配對 ID>\`。DACL 只允許 SYSTEM 與 Administrators。
+  - 撤銷：刪除該筆配對的 journal、憑證與金鑰，並從清單移除。之後該選擇碼直接被關閉。
+- **控制端也要多台（建構者檢查後決定）：** 現有 `windows_client`、`mac_client` 單一 slot 改為每台被控端一筆，各自保存配對 journal、選擇碼、名稱、被控端裝置 ID 和位址歷史。現有 Mac 連線匯入為其中一筆。
 - 被控端身分金鑰改存 machine-scope CNG（`NCRYPT_MACHINE_KEY_FLAG`，不可匯出）。有 TPM 時優先用 `MS_PLATFORM_CRYPTO_PROVIDER`，否則用軟體 KSP。
 - **從現有預覽版升級（建構者檢查後決定）：** 預覽版的金鑰存在使用者範圍、不可匯出，SYSTEM 服務搬不走，憑證也綁了 IP。所以 Windows 被控端升級後**重新配對一次**，不保留舊 v1 路徑。舊的 `windows_host` 資料在升級時移除。Mac 配對不受影響。
 - **何時接受配對（使用者決定）：** 控制端是主動方，所以被控端的 45444 隨時受理配對 hello，不需要先在被控端開啟配對模式。被控端仍要有人比對配對碼並按允許（協定本身要求雙方確認）。防洗視窗：同時只處理一個配對；被拒或 120 秒逾時後，同一來源位址 60 秒內的配對 hello 直接關閉；無人登入（沒有系統匣）時直接拒絕配對。
@@ -216,7 +215,7 @@
 | 威脅 | 對策 |
 |---|---|
 | 首次配對被攔截、冒充 | 雙方簽 transcript，使用者比對完整 256-bit 綁定值。不符就不建立信任。 |
-| 配對後冒充被控端或控制端 | mTLS 雙向釘選身分公鑰（SPKI SHA-256）。不符直接中止並顯示「對方身分已改變，請重新配對」，不提供「仍要繼續」。 |
+| 配對後冒充被控端或控制端 | mTLS：只信任該配對的 root，並釘選對方目前的憑證 SHA-256（續期後的新憑證由配對 root 簽發、經簽章狀態更新）。不符直接中止並顯示「對方身分已改變，請重新配對」，不提供「仍要繼續」。 |
 | DNS-SD 廣播被偽造 | 發現結果只當「位址提示」，不影響信任；廣播的 TXT 不含任何秘密。 |
 | Tailscale 節點被冒用 | Tailscale 的 WireGuard 是第二層，信任仍只看 LanPilot 的釘選。 |
 | 洗授權或配對視窗 | 未配對者無法發起連線授權（握手即失敗）；配對同時只處理一個，被拒後同一來源 60 秒冷卻；已配對者被拒後 10 秒冷卻。 |
@@ -226,7 +225,8 @@
 
 - 服務以 `DnsServiceRegister` 廣播 `_lanpilot._tcp.local`，port 45443。
   - 實例名稱：電腦名稱。
-  - TXT：`v=2`、`id=<伺服器公鑰 SPKI SHA-256 前 16 bytes 的 hex>`、`os=windows`。
+  - TXT：`v=2`、`id=<被控端裝置 ID：安裝時產生、存在 %ProgramData% 的隨機 128-bit 值，hex>`、`os=windows`。這只是發現用的提示，不是信任依據。
+  - 控制端在配對成功時，以配對位址做一次 DNS-SD 查詢，記下該被控端的裝置 ID；查不到（例如 Tailscale）就改用位址比對。
 - 控制端以既有 `DnsSdDiscovery`（改用 `_lanpilot._tcp.local`，並補上解析位址與 TXT）瀏覽。
   - `id` 對上已配對裝置的，視為「在線」並更新位址。
   - 沒對上的列在「附近的裝置」，可直接按配對。
