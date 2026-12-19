@@ -1,41 +1,66 @@
 // The user's tray for the unattended host: consent prompts and the "being
-// controlled" bar, fed by the SYSTEM helper over the consent pipe. Plain
-// Win32, running on the LanPilot app's UI thread (EmbeddedHostTray); the
-// secure pipe probe runs the same Tray with its own message loop.
+// controlled" bar, fed by the SYSTEM helper over the consent pipe. Win32
+// drawn with the LanPilot UI kit (viewer/ui: theme, 8 DIP grid, kit buttons),
+// running on the LanPilot app's UI thread (EmbeddedHostTray); the secure
+// pipe probe runs the same Tray with its own message loop. Every visible
+// text and accessible name comes from viewer/ui/strings.hpp.
 //
 // Focus rules (R7.4): both windows are WS_EX_NOACTIVATE | WS_EX_TOPMOST |
-// WS_EX_TOOLWINDOW, are shown with SWP_SHOWWINDOW | SWP_NOACTIVATE (the
-// no-activate show that STARTUPINFO cannot override) and have no child
-// controls. Buttons and the checkbox are drawn and hit-tested by the window
-// itself, so nothing can take keyboard focus, there is no default button,
-// keys are ignored, and Accept needs a press and release on it. Presses in
-// the first 750 ms after a prompt appears are ignored (stray clicks).
+// WS_EX_TOOLWINDOW and are shown with SWP_SHOWWINDOW | SWP_NOACTIVATE (the
+// no-activate show that STARTUPINFO cannot override), so neither takes the
+// foreground or the keyboard when it appears. Buttons and the checkbox are
+// drawn and hit-tested by the window itself: there is no default button and
+// Accept needs a press and release on it. The only children are STATIC
+// labels (no WS_TABSTOP, no SS_NOTIFY) that name what the window draws for
+// assistive technology; they cannot take the focus and clicks fall through
+// them (HTTRANSPARENT). Presses in the first 750 ms after a prompt appears
+// are ignored (stray clicks).
+//
+// Keyboard (Task 5, G5): a window takes the keyboard only when the user
+// clicks it on purpose (an armed click on the prompt off its controls, a
+// click on the bar's label that does not drag it). Its focus then starts on
+// 拒絕 / 取消 (never on 接受 / 相符，配對) or on the bar's 中斷; Tab and the
+// arrow keys move in visual order and Space presses the focused control.
+// Enter, IDOK and any other WM_COMMAND never answer, keys reaching a window
+// that does not hold the keyboard are ignored, and no key approves a
+// pairing: 相符，配對 takes a click.
 #include "host_tray.hpp"
 
 #include "rwn/host/consent_wire.hpp"
 #include "rwn/platform/windows/secure_pipe.hpp"
+#include "ui/ui_kit.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace {
 
 namespace host = rwn::host;
+namespace ui = rwn::ui;
 namespace win = rwn::platform::windows;
 using Clock = std::chrono::steady_clock;
+using ui::Language;
+using ui::Scale;
+using ui::Str;
+using ui::Theme;
 using namespace std::chrono_literals;
 
 constexpr wchar_t tray_mutex_name[] = L"Local\\LanPilot.Tray";
@@ -71,52 +96,82 @@ struct TrayOptions {
     std::function<void(bool, std::wstring_view)> on_session;
 };
 
-enum class Hit { none, accept, decline, always_accept, disconnect };
+// `body`: inside the window, on neither a button nor the checkbox.
+enum class Hit { none, body, accept, decline, always_accept, disconnect };
 
-[[nodiscard]] int px(const int dip, const UINT dpi) { return MulDiv(dip, static_cast<int>(dpi), 96); }
+// ---- layout (DIP on the kit's 8 DIP grid, scaled by the window's DPI) -------
 
-// Layouts in DIP, anchored to the bottom (prompt) or right (bar) of the
-// client area so the probe can find each target from the window alone.
-constexpr int prompt_width = 400;
-constexpr int prompt_height = 156;
-constexpr int pairing_prompt_height = 204;
-constexpr int bar_width = 460;
-constexpr int bar_height = 52;
+constexpr int prompt_width = 432;
+constexpr int prompt_height = 160;
+constexpr int pairing_prompt_height = 208;
+constexpr int bar_width = 480;
+constexpr int bar_height = 56;
 constexpr int screen_margin = 16;
+constexpr int padding = 16;
+constexpr int button_width = 112;
+constexpr int button_height = 32;
+constexpr int bar_button_width = 96;
+constexpr int elapsed_width = 72;
+constexpr int title_font = 16;   // semibold
+constexpr int label_font = 14;
+constexpr int small_font = 13;
+constexpr int code_font = 18;    // monospace, as the connect tab's comparison
+constexpr int focus_room = 4;    // the kit's focus ring: 2 DIP outset, 2 DIP wide
+constexpr int name_minimum = 48; // the device name always keeps this much of a line
 
-RECT accept_rect(const RECT client, const UINT dpi) {
-    const auto bottom = client.bottom - px(16, dpi);
-    const auto right = client.right - px(16, dpi);
-    return {right - px(100, dpi), bottom - px(32, dpi), right, bottom};
+// Buttons are anchored to the bottom right and the text to the top, so the
+// probe can find each target from the window alone (and accept and decline
+// sit alike in both kinds of prompt).
+struct PromptLayout {
+    RECT title{}, detail{}, code[2]{}, always_row{}, always_box{}, always_label{}, countdown{}, decline{}, accept{};
+};
+
+PromptLayout layout_prompt(const RECT client, const Scale s, const bool pairing) {
+    PromptLayout l;
+    const LONG left = client.left + s.px(padding), right = client.right - s.px(padding);
+    const LONG top = client.top, bottom = client.bottom - s.px(padding);
+    l.accept = {right - s.px(button_width), bottom - s.px(button_height), right, bottom};
+    l.decline = {l.accept.left - s.px(ui::grid_dip) - s.px(button_width), l.accept.top,
+                 l.accept.left - s.px(ui::grid_dip), bottom};
+    l.countdown = {left, l.accept.top, l.decline.left - s.px(ui::grid_dip), bottom};
+    l.title = {left, top + s.px(16), right, top + s.px(40)};
+    if (pairing) {
+        l.detail = {left, top + s.px(44), right, top + s.px(84)};  // two lines
+        l.code[0] = {left, top + s.px(92), right, top + s.px(116)};
+        l.code[1] = {left, top + s.px(116), right, top + s.px(140)};
+    } else {
+        l.detail = {left, top + s.px(40), right, top + s.px(64)};
+        l.always_row = {left, top + s.px(72), right, top + s.px(96)};
+        const LONG box = s.px(18);
+        const LONG middle = (l.always_row.top + l.always_row.bottom) / 2;
+        l.always_box = {left, middle - box / 2, left + box, middle - box / 2 + box};
+        l.always_label = {l.always_box.right + s.px(ui::grid_dip), l.always_row.top, right, l.always_row.bottom};
+    }
+    return l;
 }
-RECT decline_rect(const RECT client, const UINT dpi) {
-    const auto accept = accept_rect(client, dpi);
-    const auto right = accept.left - px(8, dpi);
-    return {right - px(100, dpi), accept.top, right, accept.bottom};
-}
-RECT countdown_rect(const RECT client, const UINT dpi) {
-    const auto decline = decline_rect(client, dpi);
-    return {px(16, dpi), decline.top, decline.left - px(8, dpi), decline.bottom};
-}
-RECT always_rect(const RECT client, const UINT dpi) {
-    const auto bottom = accept_rect(client, dpi).top - px(10, dpi);
-    return {px(16, dpi), bottom - px(22, dpi), client.right - px(16, dpi), bottom};
-}
-RECT disconnect_rect(const RECT client, const UINT dpi) {
-    const auto right = client.right - px(10, dpi);
-    return {right - px(110, dpi), px(10, dpi), right, client.bottom - px(10, dpi)};
-}
-RECT elapsed_rect(const RECT client, const UINT dpi) {
-    const auto disconnect = disconnect_rect(client, dpi);
-    const auto right = disconnect.left - px(8, dpi);
-    return {right - px(76, dpi), 0, right, client.bottom};
+
+struct BarLayout {
+    RECT dot{}, label{}, elapsed{}, disconnect{};
+};
+
+BarLayout layout_bar(const RECT client, const Scale s) {
+    BarLayout l;
+    const LONG right = client.right - s.px(12);
+    const LONG top = client.top + (client.bottom - client.top - s.px(button_height)) / 2;
+    l.disconnect = {right - s.px(bar_button_width), top, right, top + s.px(button_height)};
+    l.elapsed = {l.disconnect.left - s.px(padding) - s.px(elapsed_width), client.top, l.disconnect.left - s.px(padding),
+                 client.bottom};
+    const LONG middle = (client.top + client.bottom) / 2;
+    l.dot = {client.left + s.px(16), middle - s.px(4), client.left + s.px(24), middle + s.px(4)};
+    l.label = {client.left + s.px(32), client.top, l.elapsed.left - s.px(ui::grid_dip), client.bottom};
+    return l;
 }
 
 [[nodiscard]] bool inside(const RECT& rect, const POINT point) { return PtInRect(&rect, point) != 0; }
 
-[[maybe_unused]] [[nodiscard]] POINT centre(const RECT& rect) {
-    return {(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
-}
+[[maybe_unused]] [[nodiscard]] POINT centre(const RECT& rect) { return {(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2}; }
+
+// ---- text -------------------------------------------------------------------
 
 // Names were validated as UTF-8 without controls or bidi formatting by the
 // wire decoder; a conversion failure shows nothing rather than a guess.
@@ -131,6 +186,376 @@ RECT elapsed_rect(const RECT client, const UINT dpi) {
         return {};
     return wide;
 }
+
+// ui::format in a given language.
+[[nodiscard]] std::wstring fill_slot(const Str key, const Language language, const std::wstring_view value) {
+    std::wstring out(ui::text(key, language));
+    if (const auto at = out.find(L"{0}"); at != std::wstring::npos) out.replace(at, 3, value);
+    return out;
+}
+
+// A string's text before and after its "{0}" slot.
+[[nodiscard]] std::pair<std::wstring_view, std::wstring_view> around_slot(const Str key, const Language language) {
+    const auto whole = ui::text(key, language);
+    const auto at = whole.find(L"{0}");
+    if (at == std::wstring_view::npos) return {whole, {}};
+    return {whole.substr(0, at), whole.substr(at + 3)};
+}
+
+[[nodiscard]] std::wstring clock_text(const long long seconds) {
+    wchar_t time[32]{};
+    std::swprintf(time, std::size(time), L"%02lld:%02lld:%02lld", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    return time;
+}
+
+[[nodiscard]] LONG text_width(const HDC dc, const HFONT font, const std::wstring_view text) {
+    return text.empty() ? 0 : ui::measure_text(dc, font, text).cx;
+}
+
+// A sentence with the device name in it ("<名稱> 想要控制這台電腦", "正在被
+// <名稱> 控制"): the words around the name always show in full and the name
+// takes what is left, shortened with an ellipsis. Each run is drawn on its
+// own, so right-to-left characters in the name cannot reorder the sentence.
+struct Runs {
+    RECT before{}, name{}, after{};
+    std::wstring shown;  // the name, or its longest start that fits followed by "…"
+    bool shortened{};
+};
+
+Runs layout_runs(const HDC dc, const RECT box, const std::wstring_view before, const std::wstring_view name,
+                 const std::wstring_view after, const HFONT words, const HFONT name_font) {
+    const auto before_width = text_width(dc, words, before), after_width = text_width(dc, words, after);
+    const auto room = std::max<LONG>(0, box.right - box.left - before_width - after_width);
+    Runs runs;
+    runs.shown = name;
+    runs.shortened = text_width(dc, name_font, name) > room;
+    if (runs.shortened) {
+        // The longest start of the name that fits with the ellipsis, never
+        // splitting a surrogate pair.
+        constexpr std::wstring_view ellipsis = L"\u2026";
+        const auto with_ellipsis = [&](std::size_t length) {
+            if (length > 0 && IS_HIGH_SURROGATE(name[length - 1])) --length;
+            return std::wstring(name.substr(0, length)) + std::wstring(ellipsis);
+        };
+        std::size_t low = 0, high = name.size();
+        while (low < high) {
+            const auto middle = (low + high + 1) / 2;
+            if (text_width(dc, name_font, with_ellipsis(middle)) <= room)
+                low = middle;
+            else
+                high = middle - 1;
+        }
+        runs.shown = with_ellipsis(low);
+    }
+    const auto used = text_width(dc, name_font, runs.shown);
+    runs.before = {box.left, box.top, box.left + before_width, box.bottom};
+    runs.name = {runs.before.right, box.top, runs.before.right + used, box.bottom};
+    runs.after = {runs.name.right, box.top, runs.name.right + after_width, box.bottom};
+    return runs;
+}
+
+void draw_runs(const HDC dc, const Runs& runs, const std::wstring_view before, const std::wstring_view after,
+               const HFONT words, const HFONT name_font, const COLORREF color) {
+    if (!before.empty()) ui::draw_text(dc, runs.before, before, words, color);
+    // One spare pixel, so rounding never shortens the name a second time.
+    RECT name_box = runs.name;
+    ++name_box.right;
+    ui::draw_text(dc, name_box, runs.shown, name_font, color);
+    if (!after.empty()) ui::draw_text(dc, runs.after, after, words, color);
+}
+
+void draw_wrapped(const HDC dc, RECT rect, const std::wstring_view text, const HFONT font, const COLORREF color) {
+    const auto old_font = SelectObject(dc, font);
+    const auto old_mode = SetBkMode(dc, TRANSPARENT);
+    const auto old_color = SetTextColor(dc, color);
+    DrawTextW(dc, text.data(), static_cast<int>(text.size()), &rect,
+              DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SetTextColor(dc, old_color);
+    SetBkMode(dc, old_mode);
+    SelectObject(dc, old_font);
+}
+
+[[nodiscard]] HFONT title_face(const Scale s) { return ui::font(s, title_font, FW_SEMIBOLD); }
+[[nodiscard]] HFONT label_face(const Scale s) { return ui::font(s, label_font, FW_NORMAL); }
+[[nodiscard]] HFONT name_face(const Scale s) { return ui::font(s, label_font, FW_SEMIBOLD); }
+[[nodiscard]] HFONT small_face(const Scale s) { return ui::font(s, small_font, FW_NORMAL); }
+
+// The comparison's monospace face, one per DPI for the life of the process
+// (the kit's cache holds only its own face).
+[[nodiscard]] HFONT code_face(const Scale s) {
+    static std::mutex mutex;
+    static std::map<UINT, HFONT> fonts;
+    const std::lock_guard lock(mutex);
+    if (const auto found = fonts.find(s.dpi); found != fonts.end()) return found->second;
+    const auto font = CreateFontW(-s.px(code_font), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN,
+                                  L"Consolas");
+    if (!font) return static_cast<HFONT>(GetStockObject(ANSI_FIXED_FONT));
+    fonts.emplace(s.dpi, font);
+    return font;
+}
+
+// ---- drawing ------------------------------------------------------------------
+
+void fill(const HDC dc, const RECT& rect, const COLORREF color) {
+    SetDCBrushColor(dc, color);
+    FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+
+void rounded(const HDC dc, const RECT r, const int radius, const COLORREF fill_color, const COLORREF line) {
+    SetDCBrushColor(dc, fill_color);
+    SetDCPenColor(dc, line);
+    const auto old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    const auto old_pen = SelectObject(dc, GetStockObject(DC_PEN));
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+}
+
+// The kit's ring (ui_kit.cpp), for the checkbox row the kit does not draw:
+// 2 DIP outside the control, 2 DIP wide, accent where it reaches 3:1.
+[[nodiscard]] COLORREF ring_color(const Theme& theme) {
+    return ui::contrast_ratio(theme.accent, theme.background) >= 3.0 ? theme.accent : theme.text;
+}
+
+void focus_ring(const HDC dc, RECT r, const Theme& theme, const Scale s) {
+    const int outset = s.px(2), width = std::max(1, s.px(2));
+    InflateRect(&r, outset, outset);
+    const auto pen = CreatePen(PS_SOLID, width, ring_color(theme));
+    const auto old_pen = SelectObject(dc, pen);
+    const auto old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    const int diameter = (s.px(ui::corner_radius_dip) + outset) * 2;
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, diameter, diameter);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+}
+
+void draw_checkbox(const HDC dc, const RECT box, const bool checked, const Theme& theme, const Scale s) {
+    rounded(dc, box, s.px(4), checked ? theme.accent : theme.background, checked ? theme.accent : theme.muted);
+    if (!checked) return;
+    const auto pen = CreatePen(PS_SOLID, std::max(1, s.px(2)), theme.accent_text);
+    const auto old = SelectObject(dc, pen);
+    const LONG w = box.right - box.left, h = box.bottom - box.top;
+    const POINT tick[3]{{box.left + w * 22 / 100, box.top + h * 52 / 100},
+                        {box.left + w * 42 / 100, box.top + h * 72 / 100},
+                        {box.left + w * 78 / 100, box.top + h * 30 / 100}};
+    Polyline(dc, tick, 3);
+    SelectObject(dc, old);
+    DeleteObject(pen);
+}
+
+// Background and a 1 px border in the theme (the window has no WS_BORDER).
+void draw_frame(const HDC dc, const RECT client, const Theme& theme) {
+    fill(dc, client, theme.background);
+    SetDCBrushColor(dc, theme.border);
+    FrameRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+
+// What a prompt shows; the window's state, or the probe's.
+struct PromptView {
+    std::wstring_view name;
+    bool pairing{};
+    bool wants_input{};
+    std::array<std::wstring, 2> code;  // pairing only
+    long long seconds{};
+    bool always{};
+    Hit pressed{Hit::none};
+    Hit focus{Hit::decline};
+    bool keyboard{};  // the window holds the keyboard: the focus ring shows
+};
+
+[[nodiscard]] Str title_key(const bool pairing) { return pairing ? Str::pairing_request_title : Str::consent_title; }
+[[nodiscard]] Str decline_key(const bool pairing) { return pairing ? Str::pairing_cancel : Str::consent_deny; }
+[[nodiscard]] Str accept_key(const bool pairing) { return pairing ? Str::pairing_match : Str::consent_accept; }
+
+void paint_prompt(const HDC dc, const RECT client, const PromptView& v, const Scale s, const Theme& theme,
+                  const Language language) {
+    draw_frame(dc, client, theme);
+    const auto l = layout_prompt(client, s, v.pairing);
+    const auto [before, after] = around_slot(title_key(v.pairing), language);
+    const auto runs = layout_runs(dc, l.title, before, v.name, after, title_face(s), title_face(s));
+    draw_runs(dc, runs, before, after, title_face(s), title_face(s), theme.text);
+    if (v.pairing) {
+        draw_wrapped(dc, l.detail, ui::text(Str::pairing_compare, language), small_face(s), theme.muted);
+        for (std::size_t i = 0; i < v.code.size(); ++i) ui::draw_text(dc, l.code[i], v.code[i], code_face(s), theme.text);
+    } else {
+        ui::draw_text(dc, l.detail, ui::text(v.wants_input ? Str::consent_mode_input : Str::consent_mode_view, language),
+                      small_face(s), theme.muted);
+        draw_checkbox(dc, l.always_box, v.always, theme, s);
+        const auto label = ui::text(Str::consent_always, language);
+        ui::draw_text(dc, l.always_label, label, label_face(s), theme.text);
+        if (v.keyboard && v.focus == Hit::always_accept) {
+            const auto end = std::min(l.always_label.left + text_width(dc, label_face(s), label) + s.px(4),
+                                      l.always_row.right);
+            focus_ring(dc, {l.always_box.left, l.always_row.top, end, l.always_row.bottom}, theme, s);
+        }
+    }
+    ui::draw_text(dc, l.countdown, fill_slot(Str::consent_countdown, language, std::to_wstring(v.seconds)),
+                  small_face(s), theme.muted);
+    const auto state = [&](const Hit control) {
+        return ui::ButtonState{.hot = false,
+                               .pressed = v.pressed == control,
+                               .disabled = false,
+                               .focused = v.keyboard && v.focus == control};
+    };
+    ui::draw_button(dc, l.decline, ui::text(decline_key(v.pairing), language), ui::ButtonKind::secondary,
+                    state(Hit::decline), theme, s);
+    ui::draw_button(dc, l.accept, ui::text(accept_key(v.pairing), language), ui::ButtonKind::primary,
+                    state(Hit::accept), theme, s);
+}
+
+struct BarView {
+    std::wstring_view name;
+    long long seconds{};
+    bool pressed{};
+    bool keyboard{};
+};
+
+void paint_bar(const HDC dc, const RECT client, const BarView& v, const Scale s, const Theme& theme,
+               const Language language) {
+    draw_frame(dc, client, theme);
+    const auto l = layout_bar(client, s);
+    // The controlled state, as the tray icon shows it; never colour alone:
+    // the label beside it says who controls this computer.
+    ui::draw_status_dot(dc, l.dot, theme.error);
+    const auto [before, after] = around_slot(Str::controlled_bar, language);
+    const auto runs = layout_runs(dc, l.label, before, v.name, after, label_face(s), name_face(s));
+    draw_runs(dc, runs, before, after, label_face(s), name_face(s), theme.text);
+    ui::draw_text(dc, l.elapsed, clock_text(v.seconds), label_face(s), theme.muted);
+    ui::draw_button(dc, l.disconnect, ui::text(Str::controlled_disconnect, language), ui::ButtonKind::danger,
+                    {.hot = false, .pressed = v.pressed, .disabled = false, .focused = v.keyboard}, theme, s);
+}
+
+// ---- accessible names ---------------------------------------------------------
+
+// One STATIC label per thing the window draws, in reading (visual) order:
+// its window text is the accessible name, its rectangle where it is drawn.
+struct Label {
+    std::wstring text;
+    RECT rect{};
+};
+
+std::vector<Label> prompt_labels(const PromptView& v, const PromptLayout& l, const Language language) {
+    std::vector<Label> labels{{fill_slot(title_key(v.pairing), language, v.name), l.title}};
+    if (v.pairing) {
+        labels.push_back({std::wstring(ui::text(Str::pairing_compare, language)), l.detail});
+        labels.push_back({v.code[0], l.code[0]});
+        labels.push_back({v.code[1], l.code[1]});
+    } else {
+        labels.push_back(
+            {std::wstring(ui::text(v.wants_input ? Str::consent_mode_input : Str::consent_mode_view, language)),
+             l.detail});
+        // "以後這台一律接受，關閉": the checkbox and its state.
+        labels.push_back({std::wstring(ui::text(Str::consent_always, language)) +
+                              std::wstring(ui::text(Str::status_separator, language)) +
+                              std::wstring(ui::text(v.always ? Str::toggle_on : Str::toggle_off, language)),
+                          l.always_row});
+    }
+    labels.push_back({fill_slot(Str::consent_countdown, language, std::to_wstring(v.seconds)), l.countdown});
+    labels.push_back({std::wstring(ui::text(decline_key(v.pairing), language)), l.decline});
+    labels.push_back({std::wstring(ui::text(accept_key(v.pairing), language)), l.accept});
+    return labels;
+}
+
+std::vector<Label> bar_labels(const BarView& v, const BarLayout& l, const Language language) {
+    return {{fill_slot(Str::controlled_bar, language, v.name), {l.dot.left, l.label.top, l.label.right, l.label.bottom}},
+            {fill_slot(Str::controlled_elapsed, language, clock_text(v.seconds)), l.elapsed},
+            {std::wstring(ui::text(Str::controlled_disconnect, language)), l.disconnect}};
+}
+
+// Creates the labels on first use, then keeps their text and place current.
+void sync_labels(const HWND window, std::vector<HWND>& controls, const std::vector<Label>& labels) {
+    if (controls.empty()) {
+        for (const auto& label : labels) {
+            const auto& r = label.rect;
+            controls.push_back(CreateWindowExW(0, L"STATIC", label.text.c_str(), WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+                                               r.left, r.top, r.right - r.left, r.bottom - r.top, window, nullptr,
+                                               GetModuleHandleW(nullptr), nullptr));
+        }
+        return;
+    }
+    for (std::size_t i = 0; i < controls.size() && i < labels.size(); ++i) {
+        const auto control = controls[i];
+        if (!control) continue;
+        wchar_t current[512]{};
+        GetWindowTextW(control, current, static_cast<int>(std::size(current)));
+        if (labels[i].text != current) SetWindowTextW(control, labels[i].text.c_str());
+        RECT bounds{};
+        GetWindowRect(control, &bounds);
+        MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&bounds), 2);
+        const auto& r = labels[i].rect;
+        if (!EqualRect(&bounds, &r))
+            SetWindowPos(control, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+// Rounded corners and a theme border where DWM offers them (Windows 11:
+// attributes 33, DWMWA_WINDOW_CORNER_PREFERENCE, and 34, DWMWA_BORDER_COLOR),
+// loaded at run time from System32.
+void apply_frame(const HWND window, const Theme& theme) {
+    const auto dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dwm) return;
+    using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    const auto set =
+        reinterpret_cast<SetAttribute>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
+    if (set) {
+        const DWORD round = 2;  // DWMWCP_ROUND
+        const COLORREF border = theme.border;
+        static_cast<void>(set(window, 33, &round, sizeof(round)));
+        static_cast<void>(set(window, 34, &border, sizeof(border)));
+    }
+    FreeLibrary(dwm);
+}
+
+// Paints the whole client into memory, then copies `part` (client
+// coordinates) to `at` in `target`: WM_PAINT copies it all, a label's
+// WM_DRAWITEM its own rectangle.
+template <typename Paint>
+void render(const HWND window, const HDC target, const RECT part, const POINT at, Paint&& paint) {
+    RECT client{};
+    GetClientRect(window, &client);
+    const auto memory = CreateCompatibleDC(target);
+    const auto bitmap = CreateCompatibleBitmap(target, std::max(1L, client.right), std::max(1L, client.bottom));
+    const auto old = SelectObject(memory, bitmap);
+    paint(memory, client);
+    BitBlt(target, at.x, at.y, part.right - part.left, part.bottom - part.top, memory, part.left, part.top, SRCCOPY);
+    SelectObject(memory, old);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+}
+
+template <typename Paint>
+void draw_label(const HWND window, const DRAWITEMSTRUCT& item, Paint&& paint) {
+    POINT origin{};
+    MapWindowPoints(item.hwndItem, window, &origin, 1);
+    RECT part = item.rcItem;
+    OffsetRect(&part, origin.x, origin.y);
+    render(window, item.hDC, part, {item.rcItem.left, item.rcItem.top}, std::forward<Paint>(paint));
+}
+
+void repaint(const HWND window) { RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN); }
+
+// Given the keyboard only after a deliberate click on the window (never on
+// show): the click is the user's last input, so the foreground may move.
+void take_keyboard(const HWND window) {
+    SetForegroundWindow(window);
+    SetFocus(window);
+}
+
+// The prompt's focus order is its visual order.
+[[nodiscard]] Hit next_focus(const Hit focus, const bool pairing, const int step) {
+    static constexpr std::array desktop_order{Hit::always_accept, Hit::decline, Hit::accept};
+    static constexpr std::array pairing_order{Hit::decline, Hit::accept};
+    const std::span<const Hit> order = pairing ? std::span<const Hit>(pairing_order) : std::span<const Hit>(desktop_order);
+    const auto found = std::ranges::find(order, focus);
+    const auto size = static_cast<std::ptrdiff_t>(order.size());
+    const auto index = found == order.end() ? std::ptrdiff_t{0} : found - order.begin();
+    return order[static_cast<std::size_t>(((index + step) % size + size) % size)];
+}
+
+// ---- process ------------------------------------------------------------------
 
 [[nodiscard]] std::wstring own_executable() {
     std::wstring path(32768, L'\0');
@@ -202,36 +627,8 @@ void register_startup() {
     }
 }
 
-struct Fonts {
-    HFONT normal{}, bold{}, mono{};
-    void create(const UINT dpi) {
-        release();
-        normal = CreateFontW(-px(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
-                             CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        bold = CreateFontW(-px(16, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
-                           CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        mono = CreateFontW(-px(16, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
-                           CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
-    }
-    void release() {
-        for (auto* font : {&normal, &bold, &mono}) {
-            if (*font) DeleteObject(*font);
-            *font = nullptr;
-        }
-    }
-};
-
-// DT_NOPREFIX: an '&' in a device name is text, not a mnemonic.
-void text(const HDC dc, const HFONT font, const std::wstring_view value, RECT rect, const UINT format) {
-    SelectObject(dc, font);
-    DrawTextW(dc, value.data(), static_cast<int>(value.size()), &rect,
-              format | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS);
-}
-
-void button(const HDC dc, const HFONT font, const RECT& rect, const std::wstring_view label, const bool pushed) {
-    RECT frame = rect;
-    DrawFrameControl(dc, &frame, DFC_BUTTON, DFCS_BUTTONPUSH | (pushed ? DFCS_PUSHED : 0U));
-    text(dc, font, label, rect, DT_CENTER | DT_VCENTER);
+[[nodiscard]] POINT lparam_point(const LPARAM lparam) {
+    return {static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
 }
 
 class Tray {
@@ -262,7 +659,8 @@ public:
             !register_class(instance, host_tray_prompt_class, &Tray::prompt_procedure) ||
             !register_class(instance, host_tray_bar_class, &Tray::bar_procedure))
             return false;
-        messages_ = CreateWindowExW(0, message_class, L"LanPilot", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
+        messages_ = CreateWindowExW(0, message_class, std::wstring(ui::text(Str::app_title)).c_str(), 0, 0, 0, 0, 0,
+                                    HWND_MESSAGE, nullptr, instance, this);
         if (!messages_) return false;
         stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!stop_) {
@@ -312,13 +710,18 @@ private:
         HWND window{};
         host::ConsentRequest request;
         std::wstring name;
+        std::array<std::wstring, 2> code;  // pairing: the comparison, 8 groups per line
         std::uint64_t generation{};
         Clock::time_point deadline{};
         DWORD armed_tick{};  // GetTickCount() from which presses count
         bool always_accept{};
         bool answered{};
-        Hit pressed{Hit::none};
-        Fonts fonts;
+        Hit pressed{Hit::none};      // by the mouse
+        Hit key_pressed{Hit::none};  // by Space, on the focused control
+        Hit focus{Hit::decline};     // never starts on accept
+        bool keyboard{};             // the window holds the keyboard
+        Theme theme;
+        std::vector<HWND> labels;
     };
     struct Bar {
         HWND window{};
@@ -326,7 +729,13 @@ private:
         std::uint64_t generation{};
         Clock::time_point started{};
         Hit pressed{Hit::none};
-        Fonts fonts;
+        bool key_pressed{};
+        bool keyboard{};
+        bool dragging{};
+        POINT drag_from{};    // screen point of the press
+        POINT window_from{};  // window origin at the press
+        Theme theme;
+        std::vector<HWND> labels;
     };
 
     static bool register_class(const HINSTANCE instance, const wchar_t* name, WNDPROC procedure) {
@@ -481,10 +890,11 @@ private:
     }
 
     // Creates a hidden tool window on the monitor of `work` (so it takes
-    // that monitor's DPI); the caller sizes and shows it.
-    HWND create_overlay(const wchar_t* class_name, const wchar_t* title, const RECT& work) {
-        return CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class_name, title,
-                               WS_POPUP | WS_BORDER, work.left, work.top, 1, 1, nullptr, nullptr,
+    // that monitor's DPI); the caller sizes and shows it. No WS_BORDER: the
+    // window draws its theme border, and DWM rounds its corners.
+    HWND create_overlay(const wchar_t* class_name, const std::wstring& title, const RECT& work) {
+        return CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class_name, title.c_str(),
+                               WS_POPUP | WS_CLIPCHILDREN, work.left, work.top, 1, 1, nullptr, nullptr,
                                GetModuleHandleW(nullptr), this);
     }
 
@@ -496,11 +906,47 @@ private:
     static void show_overlay(const HWND window, const int x, const int y, const int width, const int height) {
         SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
+    // The same place and size while still hidden.
+    static void place_hidden(const HWND window, const int x, const int y, const int width, const int height) {
+        SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+    }
+
+    // ---- the prompt ----------------------------------------------------------
+
+    [[nodiscard]] long long seconds_left() const {
+        return std::max<Clock::rep>(0,
+                                    std::chrono::ceil<std::chrono::seconds>(prompt_->deadline - Clock::now()).count());
+    }
+
+    [[nodiscard]] PromptView prompt_view() const {
+        const auto& p = *prompt_;
+        const auto pressed = p.pressed != Hit::none ? p.pressed : p.key_pressed;
+        return {.name = p.name,
+                .pairing = p.request.pairing,
+                .wants_input = p.request.wants_input,
+                .code = p.code,
+                .seconds = seconds_left(),
+                .always = p.always_accept,
+                .pressed = pressed,
+                .focus = p.focus,
+                .keyboard = p.keyboard};
+    }
+
+    void sync_prompt() {
+        auto& p = *prompt_;
+        RECT client{};
+        GetClientRect(p.window, &client);
+        const auto view = prompt_view();
+        sync_labels(p.window, p.labels,
+                    prompt_labels(view, layout_prompt(client, Scale::for_window(p.window), view.pairing),
+                                  ui::current_language()));
+    }
 
     void show_prompt(host::ConsentRequest request, const std::uint64_t generation) {
         // One prompt at a time: a second request is refused, never stacked.
         auto name = widen(request.device_name);
-        if (prompt_ || name.empty()) {
+        auto code = request.pairing ? host_tray_comparison_lines(request.comparison) : std::array<std::wstring, 2>{};
+        if (prompt_ || name.empty() || (request.pairing && code[0].empty())) {
             static_cast<void>(send({.id = request.id, .accept = false, .always_accept = false}, generation));
             return;
         }
@@ -509,8 +955,11 @@ private:
         prompt_.emplace();
         prompt_->request = std::move(request);
         prompt_->name = std::move(name);
+        prompt_->code = std::move(code);
         prompt_->generation = generation;
-        const auto window = create_overlay(host_tray_prompt_class, L"LanPilot connection request", work);
+        prompt_->theme = Theme::current();
+        const auto window = create_overlay(
+            host_tray_prompt_class, fill_slot(title_key(pairing), ui::current_language(), prompt_->name), work);
         if (!window) {
             const auto id = prompt_->request.id;
             prompt_.reset();
@@ -518,15 +967,19 @@ private:
             return;
         }
         prompt_->window = window;
-        const auto dpi = GetDpiForWindow(window);
-        prompt_->fonts.create(dpi);
+        const auto s = Scale::for_window(window);
         prompt_->deadline = Clock::now() + (pairing ? options_.pairing_countdown : options_.countdown);
         prompt_->armed_tick = GetTickCount() + prompt_arm_delay_ms;
-        const auto width = px(prompt_width, dpi);
-        const auto height = px(pairing ? pairing_prompt_height : prompt_height, dpi);
-        const auto margin = px(screen_margin, dpi);
+        const auto width = s.px(prompt_width);
+        const auto height = s.px(pairing ? pairing_prompt_height : prompt_height);
+        const auto margin = s.px(screen_margin);
+        apply_frame(window, prompt_->theme);
         SetTimer(window, countdown_timer, 200, nullptr);
-        show_overlay(window, work.right - width - margin, work.bottom - height - margin, width, height);
+        const int x = work.right - width - margin, y = work.bottom - height - margin;
+        // Sized, and its labels made, before it shows: what appears is complete.
+        place_hidden(window, x, y, width, height);
+        sync_prompt();
+        show_overlay(window, x, y, width, height);
     }
 
     void answer(const bool accept) {
@@ -540,58 +993,54 @@ private:
         DestroyWindow(prompt_->window);
     }
 
+    // A press and release on the same control, by mouse or by Space.
+    void activate_prompt(const Hit control) {
+        auto& p = *prompt_;
+        switch (control) {
+        case Hit::always_accept:
+            if (!p.request.pairing) {
+                p.always_accept = !p.always_accept;
+                sync_prompt();
+            }
+            break;
+        case Hit::decline:
+            answer(false);
+            break;
+        case Hit::accept:
+            answer(true);
+            break;
+        default:
+            break;
+        }
+    }
+
+    // Moves the focus `step` controls in visual order (0: stays) and tells
+    // assistive technology through the focused control's label.
+    void move_focus(const int step) {
+        auto& p = *prompt_;
+        if (step != 0) p.focus = next_focus(p.focus, p.request.pairing, step);
+        p.key_pressed = Hit::none;
+        repaint(p.window);
+        // Labels end with decline and accept; a desktop request's checkbox is the third.
+        const auto count = p.labels.size();
+        const auto index = p.focus == Hit::accept    ? count - 1U
+                           : p.focus == Hit::decline ? count - 2U
+                                                     : std::size_t{2};
+        if (count >= 3U && p.labels[index])
+            NotifyWinEvent(EVENT_OBJECT_FOCUS, p.labels[index], OBJID_CLIENT, CHILDID_SELF);
+    }
+
     [[nodiscard]] Hit prompt_hit(const POINT point) const {
         RECT client{};
         GetClientRect(prompt_->window, &client);
-        const auto dpi = GetDpiForWindow(prompt_->window);
-        if (inside(accept_rect(client, dpi), point)) return Hit::accept;
-        if (inside(decline_rect(client, dpi), point)) return Hit::decline;
-        if (!prompt_->request.pairing && inside(always_rect(client, dpi), point)) return Hit::always_accept;
-        return Hit::none;
+        const auto l = layout_prompt(client, Scale::for_window(prompt_->window), prompt_->request.pairing);
+        if (inside(l.accept, point)) return Hit::accept;
+        if (inside(l.decline, point)) return Hit::decline;
+        if (!prompt_->request.pairing && inside(l.always_row, point)) return Hit::always_accept;
+        return inside(client, point) ? Hit::body : Hit::none;
     }
 
-    void paint_prompt(const HDC dc) const {
-        const auto& prompt = *prompt_;
-        RECT client{};
-        GetClientRect(prompt.window, &client);
-        const auto dpi = GetDpiForWindow(prompt.window);
-        FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-        const LONG left = px(16, dpi), right = client.right - px(16, dpi);
-        // The device name stands alone on its line, so right-to-left
-        // characters in it cannot reorder the sentence around it.
-        text(dc, prompt.fonts.bold, prompt.name, {left, px(14, dpi), right, px(38, dpi)}, DT_LEFT | DT_VCENTER);
-        const auto* what = prompt.request.pairing      ? L"wants to pair with this computer"
-                           : prompt.request.wants_input ? L"wants to control this computer (keyboard and mouse)"
-                                                        : L"wants to see this screen (view only)";
-        text(dc, prompt.fonts.normal, what, {left, px(40, dpi), right, px(60, dpi)}, DT_LEFT | DT_VCENTER);
-        if (prompt.request.pairing) {
-            text(dc, prompt.fonts.normal, L"Allow only if the other device shows the same code:",
-                 {left, px(66, dpi), right, px(86, dpi)}, DT_LEFT | DT_VCENTER);
-            const std::wstring code(prompt.request.comparison.begin(), prompt.request.comparison.end());
-            const auto half = host::pairing_comparison_text_bytes / 2U;  // 8 groups per line
-            text(dc, prompt.fonts.mono, std::wstring_view(code).substr(0, half),
-                 {left, px(92, dpi), right, px(114, dpi)}, DT_LEFT | DT_VCENTER);
-            text(dc, prompt.fonts.mono, std::wstring_view(code).substr(half + 1U),
-                 {left, px(116, dpi), right, px(138, dpi)}, DT_LEFT | DT_VCENTER);
-        } else {
-            const auto row = always_rect(client, dpi);
-            const auto box_size = px(16, dpi);
-            RECT box{row.left, (row.top + row.bottom - box_size) / 2, row.left + box_size,
-                     (row.top + row.bottom + box_size) / 2};
-            DrawFrameControl(dc, &box, DFC_BUTTON, DFCS_BUTTONCHECK | (prompt.always_accept ? DFCS_CHECKED : 0U));
-            text(dc, prompt.fonts.normal, L"Always accept this device",
-                 {box.right + px(8, dpi), row.top, row.right, row.bottom}, DT_LEFT | DT_VCENTER);
-        }
-        const auto remaining = std::max<Clock::rep>(
-            0, std::chrono::ceil<std::chrono::seconds>(prompt.deadline - Clock::now()).count());
-        wchar_t countdown[48]{};
-        std::swprintf(countdown, std::size(countdown), L"Declines in %lld s", static_cast<long long>(remaining));
-        text(dc, prompt.fonts.normal, countdown, countdown_rect(client, dpi), DT_LEFT | DT_VCENTER);
-        button(dc, prompt.fonts.normal, decline_rect(client, dpi), L"Decline", prompt.pressed == Hit::decline);
-        button(dc, prompt.fonts.normal, accept_rect(client, dpi), L"Accept", prompt.pressed == Hit::accept);
-    }
+    [[nodiscard]] bool armed(const DWORD at) const { return static_cast<LONG>(at - prompt_->armed_tick) >= 0; }
 
     static LRESULT CALLBACK prompt_procedure(const HWND window, const UINT message, const WPARAM wparam,
                                              const LPARAM lparam) {
@@ -600,67 +1049,131 @@ private:
             return message == WM_MOUSEACTIVATE ? MA_NOACTIVATE : DefWindowProcW(window, message, wparam, lparam);
         }
         auto& prompt = *tray->prompt_;
+        const auto paint = [tray, window](const HDC dc, const RECT client) {
+            paint_prompt(dc, client, tray->prompt_view(), Scale::for_window(window), tray->prompt_->theme,
+                         ui::current_language());
+        };
         switch (message) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_PAINT: {
-            PAINTSTRUCT paint{};
-            const auto dc = BeginPaint(window, &paint);
-            tray->paint_prompt(dc);
-            EndPaint(window, &paint);
+            PAINTSTRUCT ps{};
+            const auto dc = BeginPaint(window, &ps);
+            RECT client{};
+            GetClientRect(window, &client);
+            render(window, dc, client, {0, 0}, paint);
+            EndPaint(window, &ps);
             return 0;
         }
+        case WM_DRAWITEM:
+            draw_label(window, *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam), paint);
+            return TRUE;
         case WM_ERASEBKGND:
             return 1;
         case WM_LBUTTONDOWN: {
             // GetMessageTime is when the click happened, not when it was
             // processed, so a stray click is ignored even if the UI thread
             // was busy. The wrap-safe difference handles tick rollover.
-            const auto pressed_at = static_cast<DWORD>(GetMessageTime());
-            if (static_cast<LONG>(pressed_at - prompt.armed_tick) < 0) {
+            if (!tray->armed(static_cast<DWORD>(GetMessageTime()))) {
                 prompt.pressed = Hit::none;
                 return 0;
             }
-            prompt.pressed = tray->prompt_hit({static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))});
+            prompt.pressed = tray->prompt_hit(lparam_point(lparam));
             if (prompt.pressed != Hit::none) SetCapture(window);
-            InvalidateRect(window, nullptr, FALSE);
+            repaint(window);
             return 0;
         }
         case WM_LBUTTONUP: {
             const auto pressed = std::exchange(prompt.pressed, Hit::none);
-            const auto hit = tray->prompt_hit({static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))});
+            const auto hit = tray->prompt_hit(lparam_point(lparam));
             if (GetCapture() == window) ReleaseCapture();
-            InvalidateRect(window, nullptr, FALSE);
-            // Press and release on the same target; Accept never has a
-            // keyboard path.
+            repaint(window);
+            // Press and release on the same target.
             if (pressed == Hit::none || pressed != hit) return 0;
-            if (hit == Hit::always_accept)
-                prompt.always_accept = !prompt.always_accept;
+            if (hit == Hit::body)
+                take_keyboard(window);  // a deliberate click: the keyboard may follow
             else
-                tray->answer(hit == Hit::accept);
+                tray->activate_prompt(hit);
             return 0;
         }
         case WM_CAPTURECHANGED:
             if (reinterpret_cast<HWND>(lparam) != window) prompt.pressed = Hit::none;
             return 0;
+        case WM_SETFOCUS:
+            prompt.keyboard = true;
+            tray->move_focus(0);
+            return 0;
+        case WM_KILLFOCUS:
+            prompt.keyboard = false;
+            prompt.key_pressed = Hit::none;
+            repaint(window);
+            return 0;
+        case WM_KEYDOWN:
+            // Only a prompt the user clicked holds the keyboard; keys sent to
+            // one that does not (typing elsewhere, posted keys) do nothing.
+            if (GetFocus() != window || !tray->armed(static_cast<DWORD>(GetMessageTime()))) return 0;
+            switch (wparam) {
+            case VK_TAB:
+                tray->move_focus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+                return 0;
+            case VK_RIGHT:
+            case VK_DOWN:
+                tray->move_focus(1);
+                return 0;
+            case VK_LEFT:
+            case VK_UP:
+                tray->move_focus(-1);
+                return 0;
+            case VK_SPACE:
+                if ((lparam & (1L << 30)) == 0) prompt.key_pressed = prompt.focus;  // not a repeat
+                break;
+            case VK_ESCAPE:
+                tray->answer(false);  // a refusal is always safe
+                return 0;
+            default:
+                return 0;  // Enter included: it never answers
+            }
+            repaint(window);
+            return 0;
+        case WM_KEYUP:
+            if (wparam == VK_SPACE) {
+                const auto pressed = std::exchange(prompt.key_pressed, Hit::none);
+                repaint(window);
+                if (GetFocus() != window || pressed == Hit::none || pressed != prompt.focus) return 0;
+                // Space accepts a desktop request only; a pairing is
+                // approved only by a click on 相符，配對.
+                if (pressed == Hit::accept && prompt.request.pairing) return 0;
+                tray->activate_prompt(pressed);
+            }
+            return 0;
         case WM_TIMER:
             if (wparam == countdown_timer) {
                 // R7.5: no answer before the deadline is a reject.
-                if (Clock::now() >= prompt.deadline)
+                if (Clock::now() >= prompt.deadline) {
                     tray->answer(false);
-                else
-                    InvalidateRect(window, nullptr, FALSE);
+                } else {
+                    tray->sync_prompt();
+                    repaint(window);
+                }
             }
             return 0;
+        case WM_SETTINGCHANGE:
+            if (ui::is_theme_change(message, lparam)) {
+                prompt.theme = Theme::current();
+                apply_frame(window, prompt.theme);
+                repaint(window);
+            }
+            return 0;
+        case WM_SIZE:
+            tray->sync_prompt();
+            repaint(window);
+            return 0;
         case WM_DPICHANGED: {
-            prompt.fonts.create(HIWORD(wparam));
             const auto* suggested = reinterpret_cast<const RECT*>(lparam);
             SetWindowPos(window, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                          suggested->bottom - suggested->top, SWP_NOACTIVATE | SWP_NOZORDER);
             return 0;
         }
-        case WM_KEYDOWN:
-        case WM_KEYUP:
         case WM_CHAR:
         case WM_SYSKEYDOWN:
         case WM_SYSCHAR:
@@ -679,12 +1192,29 @@ private:
             }
             return 0;
         case WM_NCDESTROY:
-            prompt.fonts.release();
             tray->prompt_.reset();
             return DefWindowProcW(window, message, wparam, lparam);
         default:
             return DefWindowProcW(window, message, wparam, lparam);
         }
+    }
+
+    // ---- the bar -------------------------------------------------------------
+
+    [[nodiscard]] BarView bar_view() const {
+        const auto& b = *bar_;
+        return {.name = b.name,
+                .seconds = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - b.started).count(),
+                .pressed = b.pressed == Hit::disconnect || b.key_pressed,
+                .keyboard = b.keyboard};
+    }
+
+    void sync_bar() {
+        auto& b = *bar_;
+        RECT client{};
+        GetClientRect(b.window, &client);
+        sync_labels(b.window, b.labels,
+                    bar_labels(bar_view(), layout_bar(client, Scale::for_window(b.window)), ui::current_language()));
     }
 
     void show_bar(const std::string& device_name, const std::uint64_t generation) {
@@ -694,7 +1224,9 @@ private:
             bar_->name = std::move(name);
             bar_->generation = generation;
             bar_->started = Clock::now();
-            InvalidateRect(bar_->window, nullptr, FALSE);
+            SetWindowTextW(bar_->window, fill_slot(Str::controlled_bar, ui::current_language(), bar_->name).c_str());
+            sync_bar();
+            repaint(bar_->window);
             notify_session(true, bar_->name);
             return;
         }
@@ -703,47 +1235,55 @@ private:
         bar_->name = std::move(name);
         bar_->generation = generation;
         bar_->started = Clock::now();
-        const auto window = create_overlay(host_tray_bar_class, L"LanPilot remote control", work);
+        bar_->theme = Theme::current();
+        const auto window =
+            create_overlay(host_tray_bar_class, fill_slot(Str::controlled_bar, ui::current_language(), bar_->name), work);
         if (!window) {
             bar_.reset();
             return;
         }
         bar_->window = window;
-        const auto dpi = GetDpiForWindow(window);
-        bar_->fonts.create(dpi);
-        const auto width = px(bar_width, dpi);
-        const auto height = px(bar_height, dpi);
+        const auto s = Scale::for_window(window);
+        const auto width = s.px(bar_width);
+        const auto height = s.px(bar_height);
+        apply_frame(window, bar_->theme);
         SetTimer(window, elapsed_timer, 1000, nullptr);
-        show_overlay(window, work.left + (work.right - work.left - width) / 2, work.top + px(8, dpi), width, height);
+        const int x = work.left + (work.right - work.left - width) / 2, y = work.top + s.px(8);
+        place_hidden(window, x, y, width, height);
+        sync_bar();
+        show_overlay(window, x, y, width, height);
         notify_session(true, bar_->name);
     }
 
-    void paint_bar(const HDC dc) const {
-        const auto& bar = *bar_;
-        RECT client{};
-        GetClientRect(bar.window, &client);
-        const auto dpi = GetDpiForWindow(bar.window);
-        FillRect(dc, &client, GetSysColorBrush(COLOR_INFOBK));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, GetSysColor(COLOR_INFOTEXT));
-        const auto elapsed = elapsed_rect(client, dpi);
-        const LONG left = px(12, dpi), right = elapsed.left - px(8, dpi);
-        const auto middle = (client.top + client.bottom) / 2;
-        text(dc, bar.fonts.normal, L"This computer is being controlled by", {left, client.top, right, middle},
-             DT_LEFT | DT_BOTTOM);
-        text(dc, bar.fonts.bold, bar.name, {left, middle, right, client.bottom}, DT_LEFT | DT_TOP);
-        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - bar.started).count();
-        wchar_t time[32]{};
-        std::swprintf(time, std::size(time), L"%02lld:%02lld:%02lld", static_cast<long long>(seconds / 3600),
-                      static_cast<long long>(seconds / 60 % 60), static_cast<long long>(seconds % 60));
-        text(dc, bar.fonts.normal, time, elapsed, DT_CENTER | DT_VCENTER);
-        button(dc, bar.fonts.normal, disconnect_rect(client, dpi), L"Disconnect", bar.pressed == Hit::disconnect);
+    // 中斷: ConsentReply{id=0, accept=false} ends the session at once (the
+    // helper's disconnect_active); the bar goes with it.
+    void disconnect() {
+        if (!bar_) return;
+        static_cast<void>(send({.id = 0, .accept = false, .always_accept = false}, bar_->generation));
+        DestroyWindow(bar_->window);
     }
 
     [[nodiscard]] Hit bar_hit(const POINT point) const {
         RECT client{};
         GetClientRect(bar_->window, &client);
-        return inside(disconnect_rect(client, GetDpiForWindow(bar_->window)), point) ? Hit::disconnect : Hit::none;
+        if (inside(layout_bar(client, Scale::for_window(bar_->window)).disconnect, point)) return Hit::disconnect;
+        return inside(client, point) ? Hit::body : Hit::none;
+    }
+
+    // Moves the bar, kept whole inside the work area of the monitor it is
+    // on (so it stays visible for the whole session).
+    static void place_bar(const HWND window, int x, int y) {
+        RECT bounds{};
+        GetWindowRect(window, &bounds);
+        const auto width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+        const RECT wanted{x, y, x + width, y + height};
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(MonitorFromRect(&wanted, MONITOR_DEFAULTTONEAREST), &info)) return;
+        const auto& work = info.rcWork;
+        x = std::max<int>(work.left, std::min<int>(x, work.right - width));
+        y = std::max<int>(work.top, std::min<int>(y, work.bottom - height));
+        SetWindowPos(window, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     static LRESULT CALLBACK bar_procedure(const HWND window, const UINT message, const WPARAM wparam,
@@ -753,50 +1293,134 @@ private:
             return message == WM_MOUSEACTIVATE ? MA_NOACTIVATE : DefWindowProcW(window, message, wparam, lparam);
         }
         auto& bar = *tray->bar_;
+        const auto paint = [tray, window](const HDC dc, const RECT client) {
+            paint_bar(dc, client, tray->bar_view(), Scale::for_window(window), tray->bar_->theme,
+                      ui::current_language());
+        };
         switch (message) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_PAINT: {
-            PAINTSTRUCT paint{};
-            const auto dc = BeginPaint(window, &paint);
-            tray->paint_bar(dc);
-            EndPaint(window, &paint);
+            PAINTSTRUCT ps{};
+            const auto dc = BeginPaint(window, &ps);
+            RECT client{};
+            GetClientRect(window, &client);
+            render(window, dc, client, {0, 0}, paint);
+            EndPaint(window, &ps);
             return 0;
         }
+        case WM_DRAWITEM:
+            draw_label(window, *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam), paint);
+            return TRUE;
         case WM_ERASEBKGND:
             return 1;
-        case WM_LBUTTONDOWN:
-            bar.pressed = tray->bar_hit({static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))});
+        case WM_SETCURSOR:
+            // Off 中斷 the bar is a drag handle.
+            if (LOWORD(lparam) == HTCLIENT) {
+                POINT cursor{};
+                GetCursorPos(&cursor);
+                ScreenToClient(window, &cursor);
+                if (tray->bar_hit(cursor) == Hit::body) {
+                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32646)));  // IDC_SIZEALL
+                    return TRUE;
+                }
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        case WM_LBUTTONDOWN: {
+            const auto point = lparam_point(lparam);
+            bar.pressed = tray->bar_hit(point);
+            bar.dragging = false;
+            if (bar.pressed == Hit::body) {
+                bar.drag_from = point;
+                ClientToScreen(window, &bar.drag_from);
+                RECT bounds{};
+                GetWindowRect(window, &bounds);
+                bar.window_from = {bounds.left, bounds.top};
+            }
             if (bar.pressed != Hit::none) SetCapture(window);
-            InvalidateRect(window, nullptr, FALSE);
+            repaint(window);
             return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (bar.pressed != Hit::body || (wparam & MK_LBUTTON) == 0) return 0;
+            POINT now = lparam_point(lparam);
+            ClientToScreen(window, &now);
+            const auto dx = now.x - bar.drag_from.x, dy = now.y - bar.drag_from.y;
+            if (!bar.dragging && (std::abs(dx) > GetSystemMetrics(SM_CXDRAG) || std::abs(dy) > GetSystemMetrics(SM_CYDRAG)))
+                bar.dragging = true;
+            if (bar.dragging) place_bar(window, bar.window_from.x + dx, bar.window_from.y + dy);
+            return 0;
+        }
         case WM_LBUTTONUP: {
             const auto pressed = std::exchange(bar.pressed, Hit::none);
-            const auto hit = tray->bar_hit({static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))});
+            const auto dragged = std::exchange(bar.dragging, false);
             if (GetCapture() == window) ReleaseCapture();
-            InvalidateRect(window, nullptr, FALSE);
-            if (pressed == Hit::disconnect && hit == Hit::disconnect) {
-                // Disconnect ends the session: ConsentReply{id=0, accept=false}.
-                static_cast<void>(tray->send({.id = 0, .accept = false, .always_accept = false}, bar.generation));
-                DestroyWindow(window);
-            }
+            repaint(window);
+            // The press moved the bar: the release only ends the drag.
+            if (pressed == Hit::body && dragged) return 0;
+            const auto hit = tray->bar_hit(lparam_point(lparam));
+            if (pressed == Hit::disconnect && hit == Hit::disconnect)
+                tray->disconnect();
+            else if (pressed == Hit::body && hit == Hit::body)
+                take_keyboard(window);  // a click on the label, not a drag
             return 0;
         }
         case WM_CAPTURECHANGED:
-            if (reinterpret_cast<HWND>(lparam) != window) bar.pressed = Hit::none;
+            if (reinterpret_cast<HWND>(lparam) != window) {
+                bar.pressed = Hit::none;
+                bar.dragging = false;
+            }
+            return 0;
+        case WM_SETFOCUS:
+            bar.keyboard = true;
+            repaint(window);
+            if (bar.labels.size() == 3U && bar.labels[2])  // 中斷
+                NotifyWinEvent(EVENT_OBJECT_FOCUS, bar.labels[2], OBJID_CLIENT, CHILDID_SELF);
+            return 0;
+        case WM_KILLFOCUS:
+            bar.keyboard = false;
+            bar.key_pressed = false;
+            repaint(window);
+            return 0;
+        case WM_KEYDOWN:
+            if (GetFocus() == window && (wparam == VK_SPACE || wparam == VK_RETURN) && (lparam & (1L << 30)) == 0) {
+                bar.key_pressed = true;
+                repaint(window);
+            }
+            return 0;
+        case WM_KEYUP:
+            if ((wparam == VK_SPACE || wparam == VK_RETURN) && std::exchange(bar.key_pressed, false) &&
+                GetFocus() == window)
+                tray->disconnect();
             return 0;
         case WM_TIMER:
-            InvalidateRect(window, nullptr, FALSE);
+            tray->sync_bar();
+            repaint(window);
+            return 0;
+        case WM_DISPLAYCHANGE: {
+            // A monitor went away or changed size: bring the bar back in view.
+            RECT bounds{};
+            GetWindowRect(window, &bounds);
+            place_bar(window, bounds.left, bounds.top);
+            return 0;
+        }
+        case WM_SETTINGCHANGE:
+            if (ui::is_theme_change(message, lparam)) {
+                bar.theme = Theme::current();
+                apply_frame(window, bar.theme);
+                repaint(window);
+            }
+            return 0;
+        case WM_SIZE:
+            tray->sync_bar();
+            repaint(window);
             return 0;
         case WM_DPICHANGED: {
-            bar.fonts.create(HIWORD(wparam));
             const auto* suggested = reinterpret_cast<const RECT*>(lparam);
             SetWindowPos(window, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                          suggested->bottom - suggested->top, SWP_NOACTIVATE | SWP_NOZORDER);
             return 0;
         }
-        case WM_KEYDOWN:
-        case WM_KEYUP:
         case WM_CHAR:
         case WM_SYSKEYDOWN:
         case WM_SYSCHAR:
@@ -807,7 +1431,6 @@ private:
             KillTimer(window, elapsed_timer);
             return 0;
         case WM_NCDESTROY:
-            bar.fonts.release();
             tray->bar_.reset();
             tray->notify_session(false, {});
             return DefWindowProcW(window, message, wparam, lparam);
@@ -854,9 +1477,315 @@ int run_tray(TrayOptions options) {
 }
 #endif
 
+// ---- --check-app-layout (Task 5) --------------------------------------------
+
+[[nodiscard]] bool contains(const RECT outer, const RECT inner) {
+    return inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right &&
+           inner.bottom <= outer.bottom && inner.right > inner.left && inner.bottom > inner.top;
+}
+[[nodiscard]] bool overlaps(const RECT a, const RECT b) {
+    RECT out{};
+    return IntersectRect(&out, &a, &b) != FALSE;
+}
+[[nodiscard]] RECT inflated(RECT r, const int by) {
+    InflateRect(&r, by, by);
+    return r;
+}
+[[nodiscard]] int line_height(const HDC dc, const HFONT font) {
+    const auto old = SelectObject(dc, font);
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc, &metrics);
+    SelectObject(dc, old);
+    return metrics.tmHeight;
+}
+
+// A 32-bit top-down bitmap selected into `dc` while it lives.
+class Canvas {
+public:
+    Canvas(const HDC dc, const int width, const int height) : dc_(dc), width_(width), height_(height) {
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+        void* bits{};
+        bitmap_ = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        bits_ = static_cast<const std::uint32_t*>(bits);
+        if (bitmap_) old_ = SelectObject(dc, bitmap_);
+    }
+    ~Canvas() {
+        if (!bitmap_) return;
+        SelectObject(dc_, old_);
+        DeleteObject(bitmap_);
+    }
+    Canvas(const Canvas&) = delete;
+    Canvas& operator=(const Canvas&) = delete;
+    [[nodiscard]] bool ready() const { return bitmap_ && bits_; }
+    [[nodiscard]] COLORREF at(const LONG x, const LONG y) const {
+        if (x < 0 || y < 0 || x >= width_ || y >= height_) return CLR_INVALID;
+        const auto pixel = bits_[static_cast<std::size_t>(y) * static_cast<std::size_t>(width_) + static_cast<std::size_t>(x)];
+        return RGB((pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF, pixel & 0xFF);
+    }
+    // Pixels of `rect` other than `colour`.
+    [[nodiscard]] std::size_t differing(const RECT rect, const COLORREF colour) const {
+        std::size_t count{};
+        for (auto y = rect.top; y < rect.bottom; ++y)
+            for (auto x = rect.left; x < rect.right; ++x)
+                if (at(x, y) != colour) ++count;
+        return count;
+    }
+    // Pixels of `rect` exactly `colour`, `except` left out.
+    [[nodiscard]] std::size_t matching(const RECT rect, const COLORREF colour, const RECT except = {}) const {
+        std::size_t count{};
+        for (auto y = rect.top; y < rect.bottom; ++y)
+            for (auto x = rect.left; x < rect.right; ++x)
+                if (!inside(except, {x, y}) && at(x, y) == colour) ++count;
+        return count;
+    }
+
+private:
+    HDC dc_{};
+    int width_{}, height_{};
+    HBITMAP bitmap_{};
+    HGDIOBJ old_{};
+    const std::uint32_t* bits_{};
+};
+
+// Labels in reading order: each starts lower than the last, or on the same
+// line to its right.
+[[nodiscard]] bool reading_order(const std::vector<Label>& labels) {
+    for (std::size_t i = 1; i < labels.size(); ++i) {
+        const auto& a = labels[i - 1].rect;
+        const auto& b = labels[i].rect;
+        if (!(b.top > a.top || (b.top == a.top && b.left >= a.right))) return false;
+    }
+    return true;
+}
+
+void check_prompts(const HDC dc, const Scale s, const Language language, const Theme& theme,
+                   const std::array<std::wstring, 2>& code, const std::vector<std::wstring>& names,
+                   const std::function<void(bool, const char*)>& expect) {
+    const int ring = s.px(focus_room);
+    for (const int kind : {0, 1, 2}) {
+        const bool pairing = kind == 2;
+        const RECT client{0, 0, s.px(prompt_width), s.px(pairing ? pairing_prompt_height : prompt_height)};
+        const auto l = layout_prompt(client, s, pairing);
+        // Geometry: everything inside, buttons with room for their ring and
+        // never over text, the countdown on the buttons' row.
+        std::vector<RECT> text{l.title, l.detail, l.countdown};
+        if (pairing) {
+            text.push_back(l.code[0]);
+            text.push_back(l.code[1]);
+        } else {
+            text.push_back(l.always_row);
+            expect(contains(l.always_row, l.always_box) && contains(l.always_row, l.always_label) &&
+                       !overlaps(l.always_box, l.always_label),
+                   "prompt: checkbox and its label share the row");
+            expect(contains(client, inflated(l.always_row, ring)) && !overlaps(inflated(l.always_row, ring), l.detail),
+                   "prompt: room for the checkbox row's focus ring");
+        }
+        for (const auto& part : text) expect(contains(client, part), "prompt: text inside the window");
+        for (const auto& button : {l.decline, l.accept}) {
+            expect(contains(client, inflated(button, ring)), "prompt: room for the buttons' focus ring");
+            for (const auto& part : text)
+                expect(!overlaps(inflated(button, ring), part), "prompt: buttons never cover text");
+        }
+        expect(!overlaps(inflated(l.decline, ring), inflated(l.accept, ring)) && l.decline.right < l.accept.left,
+               "prompt: 拒絕 left of 接受, rings apart");
+        for (std::size_t i = 1; i < text.size(); ++i)
+            for (std::size_t j = 0; j < i; ++j) expect(!overlaps(text[i], text[j]), "prompt: text boxes never overlap");
+        // G3: every text fits its box in this language at this scale.
+        const auto box_dip = [&](const RECT r) { return MulDiv(r.right - r.left, 96, static_cast<int>(s.dpi)); };
+        expect(l.title.bottom - l.title.top >= line_height(dc, title_face(s)), "prompt: title line tall enough");
+        expect(l.countdown.bottom - l.countdown.top >= line_height(dc, small_face(s)), "prompt: countdown tall enough");
+        expect(ui::fits(dc, fill_slot(Str::consent_countdown, language, L"120"),
+                        {box_dip(l.countdown), small_font, FW_NORMAL, 1}, s),
+               "prompt: the countdown fits (120 s)");
+        for (const auto key : {decline_key(pairing), accept_key(pairing)})
+            expect(ui::measure_text(dc, ui::font(s, label_font, FW_SEMIBOLD), ui::text(key, language)).cx <=
+                       l.accept.right - l.accept.left - 2 * s.px(ui::grid_dip),
+                   "prompt: button labels fit");
+        if (pairing) {
+            expect(ui::fits(dc, ui::text(Str::pairing_compare, language), {box_dip(l.detail), small_font, FW_NORMAL, 2}, s) &&
+                       l.detail.bottom - l.detail.top >= 2 * line_height(dc, small_face(s)),
+                   "prompt: the comparison hint fits in two lines");
+            for (std::size_t i = 0; i < code.size(); ++i)
+                expect(text_width(dc, code_face(s), code[i]) <= l.code[i].right - l.code[i].left &&
+                           line_height(dc, code_face(s)) <= l.code[i].bottom - l.code[i].top,
+                       "prompt: each comparison line shows its 8 groups whole");
+        } else {
+            for (const auto key : {Str::consent_mode_input, Str::consent_mode_view})
+                expect(ui::fits(dc, ui::text(key, language), {box_dip(l.detail), small_font, FW_NORMAL, 1}, s) &&
+                           l.detail.bottom - l.detail.top >= line_height(dc, small_face(s)),
+                       "prompt: the mode line fits");
+            expect(ui::fits(dc, ui::text(Str::consent_always, language),
+                            {box_dip(l.always_label), label_font, FW_NORMAL, 1}, s),
+                   "prompt: 以後這台一律接受 fits");
+        }
+        for (const auto& name : names) {
+            const auto [before, after] = around_slot(title_key(pairing), language);
+            const auto runs = layout_runs(dc, l.title, before, name, after, title_face(s), title_face(s));
+            expect(runs.before.left >= l.title.left && runs.after.right <= l.title.right,
+                   "prompt: the words around the name always show");
+            expect(runs.name.right - runs.name.left >= std::min<LONG>(text_width(dc, title_face(s), name), s.px(name_minimum)),
+                   "prompt: the device name keeps room");
+            expect(runs.shown == name || (runs.shortened && runs.shown.ends_with(L"\u2026") && runs.shown.size() > 1U),
+                   "prompt: a long name is shortened with an ellipsis, a short one shown whole");
+            expect(runs.name.right == runs.after.left, "prompt: the words follow the name");
+            if (name == names.front()) expect(!runs.shortened, "prompt: a short name is never shortened");
+            const PromptView view{.name = name,
+                                  .pairing = pairing,
+                                  .wants_input = kind == 0,
+                                  .code = pairing ? code : std::array<std::wstring, 2>{},
+                                  .seconds = pairing ? 120 : 30,
+                                  .always = kind == 1,
+                                  .pressed = Hit::none,
+                                  .focus = Hit::decline,
+                                  .keyboard = true};
+            const auto labels = prompt_labels(view, l, language);
+            expect(labels.size() == (pairing ? 7U : 6U), "prompt: one label per thing shown");
+            expect(std::ranges::all_of(labels, [&](const Label& label) {
+                       return !label.text.empty() && contains(client, label.rect);
+                   }),
+                   "prompt: labels are named and inside the window");
+            expect(labels.front().text == fill_slot(title_key(pairing), language, name),
+                   "prompt: the title label carries the whole name");
+            expect(reading_order(labels), "prompt: labels follow the visual order");
+            if (pairing)
+                expect(labels[2].text == code[0] && labels[3].text == code[1], "prompt: the 16 groups are two labels");
+            // R5.4: drawn in the theme, light and dark alike.
+            Canvas canvas(dc, client.right, client.bottom);
+            expect(canvas.ready(), "prompt: off-screen bitmap");
+            if (!canvas.ready()) continue;
+            paint_prompt(dc, client, view, s, theme, language);
+            GdiFlush();
+            const LONG middle = (l.accept.top + l.accept.bottom) / 2;
+            expect(canvas.at(0, client.bottom / 2) == theme.border && canvas.at(s.px(4), client.bottom / 2) ==
+                                                                          theme.background,
+                   "prompt: theme background and border");
+            expect(canvas.at(l.accept.left + s.px(3), middle) == theme.accent, "prompt: 接受 is the accent button");
+            expect(canvas.at(l.decline.left + s.px(3), middle) == theme.surface, "prompt: 拒絕 is a secondary button");
+            expect(canvas.at(l.decline.left - s.px(2), middle) == ring_color(theme),
+                   "prompt: the focus ring shows on 拒絕");
+            expect(canvas.at(l.accept.left - s.px(2), middle) == theme.background &&
+                       canvas.at(l.accept.right + s.px(2), middle) == theme.background,
+                   "prompt: no ring on 接受");
+            expect(canvas.differing(l.title, theme.background) > 0 && canvas.differing(l.countdown, theme.background) > 0,
+                   "prompt: the title and countdown are drawn");
+            if (pairing)
+                expect(canvas.differing(l.code[0], theme.background) > 0 && canvas.differing(l.code[1], theme.background) > 0,
+                       "prompt: both comparison lines are drawn");
+            else
+                expect(canvas.at(l.always_box.left + s.px(2), (l.always_box.top + l.always_box.bottom) / 2) ==
+                           (view.always ? theme.accent : theme.background),
+                       "prompt: the checkbox shows its state");
+            // Dark mode draws nothing in the light page's white (no system
+            // colour slips through).
+            if (theme.dark)
+                expect(canvas.matching(client, Theme::light().background) == 0, "prompt: dark mode draws no white");
+        }
+    }
+}
+
+void check_bar(const HDC dc, const Scale s, const Language language, const Theme& theme,
+               const std::vector<std::wstring>& names, const std::function<void(bool, const char*)>& expect) {
+    const int ring = s.px(focus_room);
+    const RECT client{0, 0, s.px(bar_width), s.px(bar_height)};
+    const auto l = layout_bar(client, s);
+    for (const auto& part : {l.dot, l.label, l.elapsed}) {
+        expect(contains(client, part), "bar: parts inside the bar");
+        expect(!overlaps(part, inflated(l.disconnect, ring)), "bar: 中斷 never covers text");
+    }
+    expect(contains(client, inflated(l.disconnect, ring)), "bar: room for 中斷's focus ring");
+    expect(l.dot.right <= l.label.left && l.label.right <= l.elapsed.left, "bar: dot, label and time side by side");
+    expect(ui::measure_text(dc, label_face(s), clock_text(99 * 3600 + 59 * 60 + 59)).cx <= l.elapsed.right - l.elapsed.left,
+           "bar: the elapsed time fits (99:59:59)");
+    expect(ui::measure_text(dc, ui::font(s, label_font, FW_SEMIBOLD), ui::text(Str::controlled_disconnect, language)).cx <=
+               l.disconnect.right - l.disconnect.left - 2 * s.px(ui::grid_dip),
+           "bar: 中斷 fits its button");
+    expect(l.label.bottom - l.label.top >= line_height(dc, name_face(s)), "bar: label line tall enough");
+    for (const auto& name : names) {
+        const auto [before, after] = around_slot(Str::controlled_bar, language);
+        const auto runs = layout_runs(dc, l.label, before, name, after, label_face(s), name_face(s));
+        expect(runs.before.left >= l.label.left && runs.after.right <= l.label.right,
+               "bar: the words around the name always show");
+        expect(runs.name.right - runs.name.left >= std::min<LONG>(text_width(dc, name_face(s), name), s.px(name_minimum)),
+               "bar: the device name keeps room");
+        expect(runs.shown == name || (runs.shortened && runs.shown.ends_with(L"\u2026") && runs.shown.size() > 1U),
+               "bar: a long name is shortened with an ellipsis, a short one shown whole");
+        expect(runs.name.right == runs.after.left && runs.after.right <= l.label.right, "bar: the words follow the name");
+        const BarView view{.name = name, .seconds = 12 * 60 + 34, .pressed = false, .keyboard = true};
+        const auto labels = bar_labels(view, l, language);
+        expect(labels.size() == 3U && labels[0].text == fill_slot(Str::controlled_bar, language, name) &&
+                   labels[1].text == fill_slot(Str::controlled_elapsed, language, L"00:12:34") &&
+                   labels[2].text == ui::text(Str::controlled_disconnect, language),
+               "bar: names who controls, for how long, and 中斷");
+        expect(reading_order(labels), "bar: labels follow the visual order");
+        Canvas canvas(dc, client.right, client.bottom);
+        expect(canvas.ready(), "bar: off-screen bitmap");
+        if (!canvas.ready()) continue;
+        paint_bar(dc, client, view, s, theme, language);
+        GdiFlush();
+        const LONG middle = (l.disconnect.top + l.disconnect.bottom) / 2;
+        expect(canvas.at(0, client.bottom / 2) == theme.border && canvas.at(s.px(4), client.bottom / 2) == theme.background,
+               "bar: theme background and border");
+        expect(canvas.at((l.dot.left + l.dot.right) / 2, (l.dot.top + l.dot.bottom) / 2) == theme.error,
+               "bar: the controlled dot");
+        expect(canvas.at(l.disconnect.left + s.px(3), middle) == theme.error, "bar: 中斷 is the danger button");
+        expect(canvas.at(l.disconnect.left - s.px(2), middle) == ring_color(theme), "bar: focus ring on 中斷");
+        expect(canvas.differing(l.label, theme.background) > 0 && canvas.differing(l.elapsed, theme.background) > 0,
+               "bar: the label and time are drawn");
+        // 中斷's white label on red is the one white the bar draws.
+        if (theme.dark)
+            expect(canvas.matching(client, Theme::light().background, inflated(l.disconnect, ring)) == 0,
+                   "bar: dark mode draws no white");
+    }
+}
+
 }  // namespace
 
 bool host_tray_session_allowed() { return interactive_user(); }
+
+std::array<std::wstring, 2> host_tray_comparison_lines(const std::string_view comparison) {
+    if (!host::valid_pairing_comparison(comparison)) return {};
+    const std::wstring code(comparison.begin(), comparison.end());
+    const auto half = host::pairing_comparison_text_bytes / 2U;  // 8 groups per line
+    return {code.substr(0, half), code.substr(half + 1U)};
+}
+
+void check_host_tray_layout(const std::function<void(bool, const char*)>& expect) {
+    const auto screen = GetDC(nullptr);
+    const auto dc = CreateCompatibleDC(screen);
+    ReleaseDC(nullptr, screen);
+    // The longest names the wire carries: 21 CJK characters (63 bytes of
+    // UTF-8) and 64 wide ASCII letters.
+    const std::vector<std::wstring> names{
+        L"Laptop",
+        L"\u9019\u662f\u4e00\u53f0\u540d\u5b57\u975e\u5e38\u975e\u5e38\u9577\u7684\u684c\u4e0a\u578b"
+        L"\u96fb\u8166\u7528\u4f86\u6e2c\u8a66",
+        std::wstring(64, L'W')};
+    host::PairingBinding binding{};
+    for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(0xdbU - i);
+    const auto comparison = host::format_pairing_comparison(binding);
+    const auto code = host_tray_comparison_lines(comparison);
+    expect(code[0].size() == 39U && code[1].size() == 39U &&
+               code[0] + L" " + code[1] == std::wstring(comparison.begin(), comparison.end()) &&
+               std::ranges::count(code[0], L' ') == 7 && std::ranges::count(code[1], L' ') == 7,
+           "prompt: the comparison is two lines of 8 groups");
+    expect(host_tray_comparison_lines("not a comparison")[0].empty(), "prompt: a malformed comparison shows nothing");
+    for (const UINT dpi : {96U, 144U, 192U}) {
+        const Scale s{dpi};
+        for (const auto language : {Language::zh_tw, Language::en}) {
+            for (const auto& theme : {Theme::light(), Theme::dark_theme()}) {
+                check_prompts(dc, s, language, theme, code, names, expect);
+                check_bar(dc, s, language, theme, names, expect);
+            }
+        }
+    }
+    // G5: Tab follows the visual order and never starts on accept.
+    expect(next_focus(Hit::decline, false, 1) == Hit::accept && next_focus(Hit::decline, false, -1) == Hit::always_accept &&
+               next_focus(Hit::accept, false, 1) == Hit::always_accept && next_focus(Hit::decline, true, 1) == Hit::accept &&
+               next_focus(Hit::accept, true, 1) == Hit::decline && PromptView{}.focus == Hit::decline,
+           "prompt: focus order 一律接受, 拒絕, 接受; it starts on 拒絕");
+    DeleteDC(dc);
+}
 
 struct EmbeddedHostTray::Impl {
     HANDLE mutex{};
@@ -920,18 +1849,27 @@ int run_host_tray_fixture(const HostTrayFixture& fixture) {
 POINT host_tray_fixture_point(const HWND window, const HostTrayTarget target) {
     RECT client{};
     GetClientRect(window, &client);
-    const auto dpi = GetDpiForWindow(window);
+    const auto s = Scale::for_window(window);
+    wchar_t name[64]{};
+    GetClassNameW(window, name, 64);
+    if (std::wstring_view(name) == host_tray_bar_class) {
+        const auto l = layout_bar(client, s);
+        return target == HostTrayTarget::disconnect ? centre(l.disconnect) : centre(l.label);
+    }
+    // Accept, decline and the title sit alike in both kinds of prompt; on a
+    // pairing prompt the checkbox's place is plain text (body).
+    const auto l = layout_prompt(client, s, false);
     switch (target) {
     case HostTrayTarget::accept:
-        return centre(accept_rect(client, dpi));
+        return centre(l.accept);
     case HostTrayTarget::decline:
-        return centre(decline_rect(client, dpi));
-    case HostTrayTarget::always_accept: {
-        const auto row = always_rect(client, dpi);
-        return {row.left + px(8, dpi), (row.top + row.bottom) / 2};
-    }
+        return centre(l.decline);
+    case HostTrayTarget::always_accept:
+        return centre(l.always_box);
+    case HostTrayTarget::body:
+        return centre(l.title);
     case HostTrayTarget::disconnect:
-        return centre(disconnect_rect(client, dpi));
+        break;
     }
     return {};
 }

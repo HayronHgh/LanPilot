@@ -9,7 +9,11 @@
 //                   the first 750 ms ignored, no keyboard accept, click
 //                   accept / always accept / decline, 30 s style countdown
 //                   (shortened), no stacking, controlled bar and Disconnect,
-//                   single instance, and a server that fails the process
+//                   single instance, and (Task 5) labels named from
+//                   strings.hpp, the keyboard only after a click on the
+//                   window (focus on 拒絕/取消, Enter never answers, no key
+//                   approves a pairing), the bar's drag and a 中斷 that
+//                   ends the session within 1 s, and a server that fails the process
 //                   check being ignored. The tray runs on a private desktop,
 //                   so nothing appears on the user's screen; --visible runs
 //                   it on the interactive desktop instead. Prints
@@ -30,6 +34,7 @@
 #include "rwn/platform/windows/host_install.hpp"
 #include "rwn/platform/windows/secure_pipe.hpp"
 #include "../viewer/host_tray.hpp"
+#include "../viewer/ui/strings.hpp"
 
 #include <aclapi.h>
 #include <sddl.h>
@@ -597,8 +602,50 @@ void check_unobtrusive(const HWND window, const bool visible, const HWND foregro
         check(GetForegroundWindow() != window, "window did not take the foreground");
         check(GetForegroundWindow() == foreground_before, "foreground window unchanged");
     }
-    // No child controls: nothing can hold keyboard focus or be a default button.
-    check(FindWindowExW(window, nullptr, nullptr, nullptr) == nullptr, "no focusable child controls");
+    // Task 5: the children only name what the window draws (assistive
+    // technology reads them). Each is a STATIC that cannot hold keyboard
+    // focus or be a default button, and clicks fall through it to the
+    // window's own hit test (HTTRANSPARENT: no SS_NOTIFY).
+    std::size_t children{};
+    for (HWND child = FindWindowExW(window, nullptr, nullptr, nullptr); child;
+         child = FindWindowExW(window, child, nullptr, nullptr)) {
+        ++children;
+        wchar_t name[32]{};
+        check(GetClassNameW(child, name, 32) > 0 && _wcsicmp(name, L"Static") == 0, "children are STATIC labels");
+        const auto child_style = static_cast<DWORD>(GetWindowLongPtrW(child, GWL_STYLE));
+        check((child_style & WS_TABSTOP) == 0 && (child_style & SS_NOTIFY) == 0, "labels take no focus and no clicks");
+        RECT bounds{};
+        GetWindowRect(child, &bounds);
+        check(SendMessageW(child, WM_NCHITTEST, 0, MAKELPARAM(bounds.left + 1, bounds.top + 1)) == HTTRANSPARENT,
+              "clicks fall through the labels");
+        check(thread.hwndFocus != child, "no label holds the focus");
+    }
+    check(children > 0, "the window names what it shows through STATIC labels");
+}
+
+std::wstring text_of(const HWND window) {
+    wchar_t buffer[512]{};
+    const auto length = SendMessageW(window, WM_GETTEXT, std::size(buffer), reinterpret_cast<LPARAM>(buffer));
+    return std::wstring(buffer, static_cast<std::size_t>(std::max<LRESULT>(0, length)));
+}
+
+// The window text of every child label, in creation (reading) order.
+std::vector<std::wstring> label_texts(const HWND window) {
+    std::vector<std::wstring> texts;
+    for (HWND child = FindWindowExW(window, nullptr, nullptr, nullptr); child;
+         child = FindWindowExW(window, child, nullptr, nullptr))
+        texts.push_back(text_of(child));
+    return texts;
+}
+
+bool has_label(const std::vector<std::wstring>& texts, const std::wstring_view text) {
+    return std::ranges::find(texts, text) != texts.end();
+}
+
+// A key press and release as the window's queue would see it.
+void key(const HWND window, const UINT vk) {
+    PostMessageW(window, WM_KEYDOWN, vk, 1);
+    PostMessageW(window, WM_KEYUP, vk, static_cast<LPARAM>(0xC0000001U));
 }
 
 RECT work_area(const HWND window) {
@@ -669,6 +716,31 @@ int tray_prompt_probe(const bool visible) {
             check(bounds.right <= work.right && bounds.bottom <= work.bottom && work.right - bounds.right <= 64 &&
                       work.bottom - bounds.bottom <= 64,
                   "prompt sits at the bottom right of the work area");
+            // Task 5 (G2, G5): the window and its labels are named from
+            // strings.hpp in the user's language, the countdown included.
+            namespace ui = rwn::ui;
+            check(text_of(prompt) == ui::format(ui::Str::consent_title, L"Probe Laptop"),
+                  "the prompt is named <name> wants to control this computer");
+            const auto labels = label_texts(prompt);
+            check(has_label(labels, ui::format(ui::Str::consent_title, L"Probe Laptop")) &&
+                      has_label(labels, ui::text(ui::Str::consent_mode_input)) &&
+                      has_label(labels, ui::text(ui::Str::consent_deny)) &&
+                      has_label(labels, ui::text(ui::Str::consent_accept)) &&
+                      std::ranges::any_of(labels,
+                                          [](const std::wstring& label) {
+                                              return label.starts_with(ui::text(ui::Str::consent_always));
+                                          }) &&
+                      std::ranges::any_of(labels,
+                                          [](const std::wstring& label) {
+                                              for (const auto* seconds : {L"3", L"2", L"1"})
+                                                  if (label == ui::format(ui::Str::consent_countdown, seconds))
+                                                      return true;
+                                              return false;
+                                          }),
+                  "title, mode, 一律接受, countdown, 拒絕 and 接受 are named labels");
+            check(labels.front() == ui::format(ui::Str::consent_title, L"Probe Laptop") &&
+                      labels.back() == ui::text(ui::Str::consent_accept),
+                  "labels read in visual order");
             for (const auto key : {VK_RETURN, VK_SPACE}) {
                 PostMessageW(prompt, WM_KEYDOWN, key, 0);
                 PostMessageW(prompt, WM_CHAR, key == VK_RETURN ? L'\r' : L' ', 0);
@@ -716,6 +788,78 @@ int tray_prompt_probe(const bool visible) {
                   "Decline rejects, even with the checkbox ticked");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
+        // Task 5 G5: the keyboard reaches the prompt only after a deliberate
+        // click on it. Its focus starts on 拒絕, Enter never answers, Space
+        // presses the focused control.
+        {
+            const auto shown =
+                ask({.id = 11, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
+            click(shown.window, HostTrayTarget::body);  // inside the stray-click guard: no keyboard
+            wait_armed(shown);
+            key(shown.window, VK_SPACE);
+            check(!next_reply(*pipe, 500ms).has_value(), "keys after an early click do nothing");
+            click(shown.window, HostTrayTarget::body);
+            key(shown.window, VK_RETURN);
+            PostMessageW(shown.window, WM_COMMAND, IDOK, 0);
+            check(!next_reply(*pipe, 500ms).has_value(), "Enter and IDOK never answer a focused prompt");
+            check(IsWindowVisible(shown.window), "prompt still open after Enter");
+            key(shown.window, VK_SPACE);
+            const auto reply = next_reply(*pipe, 3s);
+            check(reply && *reply == host::ConsentReply{.id = 11, .accept = false, .always_accept = false},
+                  "the focus starts on 拒絕: Space declines");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+        }
+        {
+            const auto shown =
+                ask({.id = 12, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
+            wait_armed(shown);
+            click(shown.window, HostTrayTarget::body);
+            key(shown.window, VK_RIGHT);  // 拒絕 -> 接受
+            key(shown.window, VK_RETURN);
+            check(!next_reply(*pipe, 500ms).has_value(), "Enter on a focused 接受 does nothing");
+            key(shown.window, VK_SPACE);
+            const auto reply = next_reply(*pipe, 3s);
+            check(reply && *reply == host::ConsentReply{.id = 12, .accept = true, .always_accept = false},
+                  "Space on the focused 接受 accepts once");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+        }
+        {
+            const auto shown =
+                ask({.id = 13, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
+            wait_armed(shown);
+            click(shown.window, HostTrayTarget::body);
+            key(shown.window, VK_LEFT);  // 拒絕 -> 以後這台一律接受 (visual order)
+            key(shown.window, VK_SPACE);
+            key(shown.window, VK_TAB);  // -> 拒絕
+            key(shown.window, VK_TAB);  // -> 接受
+            key(shown.window, VK_SPACE);
+            const auto reply = next_reply(*pipe, 3s);
+            check(reply && *reply == host::ConsentReply{.id = 13, .accept = true, .always_accept = true},
+                  "Space ticks 一律接受 and Tab follows the visual order");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+        }
+        // A pairing is approved only by a click: Space and Enter on the
+        // focused 相符，配對 do nothing; the focus starts on 取消.
+        {
+            host::PairingBinding binding{};
+            for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(0xc0U + i);
+            const auto shown = ask({.id = 14, .device_name = "New Laptop", .wants_input = false, .pairing = true,
+                                    .comparison = host::format_pairing_comparison(binding)});
+            wait_armed(shown);
+            click(shown.window, HostTrayTarget::body);
+            key(shown.window, VK_RIGHT);  // 取消 -> 相符，配對
+            key(shown.window, VK_SPACE);
+            key(shown.window, VK_RETURN);
+            PostMessageW(shown.window, WM_COMMAND, IDOK, 0);
+            check(!next_reply(*pipe, 700ms).has_value(), "no key approves a pairing");
+            check(IsWindowVisible(shown.window), "pairing prompt still open after keys");
+            key(shown.window, VK_LEFT);  // -> 取消
+            key(shown.window, VK_SPACE);
+            const auto reply = next_reply(*pipe, 3s);
+            check(reply && *reply == host::ConsentReply{.id = 14, .accept = false, .always_accept = false},
+                  "Space on 取消 declines the pairing");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+        }
         // R7.5 countdown (3 s in this fixture, 30 s in the product): reject
         // and close.
         {
@@ -733,8 +877,22 @@ int tray_prompt_probe(const bool visible) {
         {
             host::PairingBinding binding{};
             for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(0xa0U + i);
+            const auto comparison = host::format_pairing_comparison(binding);
             const auto shown = ask({.id = 5, .device_name = "New Laptop", .wants_input = false, .pairing = true,
-                                    .comparison = host::format_pairing_comparison(binding)});
+                                    .comparison = comparison});
+            // The comparison reaches assistive technology as two labels of
+            // 8 groups, exactly the controller's text.
+            namespace ui = rwn::ui;
+            const std::wstring code(comparison.begin(), comparison.end());
+            const auto half = host::pairing_comparison_text_bytes / 2U;
+            const auto labels = label_texts(shown.window);
+            check(text_of(shown.window) == ui::format(ui::Str::pairing_request_title, L"New Laptop") &&
+                      has_label(labels, code.substr(0, half)) && has_label(labels, code.substr(half + 1U)) &&
+                      has_label(labels, ui::text(ui::Str::pairing_compare)) &&
+                      has_label(labels, ui::text(ui::Str::pairing_cancel)) &&
+                      has_label(labels, ui::text(ui::Str::pairing_match)) &&
+                      !has_label(labels, ui::text(ui::Str::consent_accept)),
+                  "the pairing prompt names its 16 groups, 取消 and 相符，配對");
             armed_click(shown, HostTrayTarget::always_accept);
             click(shown.window, HostTrayTarget::accept);
             const auto reply = next_reply(*pipe, 3s);
@@ -767,6 +925,16 @@ int tray_prompt_probe(const bool visible) {
             check(refused && *refused == host::ConsentReply{.id = 7, .accept = false, .always_accept = false},
                   "second request while a prompt is open is refused");
             check(visible_windows(host_tray_prompt_class, tray.pid()).size() == 1U, "prompts do not stack");
+            // Review focus 5: a second launch while the prompt is open adds
+            // no tray, so no second prompt.
+            {
+                Child second(L"--fixture-tray " + pipe_name + L" " + mutex_name + L" 3 match", child_desktop);
+                const auto code = second.exit_within(5000);
+                check(code.has_value() && *code == 0, "a second tray started while a prompt is open exits");
+                check(visible_windows(host_tray_prompt_class, second.pid()).empty() &&
+                          visible_windows(host_tray_prompt_class, tray.pid()).size() == 1U,
+                      "still exactly one prompt");
+            }
             armed_click(shown, HostTrayTarget::accept);
             const auto reply = next_reply(*pipe, 3s);
             check(reply && reply->id == 6 && reply->accept, "first prompt still answers");
@@ -787,11 +955,69 @@ int tray_prompt_probe(const bool visible) {
             const auto work_centre = (work.left + work.right) / 2;
             check(std::abs(centre - work_centre) <= 2 && bounds.top >= work.top && bounds.top - work.top <= 32,
                   "bar sits at the top centre of the work area");
+            namespace ui = rwn::ui;
+            const auto labels = label_texts(bar);
+            check(text_of(bar) == ui::format(ui::Str::controlled_bar, L"Probe Laptop") &&
+                      has_label(labels, ui::format(ui::Str::controlled_bar, L"Probe Laptop")) &&
+                      has_label(labels, ui::text(ui::Str::controlled_disconnect)) &&
+                      std::ranges::any_of(labels,
+                                          [](const std::wstring& label) {
+                                              return label == ui::format(ui::Str::controlled_elapsed, L"00:00:00") ||
+                                                     label == ui::format(ui::Str::controlled_elapsed, L"00:00:01");
+                                          }),
+                  "the bar names 正在被 <name> 控制, the elapsed time and 中斷");
+            // R5.2 draggable: a press on the label that moves drags the bar,
+            // sends nothing, and the bar stays inside the work area.
+            {
+                const auto from = host_tray_fixture_point(bar, HostTrayTarget::body);
+                PostMessageW(bar, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(from.x, from.y));
+                PostMessageW(bar, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(from.x + 40, from.y + 30));
+                PostMessageW(bar, WM_LBUTTONUP, 0, MAKELPARAM(from.x + 40, from.y + 30));
+                check(!next_reply(*pipe, 300ms).has_value(), "dragging the bar sends nothing");
+                RECT moved{};
+                GetWindowRect(bar, &moved);
+                check(moved.left == bounds.left + 40 && moved.top == bounds.top + 30 && IsWindowVisible(bar),
+                      "the bar follows a drag");
+                const auto at = host_tray_fixture_point(bar, HostTrayTarget::body);
+                PostMessageW(bar, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(at.x, at.y));
+                PostMessageW(bar, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(at.x - 30000, at.y - 30000));
+                PostMessageW(bar, WM_LBUTTONUP, 0, MAKELPARAM(at.x - 30000, at.y - 30000));
+                check(!next_reply(*pipe, 300ms).has_value(), "dragging the bar sends nothing");
+                // Whole inside the work area of the monitor it ends up on
+                // (the nearest one, with several monitors).
+                RECT clamped{};
+                GetWindowRect(bar, &clamped);
+                const auto landed = work_area(bar);
+                check(clamped.left >= landed.left && clamped.top >= landed.top && clamped.right <= landed.right &&
+                          clamped.bottom <= landed.bottom && clamped.right - clamped.left == bounds.right - bounds.left &&
+                          IsWindowVisible(bar),
+                      "a drag never takes the bar off the work area");
+            }
+            // R5.2: 中斷 ends the session within 1 s.
+            const auto pressed = std::chrono::steady_clock::now();
             click(bar, HostTrayTarget::disconnect);
             const auto reply = next_reply(*pipe, 3s);
             check(reply && *reply == host::ConsentReply{.id = 0, .accept = false, .always_accept = false},
                   "Disconnect sends ConsentReply{id=0, accept=false}");
             check(wait_gone(host_tray_bar_class, tray.pid(), 3s), "bar hides after Disconnect");
+            check(std::chrono::steady_clock::now() - pressed < 1s, "中斷 answers and hides the bar within 1 s");
+            pipe->write(
+                host::encode_consent_message(host::SessionNotice{.device_name = "Probe Laptop", .started = true}));
+            check(wait_window(host_tray_bar_class, tray.pid(), 5s).window != nullptr, "bar shows again");
+            // G5: a click on the label (no drag) gives the bar the keyboard;
+            // Space presses 中斷.
+            {
+                const auto again = wait_window(host_tray_bar_class, tray.pid(), 1s).window;
+                check(again != nullptr, "bar shown");
+                key(again, VK_SPACE);
+                check(!next_reply(*pipe, 300ms).has_value(), "keys before a click on the bar do nothing");
+                click(again, HostTrayTarget::body);
+                key(again, VK_SPACE);
+                const auto by_key = next_reply(*pipe, 3s);
+                check(by_key && *by_key == host::ConsentReply{.id = 0, .accept = false, .always_accept = false},
+                      "Space on the focused 中斷 disconnects");
+                check(wait_gone(host_tray_bar_class, tray.pid(), 3s), "bar hides");
+            }
             pipe->write(
                 host::encode_consent_message(host::SessionNotice{.device_name = "Probe Laptop", .started = true}));
             check(wait_window(host_tray_bar_class, tray.pid(), 5s).window != nullptr, "bar shows again");
@@ -837,7 +1063,9 @@ int tray_prompt_probe(const bool visible) {
                   << " interactive_desktop_windows=" << (visible ? "unchecked" : "0") << " checked=" << private_checks
                   << " no_activate=1 topmost=1 not_active_or_focused=1 keys_accept=0 early_click_ignored=1 "
                      "click_accept=1 always_accept=1 decline=1 timeout_reject=1 pairing=1 no_stacking=1 "
-                     "bar_disconnect=id0 single_instance=1 unverified_server_ignored=1\n";
+                     "bar_disconnect=id0 single_instance=1 unverified_server_ignored=1 named_labels=1 "
+                     "keyboard_after_click=1 default_focus=decline enter_accept=0 pairing_keys_approve=0 "
+                     "bar_drag=1 bar_disconnect_under_1s=1 second_tray_during_prompt=0\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "consent_tray=FAIL " << error.what() << '\n';

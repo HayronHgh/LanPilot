@@ -103,6 +103,12 @@ enum class Str : std::uint16_t {
     host_state_refused,
     host_refused,
     sound_off_qualifier,
+    // Task 5: the consent prompt and the controlled bar.
+    consent_mode_input,
+    consent_mode_view,
+    pairing_request_title,
+    consent_countdown,
+    controlled_elapsed,
     count_
 };
 
@@ -240,6 +246,16 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
      L"Only the person signed in at this computer can change host settings"},
     // M3: after a device's 聲音 name while 分享系統聲音 is off (accessible name only).
     {Str::sound_off_qualifier, L"（系統聲音已關閉）", L" (system sound off)"},
+    // The consent prompt and the controlled bar (host_tray.cpp). The prompt's
+    // title is consent_title (or pairing_request_title), with the mode under
+    // it; consent_deny / consent_accept / consent_always are its buttons and
+    // checkbox, pairing_cancel / pairing_match a pairing's. controlled_elapsed
+    // names the bar's timer for assistive technology.
+    {Str::consent_mode_input, L"可以使用鍵盤和滑鼠", L"Can use the keyboard and mouse"},
+    {Str::consent_mode_view, L"只看畫面，不能操作", L"View only, no control"},
+    {Str::pairing_request_title, L"{0} 想要和這台電腦配對", L"{0} wants to pair with this computer"},
+    {Str::consent_countdown, L"{0} 秒後自動拒絕", L"Declines in {0} s"},
+    {Str::controlled_elapsed, L"已控制 {0}", L"Controlled for {0}"},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

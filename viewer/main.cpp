@@ -3681,13 +3681,21 @@ int check_ui_kit() {
                     case Str::host_state_refused: spec = {160, 13, FW_NORMAL, 1}; break;
                     case Str::host_refused: spec = {440, 14, FW_NORMAL, 4}; break;
                     case Str::remove_confirm: case Str::name_invalid: spec = {440, 14, FW_NORMAL, 3}; break;
+                    // Task 5: the consent prompt (detail and countdown lines in its 400 DIP
+                    // content width) and the bar's timer (an accessible name only).
+                    case Str::consent_mode_input: case Str::consent_mode_view: spec = {400, 13, FW_NORMAL, 1}; break;
+                    case Str::pairing_request_title: spec = {400, 16, FW_SEMIBOLD, 1}; break;
+                    case Str::consent_countdown: spec = {160, 13, FW_NORMAL, 1}; break;
+                    case Str::controlled_elapsed: spec = {400, 14, FW_NORMAL, 1}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }
                 // The one runtime slot, in this language: a long Tailscale name, an
                 // address, the full countdown or a tab name.
                 if (const auto slot = value.find(L"{0}"); slot != std::wstring::npos &&
                     key != Str::consent_title && key != Str::controlled_bar)
-                    value.replace(slot, 3, key == Str::pairing_countdown ? L"120"
+                    value.replace(slot, 3, key == Str::pairing_countdown || key == Str::consent_countdown ? L"120"
+                                       : key == Str::pairing_request_title ? L"DESKTOP-ABC"
+                                       : key == Str::controlled_elapsed    ? L"00:12:34"
                                        : key == Str::detail_tailscale  ? L"100.101.102.103"
                                        : key == Str::tab_selected      ? std::wstring(text(Str::tab_connect, language))
                                                                        : L"office-pc.tail1234.ts.net");

@@ -11,8 +11,10 @@
 // own directory running as SYSTEM.
 #include <windows.h>
 
+#include <array>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 
 // False for SYSTEM, LocalService, NetworkService and session 0: no UI there.
@@ -46,6 +48,16 @@ inline constexpr wchar_t host_tray_bar_class[] = L"LanPilot.ControlledBar.v1";
 // the prompt appeared (stray-click guard).
 inline constexpr unsigned long host_tray_prompt_arm_ms = 750;
 
+// The pairing comparison as the prompt shows it (and names it for assistive
+// technology): 8 groups per line, the text the controller shows.
+[[nodiscard]] std::array<std::wstring, 2> host_tray_comparison_lines(std::string_view comparison);
+
+// `rwn-viewer.exe --check-app-layout` (Task 5, R5.4 and G3): the prompt (a
+// desktop request with and without keyboard and mouse, and a pairing
+// request) and the bar, laid out and drawn into an off-screen bitmap at 96,
+// 144 and 192 DPI, light and dark, zh-TW and en. No window is created.
+void check_host_tray_layout(const std::function<void(bool, const char*)>& expect);
+
 #if defined(LANPILOT_TEST_FIXTURES)
 // Fixture builds only (the secure pipe probe). Never compiled into
 // rwn-viewer.exe: a tray that accepts another pipe server, mutex and
@@ -64,7 +76,10 @@ struct HostTrayFixture {
 };
 int run_host_tray_fixture(const HostTrayFixture& fixture);
 
-enum class HostTrayTarget { accept, decline, always_accept, disconnect };
+// `body`: a point on neither a button nor the checkbox (the prompt's title,
+// the bar's label). A click there gives the window the keyboard; on the bar
+// a press there that moves drags it.
+enum class HostTrayTarget { accept, decline, always_accept, disconnect, body };
 // Client-area centre of `target` in a prompt or bar window, for the probe's
 // synthetic clicks.
 POINT host_tray_fixture_point(HWND window, HostTrayTarget target);

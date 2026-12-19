@@ -2519,6 +2519,15 @@ int check_app_layout() {
             DestroyIcon(icon);
         }
     }
+    // Task 5: the consent prompt and the controlled bar (R5.1, R5.4, G3),
+    // drawn off screen; the prompt's comparison is the controller's.
+    check_host_tray_layout(expect);
+    {
+        rwn::core::PairingConsent::Binding binding{};
+        for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(0x5aU + 7U * i);
+        expect(host_tray_comparison_lines(rwn::host::format_pairing_comparison(binding)) == comparison_lines(binding),
+               "the prompt shows the controller's comparison, 8 groups per line");
+    }
     release_connect_fonts();
     rwn::ui::release_fonts();
     std::printf("app_layout=%s dpi_checked=96,144,192 languages=zh-TW,en window_shown=0\n", ok ? "PASS" : "FAIL");
