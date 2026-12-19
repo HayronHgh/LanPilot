@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace rwn::host {
@@ -262,6 +263,32 @@ enum class SessionChange : std::uint32_t {
 // A move of the console to another session is handled by the caller.
 [[nodiscard]] bool should_restart_helper(std::uint32_t event, std::uint32_t event_session,
                                          std::uint32_t console_session,
+                                         std::optional<std::uint32_t> helper_session) noexcept;
+
+// N4: the session changes the service's control handler queues for the
+// supervisor. Thread-safe; push never allocates (capacity is reserved), so
+// the handler cannot fail. Past `capacity` between two drains, changes are
+// lost and the drain reports the overflow.
+class SessionEventQueue {
+public:
+    static constexpr std::size_t capacity = 64;
+    struct Drained {
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> events;  // (event, session)
+        bool overflowed{};
+    };
+    SessionEventQueue() { events_.reserve(capacity); }
+    void push(std::uint32_t event, std::uint32_t session) noexcept;
+    [[nodiscard]] Drained take();
+
+private:
+    std::mutex mutex_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> events_;
+    bool overflowed_{};
+};
+
+// Over one drain: should_restart_helper for any queued change, or an
+// overflow (a lost change might have been a logon) when there is a helper.
+[[nodiscard]] bool should_restart_helper(const SessionEventQueue::Drained& drained, std::uint32_t console_session,
                                          std::optional<std::uint32_t> helper_session) noexcept;
 
 // The service's restart delay for the helper: 1 s, doubling to 30 s. reset()

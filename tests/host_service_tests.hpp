@@ -517,6 +517,34 @@ inline void helper_restarts_on_console_session_changes() {
     RWN_CHECK(!should_restart_helper(99, console, console, console));
 }
 
+// N4: session changes queue for the supervisor, at most 64 between drains.
+// If more arrive, the ones lost might have been a logon, so an overflow
+// forces a helper restart, once.
+inline void session_event_overflow_forces_a_restart() {
+    using rwn::host::SessionChange;
+    using rwn::host::SessionEventQueue;
+    constexpr std::uint32_t console = 3;
+    const auto lock = static_cast<std::uint32_t>(SessionChange::lock);
+    SessionEventQueue queue;
+    for (std::size_t i = 0; i < SessionEventQueue::capacity; ++i) queue.push(lock, console);
+    auto drained = queue.take();
+    RWN_CHECK(drained.events.size() == SessionEventQueue::capacity && !drained.overflowed);
+    RWN_CHECK(!rwn::host::should_restart_helper(drained, console, console));
+    // One more than fits: the 65th (a logon, say) is lost, so restart.
+    for (std::size_t i = 0; i <= SessionEventQueue::capacity; ++i) queue.push(lock, console);
+    drained = queue.take();
+    RWN_CHECK(drained.events.size() == SessionEventQueue::capacity && drained.overflowed);
+    RWN_CHECK(rwn::host::should_restart_helper(drained, console, console));
+    // Without a helper there is nothing to restart.
+    RWN_CHECK(!rwn::host::should_restart_helper(drained, console, std::nullopt));
+    // The flag is cleared by the drain.
+    drained = queue.take();
+    RWN_CHECK(drained.events.empty() && !drained.overflowed);
+    // A queued logon still restarts as before (I1).
+    queue.push(static_cast<std::uint32_t>(SessionChange::logon), console);
+    RWN_CHECK(rwn::host::should_restart_helper(queue.take(), console, console));
+}
+
 // M1: `hosting 0` ends the active session as a disconnect on this computer,
 // so no grace lets the device back in without a prompt when hosting returns.
 inline void hosting_off_ends_the_session_without_grace() {

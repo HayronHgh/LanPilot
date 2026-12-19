@@ -7285,6 +7285,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("helper backoff doubles to 30 s", host_service_tests::helper_backoff_doubles_to_30s);
     runner.run("helper restarts on console session changes",
                host_service_tests::helper_restarts_on_console_session_changes);
+    runner.run("session event overflow forces a restart", host_service_tests::session_event_overflow_forces_a_restart);
     runner.run("hosting off ends the session without grace",
                host_service_tests::hosting_off_ends_the_session_without_grace);
     runner.run("consent outcomes are told apart", host_service_tests::consent_outcomes_are_told_apart);

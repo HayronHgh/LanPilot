@@ -682,6 +682,30 @@ bool should_restart_helper(const std::uint32_t event, const std::uint32_t event_
            event == static_cast<std::uint32_t>(SessionChange::console_connect);
 }
 
+void SessionEventQueue::push(const std::uint32_t event, const std::uint32_t session) noexcept {
+    const std::lock_guard lock(mutex_);
+    if (events_.size() < capacity)
+        events_.emplace_back(event, session);
+    else
+        overflowed_ = true;
+}
+
+SessionEventQueue::Drained SessionEventQueue::take() {
+    const std::lock_guard lock(mutex_);
+    Drained drained{.events = events_, .overflowed = overflowed_};
+    events_.clear();  // keeps the reserved capacity
+    overflowed_ = false;
+    return drained;
+}
+
+bool should_restart_helper(const SessionEventQueue::Drained& drained, const std::uint32_t console_session,
+                           const std::optional<std::uint32_t> helper_session) noexcept {
+    if (drained.overflowed && helper_session) return true;
+    return std::any_of(drained.events.begin(), drained.events.end(), [&](const auto& change) {
+        return should_restart_helper(change.first, change.second, console_session, helper_session);
+    });
+}
+
 std::chrono::seconds HelperBackoff::next() noexcept {
     const auto delay = next_;
     next_ = std::min(next_ * 2, maximum);

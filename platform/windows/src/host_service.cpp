@@ -470,7 +470,7 @@ private:
 
 class HostService {
 public:
-    using SessionEvents = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+    using SessionEvents = host::SessionEventQueue::Drained;
     HostService(detail::HostServiceNames names, const HANDLE stop, const HANDLE wake,
                 std::function<SessionEvents()> take_session_events)
         : names_(std::move(names)),
@@ -700,12 +700,11 @@ private:
             const auto console = WTSGetActiveConsoleSessionId();
             const bool wanted = names_.run_helper && hosting && console != 0xFFFFFFFFU;
             // A logon, logoff or console connect in the console session: the
-            // helper starts again for the user now signed in (I1).
-            bool restart = false;
+            // helper starts again for the user now signed in (I1). So does
+            // an overflowed queue, which may have lost one (N4).
             const auto helper_session =
                 helper_ ? std::optional<std::uint32_t>(helper_->session) : std::optional<std::uint32_t>{};
-            for (const auto& [event, session] : take_session_events_())
-                restart = restart || host::should_restart_helper(event, session, console, helper_session);
+            const bool restart = host::should_restart_helper(take_session_events_(), console, helper_session);
             if (helper_ && (restart || !wanted || helper_->session != console)) {
                 // Hosting off, the console moved to another session, or its
                 // user changed: the helper follows the console at once.
@@ -777,8 +776,7 @@ struct ServiceState {
     int exit_code{};
     // SERVICE_CONTROL_SESSIONCHANGE (event type, session id), taken by the
     // supervisor.
-    std::mutex session_events_mutex;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> session_events;
+    host::SessionEventQueue session_events;
 };
 
 ServiceState* running_service{};
@@ -808,10 +806,9 @@ DWORD WINAPI control_handler(const DWORD control, const DWORD event_type, const 
         case SERVICE_CONTROL_SESSIONCHANGE:
             if (event_data) {
                 const auto* notification = static_cast<const WTSSESSION_NOTIFICATION*>(event_data);
-                std::lock_guard lock(state.session_events_mutex);
-                // Bounded: the supervisor drains it at least every 2 s.
-                if (state.session_events.size() < 64)
-                    state.session_events.emplace_back(event_type, notification->dwSessionId);
+                // Bounded; an overflow forces a helper restart (N4). The
+                // supervisor drains it at least every 2 s.
+                state.session_events.push(event_type, notification->dwSessionId);
             }
             SetEvent(state.wake.value);
             return NO_ERROR;
@@ -843,10 +840,8 @@ void WINAPI service_main(DWORD, LPWSTR*) {
             report_status(state, SERVICE_STOPPED, 4);
             return;
         }
-        HostService service(state.names, state.stop.value, state.wake.value, [&state] {
-            std::lock_guard lock(state.session_events_mutex);
-            return std::exchange(state.session_events, {});
-        });
+        HostService service(state.names, state.stop.value, state.wake.value,
+                            [&state] { return state.session_events.take(); });
         report_status(state, SERVICE_RUNNING);
         service.run();
         if (service.failed_) exit_code = 2;
