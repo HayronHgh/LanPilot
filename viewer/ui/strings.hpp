@@ -39,6 +39,9 @@ enum class Str : std::uint16_t {
     status_error,
     status_nearby,
     devices_empty,
+    launch_bootstrap_missing,
+    launch_check_failed,
+    launch_runtime_missing,
     count_
 };
 
@@ -81,6 +84,13 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::status_error, L"錯誤", L"Error"},
     {Str::status_nearby, L"附近", L"Nearby"},
     {Str::devices_empty, L"還沒有裝置", L"No devices yet"},
+    // LanPilot.exe's message boxes when the app cannot open (product_launcher.cpp).
+    {Str::launch_bootstrap_missing, L"LanPilot 無法啟動：安裝的啟動程式遺失或無法使用。你儲存的連線與身分沒有被更動。",
+     L"LanPilot could not start. Its installed bootstrap is missing or unavailable. Your saved connection and identity were not replaced."},
+    {Str::launch_check_failed, L"LanPilot 無法啟動：安裝檢查未通過（未完成的更新無法復原，或程式檔案已被更改）。請重新執行 LanPilot 安裝程式。你儲存的連線與身分沒有被更動。",
+     L"LanPilot could not start. Its installation check failed: an unfinished update could not be recovered, or program files were changed. Run the LanPilot installer again. Your saved connection and identity were not replaced."},
+    {Str::launch_runtime_missing, L"LanPilot 無法啟動：安裝尚未完成。請重新執行 LanPilot 安裝程式。你儲存的連線與身分沒有被更動。",
+     L"LanPilot could not start. Its installation is not complete. Run the LanPilot installer again. Your saved connection and identity were not replaced."},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

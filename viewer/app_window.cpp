@@ -17,6 +17,7 @@
 #include <cwchar>
 #include <cstdint>
 #include <iterator>
+#include <set>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -147,9 +148,12 @@ void fill(const HDC dc, const RECT& rect, const COLORREF color) {
     return Str::status_offline;
 }
 
+}  // namespace
+
 // The tray icon, drawn at run time (no resource): an accent tile with a
-// white screen, or an error-red tile with a white dot while controlled.
-HICON make_icon(const bool controlled, const ui::Theme& theme, const int size) {
+// white screen, or a theme.error tile with a white dot while controlled.
+
+HICON make_tray_icon(const bool controlled, const ui::Theme& theme, const int size) {
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
     info.bmiHeader.biWidth = size;
@@ -165,7 +169,7 @@ HICON make_icon(const bool controlled, const ui::Theme& theme, const int size) {
     const auto old_bitmap = SelectObject(dc, color);
     const auto old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
     const auto old_pen = SelectObject(dc, GetStockObject(DC_PEN));
-    const COLORREF tile = controlled ? RGB(0xDC, 0x26, 0x26) : theme.accent;
+    const COLORREF tile = controlled ? theme.error : theme.accent;
     SetDCBrushColor(dc, tile);
     SetDCPenColor(dc, tile);
     RoundRect(dc, 0, 0, size, size, size / 2, size / 2);
@@ -196,6 +200,8 @@ HICON make_icon(const bool controlled, const ui::Theme& theme, const int size) {
     DeleteObject(color);
     return icon;
 }
+
+namespace {
 
 // The dark title bar follows the theme where DWM offers it (attribute 20,
 // DWMWA_USE_IMMERSIVE_DARK_MODE); loaded at run time from System32.
@@ -338,9 +344,9 @@ struct AppWindow::State {
             if (*icon) DestroyIcon(std::exchange(*icon, nullptr));
         const UINT dpi = scale().dpi;
         const int small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
-        icon_normal = make_icon(false, theme, small);
-        icon_controlled = make_icon(true, theme, small);
-        icon_large = make_icon(false, theme, GetSystemMetricsForDpi(SM_CXICON, dpi));
+        icon_normal = make_tray_icon(false, theme, small);
+        icon_controlled = make_tray_icon(true, theme, small);
+        icon_large = make_tray_icon(false, theme, GetSystemMetricsForDpi(SM_CXICON, dpi));
         if (window) {
             SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_normal));
             SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon_large));
@@ -703,7 +709,8 @@ bool AppWindow::controlled() const { return state_->controlled; }
 
 // ---- the process --------------------------------------------------------------
 
-int run_app_instance(const AppNames& names, const bool start_hidden) {
+int run_app_instance(const AppNames& names, const AppLaunch& launch) {
+    const bool start_hidden = launch.start_hidden;
     // Like Plan 1's tray: no UI for SYSTEM, service accounts or session 0.
     if (!host_tray_session_allowed()) return 1;
     HANDLE mutex{};
@@ -713,12 +720,17 @@ int run_app_instance(const AppNames& names, const bool start_hidden) {
     if (!acquire_single_instance(names, !start_hidden, &mutex, &failed)) return failed ? 1 : 0;
     int result = 1;
     try {
-        AppWindow app({.window_class = names.window_class, .probe = false});
+        AppWindow app({.window_class = names.window_class, .probe = false, .data_root = launch.data_root});
         if (app.window()) {
-            // R2.5: Plan 1's consent client, unchanged, on this thread.
-            EmbeddedHostTray consent([&app](const bool controlled, const std::wstring_view name) {
-                app.set_controlled(controlled, name);
-            });
+            // R2.5: Plan 1's consent client, unchanged, on this thread. Only
+            // the production instance runs it (it also writes the Run value);
+            // injected names (the probe) never do.
+            const auto production = production_app_names();
+            std::optional<EmbeddedHostTray> consent;
+            if (names.mutex == production.mutex && names.window_class == production.window_class)
+                consent.emplace([&app](const bool controlled, const std::wstring_view name) {
+                    app.set_controlled(controlled, name);
+                });
             if (!start_hidden) app.activate();
             MSG message{};
             while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -737,7 +749,31 @@ int run_app_instance(const AppNames& names, const bool start_hidden) {
     return result;
 }
 
-int run_app(const bool start_hidden) { return run_app_instance(production_app_names(), start_hidden); }
+int run_app(const AppLaunch& launch) { return run_app_instance(production_app_names(), launch); }
+int run_app(const bool start_hidden) { return run_app({.start_hidden = start_hidden, .data_root = {}}); }
+
+namespace {
+// The same rule as LanPilot.exe's local_path: a drive-letter absolute path,
+// no control characters, quotes or further colons, bounded length.
+[[nodiscard]] bool local_path(const std::wstring_view value) {
+    if (value.size() < 3 || value.size() > 16000 || value[1] != L':' || (value[2] != L'\\' && value[2] != L'/') ||
+        !((value[0] >= L'A' && value[0] <= L'Z') || (value[0] >= L'a' && value[0] <= L'z')))
+        return false;
+    for (std::size_t i = 2; i < value.size(); ++i)
+        if (value[i] < L' ' || value[i] == L'"' || value[i] == L':') return false;
+    return true;
+}
+}  // namespace
+
+std::optional<AppLaunch> parse_app_arguments(const std::vector<std::wstring_view>& arguments) {
+    if (arguments.empty() || (arguments[0] != L"--app" && arguments[0] != L"--tray")) return std::nullopt;
+    AppLaunch launch{.start_hidden = arguments[0] == L"--tray", .data_root = {}};
+    if (arguments.size() == 1) return launch;
+    if (arguments.size() != 3 || arguments[1] != L"--data-root" || !local_path(arguments[2])) return std::nullopt;
+    launch.data_root = std::wstring(arguments[2]);
+    return launch;
+}
+const std::wstring& AppWindow::data_root() const { return state_->options.data_root; }
 
 // ---- --check-app-layout -----------------------------------------------------
 
@@ -782,9 +818,11 @@ std::wstring_view status_label(DeviceRow::State state, Language language) {
 
 int check_app_layout() {
     bool ok = true;
+    std::set<std::string_view> reported;
     const auto expect = [&](const bool condition, const char* what) {
         if (!condition) {
-            if (ok) std::printf("app_layout first_failure=%s\n", what);
+            // Each distinct failure once (a check repeats per row, DPI and language).
+            if (reported.insert(what).second) std::printf("app_layout failure=%s\n", what);
             ok = false;
         }
     };
@@ -878,7 +916,7 @@ int check_app_layout() {
     // The real window, never shown: accessible names, tab order, close = hide.
     const auto probe_class = L"LanPilot.AppProbe." + std::to_wstring(GetCurrentProcessId());
     {
-        AppWindow app({.window_class = probe_class, .probe = true});
+        AppWindow app({.window_class = probe_class, .probe = true, .data_root = {}});
         const HWND window = app.window();
         expect(window != nullptr && !IsWindowVisible(window), "probe window exists and stays hidden");
         if (window) {
@@ -919,27 +957,79 @@ int check_app_layout() {
             expect(IsWindow(window) && !IsWindowVisible(window), "close hides, never quits");
 
             // Single instance: the first owns the mutex, a second exits 0 and signals.
+            // M4: run_app_instance is only reached while this probe provably
+            // holds the probe mutex, so a broken acquire can never start a
+            // real app (window, consent client, Run value) from the probe.
             const AppNames names{.mutex = L"Local\\LanPilot.AppProbe." + std::to_wstring(GetCurrentProcessId()),
                                  .window_class = probe_class};
             HANDLE mutex{};
             bool failed{};
-            expect(acquire_single_instance(names, false, &mutex, &failed) && mutex && !failed,
-                   "first instance owns the mutex");
-            HANDLE second{};
-            bool signalled{};
-            expect(!acquire_single_instance(names, true, &second, &failed, &signalled) && !failed && signalled,
-                   "second instance finds and signals the first");
-            expect(run_app_instance(names, false) == 0, "second instance exits with 0");
-            expect(run_app_instance(names, true) == 0, "second hidden instance exits with 0");
-            MSG message{};
-            const auto deadline = GetTickCount64() + 2000;
-            while (app.activation_count() < 2 && GetTickCount64() < deadline) {
-                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
-                Sleep(10);
+            const bool owns = acquire_single_instance(names, false, &mutex, &failed) && mutex && !failed;
+            const HANDLE held = owns ? OpenMutexW(SYNCHRONIZE, FALSE, names.mutex.c_str()) : nullptr;
+            expect(owns && held, "first instance owns the mutex");
+            if (held) {
+                CloseHandle(held);
+                HANDLE second{};
+                bool signalled{};
+                expect(!acquire_single_instance(names, true, &second, &failed, &signalled) && !failed && signalled,
+                       "second instance finds and signals the first");
+                expect(run_app_instance(names, {.start_hidden = false, .data_root = {}}) == 0,
+                       "second instance exits with 0");
+                expect(run_app_instance(names, {.start_hidden = true, .data_root = {}}) == 0,
+                       "second hidden instance exits with 0");
+                MSG message{};
+                const auto deadline = GetTickCount64() + 2000;
+                while (app.activation_count() < 2 && GetTickCount64() < deadline) {
+                    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+                    Sleep(10);
+                }
+                expect(app.activation_count() == 2, "first instance activated once per visible second launch");
             }
-            expect(app.activation_count() == 2, "first instance activated once per visible second launch");
             expect(!IsWindowVisible(window), "probe activation never shows UI");
             if (mutex) CloseHandle(mutex);
+        }
+    }
+    {   // M3: the app's own command line (what LanPilot.exe forwards).
+        const auto parse = [](std::initializer_list<std::wstring_view> words) {
+            return parse_app_arguments(std::vector<std::wstring_view>(words));
+        };
+        const auto app = parse({L"--app"});
+        expect(app && !app->start_hidden && app->data_root.empty(), "--app parses");
+        const auto tray = parse({L"--tray"});
+        expect(tray && tray->start_hidden && tray->data_root.empty(), "--tray parses");
+        const auto rooted = parse({L"--app", L"--data-root", L"C:\\Users\\me\\LanPilot data"});
+        expect(rooted && !rooted->start_hidden && rooted->data_root == L"C:\\Users\\me\\LanPilot data",
+               "--data-root is forwarded");
+        for (const auto& bad : std::vector<std::vector<std::wstring_view>>{
+                 {}, {L"--app", L"--tray"}, {L"--app", L"--data-root"}, {L"--app", L"--data-root", L"relative"},
+                 {L"--app", L"--data-root", L"C:\\a\"b"}, {L"--app", L"--data-root", L"C:\\a:b"},
+                 {L"--app", L"--data-root", L"\\\\server\\share"}, {L"--app", L"--data-root", L"C:\\a\nb"},
+                 {L"--app", L"--data-root", L"C:\\x", L"--data-root", L"C:\\y"},
+                 {L"--data-root", L"C:\\x", L"--app"}, {L"--app", L"--connect-host"}})
+            expect(!parse_app_arguments(bad), "malformed app arguments are refused");
+    }
+    {   // M6: the controlled tile is the theme's error colour, the normal one the accent.
+        auto theme = rwn::ui::Theme::light();
+        theme.error = RGB(0x12, 0x34, 0x56);
+        theme.accent = RGB(0x65, 0x43, 0x21);
+        for (const bool controlled : {false, true}) {
+            const HICON icon = make_tray_icon(controlled, theme, 32);
+            expect(icon != nullptr, "tray icon drawn");
+            if (!icon) continue;
+            ICONINFO info{};
+            GetIconInfo(icon, &info);
+            BITMAPINFO bits{};
+            bits.bmiHeader = {sizeof(BITMAPINFOHEADER), 32, -32, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+            std::vector<std::uint32_t> pixels(32U * 32U);
+            const HDC screen = GetDC(nullptr);
+            GetDIBits(screen, info.hbmColor, 0, 32, pixels.data(), &bits, DIB_RGB_COLORS);
+            ReleaseDC(nullptr, screen);
+            const auto pixel = pixels[2U * 32U + 16U];  // top edge, inside the tile
+            const COLORREF seen = RGB((pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF, pixel & 0xFF);
+            expect(seen == (controlled ? theme.error : theme.accent), "tray tile colour comes from the theme");
+            if (info.hbmColor) DeleteObject(info.hbmColor);
+            if (info.hbmMask) DeleteObject(info.hbmMask);
+            DestroyIcon(icon);
         }
     }
     rwn::ui::release_fonts();

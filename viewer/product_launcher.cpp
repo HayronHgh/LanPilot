@@ -9,12 +9,37 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include "ui/strings.hpp"
+
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
+// Why the app could not open: the message (from the kit's strings) and the
+// exit code a quiet (--tray) launch returns instead of showing it.
+struct LaunchFailure {
+    rwn::ui::Str message;
+    int code;
+};
+std::wstring launcher_text(const rwn::ui::Str key) {
+    const auto& entry=rwn::ui::string_table[static_cast<std::size_t>(key)];
+    return std::wstring(rwn::ui::is_traditional_chinese(static_cast<std::uint16_t>(GetUserDefaultUILanguage()))
+        ?entry.zh_tw:entry.en);
+}
+// The reason a failed -CheckOnly recorded (Start-LanPilotBootstrap.ps1).
+LaunchFailure check_failure(const std::filesystem::path& status) {
+    std::ifstream file(status,std::ios::binary);
+    std::string text(4096,'\0');
+    file.read(text.data(),static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(file.gcount()));
+    if(text.find("\"ready\":false")!=std::string::npos && text.find("\"reason\":\"runtime_missing\"")!=std::string::npos)
+        return {rwn::ui::Str::launch_runtime_missing,ERROR_PRODUCT_UNINSTALLED};
+    return {rwn::ui::Str::launch_check_failed,ERROR_INSTALL_FAILURE};
+}
 std::wstring quote(const std::wstring& value) {
     std::wstring result=L"\"";std::size_t slashes{};
     for(const auto ch:value){
@@ -117,11 +142,14 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         else if(job)TerminateJobObject(job,ERROR_TIMEOUT);
         CloseHandle(process.hProcess);if(job)CloseHandle(job);
         if(!app)return static_cast<int>(result);
-        if(result!=0)throw std::runtime_error("startup check failed");
+        if(result!=0)throw check_failure(std::filesystem::path(data)/L"maintenance"/L"startup-status.json");
         const auto runtime=root/L"runtime";
         const auto viewer=runtime/L"rwn-viewer.exe";
-        if(!unlinked_file(viewer))throw std::runtime_error("runtime unavailable");
+        if(!unlinked_file(viewer))throw LaunchFailure{rwn::ui::Str::launch_runtime_missing,ERROR_PRODUCT_UNINSTALLED};
         auto app_command=quote(viewer.wstring())+(tray?L" --tray":L" --app");
+        // The app gets the same validated settings root (it hands it on to
+        // LanPilot.exe --connection tls); nothing else is forwarded.
+        if(data_seen)app_command+=L" --data-root "+quote(data);
         // No STARTF_USESHOWWINDOW: the app decides itself whether it shows.
         STARTUPINFOW app_startup{};app_startup.cb=sizeof(app_startup);
         PROCESS_INFORMATION app_process{};
@@ -131,8 +159,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         AllowSetForegroundWindow(app_process.dwProcessId);
         CloseHandle(app_process.hThread);CloseHandle(app_process.hProcess);
         return 0;
+    }catch(const LaunchFailure& failure){
+        if(!quiet)MessageBoxW(nullptr,launcher_text(failure.message).c_str(),launcher_text(rwn::ui::Str::app_title).c_str(),MB_OK|MB_ICONERROR);
+        return failure.code;
     }catch(...){
-        if(!quiet)MessageBoxW(nullptr,L"LanPilot could not start. Its installed bootstrap is missing or unavailable. Your saved connection and identity were not replaced.",L"LanPilot",MB_OK|MB_ICONERROR);
+        if(!quiet)MessageBoxW(nullptr,launcher_text(rwn::ui::Str::launch_bootstrap_missing).c_str(),launcher_text(rwn::ui::Str::app_title).c_str(),MB_OK|MB_ICONERROR);
         return ERROR_FILE_NOT_FOUND;
     }
 }

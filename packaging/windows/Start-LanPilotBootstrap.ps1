@@ -20,6 +20,18 @@ try {
         & (Join-Path $runtime.Directory 'Start-LanPilot.ps1') -DataRoot $DataRoot -Connection $Connection
     }
 } catch {
+    if($CheckOnly){
+        # LanPilot.exe names the reason in its message (product_launcher.cpp).
+        # Incomplete installation: no committed runtime (ProductInstall's own
+        # message) or no runtime directory at all. Anything else failed a check.
+        $incomplete=($_.Exception.Message -like 'No committed LanPilot runtime*') -or
+            -not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'runtime') -PathType Container)
+        $reason=if($incomplete){'runtime_missing'}else{'check_failed'}
+        try {
+            [IO.File]::WriteAllText((Join-Path $DataRoot 'maintenance\startup-status.json'),
+                ('{"ready":false,"reason":"'+$reason+'"}'),[Text.UTF8Encoding]::new($false))
+        } catch {}
+    }
     if(-not $CheckOnly -and -not $Maintenance){
         Add-Type -AssemblyName System.Windows.Forms
         [Windows.Forms.MessageBox]::Show(('LanPilot could not start: '+$_.Exception.Message),'LanPilot',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Error)|Out-Null

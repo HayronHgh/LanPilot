@@ -3643,6 +3643,9 @@ int check_ui_kit() {
                     case Str::status_online: case Str::status_offline: case Str::status_error:
                     case Str::status_nearby: spec = {64, 13, FW_NORMAL, 1}; break;
                     case Str::devices_empty: spec = {360, 14, FW_NORMAL, 1}; break;
+                    // LanPilot.exe message boxes (the system wraps them; at most 6 lines).
+                    case Str::launch_bootstrap_missing: case Str::launch_check_failed:
+                    case Str::launch_runtime_missing: spec = {400, 14, FW_NORMAL, 6}; break;
                     case Str::consent_title: value = format(key, L"DESKTOP-ABC"); spec = {360, 16, FW_SEMIBOLD, 2}; break;
                     case Str::controlled_bar: value = format(key, L"DESKTOP-ABC"); spec = {360, 14, FW_SEMIBOLD, 1}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
@@ -3751,9 +3754,13 @@ int WINAPI wWinMain(
             hidden_probe=true;LocalFree(argv);return rwn::app::check_app_layout();
         }
         // One LanPilot window per session; --tray (sign-in) starts hidden in the tray.
-        if(argc==2 && (std::wstring_view(argv[1])==L"--app" || std::wstring_view(argv[1])==L"--tray")){
-            const bool start_hidden=std::wstring_view(argv[1])==L"--tray";
-            LocalFree(argv);return rwn::app::run_app(start_hidden);
+        if(argc>=2 && (std::wstring_view(argv[1])==L"--app" || std::wstring_view(argv[1])==L"--tray")){
+            std::vector<std::wstring_view> words;
+            for(int index=1;index<argc;++index)words.emplace_back(argv[index]);
+            auto launch=rwn::app::parse_app_arguments(words);
+            LocalFree(argv);
+            // Malformed: no UI at all (LanPilot.exe only ever forwards valid ones).
+            return launch?rwn::app::run_app(*launch):64;
         }
         if(argc==3 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             const auto role=std::wstring_view(argv[2]);

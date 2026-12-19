@@ -1,7 +1,8 @@
 // Stands in for runtime\rwn-viewer.exe in launcher_app_route_workflow.ps1.
-// Records how LanPilot.exe started it (its own image path and arguments)
-// in the file named by LANPILOT_LAUNCHER_FIXTURE_RECEIPT, then exits 0.
-// No window, network, registry or key access.
+// Records how LanPilot.exe started it in the file named by
+// LANPILOT_LAUNCHER_FIXTURE_RECEIPT, then exits 0: line 1 its own image
+// path, line 2 "startup_flags=<STARTUPINFO.dwFlags>", then one line per
+// argument after argv[0]. No window, network, registry or key access.
 #include <windows.h>
 #include <shellapi.h>
 
@@ -15,11 +16,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const auto size = GetModuleFileNameW(nullptr, image.data(), static_cast<DWORD>(image.size()));
     if (size == 0 || size >= image.size()) return 3;
     image.resize(size);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    GetStartupInfoW(&startup);
     int argc{};
     auto** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 4;
-    // One line per field: the image, then each argument after argv[0].
-    std::wstring text = image + L"\n";
+    std::wstring text = image + L"\nstartup_flags=" + std::to_wstring(startup.dwFlags) + L"\n";
     for (int i = 1; i < argc; ++i) text += std::wstring(argv[i]) + L"\n";
     LocalFree(argv);
     const auto bytes = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0,

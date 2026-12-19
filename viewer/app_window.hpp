@@ -11,7 +11,9 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rwn::app {
@@ -64,6 +66,7 @@ public:
     struct Options {
         std::wstring window_class;
         bool probe{};  // never shown; an activation request is only counted
+        std::wstring data_root;  // forwarded by LanPilot.exe; empty = default
     };
     explicit AppWindow(Options options);
     ~AppWindow();
@@ -82,6 +85,9 @@ public:
     // Session state from the consent client: the tray icon and its tip.
     void set_controlled(bool controlled, std::wstring_view device_name);
     [[nodiscard]] bool controlled() const;
+    // The settings root this app was started with (Task 3 passes it on to
+    // LanPilot.exe --connection tls); empty = %LOCALAPPDATA%\LanPilot.
+    [[nodiscard]] const std::wstring& data_root() const;
 
 private:
     struct State;
@@ -98,11 +104,25 @@ UINT activation_message();
 bool acquire_single_instance(const AppNames& names, bool activate_existing, HANDLE* mutex, bool* failed,
                              bool* signalled = nullptr);
 
+// The app's command line after the program name: "--app" or "--tray", then
+// optionally "--data-root" and an absolute local path (as LanPilot.exe
+// validated and forwards it; empty = the default %LOCALAPPDATA%\LanPilot).
+struct AppLaunch {
+    bool start_hidden{};
+    std::wstring data_root;
+};
+std::optional<AppLaunch> parse_app_arguments(const std::vector<std::wstring_view>& arguments);
+
+// The notification-area icon: accent tile, or theme.error tile while controlled.
+HICON make_tray_icon(bool controlled, const rwn::ui::Theme& theme, int size);
+
 // `rwn-viewer.exe --app` (start_hidden = false) or `--tray` (true).
 int run_app(bool start_hidden);
-// run_app with the instance names injected (the probe uses its own names; a
-// second instance returns 0 without opening any window).
-int run_app_instance(const AppNames& names, bool start_hidden);
+int run_app(const AppLaunch& launch);
+// run_app with the instance names injected. Only the production names run
+// the consent client and write the Run value; a second instance returns 0
+// without opening any window.
+int run_app_instance(const AppNames& names, const AppLaunch& launch);
 // `rwn-viewer.exe --check-app-layout`: headless layout and single-instance probe.
 int check_app_layout();
 
