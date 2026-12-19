@@ -384,12 +384,13 @@ void HostServiceCore::on_consent(const transport::PairingTag& tag, const Consent
 
 void HostServiceCore::on_session_start(const transport::PairingTag& tag, const time_point now) {
     std::lock_guard lock(mutex_);
-    const auto device = trusted(load(), tag);
+    const auto registry = load();
+    const auto device = trusted(registry, tag);
     policy_.on_session_start(tag, now);
     active_ = Active{tag, device.name, now};
     emit(HostEvent::session_started, device.name,
          std::string(device.allow_input ? "keyboard and mouse" : "view only") +
-             (device.allow_audio ? ", sound" : ""));
+             (device.allow_audio && registry.audio() ? ", sound" : ""));
 }
 
 void HostServiceCore::on_activity(const time_point now) {
@@ -660,6 +661,25 @@ std::string HostServiceCore::manage_locked(const std::string_view command, const
         }
         emit(HostEvent::trust_changed, "", on ? "hosting turned on" : "hosting turned off");
         return "ok";
+    }
+    if (args[0] == "audio" && args.size() == 1U) return load().audio() ? "1" : "0";
+    if (args[0] == "audio" && args.size() == 2U) {
+        if (args[1] != "0" && args[1] != "1") throw unknown();
+        auto registry = load();
+        const bool on = args[1] == "1";
+        registry.set_audio(on);
+        registry.save(registry_path_);
+        // The helper reloads the registry and grants sound by it
+        // (granted_devices); a session already running keeps its grants.
+        emit(HostEvent::trust_changed, "", on ? "sound sharing turned on" : "sound sharing turned off");
+        return "ok";
+    }
+    if (args[0] == "code" && args.size() == 1U) {
+        if (!hooks_.device_id) throw std::invalid_argument("no device id");
+        const auto id = hooks_.device_id();
+        if (id.size() != 32U || id.find_first_not_of("0123456789abcdef") != std::string::npos)
+            throw std::invalid_argument("no device id");
+        return id.substr(0, 8);
     }
     if (args[0] == "remove" && args.size() == 2U) {
         const auto tag = device_id(args[1]);

@@ -39,10 +39,16 @@ struct TrustedDevice {
 // consent prompt.
 [[nodiscard]] bool valid_device_name(std::string_view name) noexcept;
 
-// The host's list of paired controllers and whether it hosts at all,
-// persisted as
-// {"version":1,["hosting":false,]"devices":[{"id":"<24 lowercase hex>","name":"...",
-//  "always_accept":false,"allow_input":true,"allow_audio":false,
+// The management pipe's `list` reply (HostServiceCore::manage): a JSON array
+// of device objects in the file's device schema. Read as strictly as the
+// file: at most 64 KiB and 64 devices, every member exactly once, unique
+// ids, valid names, nothing after the array. Throws std::runtime_error.
+[[nodiscard]] std::vector<TrustedDevice> parse_trusted_device_list(std::string_view text);
+
+// The host's list of paired controllers, whether it hosts at all and whether
+// it shares sound, persisted as
+// {"version":1,["hosting":false,]["audio":false,]"devices":[{"id":"<24 lowercase hex>",
+//  "name":"...","always_accept":false,"allow_input":true,"allow_audio":false,
 //  "paired_at":1766140800}]}
 //
 // Loading fails closed: anything other than a missing file or a complete,
@@ -73,10 +79,21 @@ public:
     // A file without "hosting" hosts; save() writes it only when false.
     [[nodiscard]] bool hosting() const;
     void set_hosting(bool hosting);
+    // The global 分享系統聲音 switch: a device's allow_audio applies only
+    // while it is on. A file without "audio" (written before the switch
+    // existed) shares sound as each device's allow_audio says, as before:
+    // true. save() writes it only when false, so such a file keeps its bytes.
+    [[nodiscard]] bool audio() const;
+    void set_audio(bool audio);
+    // The devices as the host grants them: as stored, except that
+    // allow_audio is false for every device while audio() is off. The
+    // stored choices are kept, so turning sound back on restores them.
+    [[nodiscard]] std::vector<TrustedDevice> granted_devices() const;
 
 private:
     std::vector<TrustedDevice> devices_;
     bool hosting_{true};
+    bool audio_{true};
 };
 
 }  // namespace rwn::host

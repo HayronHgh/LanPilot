@@ -762,4 +762,101 @@ inline void service_start_forgets_unlisted_pairings() {
     RWN_CHECK(events.list.size() == 2U);
 }
 
+// ---- Plan 2 Task 4: the global sound switch and the device code -------------------
+
+// "audio" (分享系統聲音) follows "hosting": optional, written only when off, a
+// file without it (older files) shares sound as each device's allow_audio says.
+inline void trust_registry_audio_round_trips() {
+    const Directory directory("audio");
+    {
+        std::ofstream out(directory.file(), std::ios::binary);
+        out << R"({"version":1,"devices":[]})";
+    }
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).audio());
+    RWN_CHECK(rwn::host::TrustRegistry{}.audio());
+    {
+        rwn::host::TrustRegistry registry;
+        registry.upsert(device(1, "Desk", false, true, true));
+        registry.save(directory.file());
+        // On: the version 1 bytes exactly, without "audio".
+        RWN_CHECK(read_text(directory.file()).find("\"audio\"") == std::string::npos);
+        registry.set_audio(false);
+        registry.set_hosting(false);
+        registry.save(directory.file());
+    }
+    const auto text = read_text(directory.file());
+    RWN_CHECK(text.starts_with(R"({"version":1,"hosting":false,"audio":false,"devices":[)"));
+    const auto loaded = rwn::host::TrustRegistry::load(directory.file());
+    RWN_CHECK(!loaded.audio() && !loaded.hosting() && loaded.devices().size() == 1U);
+    // The stored per-device choice is kept; only the grant is masked.
+    RWN_CHECK(loaded.devices()[0].allow_audio);
+    const auto granted = loaded.granted_devices();
+    RWN_CHECK(granted.size() == 1U && !granted[0].allow_audio && granted[0].allow_input && granted[0].name == "Desk");
+    {
+        auto on = loaded;
+        on.set_audio(true);
+        RWN_CHECK(on.granted_devices()[0].allow_audio);
+    }
+    // Any member order is accepted; a bad or repeated "audio" is not.
+    {
+        std::ofstream out(directory.file(), std::ios::binary | std::ios::trunc);
+        out << R"({"audio":false,"devices":[],"version":1})";
+    }
+    RWN_CHECK(!rwn::host::TrustRegistry::load(directory.file()).audio());
+    for (const auto* bad : {R"({"version":1,"audio":0,"devices":[]})",
+                            R"({"version":1,"audio":false,"audio":false,"devices":[]})",
+                            R"({"version":1,"audio":"false","devices":[]})",
+                            R"({"version":1,"audio":null,"devices":[]})",
+                            R"({"version":1,"Audio":false,"devices":[]})"}) {
+        {
+            std::ofstream out(directory.file(), std::ios::binary | std::ios::trunc);
+            out << bad;
+        }
+        rwn::test::require_throws<std::runtime_error>(
+            [&] { static_cast<void>(rwn::host::TrustRegistry::load(directory.file())); }, bad);
+    }
+}
+
+// `audio` / `audio 0|1` and `code` on the management pipe; the session event
+// names sound only when both switches allow it.
+inline void service_core_audio_and_code_commands() {
+    const Directory directory("manage-audio");
+    save(directory.file(), {device(1, "Laptop", false, true, true)});
+    Events events;
+    HostServiceCore core(directory.file(),
+                         {.events = events.sink(),
+                          .send_secure_attention = {},
+                          .forget_pairing = {},
+                          .device_id = [] { return std::string("7f3a91c2d4e5f60718293a4b5c6d7e8f"); }});
+    RWN_CHECK(core.manage("audio") == "1");
+    RWN_CHECK(core.manage("audio 0") == "ok" && core.manage("audio") == "0");
+    RWN_CHECK(!rwn::host::TrustRegistry::load(directory.file()).audio());
+    RWN_CHECK(events.list.back().event == HostEvent::trust_changed && events.list.back().device.empty());
+    // A change of the switch keeps every device and its stored choices.
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).find_by_tag(tag(1))->allow_audio);
+    for (const auto* bad : {"audio 2", "audio  0", "audio 0 1", "audio true", "AUDIO 0"})
+        RWN_CHECK(core.manage(bad).starts_with("error: "));
+    const auto now = t0();
+    RWN_CHECK(core.decide(tag(1), true, now) == Admission::ask);
+    core.on_consent(tag(1), ConsentOutcome::accepted, now);
+    core.on_session_start(tag(1), now);
+    RWN_CHECK(events.list.back().event == HostEvent::session_started &&
+              events.list.back().detail == "keyboard and mouse");
+    core.on_session_end(EndReason::viewer_closed, now + 1s);
+    RWN_CHECK(core.manage("audio 1") == "ok" && core.manage("audio") == "1");
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).audio());
+    RWN_CHECK(core.decide(tag(1), true, now + 1min) == Admission::ask);
+    core.on_consent(tag(1), ConsentOutcome::accepted, now + 1min);
+    core.on_session_start(tag(1), now + 1min);
+    RWN_CHECK(events.list.back().detail == "keyboard and mouse, sound");
+    // `code`: the first 8 hex digits of the device id, never more.
+    RWN_CHECK(core.manage("code") == "7f3a91c2");
+    RWN_CHECK(core.manage("code 1").starts_with("error: "));
+    HostServiceCore without(directory.file(), {});
+    RWN_CHECK(without.manage("code").starts_with("error: "));
+    HostServiceCore malformed(directory.file(), {.events = {}, .send_secure_attention = {}, .forget_pairing = {},
+                                                 .device_id = [] { return std::string("not hex"); }});
+    RWN_CHECK(malformed.manage("code").starts_with("error: "));
+}
+
 }  // namespace host_service_tests

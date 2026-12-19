@@ -1214,9 +1214,10 @@ private:
         std::string failure;
         // Read twice, 250 ms apart, before serving none (m5): a save in
         // progress or a briefly locked file is not an empty trust list.
+        // As granted: no device gets sound while 分享系統聲音 is off.
         for (int attempt = 0; attempt < 2; ++attempt) {
             try {
-                devices = host::TrustRegistry::load(registry_path()).devices();
+                devices = host::TrustRegistry::load(registry_path()).granted_devices();
                 failure.clear();
                 break;
             } catch (const std::exception& error) {

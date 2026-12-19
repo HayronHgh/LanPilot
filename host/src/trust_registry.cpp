@@ -43,12 +43,14 @@ constexpr std::uint64_t document_version = 1;
     return seconds >= 0 && seconds <= maximum_paired_at_seconds;
 }
 
-// Version 1 members. Later plans add top-level members (for example
-// "audio"): list them here and read them in parse_document. "hosting" is
-// optional; a file without it (written before the service existed) hosts.
+// Version 1 members. Later plans add top-level members: list them here and
+// read them in parse_document. "hosting" and "audio" are optional; a file
+// without them (written before the service or the sound switch existed)
+// hosts and shares sound as each device says.
 constexpr std::array document_members{
     Member{"version", true},
     Member{"hosting", false},
+    Member{"audio", false},
     Member{"devices", true},
 };
 constexpr std::array device_members{
@@ -94,8 +96,19 @@ constexpr std::array device_members{
 
 struct Document {
     bool hosting{true};
+    bool audio{true};
     std::vector<TrustedDevice> devices;
 };
+
+// The devices array: at most 64 strict device objects with unique ids.
+void read_devices(JsonReader& reader, std::vector<TrustedDevice>& devices) {
+    reader.array(maximum_trusted_devices, [&] {
+        auto device = read_device(reader);
+        if (std::ranges::any_of(devices, [&](const TrustedDevice& known) { return known.tag == device.tag; }))
+            invalid_file("duplicate device id");
+        devices.push_back(std::move(device));
+    });
+}
 
 [[nodiscard]] Document parse_document(const std::string_view text) {
     if (!valid_utf8(text)) invalid_file("not valid UTF-8");
@@ -108,15 +121,10 @@ struct Document {
                 invalid_file("unsupported version");
         } else if (member == "hosting") {
             document.hosting = reader.boolean();
+        } else if (member == "audio") {
+            document.audio = reader.boolean();
         } else {  // devices
-            reader.array(maximum_trusted_devices, [&] {
-                auto device = read_device(reader);
-                if (std::ranges::any_of(devices, [&](const TrustedDevice& known) {
-                        return known.tag == device.tag;
-                    }))
-                    invalid_file("duplicate device id");
-                devices.push_back(std::move(device));
-            });
+            read_devices(reader, devices);
         }
     });
     reader.finish();
@@ -125,10 +133,13 @@ struct Document {
 
 // Compact, with no trailing whitespace, so that any truncation removes at
 // least the closing brace and the file no longer parses.
-[[nodiscard]] std::string serialize(const bool hosting, const std::vector<TrustedDevice>& devices) {
-    // "hosting" is written only when off, so a hosting registry keeps the
-    // version 1 bytes exactly.
-    std::string out = hosting ? R"({"version":1,"devices":[)" : R"({"version":1,"hosting":false,"devices":[)";
+[[nodiscard]] std::string serialize(const bool hosting, const bool audio, const std::vector<TrustedDevice>& devices) {
+    // "hosting" and "audio" are written only when off, so a registry with
+    // both on keeps the version 1 bytes exactly.
+    std::string out = R"({"version":1,)";
+    if (!hosting) out += R"("hosting":false,)";
+    if (!audio) out += R"("audio":false,)";
+    out += R"("devices":[)";
     for (std::size_t index = 0; index < devices.size(); ++index) {
         const auto& device = devices[index];
         if (index != 0) out.push_back(',');
@@ -168,6 +179,7 @@ TrustRegistry TrustRegistry::load(const std::filesystem::path& path) {
     TrustRegistry registry;
     auto document = parse_document(*text);
     registry.hosting_ = document.hosting;
+    registry.audio_ = document.audio;
     registry.devices_ = std::move(document.devices);
     return registry;
 }
@@ -180,7 +192,7 @@ void TrustRegistry::save(const std::filesystem::path& path) const {
     for (const auto& device : devices_)
         if (!valid_device_name(device.name) || !valid_paired_at(device.paired_at))
             throw std::runtime_error("trusted device record is invalid");
-    const auto text = serialize(hosting_, devices_);
+    const auto text = serialize(hosting_, audio_, devices_);
     if (text.size() > maximum_trusted_devices_file_bytes)
         throw std::runtime_error("trusted devices file would exceed 64 KiB");
     json_file::replace(path, text);
@@ -218,5 +230,27 @@ const std::vector<TrustedDevice>& TrustRegistry::devices() const { return device
 bool TrustRegistry::hosting() const { return hosting_; }
 
 void TrustRegistry::set_hosting(const bool hosting) { hosting_ = hosting; }
+
+bool TrustRegistry::audio() const { return audio_; }
+
+void TrustRegistry::set_audio(const bool audio) { audio_ = audio; }
+
+std::vector<TrustedDevice> TrustRegistry::granted_devices() const {
+    auto granted = devices_;
+    if (!audio_)
+        for (auto& device : granted) device.allow_audio = false;
+    return granted;
+}
+
+std::vector<TrustedDevice> parse_trusted_device_list(const std::string_view text) {
+    constexpr std::string_view subject = "trusted device list";
+    if (text.size() > maximum_trusted_devices_file_bytes) json_file::reject(subject, "larger than 64 KiB");
+    if (!valid_utf8(text)) json_file::reject(subject, "not valid UTF-8");
+    JsonReader reader(text, subject);
+    std::vector<TrustedDevice> devices;
+    read_devices(reader, devices);
+    reader.finish();
+    return devices;
+}
 
 }  // namespace rwn::host

@@ -500,6 +500,8 @@ public:
                                 enrollment_journal_at(directory, EnrollmentScope::machine), directory,
                                 EnrollmentScope::machine);
                         },
+                    // `code`: the app's 這台電腦 tab shows its first 8 digits.
+                    .device_id = [id = device_id_] { return id; },
                 }) {
         if (!kill_event_.value) fail("service event unavailable");
     }

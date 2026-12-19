@@ -6,6 +6,8 @@
 // Plan 1 consent client (prompt and "being controlled" bar) in the same
 // process. Closing the window hides it; only the tray menu quits.
 #include "device_list_model.hpp"
+#include "host_admin_client.hpp"
+#include "local_addresses.hpp"
 #include "pairing_client.hpp"
 #include "ui/ui_kit.hpp"
 
@@ -72,6 +74,7 @@ void draw_device_rows(HDC dc, const std::vector<DeviceRow>& rows, const LayoutRe
 std::wstring_view status_label(DeviceRow::State state, rwn::ui::Language language);
 
 class ConnectTab;
+class HostTab;
 // One pairing on a worker thread (the enrollment; a fake in probes).
 using PairingEngine = std::function<int(Ipv4, const PairingEvents&, const std::atomic_bool&)>;
 
@@ -93,6 +96,13 @@ public:
         std::optional<std::filesystem::path> launcher{};
         PairingEngine pairing_engine{};
         NameResolver resolver{};
+        // Probes only (unset = the real ones): the 這台電腦 tab's management
+        // transport, elevated install, addresses and computer name. A probe
+        // without a transport sees a missing service and asks nothing real.
+        std::optional<HostAdminTransport> host_transport{};
+        ServiceInstaller host_install{};
+        std::function<std::vector<LocalAddress>()> host_addresses{};
+        std::function<std::wstring()> computer_name{};
     };
     explicit AppWindow(Options options);
     ~AppWindow();
@@ -105,6 +115,7 @@ public:
     // The connect tab's devices (the app reloads them itself; probes set them).
     void set_devices(std::vector<DeviceEntry> entries);
     [[nodiscard]] ConnectTab& connect_tab();
+    [[nodiscard]] HostTab& host_tab();
     // The scrolled content area below the tabs, and its scroll offset (px).
     [[nodiscard]] HWND viewport() const;
     [[nodiscard]] int scroll() const;

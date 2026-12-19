@@ -144,6 +144,12 @@ struct HelperReply {
 //   rename <id> <name>                       (valid_device_name rules)
 //   hosting                                  -> "1" or "0"
 //   hosting 0|1
+//   audio                                    -> "1" or "0"
+//   audio 0|1                                (分享系統聲音: "audio" in the file;
+//                                             a device's allow_audio applies
+//                                             only while it is 1)
+//   code                                     -> the first 8 hex digits of the
+//                                             host device id (never more)
 // <id> is the 24 lowercase hex pairing id. Every other command, and every
 // command that fails, gets "error: <reason>"; a change gets "ok".
 inline constexpr std::size_t maximum_management_command_bytes = 512;
@@ -172,6 +178,9 @@ struct HostServiceHooks {
     // deletes its pairing's journal, certificate and keys. False or a throw:
     // something was left behind (logged; the removal stands).
     std::function<bool(const transport::PairingTag&)> forget_pairing{};
+    // The host device id (32 lowercase hex), for `code`. Only its first 8
+    // digits ever leave the service; unset or malformed: `code` is an error.
+    std::function<std::string()> device_id{};
 };
 
 // Thread-safe; every public call takes one mutex. Times are steady_clock

@@ -1,5 +1,6 @@
 // The one LanPilot window: tabs, a scrolled content area (the connect tab,
-// app_connect_tab.cpp), the notification-area icon and single instance. Owner-drawn with the UI kit (viewer/ui); every visible
+// app_connect_tab.cpp, and the 這台電腦 tab, app_host_tab.cpp), the
+// notification-area icon and single instance. Owner-drawn with the UI kit (viewer/ui); every visible
 // string comes from viewer/ui/strings.hpp. Controls are real child BUTTONs
 // (BS_OWNERDRAW) so each has an accessible name (its window text), takes
 // keyboard focus in visual order (creation order) and shows the kit's focus
@@ -8,6 +9,8 @@
 #include "app_window.hpp"
 
 #include "app_connect_tab.hpp"
+#include "app_host_tab.hpp"
+#include "rwn/host/host_service_core.hpp"
 #include "host_tray.hpp"
 #include "rwn/host/consent_wire.hpp"
 
@@ -18,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -371,6 +375,7 @@ struct AppWindow::State {
     // navigation walks into it after the tabs).
     HWND viewport{};
     std::unique_ptr<ConnectTab> connect;
+    std::unique_ptr<HostTab> host;
     int scroll{};
     int content{};
     Tab tab{Tab::connect};
@@ -471,17 +476,23 @@ struct AppWindow::State {
         if (!viewport) return;
         const auto s = scale();
         const auto client = viewport_client();
-        const int this_pc = s.px(8 + heading_height_dip + 24);
-        int height = tab == Tab::this_pc ? this_pc : 0;
-        if (connect) {
-            const int connect_height = connect->layout(s, client.right, scroll, tab == Tab::connect);
-            if (tab == Tab::connect) height = connect_height;
-        }
-        content = height;
+        const auto lay_out = [&] {
+            int height = 0;
+            if (connect) {
+                const int connect_height = connect->layout(s, client.right, scroll, tab == Tab::connect);
+                if (tab == Tab::connect) height = connect_height;
+            }
+            if (host) {
+                const int host_height = host->layout(s, client.right, scroll, tab == Tab::this_pc);
+                if (tab == Tab::this_pc) height = host_height;
+            }
+            return height;
+        };
+        content = lay_out();
         const int clamped = clamp_scroll(scroll, content, client.bottom);
         if (clamped != scroll) {
             scroll = clamped;
-            if (connect) connect->layout(s, client.right, scroll, tab == Tab::connect);
+            static_cast<void>(lay_out());
         }
         SCROLLINFO info{};
         info.cbSize = sizeof(info);
@@ -504,10 +515,7 @@ struct AppWindow::State {
         fill(dc, client, theme.background);
         const auto s = scale();
         if (tab == Tab::this_pc) {
-            // Task 4 fills this tab (hosting switch, trusted devices).
-            const RECT heading{s.px(margin_dip), s.px(8) - scroll, client.right - s.px(margin_dip),
-                               s.px(8 + heading_height_dip) - scroll};
-            ui::draw_text(dc, heading, ui::text(Str::allow_remote), ui::font(s, 16, FW_SEMIBOLD), theme.text);
+            if (host) host->paint(dc, s, theme, client.right, scroll);
             return;
         }
         if (connect) connect->paint(dc, s, theme, client.right, scroll);
@@ -716,9 +724,12 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             EndPaint(pane, &paint);
             return 0;
         }
-        case WM_DRAWITEM:
-            if (view.connect) view.connect->draw_item(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam), scale, view.theme);
+        case WM_DRAWITEM: {
+            const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+            if (!(view.connect && view.connect->draw_item(item, scale, view.theme)) && view.host)
+                view.host->draw_item(item, scale, view.theme);
             return TRUE;
+        }
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLOREDIT: {
             // The panel's label and address field on the card.
@@ -757,10 +768,12 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
         case WM_COMMAND:
             // A control that takes the keyboard focus scrolls into view.
             if (HIWORD(wparam) == BN_SETFOCUS || HIWORD(wparam) == EN_SETFOCUS) {
-                if (view.connect)
-                    if (const auto rect = view.connect->content_rect_of(reinterpret_cast<HWND>(lparam)))
-                        view.scroll_to(scroll_into_view(view.scroll, *rect, view.viewport_client().bottom,
-                                                         scale.px(ui::grid_dip)));
+                const auto child = reinterpret_cast<HWND>(lparam);
+                auto rect = view.connect ? view.connect->content_rect_of(child) : std::nullopt;
+                if (!rect && view.host) rect = view.host->content_rect_of(child);
+                if (rect)
+                    view.scroll_to(scroll_into_view(view.scroll, *rect, view.viewport_client().bottom,
+                                                     scale.px(ui::grid_dip)));
                 return 0;
             }
             break;
@@ -772,6 +785,7 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
         }
         LRESULT result{};
         if (view.connect && view.connect->handle(message, wparam, lparam, &result)) return result;
+        if (view.host && view.host->handle(message, wparam, lparam, &result)) return result;
         return DefWindowProcW(pane, message, wparam, lparam);
     };
     content.hInstance = instance;
@@ -792,6 +806,23 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             .resolver = state.options.resolver,
             .hosts = {},    // hosts.json
             .visible = {},  // IsWindowVisible(viewport)
+            .changed =
+                [&state] {
+                    state.layout_content();
+                    if (state.viewport) InvalidateRect(state.viewport, nullptr, FALSE);
+                },
+        });
+    // Created after the connect tab: its controls follow in the tab order,
+    // and only the selected tab's controls show.
+    if (state.viewport)
+        state.host = std::make_unique<HostTab>(HostTab::Options{
+            .viewport = state.viewport,
+            .probe = state.options.probe,
+            .transport = state.options.host_transport,
+            .install = state.options.host_install,
+            .addresses = state.options.host_addresses,
+            .computer_name = state.options.computer_name,
+            .active = [&state] { return state.tab == Tab::this_pc && state.window && IsWindowVisible(state.window); },
             .changed =
                 [&state] {
                     state.layout_content();
@@ -826,6 +857,8 @@ void AppWindow::show_tab(const Tab tab) {
     state.name_tabs();
     state.layout_children();
     state.redraw();
+    // R4.3: the tab shows what the service says now.
+    if (tab == Tab::this_pc && state.host) state.host->refresh();
 }
 
 void AppWindow::refresh() {
@@ -847,6 +880,7 @@ void AppWindow::set_devices(std::vector<DeviceEntry> entries) {
 }
 
 ConnectTab& AppWindow::connect_tab() { return *state_->connect; }
+HostTab& AppWindow::host_tab() { return *state_->host; }
 HWND AppWindow::viewport() const { return state_->viewport; }
 int AppWindow::scroll() const { return state_->scroll; }
 int AppWindow::content_height() const { return state_->content; }
@@ -862,6 +896,7 @@ void AppWindow::activate() {
     else
         ShowWindow(state.window, SW_SHOW);
     if (state.connect) state.connect->refresh();
+    if (state.host && state.tab == Tab::this_pc) state.host->refresh();
     SetForegroundWindow(state.window);
     const auto focused = GetFocus();
     if (!focused || !IsChild(state.window, focused)) SetFocus(state.tabs[state.tab == Tab::connect ? 0 : 1]);
@@ -1421,6 +1456,612 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
            "the countdown runs 120 s");
 }
 
+
+// ---- Task 4: the 這台電腦 tab in the real (hidden) window ----
+
+constexpr std::string_view probe_device_id = "7f3a91c2d4e5f60718293a4b5c6d7e8f";
+
+[[nodiscard]] std::string utf8_of(const std::wstring_view text) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0,
+                                         nullptr, nullptr);
+    std::string out(static_cast<std::size_t>(std::max(0, size)), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
+
+[[nodiscard]] rwn::transport::PairingTag probe_tag(const unsigned seed) {
+    rwn::transport::PairingTag tag{};
+    for (std::size_t i = 0; i < tag.size(); ++i) tag[i] = static_cast<std::byte>((seed * 0x31U + i * 7U) & 0xffU);
+    return tag;
+}
+
+// Stands in for the LanPilotHost service: the real management commands of an
+// in-process HostServiceCore over a temporary registry, behind an SCM state,
+// pipe failures, refusals and an install the probe chooses. Nothing here
+// touches the SCM, the real pipe, %ProgramData% or elevation.
+struct FakeHost {
+    std::filesystem::path root;
+    std::unique_ptr<rwn::host::HostServiceCore> core;
+    std::atomic<ServiceStatus> status{ServiceStatus::missing};
+    std::atomic_bool reachable{true}, refuse_changes{false}, oversize{false}, hold_install{false};
+    std::atomic_int installs{0};
+    std::atomic<InstallResult> install_result{InstallResult::declined};
+    std::mutex mutex;
+    std::vector<std::string> sent;
+
+    FakeHost(const FakeHost&) = delete;
+    FakeHost& operator=(const FakeHost&) = delete;
+    explicit FakeHost(const std::wstring& long_name)
+        : root(std::filesystem::temp_directory_path() /
+               (L"lanpilot-host-tab-probe-" + std::to_wstring(GetCurrentProcessId()))) {
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
+        std::filesystem::create_directories(root, ignored);
+        rwn::host::TrustRegistry registry;
+        registry.upsert({.tag = probe_tag(1), .name = "Laptop", .always_accept = false, .allow_input = true,
+                         .allow_audio = false, .paired_at = std::chrono::sys_seconds{std::chrono::seconds{1766140800}}});
+        registry.upsert({.tag = probe_tag(2), .name = utf8_of(long_name), .always_accept = true, .allow_input = false,
+                         .allow_audio = true, .paired_at = std::chrono::sys_seconds{std::chrono::seconds{1766140801}}});
+        registry.save(file());
+        core = std::make_unique<rwn::host::HostServiceCore>(
+            file(), rwn::host::HostServiceHooks{.events = {},
+                                                .send_secure_attention = {},
+                                                .forget_pairing = {},
+                                                .device_id = [] { return std::string(probe_device_id); }});
+    }
+    ~FakeHost() {
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
+    }
+    [[nodiscard]] std::filesystem::path file() const { return root / L"trusted-devices.json"; }
+    [[nodiscard]] rwn::host::TrustRegistry registry() const { return rwn::host::TrustRegistry::load(file()); }
+    [[nodiscard]] int count(const std::string_view prefix) {
+        const std::lock_guard lock(mutex);
+        return static_cast<int>(std::ranges::count_if(sent, [&](const std::string& command) {
+            return command.starts_with(prefix);
+        }));
+    }
+};
+
+HostAdminTransport fake_host_transport(const std::shared_ptr<FakeHost>& fake) {
+    return {
+        .status = [fake] { return fake->status.load(); },
+        .send = [fake](const std::string_view command) -> std::string {
+            {
+                const std::lock_guard lock(fake->mutex);
+                fake->sent.emplace_back(command);
+            }
+            if (!fake->reachable) throw std::runtime_error("the LanPilot host service is not running");
+            if (fake->oversize && command == "list") throw std::length_error("message over the cap");
+            const bool change = command.starts_with("set ") || command.starts_with("rename ") ||
+                                command.starts_with("remove ") || command.find(' ') != std::string_view::npos;
+            if (fake->refuse_changes && change) return "error: the trusted devices could not be read or written";
+            return fake->core->manage(command);
+        },
+    };
+}
+
+ServiceInstaller fake_host_installer(const std::shared_ptr<FakeHost>& fake) {
+    return [fake](HWND, const std::atomic_bool& cancelled) {
+        ++fake->installs;
+        while (fake->hold_install && !cancelled) Sleep(5);
+        const auto result = fake->install_result.load();
+        if (result == InstallResult::installed) fake->status = ServiceStatus::running;
+        return result;
+    };
+}
+
+// Paints the tab and draws every shown owner-drawn control on a memory DC.
+bool host_tab_draws(AppWindow& app) {
+    auto& tab = app.host_tab();
+    RECT client{};
+    GetClientRect(app.viewport(), &client);
+    const HDC screen = GetDC(nullptr);
+    const HDC dc = CreateCompatibleDC(screen);
+    const HBITMAP bitmap = CreateCompatibleBitmap(screen, std::max(1L, client.right), std::max(1, app.content_height()));
+    ReleaseDC(nullptr, screen);
+    const auto old = SelectObject(dc, bitmap);
+    const Scale scale = Scale::for_window(app.window());
+    const auto theme = rwn::ui::Theme::current();
+    tab.paint(dc, scale, theme, client.right, app.scroll());
+    bool drawn = true;
+    for (const HWND control : tab.controls()) {
+        if (!shows(control)) continue;
+        wchar_t type[16]{};
+        GetClassNameW(control, type, 16);
+        const auto style = GetWindowLongPtrW(control, GWL_STYLE);
+        const bool button = _wcsicmp(type, L"BUTTON") == 0;
+        const bool owner_static = _wcsicmp(type, L"STATIC") == 0 && (style & SS_TYPEMASK) == SS_OWNERDRAW;
+        if (!button && !owner_static) continue;
+        DRAWITEMSTRUCT item{};
+        item.CtlType = button ? ODT_BUTTON : ODT_STATIC;
+        item.CtlID = static_cast<UINT>(GetDlgCtrlID(control));
+        item.hwndItem = control;
+        item.hDC = dc;
+        GetClientRect(control, &item.rcItem);
+        item.itemState = (GetFocus() == control ? ODS_FOCUS : 0U) | (IsWindowEnabled(control) ? 0U : ODS_DISABLED);
+        drawn = tab.draw_item(item, scale, theme) && drawn;
+    }
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    return drawn;
+}
+
+void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_name, const Expect& expect) {
+    using View = HostTab::View;
+    using Panel = HostTab::Panel;
+    auto& tab = app.host_tab();
+    const HWND viewport = app.viewport();
+    const HWND window = app.window();
+    const auto click = [&](const HWND control) {
+        SendMessageW(viewport, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(control), BN_CLICKED),
+                     reinterpret_cast<LPARAM>(control));
+    };
+    const auto settle = [&] { return pump_until([&] { return !tab.busy(); }); };
+    const auto text = [](const Str key) { return std::wstring(rwn::ui::text(key)); };
+    const auto separator = text(Str::status_separator);
+    const auto switch_name = [&](const Str label, const std::wstring& device, const bool on) {
+        return text(label) + L" " + device + separator + text(on ? Str::toggle_on : Str::toggle_off);
+    };
+    const HWND hosting = tab.control(HostTab::hosting_id);
+    const HWND retry = tab.control(HostTab::retry_id);
+    const HWND audio = tab.control(HostTab::audio_id);
+    const HWND message = tab.control(HostTab::message_id);
+    const auto hosting_named = [&](const Str state) {
+        return window_text(hosting) == text(Str::allow_remote) + separator + text(state);
+    };
+    const auto device = [&](const unsigned seed) {
+        const auto* found = fake.registry().find_by_tag(probe_tag(seed));
+        return found ? std::optional<rwn::host::TrustedDevice>(*found) : std::nullopt;
+    };
+
+    expect(!shows(hosting) && !shows(retry), "the 這台電腦 tab's controls hide on the connect tab");
+
+    // R4.1 / Review Focus 1: the service is missing (a standard user, or UAC declined).
+    fake.status = ServiceStatus::missing;
+    app.show_tab(Tab::this_pc);
+    expect(settle() && tab.view() == View::missing, "a missing service is the missing state");
+    expect(shows(hosting) && IsWindowEnabled(hosting) && hosting_named(Str::host_state_missing),
+           "missing: 允許遠端控制 shows off and offers the install");
+    expect(tab.status_message() == text(Str::host_missing) && window_text(message) == text(Str::host_missing),
+           "missing: an explanation, read by assistive technology");
+    expect(shows(retry) && window_text(retry) == text(Str::host_retry), "missing: a retry");
+    expect(tab.device_count() == 0 && !shows(audio) && !shows(tab.control(HostTab::code_id)),
+           "missing: no trust edits, no sound switch, no device code");
+    expect(fake.count("") == 0, "a missing service is never asked through the pipe");
+    expect(host_tab_draws(app), "missing: the tab draws");
+    expect(window_text(tab.control(HostTab::name_id)) == text(Str::info_name) + L" DESKTOP-PROBE" &&
+               window_text(tab.control(HostTab::address_first_id)) == text(Str::info_addresses) + L" 192.168.0.15" &&
+               window_text(tab.control(HostTab::address_first_id + 1)) ==
+                   text(Str::info_addresses) + L" " + rwn::ui::format(Str::detail_tailscale, L"100.96.8.10"),
+           "this computer's name and LAN and Tailscale addresses are named lines");
+    const int before_retry = fake.count("");
+    click(retry);
+    expect(settle() && tab.view() == View::missing && fake.count("") == before_retry,
+           "retry reads the state again");
+
+    // R4.4: a declined UAC prompt leaves the switch off with a message; one
+    // install at a time.
+    fake.install_result = InstallResult::declined;
+    fake.hold_install = true;
+    click(hosting);
+    click(hosting);
+    pump_until([] { return false; }, 50);
+    expect(tab.notice() == text(Str::install_running), "the install says it waits for the administrator prompt");
+    fake.hold_install = false;
+    expect(settle() && fake.installs == 1, "the elevated install runs once");
+    expect(tab.view() == View::missing && hosting_named(Str::host_state_missing) &&
+               tab.notice() == text(Str::install_declined) &&
+               window_text(tab.control(HostTab::notice_id)) == text(Str::install_declined),
+           "a declined install leaves the switch off with a message");
+    fake.install_result = InstallResult::unavailable;
+    click(hosting);
+    expect(settle() && fake.installs == 2 && tab.notice() == text(Str::install_unavailable) &&
+               tab.view() == View::missing,
+           "no installed host program: reported, nothing installed");
+    {
+        std::atomic_bool cancelled{false};
+        expect(!installed_agent() && launch_service_install(nullptr, cancelled) == InstallResult::unavailable,
+               "a development build has no installed agent and elevates nothing");
+    }
+    expect(host_tab_draws(app), "missing with a notice: the tab draws");
+    // Installed: the fresh list shows the running service (hosting on by default).
+    fake.install_result = InstallResult::installed;
+    click(hosting);
+    expect(settle() && fake.installs == 3 && tab.view() == View::on && tab.notice().empty() &&
+               hosting_named(Str::host_state_on),
+           "an accepted install is reported by the fresh state");
+
+    // R4.1: installed, but stopped or not answering.
+    fake.status = ServiceStatus::stopped;
+    click(retry);
+    expect(settle() && tab.view() == View::stopped, "a stopped service is the stopped state");
+    expect(shows(hosting) && !IsWindowEnabled(hosting) && hosting_named(Str::host_state_stopped) &&
+               tab.status_message() == text(Str::host_stopped) && shows(retry) && tab.device_count() == 0 &&
+               !shows(audio),
+           "stopped: the switch is off, an explanation and a retry, no trust edits");
+    expect(host_tab_draws(app), "stopped: the tab draws");
+    fake.status = ServiceStatus::running;
+    fake.reachable = false;
+    click(retry);
+    expect(settle() && tab.view() == View::stopped, "a service that does not answer is the stopped state");
+    fake.reachable = true;
+    fake.oversize = true;
+    click(retry);
+    expect(settle() && tab.view() == View::unreadable && tab.status_message() == text(Str::host_unreadable) &&
+               shows(retry) && tab.device_count() == 0 && !IsWindowEnabled(hosting),
+           "a reply over 64 KiB is refused: unreadable, nothing shown from it");
+    expect(host_tab_draws(app), "unreadable: the tab draws");
+    fake.oversize = false;
+
+    // R4.1: hosting off, then on through the switch (R4.3: never optimistic).
+    static_cast<void>(fake.core->manage("hosting 0"));
+    click(retry);
+    expect(settle() && tab.view() == View::off, "hosting off is the off state");
+    expect(shows(hosting) && IsWindowEnabled(hosting) && hosting_named(Str::host_state_off) &&
+               tab.status_message() == text(Str::host_off) && !shows(retry) && shows(audio),
+           "off: the switch turns hosting on");
+    expect(tab.device_count() == 2, "the trusted devices are listed");
+    expect(host_tab_draws(app), "off: the tab draws");
+    SetFocus(hosting);
+    click(hosting);
+    expect(tab.view() == View::off && hosting_named(Str::host_state_off),
+           "the switch does not change before the service answers");
+    expect(settle() && tab.view() == View::on && fake.registry().hosting() && hosting_named(Str::host_state_on) &&
+               tab.status_message() == text(Str::host_on),
+           "on: hosting 1 went through the pipe and the fresh list shows it");
+    expect(GetFocus() == hosting, "the switch keeps the focus");
+    expect(host_tab_draws(app), "on: the tab draws");
+
+    // The trusted devices and their switches.
+    auto laptop = tab.device_controls(0);
+    auto other = tab.device_controls(1);
+    expect(window_text(laptop[0]) == text(Str::row_more_name) + L" Laptop" &&
+               window_text(laptop[1]) == switch_name(Str::always_accept, L"Laptop", false) &&
+               window_text(laptop[2]) == switch_name(Str::keyboard_mouse, L"Laptop", true) &&
+               window_text(laptop[3]) == switch_name(Str::sound, L"Laptop", false) &&
+               window_text(other[1]) == switch_name(Str::always_accept, long_name, true),
+           "each switch is named with its device and state");
+    click(laptop[1]);
+    expect(window_text(laptop[1]) == switch_name(Str::always_accept, L"Laptop", false),
+           "a device switch waits for the service");
+    expect(settle() && device(1) && device(1)->always_accept &&
+               window_text(tab.device_controls(0)[1]) == switch_name(Str::always_accept, L"Laptop", true),
+           "一律接受 is set through the pipe");
+    click(tab.device_controls(1)[2]);
+    expect(settle() && device(2) && device(2)->allow_input, "鍵鼠 is set through the pipe");
+    // R4.3: a refused write is visible: the fresh list, and a message.
+    fake.refuse_changes = true;
+    click(tab.device_controls(0)[2]);
+    expect(settle() && device(1) && device(1)->allow_input &&
+               window_text(tab.device_controls(0)[2]) == switch_name(Str::keyboard_mouse, L"Laptop", true) &&
+               tab.notice() == text(Str::change_refused),
+           "a refused change shows the current setting and says so");
+    fake.refuse_changes = false;
+    static_cast<void>(fake.core->manage("set " + rwn::transport::pairing_id(probe_tag(1)) + " allow_audio 1"));
+    click(tab.device_controls(0)[1]);
+    expect(settle() && window_text(tab.device_controls(0)[3]) == switch_name(Str::sound, L"Laptop", true) &&
+               tab.notice().empty(),
+           "every answer redraws the list as the service has it");
+
+    // 分享系統聲音: the global switch; a device's 聲音 applies only while it is on.
+    expect(window_text(audio) == text(Str::share_system_audio) + separator + text(Str::toggle_on),
+           "the sound switch is named with its state");
+    click(audio);
+    expect(settle() && !fake.registry().audio() && fake.count("audio 0") == 1 &&
+               window_text(audio) == text(Str::share_system_audio) + separator + text(Str::toggle_off) &&
+               !IsWindowEnabled(tab.device_controls(0)[3]) && !IsWindowEnabled(tab.device_controls(1)[3]),
+           "sound off: no device's 聲音 applies");
+    expect(fake.registry().find_by_tag(probe_tag(1))->allow_audio, "the devices keep their own sound choice");
+    expect(host_tab_draws(app), "sound off: the tab draws");
+    click(audio);
+    expect(settle() && fake.registry().audio() && IsWindowEnabled(tab.device_controls(0)[3]), "sound on again");
+
+    // R4.5: only the 8-digit device code; no full id, pairing id or key.
+    const auto code = window_text(tab.control(HostTab::code_id));
+    expect(shows(tab.control(HostTab::code_id)) && code == text(Str::info_code) + L" 7F3A-91C2",
+           "the device code is XXXX-XXXX");
+    std::vector<std::wstring> shown;
+    for (const HWND control : tab.controls()) shown.push_back(window_text(control));
+    shown.push_back(tab.status_message());
+    shown.push_back(tab.notice());
+    const std::vector<std::string> secrets{std::string(probe_device_id), std::string(probe_device_id.substr(8)),
+                                           "D4E5F607", rwn::transport::pairing_id(probe_tag(1)),
+                                           rwn::transport::pairing_id(probe_tag(2))};
+    const auto leaks = [&] {
+        for (const auto& value : shown) {
+            std::wstring upper = value;
+            for (auto& ch : upper) ch = static_cast<wchar_t>(towupper(ch));
+            for (const auto& secret : secrets) {
+                std::wstring wide(secret.begin(), secret.end());
+                for (auto& ch : wide) ch = static_cast<wchar_t>(towupper(ch));
+                if (upper.find(wide) != std::wstring::npos) return true;
+            }
+        }
+        return false;
+    };
+    expect(!leaks(), "no full device id or pairing id on the tab");
+
+    // Rename through ⋯ (valid_device_name rules, checked before sending).
+    laptop = tab.device_controls(0);
+    click(laptop[0]);
+    const HWND edit = tab.control(HostTab::edit_id);
+    expect(tab.panel() == Panel::edit && shows(edit) && window_text(edit) == L"Laptop" && GetFocus() == edit,
+           "⋯ opens the device panel with its name in the field");
+    expect(GetWindow(edit, GW_HWNDPREV) == tab.control(HostTab::panel_label_id) &&
+               window_text(tab.control(HostTab::panel_label_id)) == text(Str::rename_label) &&
+               window_text(tab.control(HostTab::panel_heading_id)) == L"Laptop",
+           "the name field is named by the label before it");
+    expect(!shows(hosting) && !shows(laptop[1]) && !shows(audio), "the panel shows in place of the list");
+    expect(host_tab_draws(app), "the device panel draws");
+    SetWindowTextW(edit, std::wstring(65, L'n').c_str());
+    click(tab.control(HostTab::save_id));
+    expect(tab.panel() == Panel::edit && tab.panel_message() == text(Str::name_invalid) && fake.count("rename ") == 0,
+           "a bad name is refused before anything is sent");
+    SetWindowTextW(edit, L"Front desk");
+    click(tab.control(HostTab::save_id));
+    expect(settle() && tab.panel() == Panel::closed && device(1) && device(1)->name == "Front desk" &&
+               fake.count("rename ") == 1,
+           "save renames through the pipe and closes the panel");
+    expect(GetFocus() == tab.device_controls(0)[0] &&
+               window_text(tab.device_controls(0)[0]) == text(Str::row_more_name) + L" Front desk",
+           "the focus returns to the device's ⋯");
+
+    // R4.2: remove asks first.
+    click(tab.device_controls(1)[0]);
+    click(tab.control(HostTab::remove_id));
+    const HWND cancel = tab.control(HostTab::cancel_id);
+    const HWND confirm = tab.control(HostTab::confirm_id);
+    expect(tab.panel() == Panel::confirm && tab.panel_message() == text(Str::remove_confirm) &&
+               window_text(tab.control(HostTab::panel_message_id)) == text(Str::remove_confirm) && shows(confirm) &&
+               shows(cancel) && !shows(edit),
+           "remove asks for confirmation (移除後對方需要重新配對)");
+    pump_until([] { return false; }, 100);
+    expect(!tab.busy() && fake.count("remove ") == 0 && device(2), "nothing is removed before the confirmation");
+    expect(GetFocus() == cancel, "the confirmation puts the focus on cancel");
+    SendMessageW(window, WM_COMMAND, IDOK, 0);
+    SendMessageW(viewport, WM_COMMAND, IDOK, 0);
+    SendMessageW(viewport, WM_COMMAND, MAKEWPARAM(HostTab::confirm_id, BN_CLICKED), 0);
+    MSG enter{confirm, WM_KEYDOWN, VK_RETURN, 0, 0, {}};
+    IsDialogMessageW(window, &enter);
+    pump_until([] { return false; }, 100);
+    expect(settle() && fake.count("remove ") == 0 && device(2) && tab.panel() == Panel::confirm,
+           "Enter and IDOK never remove");
+    click(cancel);
+    expect(tab.panel() == Panel::closed && device(2) && GetFocus() == tab.device_controls(1)[0],
+           "cancel keeps the device and returns to its ⋯");
+    click(tab.device_controls(1)[0]);
+    click(tab.control(HostTab::remove_id));
+    click(tab.control(HostTab::confirm_id));
+    expect(settle() && tab.panel() == Panel::closed && !device(2) && fake.count("remove ") == 1 &&
+               tab.device_count() == 1,
+           "remove goes through the pipe after the confirmation");
+    expect(GetFocus() != nullptr && IsChild(window, GetFocus()) && shows(GetFocus()),
+           "the focus stays on a shown control after a removal");
+
+    // G5: names and the tab order on this tab.
+    int stops = 0;
+    POINT previous{-1, -1};
+    bool named = true, ordered = true;
+    const HWND first = GetNextDlgTabItem(window, nullptr, FALSE);
+    for (HWND item = first; item;) {
+        ++stops;
+        named = named && GetWindowTextLengthW(item) > 0;
+        RECT rect{};
+        GetWindowRect(item, &rect);
+        ordered = ordered && (rect.top > previous.y || (rect.top == previous.y && rect.left > previous.x));
+        previous = {rect.left, rect.top};
+        item = GetNextDlgTabItem(window, item, FALSE);
+        if (item == first || stops > 40) break;
+    }
+    // 2 tabs; 允許遠端控制; one device's ⋯ and 3 switches; 分享系統聲音.
+    expect(stops == 8 && named && ordered, "this tab's controls are named tab stops in visual order");
+
+    // A long list scrolls; a focused switch comes into view.
+    static_cast<void>(fake.core->manage("hosting 1"));
+    {
+        rwn::host::TrustRegistry registry = fake.registry();
+        for (unsigned seed = 10; seed < 16; ++seed)
+            registry.upsert({.tag = probe_tag(seed), .name = "Extra-" + std::to_string(seed), .always_accept = false,
+                             .allow_input = true, .allow_audio = false,
+                             .paired_at = std::chrono::sys_seconds{std::chrono::seconds{1766140900}}});
+        registry.save(fake.file());
+    }
+    tab.refresh();
+    expect(settle() && tab.device_count() == 7, "a fresh list shows devices added elsewhere");
+    RECT client{};
+    GetClientRect(viewport, &client);
+    expect(app.content_height() > client.bottom, "a long trusted list is taller than the content area");
+    app.scroll_to(0);
+    const HWND last = tab.device_controls(6)[3];
+    SendMessageW(viewport, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(last), BN_SETFOCUS), reinterpret_cast<LPARAM>(last));
+    RECT at{};
+    GetWindowRect(last, &at);
+    MapWindowPoints(nullptr, viewport, reinterpret_cast<POINT*>(&at), 2);
+    expect(app.scroll() > 0 && at.top >= 0 && at.bottom <= client.bottom, "a focused switch scrolls into view");
+    expect(host_tab_draws(app), "a long list draws");
+    app.show_tab(Tab::connect);
+    settle();
+    expect(!shows(hosting) && !shows(tab.device_controls(0)[1]), "the connect tab hides this tab's controls");
+}
+
+// G3: the 這台電腦 tab's rectangles at one DPI and language, at the content
+// width of the minimum window (scroll bar included) and a wide one, for every
+// shape the four states take; every text it draws fits its box.
+void check_host_layout(const HDC dc, const Scale scale, const Language language, const std::wstring& long_name,
+                       const Expect& expect) {
+    const int ring = scale.px(4);
+    const auto ringed = [&](RECT r) {
+        InflateRect(&r, ring, ring);
+        return r;
+    };
+    const auto text = [&](const Str key) { return std::wstring(rwn::ui::text(key, language)); };
+    const auto line_fits = [&](const HFONT font, const std::wstring& value, const RECT box) {
+        return rwn::ui::measure_text(dc, font, value).cx <= width_of(box) && line_height(dc, font) <= height_of(box);
+    };
+    const auto wrapped_fits = [&](const HFONT font, const std::wstring& value, const RECT box, const int lines) {
+        const auto old = SelectObject(dc, font);
+        RECT calc{0, 0, width_of(box), 0};
+        DrawTextW(dc, value.data(), static_cast<int>(value.size()), &calc,
+                  DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT);
+        SelectObject(dc, old);
+        return calc.right <= width_of(box) && calc.bottom <= height_of(box) &&
+               calc.bottom <= line_height(dc, font) * lines;
+    };
+    const HFONT heading_font = rwn::ui::font(scale, 16, FW_SEMIBOLD);
+    const HFONT body_font = rwn::ui::font(scale, 14, FW_NORMAL);
+    const HFONT small_font = rwn::ui::font(scale, rwn::ui::FontRole::small);
+    const HFONT button_font = rwn::ui::font(scale, 14, FW_SEMIBOLD);
+    const int bar = GetSystemMetricsForDpi(SM_CXVSCROLL, scale.dpi);
+    for (const int width : {scale.px(rwn::ui::min_window_width_dip) - bar, scale.px(900)}) {
+        for (const bool running : {false, true}) {
+            for (const std::size_t addresses : {std::size_t{0}, std::size_t{1}, maximum_shown_addresses}) {
+                for (const std::size_t devices : {std::size_t{0}, std::size_t{3}}) {
+                    const HostTabShape shape{.retry = !running, .notice = devices == 0, .code = running,
+                                             .addresses = addresses, .devices = running ? devices : 0,
+                                             .audio = running};
+                    const auto l = layout_host_tab(shape, scale, width);
+                    const RECT area{0, 0, width, l.height};
+                    expect(l.height > 0 && contains(area, l.hosting_title) && contains(area, ringed(l.hosting_toggle)),
+                           "host: the 允許遠端控制 row inside the content with focus-ring room");
+                    expect(!overlaps(l.hosting_title, ringed(l.hosting_toggle)),
+                           "host: the switch never overlaps its title");
+                    expect(contains(area, l.status_card) && l.hosting_title.bottom <= l.status_card.top &&
+                               l.status_card.bottom <= l.trusted_heading.top &&
+                               l.trusted_heading.bottom <= l.trusted_card.top && contains(area, l.trusted_card),
+                           "host: sections stack in visual order");
+                    std::vector<RECT> in_status{l.status_dot, l.status_label, l.message, l.name_label, l.name_value,
+                                                l.addresses_label};
+                    if (shape.notice) in_status.push_back(l.notice);
+                    if (shape.retry) in_status.push_back(ringed(l.retry));
+                    if (shape.code) {
+                        in_status.push_back(l.code_label);
+                        in_status.push_back(l.code_value);
+                    }
+                    for (const auto& r : l.addresses) in_status.push_back(r);
+                    for (const auto part : in_status)
+                        expect(contains(l.status_card, part), "host: status parts inside their card");
+                    for (std::size_t i = 0; i < in_status.size(); ++i)
+                        for (std::size_t j = i + 1; j < in_status.size(); ++j)
+                            expect(!overlaps(in_status[i], in_status[j]), "host: status parts never overlap");
+                    expect(l.addresses.size() == std::max<std::size_t>(1, addresses),
+                           "host: one line per address (or the no-address line)");
+                    expect(shape.retry == (width_of(l.retry) > 0) && shape.notice == (width_of(l.notice) > 0) &&
+                               shape.code == (width_of(l.code_value) > 0) && shape.audio == (width_of(l.audio_card) > 0),
+                           "host: a part exactly when its state has it");
+                    expect(line_fits(heading_font, text(Str::allow_remote), l.hosting_title),
+                           "host: 允許遠端控制 fits");
+                    for (const auto key : {Str::host_state_checking, Str::host_state_missing, Str::host_state_stopped,
+                                           Str::host_state_unreadable, Str::host_state_off, Str::host_state_on})
+                        expect(line_fits(small_font, text(key), l.status_label), "host: status label fits");
+                    expect(l.status_label.left >= l.status_dot.right &&
+                               l.status_label.left - l.status_dot.right <= scale.px(8) &&
+                               l.status_dot.top >= l.status_label.top && l.status_dot.bottom <= l.status_label.bottom,
+                           "host: the status dot sits beside its label");
+                    for (const auto key : {Str::host_checking, Str::host_missing, Str::host_stopped,
+                                           Str::host_unreadable, Str::host_off, Str::host_on})
+                        expect(wrapped_fits(body_font, text(key), l.message, host_message_lines),
+                               "host: state message fits its lines");
+                    if (shape.notice)
+                        for (const auto key : {Str::install_running, Str::install_declined, Str::install_failed,
+                                               Str::install_unavailable, Str::change_refused})
+                            expect(wrapped_fits(body_font, text(key), l.notice, host_notice_lines),
+                                   "host: notice fits its lines");
+                    if (shape.retry)
+                        expect(rwn::ui::measure_text(dc, button_font, text(Str::host_retry)).cx <=
+                                   width_of(l.retry) - 2 * scale.px(rwn::ui::grid_dip),
+                               "host: retry label fits its button");
+                    for (const auto& [box, key] : {std::pair{l.name_label, Str::info_name},
+                                                   std::pair{l.addresses_label, Str::info_addresses},
+                                                   std::pair{l.code_label, Str::info_code}})
+                        if (width_of(box) > 0) expect(line_fits(body_font, text(key), box), "host: info label fits");
+                    expect(line_fits(body_font, L"DESKTOP-ABCDEFGHIJK", l.name_value) &&
+                               line_fits(body_font, text(Str::addresses_none), l.addresses[0]) &&
+                               line_fits(body_font, fill_slot(Str::detail_tailscale, language, L"100.101.102.103"),
+                                         l.addresses[0]),
+                           "host: name and address values fit");
+                    if (shape.code)
+                        expect(line_fits(body_font, L"7F3A-91C2", l.code_value), "host: device code fits");
+                    expect(line_fits(heading_font, text(Str::trusted_devices), l.trusted_heading),
+                           "host: 信任的裝置 fits");
+                    RECT inner = l.trusted_card;
+                    InflateRect(&inner, -scale.px(16), -scale.px(8));
+                    if (shape.devices == 0)
+                        for (const auto key : {Str::trusted_empty, Str::trusted_unavailable})
+                            expect(wrapped_fits(body_font, text(key), inner, 2), "host: empty trusted card text fits");
+                    expect(l.devices.size() == shape.devices, "host: one block per device");
+                    for (std::size_t i = 0; i < l.devices.size(); ++i) {
+                        const auto& d = l.devices[i];
+                        expect(contains(l.trusted_card, d.block) && (i == 0 || d.block.top >= l.devices[i - 1].block.bottom),
+                               "host: device blocks stack inside the card");
+                        std::vector<RECT> parts{d.name, ringed(d.more)};
+                        for (std::size_t k = 0; k < 3; ++k) {
+                            parts.push_back(d.label[k]);
+                            parts.push_back(ringed(d.toggle[k]));
+                        }
+                        for (std::size_t a = 0; a < parts.size(); ++a) {
+                            expect(contains(d.block, parts[a]), "host: device parts inside the block with ring room");
+                            for (std::size_t b = a + 1; b < parts.size(); ++b)
+                                expect(!overlaps(parts[a], parts[b]), "host: device parts never overlap");
+                        }
+                        for (std::size_t k = 0; k < 3; ++k)
+                            expect(d.toggle[k].top >= d.more.bottom && (k == 0 || d.toggle[k].top >= d.toggle[k - 1].bottom),
+                                   "host: ⋯ then the switches, top to bottom");
+                        const Str labels[3]{Str::always_accept, Str::keyboard_mouse, Str::sound};
+                        for (std::size_t k = 0; k < 3; ++k)
+                            expect(line_fits(body_font, text(labels[k]), d.label[k]), "host: switch label fits");
+                        const auto shown = ellipsize(dc, row_name_font(scale), long_name, width_of(d.name));
+                        expect(rwn::ui::measure_text(dc, row_name_font(scale), shown).cx <= width_of(d.name) &&
+                                   line_height(dc, row_name_font(scale)) <= height_of(d.name),
+                               "host: a 64-byte device name fits (ellipsized)");
+                        expect(rwn::ui::measure_text(dc, button_font, rwn::ui::text(Str::row_more, language)).cx <=
+                                   width_of(d.more) - 2 * scale.px(rwn::ui::grid_dip),
+                               "host: ⋯ fits its button");
+                    }
+                    if (shape.audio) {
+                        expect(contains(area, l.audio_card) && l.audio_card.top >= l.trusted_card.bottom,
+                               "host: the sound card after the trusted devices");
+                        for (const auto part : {l.audio_title, l.audio_detail, ringed(l.audio_toggle)})
+                            expect(contains(l.audio_card, part), "host: sound parts inside their card");
+                        expect(!overlaps(l.audio_title, ringed(l.audio_toggle)) &&
+                                   !overlaps(l.audio_detail, ringed(l.audio_toggle)) &&
+                                   !overlaps(l.audio_title, l.audio_detail),
+                               "host: sound parts never overlap");
+                        expect(line_fits(row_name_font(scale), text(Str::share_system_audio), l.audio_title) &&
+                                   line_fits(small_font, text(Str::audio_on_detail), l.audio_detail) &&
+                                   line_fits(small_font, text(Str::audio_off_detail), l.audio_detail),
+                               "host: sound texts fit");
+                    }
+                }
+            }
+        }
+        // The ⋯ panel.
+        const auto p = layout_host_panel(scale, width);
+        expect(p.height > 0 && contains(RECT{0, 0, width, p.height}, p.card), "host panel inside the content");
+        const std::vector<RECT> parts{p.heading, p.message, p.label, p.edit, ringed(p.save), ringed(p.close),
+                                      ringed(p.remove)};
+        for (std::size_t a = 0; a < parts.size(); ++a) {
+            expect(contains(p.card, parts[a]), "host panel parts inside the card with ring room");
+            for (std::size_t b = a + 1; b < parts.size(); ++b)
+                expect(!overlaps(parts[a], parts[b]), "host panel parts never overlap");
+        }
+        expect(p.close.right <= p.remove.left && p.edit.right <= p.save.left,
+               "host panel: close/cancel left of remove/confirm, the field left of save");
+        expect(line_height(dc, heading_font) <= height_of(p.heading), "host panel heading holds a line");
+        for (const auto key : {Str::remove_confirm, Str::name_invalid, Str::change_refused})
+            expect(wrapped_fits(body_font, text(key), p.message, host_panel_message_lines), "host panel message fits");
+        expect(line_fits(body_font, text(Str::rename_label), p.label), "host panel label fits");
+        expect(line_height(dc, body_font) + 2 * GetSystemMetricsForDpi(SM_CYEDGE, scale.dpi) + 2 <= height_of(p.edit),
+               "host panel field holds a line");
+        for (const auto& [box, key] :
+             {std::pair{p.save, Str::rename_save}, std::pair{p.close, Str::pairing_close},
+              std::pair{p.close, Str::pairing_cancel}, std::pair{p.remove, Str::remove_device},
+              std::pair{p.remove, Str::remove_action}})
+            expect(rwn::ui::measure_text(dc, button_font, text(key)).cx <= width_of(box) - 2 * scale.px(rwn::ui::grid_dip),
+                   "host panel button label fits");
+    }
+}
 }  // namespace
 
 int check_app_layout() {
@@ -1654,6 +2295,8 @@ int check_app_layout() {
                                width_of(p.primary) - 2 * scale.px(rwn::ui::grid_dip),
                            "primary label fits");
             }
+            // Task 4 (G3): the 這台電腦 tab and its ⋯ panel.
+            check_host_layout(dc, scale, language, long_name, expect);
         }
     }
     expect(truncated_at_200 >= 2, "64-byte CJK name truncates in a narrow list at 200% (both languages)");
@@ -1663,14 +2306,26 @@ int check_app_layout() {
     const auto probe_class = L"LanPilot.AppProbe." + std::to_wstring(GetCurrentProcessId());
     {
         auto fake = std::make_shared<FakeEnrollment>();
+        // Task 4: the service behind the 這台電腦 tab (outlives the window).
+        auto fake_host = std::make_shared<FakeHost>(long_name);
         AppWindow app({.window_class = probe_class,
                        .probe = true,
                        .data_root = {},
                        .launcher = std::nullopt,
                        .pairing_engine = fake_engine(fake),
-                       .resolver = fake_resolver(fake)});
+                       .resolver = fake_resolver(fake),
+                       .host_transport = fake_host_transport(fake_host),
+                       .host_install = fake_host_installer(fake_host),
+                       .host_addresses =
+                           [] {
+                               return std::vector<LocalAddress>{{L"192.168.0.15", L"Wi-Fi"},
+                                                                {L"100.96.8.10", L"Tailscale"}};
+                           },
+                       .computer_name = [] { return std::wstring(L"DESKTOP-PROBE"); }});
         const HWND window = app.window();
         expect(window != nullptr && !IsWindowVisible(window), "probe window exists and stays hidden");
+        expect(app.host_tab().view() == HostTab::View::checking && fake_host->count("") == 0,
+               "the 這台電腦 tab asks nothing until it is shown");
         if (window) {
             app.set_devices(probe_entries(long_name, 0));
             MINMAXINFO limits{};
@@ -1720,6 +2375,7 @@ int check_app_layout() {
                    "the selected state follows the tab");
             app.show_tab(Tab::connect);
             probe_connect_tab(app, *fake, long_name, expect);
+            probe_host_tab(app, *fake_host, long_name, expect);
             probe_connect_refresh(expect);
             app.set_controlled(true, L"Office-PC");
             expect(app.controlled(), "controlled icon during a session");

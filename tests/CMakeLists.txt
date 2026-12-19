@@ -105,7 +105,9 @@ if(WIN32)
   # The controller's paired-hosts directory (viewer/host_directory.cpp) has
   # headless unit tests here; the Viewer itself is Windows-only.
   # The connect tab's model (viewer/device_list_model.cpp) is tested with it.
-  target_sources(rwn_flow_unit_tests PRIVATE ../viewer/host_directory.cpp ../viewer/device_list_model.cpp)
+  # The 這台電腦 tab's management client (viewer/host_admin_client.cpp) too.
+  target_sources(rwn_flow_unit_tests PRIVATE ../viewer/host_directory.cpp ../viewer/device_list_model.cpp
+    ../viewer/host_admin_client.cpp)
   target_link_libraries(rwn_flow_unit_tests PRIVATE rwn::platform_windows ncrypt)
   target_compile_definitions(rwn_flow_unit_tests PRIVATE RWN_TEST_WINDOWS_PLATFORM=1)
   # Machine-scope CNG keys and the SYSTEM/Administrators DACL need an

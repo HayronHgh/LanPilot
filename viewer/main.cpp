@@ -3662,6 +3662,22 @@ int check_ui_kit() {
                     case Str::pairing_failed: case Str::pairing_refused: case Str::pairing_not_found:
                     case Str::pairing_malformed: spec = {400, 14, FW_NORMAL, 3}; break;
                     case Str::pairing_close: spec = {80, 14, FW_SEMIBOLD, 1}; break;
+                    // Task 4 (app_host_tab.cpp): the minimum window's card holds 440 DIP of text.
+                    case Str::host_state_checking: case Str::host_state_missing: case Str::host_state_stopped:
+                    case Str::host_state_unreadable: case Str::host_state_off: case Str::host_state_on:
+                        spec = {160, 13, FW_NORMAL, 1}; break;
+                    case Str::host_checking: case Str::host_missing: case Str::host_stopped: case Str::host_unreadable:
+                    case Str::host_off: case Str::host_on: spec = {440, 14, FW_NORMAL, 4}; break;
+                    case Str::install_running: case Str::install_declined: case Str::install_failed:
+                    case Str::install_unavailable: case Str::change_refused: spec = {440, 14, FW_NORMAL, 2}; break;
+                    case Str::host_retry: case Str::rename_save: spec = {96, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::remove_device: case Str::remove_action: spec = {144, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::info_name: case Str::info_code: case Str::info_addresses: spec = {112, 14, FW_NORMAL, 1}; break;
+                    case Str::addresses_none: case Str::rename_label: spec = {320, 14, FW_NORMAL, 1}; break;
+                    case Str::trusted_empty: case Str::trusted_unavailable: spec = {440, 14, FW_NORMAL, 2}; break;
+                    case Str::audio_on_detail: case Str::audio_off_detail: spec = {360, 13, FW_NORMAL, 1}; break;
+                    case Str::toggle_on: case Str::toggle_off: spec = {400, 14, FW_NORMAL, 1}; break;  // accessible names only
+                    case Str::remove_confirm: case Str::name_invalid: spec = {440, 14, FW_NORMAL, 3}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }
                 // The one runtime slot, in this language: a long Tailscale name, an

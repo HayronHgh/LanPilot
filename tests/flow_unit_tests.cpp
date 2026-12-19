@@ -81,6 +81,7 @@
 #include "rwn/platform/windows/dns_sd_discovery.hpp"
 #include "../viewer/host_directory.hpp"
 #include "../viewer/device_list_model.hpp"
+#include "../viewer/host_admin_client.hpp"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -2604,6 +2605,146 @@ void merge_device_lists_includes_mac_when_profile_present() {
     RWN_CHECK(rwn::app::merge_device_lists({}, false, {}).empty());
     const auto only_mac = rwn::app::merge_device_lists({}, true, {});
     RWN_CHECK(only_mac.size() == 1 && only_mac[0].kind == DeviceEntry::Kind::mac);
+}
+
+// ---- Plan 2 Task 4: the 這台電腦 tab's management client ---------------------------
+
+// The client against the real management commands (an in-process
+// HostServiceCore over a temporary registry), its strict parsing and the
+// 64 KiB reply cap.
+void host_admin_client_parses_list_and_rejects_oversize() {
+    using rwn::app::HostAdminClient;
+    using rwn::app::HostAdminTransport;
+    using rwn::app::ServiceStatus;
+    const host_service_tests::Directory directory("admin-client");
+    host_service_tests::save(directory.file(),
+                             {host_service_tests::device(1, "Office \"PC\""),
+                              host_service_tests::device(2, "\xE6\xA1\x8C\xE6\xA9\x9F", true, false, true)});
+    rwn::host::HostServiceCore core(directory.file(),
+                                    {.events = {}, .send_secure_attention = {}, .forget_pairing = {},
+                                     .device_id = [] { return std::string("7f3a91c2d4e5f60718293a4b5c6d7e8f"); }});
+    ServiceStatus status = ServiceStatus::running;
+    bool reachable = true;
+    std::vector<std::string> sent;
+    std::function<std::optional<std::string>(std::string_view)> override_reply;
+    const HostAdminTransport transport{
+        .status = [&] { return status; },
+        .send =
+            [&](const std::string_view command) -> std::string {
+                sent.emplace_back(command);
+                if (!reachable) throw std::runtime_error("the LanPilot host service is not running");
+                if (override_reply)
+                    if (auto reply = override_reply(command)) return *reply;
+                return core.manage(command);
+            },
+    };
+    HostAdminClient client(transport);
+    const auto first = rwn::transport::pairing_id(host_service_tests::tag(1));
+    const auto second = rwn::transport::pairing_id(host_service_tests::tag(2));
+
+    auto state = client.list();
+    RWN_CHECK(state.has_value());
+    RWN_CHECK(state->service_installed && state->service_running && state->hosting && state->audio);
+    RWN_CHECK(state->device_code == "7F3A-91C2");
+    RWN_CHECK(state->devices.size() == 2U);
+    RWN_CHECK(state->devices[0].name == "Office \"PC\"" && state->devices[0].tag == host_service_tests::tag(1));
+    RWN_CHECK(state->devices[1].always_accept && !state->devices[1].allow_input && state->devices[1].allow_audio);
+
+    // Changes go out as the Plan 1 commands; the reply decides.
+    RWN_CHECK(client.set(first, "always_accept", true));
+    RWN_CHECK(client.set(first, "allow_audio", true));
+    RWN_CHECK(client.rename(first, "Front desk"));
+    RWN_CHECK(client.hosting(false));
+    RWN_CHECK(client.audio(false));
+    state = client.list();
+    RWN_CHECK(state && !state->hosting && !state->audio && state->devices[0].always_accept &&
+              state->devices[0].allow_audio && state->devices[0].name == "Front desk");
+    RWN_CHECK(client.remove(second));
+    RWN_CHECK(!client.remove(second));  // "error: no such device"
+    RWN_CHECK(client.list()->devices.size() == 1U);
+    RWN_CHECK(std::ranges::count(sent, "set " + first + " always_accept 1") == 1);
+    RWN_CHECK(std::ranges::count(sent, std::string("audio 0")) == 1 &&
+              std::ranges::count(sent, std::string("hosting 0")) == 1);
+
+    // Refused before anything is sent.
+    sent.clear();
+    RWN_CHECK(!client.set(first.substr(1), "always_accept", true));
+    RWN_CHECK(!client.set(std::string(24, 'G'), "always_accept", true));
+    RWN_CHECK(!client.set(first, "admin", true));
+    RWN_CHECK(!client.set(first + " ", "always_accept", true));
+    RWN_CHECK(!client.rename(first, ""));
+    RWN_CHECK(!client.rename(first, std::string(65, 'n')));
+    RWN_CHECK(!client.rename(first, "bad\nname"));
+    RWN_CHECK(!client.rename(first, "\xE2\x80\xAE" "evil"));
+    RWN_CHECK(!client.remove("list"));
+    RWN_CHECK(sent.empty());
+
+    // A reply over 64 KiB is rejected whole, as is anything not exact.
+    const auto oversize = "[" + std::string(rwn::app::maximum_host_admin_reply_bytes, ' ') + "]";
+    RWN_CHECK(oversize.size() > rwn::app::maximum_host_admin_reply_bytes);
+    RWN_CHECK(!rwn::app::parse_host_device_list(oversize));
+    override_reply = [&](const std::string_view command) -> std::optional<std::string> {
+        if (command == "list") return oversize;
+        return std::nullopt;
+    };
+    RWN_CHECK(!client.list().has_value());
+    // The pipe's own cap: the transport throws std::length_error.
+    override_reply = [&](const std::string_view command) -> std::optional<std::string> {
+        if (command == "list") throw std::length_error("message over the cap");
+        return std::nullopt;
+    };
+    RWN_CHECK(!client.list().has_value());
+    const auto device_json = [&](const std::string_view name, const std::string_view extra) {
+        return std::string(R"({"id":")") + first + R"(","name":")" + std::string(name) +
+               R"(","always_accept":false,"allow_input":true,"allow_audio":false)" + std::string(extra) + "}";
+    };
+    for (const auto& bad : std::vector<std::string>{
+             "", "error: the trusted devices could not be read or written", "[", "[]x", "{}", "null",
+             "[" + device_json("A", "") + "]",
+             "[" + device_json("A", R"(,"paired_at":1,"key":"x")") + "]",
+             "[" + device_json(R"(\u202eA)", R"(,"paired_at":1)") + "]",
+             "[" + device_json("A", R"(,"paired_at":1)") + "," + device_json("B", R"(,"paired_at":1)") + "]"}) {
+        RWN_CHECK(!rwn::app::parse_host_device_list(bad));
+        override_reply = [&](const std::string_view command) -> std::optional<std::string> {
+            if (command == "list") return bad;
+            return std::nullopt;
+        };
+        RWN_CHECK(!client.list().has_value());
+    }
+    RWN_CHECK(rwn::app::parse_host_device_list("[]") && rwn::app::parse_host_device_list("[]")->empty());
+    for (const auto* bad : {"", "2", "1 ", " 1", "true", "ok", "error: x"})
+        RWN_CHECK(!rwn::app::parse_host_flag(bad));
+    RWN_CHECK(rwn::app::parse_host_flag("1") == true && rwn::app::parse_host_flag("0") == false);
+    for (const auto* bad : {"", "7f3a91c", "7f3a91c2d", "7F3A91C2", "7f3a91cg", "7f3a91c2\n", "error: x"})
+        RWN_CHECK(!rwn::app::parse_device_code(bad));
+    RWN_CHECK(rwn::app::parse_device_code("0a1b2c3d") == std::string("0A1B-2C3D"));
+    // A code the service cannot give leaves the code empty, nothing else.
+    override_reply = [&](const std::string_view command) -> std::optional<std::string> {
+        if (command == "code") return std::string("error: unknown command");
+        return std::nullopt;
+    };
+    state = client.list();
+    RWN_CHECK(state && state->service_running && state->device_code.empty() && state->devices.size() == 1U);
+    // A change the service refuses is false.
+    override_reply = [&](const std::string_view command) -> std::optional<std::string> {
+        if (command.starts_with("set ")) return std::string("error: the trusted devices could not be read or written");
+        return std::nullopt;
+    };
+    RWN_CHECK(!client.set(first, "allow_input", false));
+    override_reply = {};
+
+    // Not running, not installed: the state says so, no device is invented.
+    reachable = false;
+    state = client.list();
+    RWN_CHECK(state && state->service_installed && !state->service_running && state->devices.empty());
+    RWN_CHECK(!client.hosting(true));
+    status = ServiceStatus::stopped;
+    sent.clear();
+    state = client.list();
+    RWN_CHECK(state && state->service_installed && !state->service_running && sent.empty());
+    status = ServiceStatus::missing;
+    state = client.list();
+    RWN_CHECK(state && !state->service_installed && !state->service_running && state->devices.empty() && sent.empty());
 }
 
 // M3: a pairing being promoted holds hosts.json; anything else in the
@@ -7585,6 +7726,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);
+    runner.run("trust registry audio round-trips", host_service_tests::trust_registry_audio_round_trips);
     runner.run("helper wire round-trips and is strict", host_service_tests::helper_wire_round_trips_and_is_strict);
     runner.run("service core decides from the registry and logs each step",
                host_service_tests::service_core_decides_from_the_registry_and_logs_each_step);
@@ -7613,6 +7755,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("helper failures report once per run", host_service_tests::helper_failures_report_once_per_run);
     runner.run("service start forgets unlisted pairings",
                host_service_tests::service_start_forgets_unlisted_pairings);
+    runner.run("service core audio and code commands", host_service_tests::service_core_audio_and_code_commands);
     runner.run("visual session end round-trips and rejects unknown reason",
                visual_session_end_round_trips_and_rejects_unknown_reason);
     runner.run("viewer reconnects only after ordinary session ends",
@@ -7645,6 +7788,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("pairing address refuses outside the admissible ranges",
                pairing_address_refuses_outside_admissible_ranges);
     runner.run("promote paired host waits for the hosts.json lock", promote_paired_host_waits_for_the_hosts_file_lock);
+    runner.run("host admin client parses list and rejects oversize", host_admin_client_parses_list_and_rejects_oversize);
     runner.run("connect first route retries only before the host is verified",
                connect_first_route_retries_only_before_the_host_is_verified);
     runner.run("connect first route reports a changed identity", connect_first_route_reports_a_changed_identity);
