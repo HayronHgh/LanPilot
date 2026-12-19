@@ -91,7 +91,9 @@ if(Test-Path -LiteralPath (Join-Path $DataRoot 'maintenance\hold')){
     Reject {Invoke-LanPilotProgramUpdate $source $install $data -Activate {throw 'Synthetic binding repair failure'}}
     Check ((Get-Item -LiteralPath $viewer).LastWriteTimeUtc -eq $firstTime) 'Failed binding repair rewrote runtime'
     Same-Hash $profile $profileHash;Same-Hash $identity $identityHash
-    Launch @('--data-root',$data)
+    # The default action now opens the app (launcher_app_route_workflow.ps1); the
+    # bootstrap's normal launch and startup recovery stay reachable through --connection.
+    Launch @('--connection','configure','--data-root',$data)
     $receipt=Get-Content -Raw -LiteralPath (Join-Path $data 'maintenance\normal-launch.json')|ConvertFrom-Json
     Check ($receipt.version -eq 'version-one:rwn-viewer.exe' -and $receipt.console -eq 0 -and $receipt.connection -eq 'configure') 'Ordinary native launch failed or opened console'
     Check (($receipt.startupFlags -band 1) -eq 0) 'Ordinary GUI launch inherits STARTF_USESHOWWINDOW and hides its first window'
@@ -157,7 +159,7 @@ Invoke-LanPilotProgramUpdate $Package $Install $Data -Activate {
     }
     $child.Kill();$child.WaitForExit();$child.Dispose();$child=$null
     Check ([IO.File]::ReadAllText($viewer) -eq 'version-three') 'Interruption was not after activation'
-    Launch @('--data-root',$data)
+    Launch @('--connection','configure','--data-root',$data)
     $receipt=Get-Content -Raw -LiteralPath (Join-Path $data 'maintenance\normal-launch.json')|ConvertFrom-Json
     Check ($receipt.version -eq 'version-two' -and $receipt.console -eq 0) 'Normal launch failed to restore and launch prior runtime'
     Same-Hash $viewer $currentHash
@@ -171,7 +173,7 @@ Invoke-LanPilotProgramUpdate $Package $Install $Data -Activate {
             [IO.File]::WriteAllText((Join-Path $runtime 'Start-LanPilot.ps1'),"throw 'MUST NOT EXECUTE'")
         }
         Journal ([ordered]@{schema=2;phase=$phase;installRoot=$install;stage=$stage;previous=$previous;beforeHashes=$inventory;afterHashes=(Get-LanPilotProgramHashes $source)})
-        Launch @('--data-root',$data);Same-Hash $viewer $currentHash
+        Launch @('--connection','configure','--data-root',$data);Same-Hash $viewer $currentHash
         Check (-not (Test-Path -LiteralPath $stage)) 'Interrupted stage remained active'
     }
     Same-Hash (Join-Path $install 'LanPilot.exe') $anchor

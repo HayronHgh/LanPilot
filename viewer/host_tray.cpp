@@ -1,6 +1,7 @@
 // The user's tray for the unattended host: consent prompts and the "being
 // controlled" bar, fed by the SYSTEM helper over the consent pipe. Plain
-// Win32; Plan 2 restyles it and moves it into the app process.
+// Win32, running on the LanPilot app's UI thread (EmbeddedHostTray); the
+// secure pipe probe runs the same Tray with its own message loop.
 //
 // Focus rules (R7.4): both windows are WS_EX_NOACTIVATE | WS_EX_TOPMOST |
 // WS_EX_TOOLWINDOW, are shown with SWP_SHOWWINDOW | SWP_NOACTIVATE (the
@@ -18,6 +19,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -64,6 +67,8 @@ struct TrayOptions {
     // A pairing comparison (request.pairing) counts down this instead.
     std::chrono::seconds pairing_countdown{host::pairing_prompt_timeout};
     bool register_startup{};
+    // The app's tray icon: a session started (device name) or ended.
+    std::function<void(bool, std::wstring_view)> on_session;
 };
 
 enum class Hit { none, accept, decline, always_accept, disconnect };
@@ -135,12 +140,36 @@ RECT elapsed_rect(const RECT client, const UINT dpi) {
     return path;
 }
 
-// R7.7: HKCU only, value exactly "<this executable>" --tray. During
-// development and until Plan 2 that executable is rwn-viewer.exe; Plan 2
-// points the value at "<install>\LanPilot.exe" --tray. Failure only means no
-// start at sign-in, so it is not fatal.
+// An installed app runs as <install>\runtime\rwn-viewer.exe, where
+// <install> is a directory named LanPilot holding LanPilot.exe; sign-in then
+// goes through that stable launcher (its startup check runs first). Outside
+// an installation (a development build) it is this executable itself. Any
+// link or junction on the way disqualifies the launcher.
+[[nodiscard]] std::wstring startup_executable() {
+    auto executable = own_executable();
+    if (executable.empty()) return {};
+    namespace fs = std::filesystem;
+    const fs::path self(executable);
+    const auto runtime = self.parent_path();
+    const auto install = runtime.parent_path();
+    if (_wcsicmp(runtime.filename().c_str(), L"runtime") != 0 || _wcsicmp(install.filename().c_str(), L"LanPilot") != 0)
+        return executable;
+    const auto launcher = install / L"LanPilot.exe";
+    for (auto path = launcher; !path.empty(); path = path.parent_path()) {
+        const auto attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (path == launcher && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0))
+            return executable;
+        if (path.parent_path() == path) break;
+    }
+    return launcher.wstring();
+}
+
+// R7.7: HKCU only, value exactly "<executable>" --tray: "<install>\LanPilot.exe"
+// when installed (Global Constraint "Startup"), else this executable. Failure
+// only means no start at sign-in, so it is not fatal.
 void register_startup() {
-    const auto executable = own_executable();
+    const auto executable = startup_executable();
     if (executable.empty() || executable.find(L'"') != std::wstring::npos) return;
     const auto value = L"\"" + executable + L"\" --tray";
     HKEY key{};
@@ -211,44 +240,67 @@ public:
     Tray(const Tray&) = delete;
     Tray& operator=(const Tray&) = delete;
 
+    ~Tray() { stop(); }
+
+    // Standalone (the fixture): its own message loop until WM_QUIT.
     int run() {
-        const auto instance = GetModuleHandleW(nullptr);
-        if (!register_class(instance, message_class, &Tray::message_procedure) ||
-            !register_class(instance, host_tray_prompt_class, &Tray::prompt_procedure) ||
-            !register_class(instance, host_tray_bar_class, &Tray::bar_procedure))
-            return 1;
-        messages_ = CreateWindowExW(0, message_class, L"LanPilot", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
-        if (!messages_) return 1;
-        stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!stop_) {
-            DestroyWindow(messages_);
-            return 1;
-        }
-        try {
-            worker_ = std::thread([this] { work(); });
-        } catch (const std::system_error&) {
-            CloseHandle(stop_);
-            DestroyWindow(messages_);
-            return 1;
-        }
+        if (!start()) return 1;
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        const auto exit_code = static_cast<int>(message.wParam);
+        stop();
+        return static_cast<int>(message.wParam);
+    }
+
+    // Creates the message window and starts the pipe worker; the windows are
+    // then served by whatever message loop runs on this thread.
+    bool start() {
+        const auto instance = GetModuleHandleW(nullptr);
+        if (!register_class(instance, message_class, &Tray::message_procedure) ||
+            !register_class(instance, host_tray_prompt_class, &Tray::prompt_procedure) ||
+            !register_class(instance, host_tray_bar_class, &Tray::bar_procedure))
+            return false;
+        messages_ = CreateWindowExW(0, message_class, L"LanPilot", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
+        if (!messages_) return false;
+        stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stop_) {
+            DestroyWindow(messages_);
+            messages_ = nullptr;
+            return false;
+        }
+        try {
+            worker_ = std::thread([this] { work(); });
+        } catch (const std::system_error&) {
+            CloseHandle(stop_);
+            stop_ = nullptr;
+            DestroyWindow(messages_);
+            messages_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    // On the thread that called start(). Idempotent.
+    void stop() {
+        if (!messages_) return;
+        // The app is going away: its tray icon no longer listens.
+        options_.on_session = nullptr;
         SetEvent(stop_);
-        worker_.join();
+        if (worker_.joinable()) worker_.join();
         // The worker has stopped, so nothing more is posted. Free the frames
         // it posted that were never dispatched, before destroying the window
         // discards them from the queue.
+        MSG message{};
         while (PeekMessageW(&message, messages_, frame_message, frame_message, PM_REMOVE))
             delete reinterpret_cast<Posted*>(message.lParam);
         if (prompt_) DestroyWindow(prompt_->window);
         if (bar_) DestroyWindow(bar_->window);
         DestroyWindow(messages_);
+        messages_ = nullptr;
         CloseHandle(stop_);
-        return exit_code;
+        stop_ = nullptr;
     }
 
 private:
@@ -371,6 +423,11 @@ private:
     }
 
     // ---- UI thread ---------------------------------------------------------
+
+    // The app's tray icon follows the bar: shown = a session runs.
+    void notify_session(const bool controlled, const std::wstring_view name) const {
+        if (options_.on_session) options_.on_session(controlled, name);
+    }
 
     static LRESULT CALLBACK message_procedure(const HWND window, const UINT message, const WPARAM wparam,
                                               const LPARAM lparam) {
@@ -638,6 +695,7 @@ private:
             bar_->generation = generation;
             bar_->started = Clock::now();
             InvalidateRect(bar_->window, nullptr, FALSE);
+            notify_session(true, bar_->name);
             return;
         }
         const auto work = work_area_at_cursor();
@@ -657,6 +715,7 @@ private:
         const auto height = px(bar_height, dpi);
         SetTimer(window, elapsed_timer, 1000, nullptr);
         show_overlay(window, work.left + (work.right - work.left - width) / 2, work.top + px(8, dpi), width, height);
+        notify_session(true, bar_->name);
     }
 
     void paint_bar(const HDC dc) const {
@@ -750,6 +809,7 @@ private:
         case WM_NCDESTROY:
             bar.fonts.release();
             tray->bar_.reset();
+            tray->notify_session(false, {});
             return DefWindowProcW(window, message, wparam, lparam);
         default:
             return DefWindowProcW(window, message, wparam, lparam);
@@ -767,6 +827,8 @@ private:
     std::uint64_t generation_{};
 };
 
+#if defined(LANPILOT_TEST_FIXTURES)
+// The standalone tray of the secure pipe probe: its own message loop.
 int run_tray(TrayOptions options) {
     if (!interactive_user()) return 1;
     static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
@@ -790,23 +852,59 @@ int run_tray(TrayOptions options) {
     CloseHandle(mutex);
     return result;
 }
+#endif
 
 }  // namespace
 
-int run_host_tray() {
+bool host_tray_session_allowed() { return interactive_user(); }
+
+struct EmbeddedHostTray::Impl {
+    HANDLE mutex{};
+    std::unique_ptr<Tray> tray;
+};
+
+EmbeddedHostTray::EmbeddedHostTray(SessionObserver observer) : impl_(std::make_unique<Impl>()) {
+    if (!interactive_user()) return;
     DWORD session{};
-    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return 1;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return;
+    // R7.6: one tray per session. A mutex that cannot be created (for
+    // example squatted with a hostile DACL) also stops this tray: no tray
+    // means the helper rejects, which fails closed.
+    const auto mutex = CreateMutexW(nullptr, FALSE, tray_mutex_name);
+    if (!mutex) return;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);
+        return;
+    }
+    impl_->mutex = mutex;
+    register_startup();
     try {
-        return run_tray({.pipe_name = win::consent_pipe_name(session),
-                         .mutex_name = tray_mutex_name,
-                         .server = win::consent_server_expectation(),
-                         .countdown = host::consent_prompt_timeout,
-                         .pairing_countdown = host::pairing_prompt_timeout,
-                         .register_startup = true});
+        auto tray = std::make_unique<Tray>(TrayOptions{.pipe_name = win::consent_pipe_name(session),
+                                                       .mutex_name = tray_mutex_name,
+                                                       .server = win::consent_server_expectation(),
+                                                       .countdown = host::consent_prompt_timeout,
+                                                       .pairing_countdown = host::pairing_prompt_timeout,
+                                                       .register_startup = true,
+                                                       .on_session = std::move(observer)});
+        if (tray->start()) impl_->tray = std::move(tray);
     } catch (const std::exception&) {
-        return 1;
+        impl_->tray.reset();
+    }
+    if (!impl_->tray) {
+        CloseHandle(impl_->mutex);
+        impl_->mutex = nullptr;
     }
 }
+
+EmbeddedHostTray::~EmbeddedHostTray() {
+    if (impl_->tray) {
+        impl_->tray->stop();
+        impl_->tray.reset();
+    }
+    if (impl_->mutex) CloseHandle(impl_->mutex);
+}
+
+bool EmbeddedHostTray::running() const { return impl_->tray != nullptr; }
 
 #if defined(LANPILOT_TEST_FIXTURES)
 int run_host_tray_fixture(const HostTrayFixture& fixture) {
@@ -815,7 +913,8 @@ int run_host_tray_fixture(const HostTrayFixture& fixture) {
                      .server = fixture.server,
                      .countdown = fixture.countdown,
                      .pairing_countdown = fixture.pairing_countdown,
-                     .register_startup = false});
+                     .register_startup = false,
+                     .on_session = {}});
 }
 
 POINT host_tray_fixture_point(const HWND window, const HostTrayTarget target) {

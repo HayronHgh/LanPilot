@@ -32,6 +32,13 @@ enum class Str : std::uint16_t {
     pairing_match,
     pairing_cancel,
     tray_quit,
+    app_title,
+    tray_open,
+    status_online,
+    status_offline,
+    status_error,
+    status_nearby,
+    devices_empty,
     count_
 };
 
@@ -67,6 +74,13 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::pairing_match, L"相符，配對", L"Match, pair"},
     {Str::pairing_cancel, L"取消", L"Cancel"},
     {Str::tray_quit, L"結束 LanPilot", L"Quit LanPilot"},
+    {Str::app_title, L"LanPilot", L"LanPilot"},
+    {Str::tray_open, L"開啟 LanPilot", L"Open LanPilot"},
+    {Str::status_online, L"線上", L"Online"},
+    {Str::status_offline, L"離線", L"Offline"},
+    {Str::status_error, L"錯誤", L"Error"},
+    {Str::status_nearby, L"附近", L"Nearby"},
+    {Str::devices_empty, L"還沒有裝置", L"No devices yet"},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

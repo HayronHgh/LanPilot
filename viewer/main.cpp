@@ -7,7 +7,7 @@
 #include "d3d11_renderer.hpp"
 #include "tls_preview.hpp"
 #include "connection_startup.hpp"
-#include "host_tray.hpp"
+#include "app_window.hpp"
 #include "pairing_client.hpp"
 #include "ui/ui_kit.hpp"
 #include "rwn/platform/windows/enrollment_status.hpp"
@@ -3638,7 +3638,11 @@ int check_ui_kit() {
                     case Str::add_by_address: case Str::allow_remote: case Str::trusted_devices:
                     case Str::always_accept: case Str::keyboard_mouse: case Str::sound:
                     case Str::share_system_audio: case Str::consent_always: spec = {360, 14, FW_NORMAL, 1}; break;
-                    case Str::tray_quit: spec = {240, 14, FW_NORMAL, 1}; break;
+                    case Str::tray_quit: case Str::tray_open: case Str::app_title: spec = {240, 14, FW_NORMAL, 1}; break;
+                    // Row status labels: app_window.cpp's 64 DIP status box, small (13 px) font.
+                    case Str::status_online: case Str::status_offline: case Str::status_error:
+                    case Str::status_nearby: spec = {64, 13, FW_NORMAL, 1}; break;
+                    case Str::devices_empty: spec = {360, 14, FW_NORMAL, 1}; break;
                     case Str::consent_title: value = format(key, L"DESKTOP-ABC"); spec = {360, 16, FW_SEMIBOLD, 2}; break;
                     case Str::controlled_bar: value = format(key, L"DESKTOP-ABC"); spec = {360, 14, FW_SEMIBOLD, 1}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
@@ -3743,8 +3747,13 @@ int WINAPI wWinMain(
         if(argc==2 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             LocalFree(argv);return run_pairing_client_ui(L"127.0.0.1",true);
         }
-        if(argc==2 && std::wstring_view(argv[1])==L"--tray"){
-            LocalFree(argv);return run_host_tray();
+        if(argc==2 && std::wstring_view(argv[1])==L"--check-app-layout"){
+            hidden_probe=true;LocalFree(argv);return rwn::app::check_app_layout();
+        }
+        // One LanPilot window per session; --tray (sign-in) starts hidden in the tray.
+        if(argc==2 && (std::wstring_view(argv[1])==L"--app" || std::wstring_view(argv[1])==L"--tray")){
+            const bool start_hidden=std::wstring_view(argv[1])==L"--tray";
+            LocalFree(argv);return rwn::app::run_app(start_hidden);
         }
         if(argc==3 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             const auto role=std::wstring_view(argv[2]);

@@ -1,5 +1,11 @@
 // A stable GUI-subsystem entry point. Payload updates never rename this file
 // or its bootstrap directory. No shell text, peer data or arbitrary script path.
+//
+// Default (and --tray, the sign-in Run key): the unchanged startup check
+// (bootstrap -CheckOnly: recovery and integrity) runs first; only when it
+// passes does this start <own directory>\runtime\rwn-viewer.exe with the fixed
+// argument --app or --tray (the one LanPilot window). --maintenance,
+// --check-startup and an explicit --connection keep the PowerShell bootstrap.
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -42,19 +48,21 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
     try {
         int argc{};auto** argv=CommandLineToArgvW(GetCommandLineW(),&argc);
         if(!argv)return ERROR_INVALID_PARAMETER;
-        bool check{},maintenance{},data_seen{},connection_seen{};
+        bool check{},maintenance{},tray{},data_seen{},connection_seen{};
         std::wstring data,connection=L"configure";
         bool valid=true;
         for(int i=1;i<argc;++i){
             const std::wstring flag(argv[i]);
             if(flag==L"--check-startup" && !check){check=true;quiet=true;}
             else if(flag==L"--maintenance" && !maintenance){maintenance=true;quiet=true;}
+            else if(flag==L"--tray" && !tray){tray=true;quiet=true;}
             else if(flag==L"--data-root" && !data_seen && i+1<argc){data=argv[++i];data_seen=true;}
             else if(flag==L"--connection" && !connection_seen && i+1<argc){connection=argv[++i];connection_seen=true;}
             else valid=false;
         }
         LocalFree(argv);
-        if(!valid || (check&&maintenance) || (connection!=L"configure"&&connection!=L"ssh"))return ERROR_INVALID_PARAMETER;
+        if(!valid || (check&&maintenance) || (tray&&(check||maintenance||connection_seen)) ||
+           (connection!=L"configure"&&connection!=L"ssh"))return ERROR_INVALID_PARAMETER;
         if(data.empty()){
             PWSTR known{};
             if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DEFAULT,nullptr,&known)))return ERROR_PATH_NOT_FOUND;
@@ -73,12 +81,14 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         const auto host=std::wstring(system)+L"\\WindowsPowerShell\\v1.0\\powershell.exe";
         auto command=quote(host)+L" -NoProfile -STA -ExecutionPolicy Bypass -File "+quote(script.wstring())+
             L" -DataRoot "+quote(data)+L" -Connection "+quote(connection);
-        if(check)command+=L" -CheckOnly";
+        // The app opens only after the same check --check-startup runs.
+        const bool app=!check && !maintenance && !connection_seen;
+        if(check || app)command+=L" -CheckOnly";
         if(maintenance)command+=L" -Maintenance";
         STARTUPINFOW startup{};startup.cb=sizeof(startup);
         // CREATE_NO_WINDOW hides the console. SW_HIDE also suppresses the first
         // WinForms dialog, so reserve that flag for noninteractive operations.
-        if(quiet){startup.dwFlags=STARTF_USESHOWWINDOW;startup.wShowWindow=SW_HIDE;}
+        if(quiet || app){startup.dwFlags=STARTF_USESHOWWINDOW;startup.wShowWindow=SW_HIDE;}
         PROCESS_INFORMATION process{};
         HANDLE job{};
         if(maintenance){
@@ -106,7 +116,21 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         if(wait==WAIT_OBJECT_0){if(!GetExitCodeProcess(process.hProcess,&result))result=GetLastError();}
         else if(job)TerminateJobObject(job,ERROR_TIMEOUT);
         CloseHandle(process.hProcess);if(job)CloseHandle(job);
-        return static_cast<int>(result);
+        if(!app)return static_cast<int>(result);
+        if(result!=0)throw std::runtime_error("startup check failed");
+        const auto runtime=root/L"runtime";
+        const auto viewer=runtime/L"rwn-viewer.exe";
+        if(!unlinked_file(viewer))throw std::runtime_error("runtime unavailable");
+        auto app_command=quote(viewer.wstring())+(tray?L" --tray":L" --app");
+        // No STARTF_USESHOWWINDOW: the app decides itself whether it shows.
+        STARTUPINFOW app_startup{};app_startup.cb=sizeof(app_startup);
+        PROCESS_INFORMATION app_process{};
+        if(!CreateProcessW(viewer.c_str(),app_command.data(),nullptr,nullptr,FALSE,0,nullptr,runtime.c_str(),
+            &app_startup,&app_process))throw std::runtime_error("start app failed");
+        // A second app instance passes the foreground on to the running window.
+        AllowSetForegroundWindow(app_process.dwProcessId);
+        CloseHandle(app_process.hThread);CloseHandle(app_process.hProcess);
+        return 0;
     }catch(...){
         if(!quiet)MessageBoxW(nullptr,L"LanPilot could not start. Its installed bootstrap is missing or unavailable. Your saved connection and identity were not replaced.",L"LanPilot",MB_OK|MB_ICONERROR);
         return ERROR_FILE_NOT_FOUND;

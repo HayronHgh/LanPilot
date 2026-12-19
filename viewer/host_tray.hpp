@@ -1,14 +1,43 @@
 #pragma once
 
-// `rwn-viewer.exe --tray`: the signed-in user's side of the consent pipe.
-// Runs only as an interactive user (never as SYSTEM or a service account,
-// never in session 0), once per session (Local\LanPilot.Tray), registers
+// The signed-in user's side of the consent pipe, inside the LanPilot app
+// process (`rwn-viewer.exe --app` / `--tray`, viewer/app_window.hpp). Runs
+// only as an interactive user (never as SYSTEM or a service account, never
+// in session 0), once per session (Local\LanPilot.Tray), registers
 // HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LanPilot =
-// "<this executable>" --tray, and connects to
-// \\.\pipe\LanPilot.Consent.<own session id>. It shows prompts only for a
-// pipe served by rwn-desktop-agent.exe from its own directory running as
-// SYSTEM. Returns 0 when another tray already runs in this session.
-int run_host_tray();
+// "<install>\LanPilot.exe" --tray (or "<this executable>" --tray outside an
+// installation), and connects to \\.\pipe\LanPilot.Consent.<own session id>.
+// It shows prompts only for a pipe served by rwn-desktop-agent.exe from its
+// own directory running as SYSTEM.
+#include <windows.h>
+
+#include <functional>
+#include <memory>
+#include <string_view>
+
+// False for SYSTEM, LocalService, NetworkService and session 0: no UI there.
+[[nodiscard]] bool host_tray_session_allowed();
+
+// The consent client running on the calling thread's message loop: the
+// same pipe worker, server check, prompt and bar as Plan 1's standalone
+// tray. `observer` hears when a remote session starts (with the device
+// name) and ends, on the UI thread. Destroying it stops the worker; an open
+// prompt closes unanswered, which the helper counts as a reject.
+class EmbeddedHostTray {
+public:
+    using SessionObserver = std::function<void(bool controlled, std::wstring_view device_name)>;
+    explicit EmbeddedHostTray(SessionObserver observer);
+    ~EmbeddedHostTray();
+    EmbeddedHostTray(const EmbeddedHostTray&) = delete;
+    EmbeddedHostTray& operator=(const EmbeddedHostTray&) = delete;
+    // False when this session is not allowed, another tray already holds
+    // Local\LanPilot.Tray, or the client could not start.
+    [[nodiscard]] bool running() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // Window classes of the consent prompt and the "being controlled" bar.
 inline constexpr wchar_t host_tray_prompt_class[] = L"LanPilot.ConsentPrompt.v1";
