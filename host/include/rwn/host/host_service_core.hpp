@@ -68,6 +68,7 @@ using HostEventSink = std::function<void(HostEvent event, std::string_view devic
 //   remember_always_accept (9)  tag[12]
 //   pairing_begin (10)          ipv4[4]
 //   pairing_end (11)            ipv4[4] | u8 approved
+//   renewal_failed (13)         tag[12]
 // Reply payload: empty, or one byte (decide: the Admission; expired,
 // remember_always_accept, pairing_begin, secure_attention: 0 or 1).
 inline constexpr std::size_t maximum_helper_frame_bytes = 512;
@@ -97,11 +98,15 @@ enum class HelperOp : std::uint8_t {
     pairing_begin = 10,
     pairing_end = 11,
     secure_attention = 12,
+    // Final review I2: a device's pairing credentials could not be renewed
+    // (sent once per failure run; the helper retries on its own).
+    renewal_failed = 13,
 };
 
 struct HelperRequest {
     HelperOp op{HelperOp::activity};
-    transport::PairingTag tag{};          // decide, consent, session_start, remember_always_accept
+    transport::PairingTag tag{};          // decide, consent, session_start, remember_always_accept,
+                                          // renewal_failed
     bool flag{};                          // decide: tray; pairing_end: approved
     ConsentOutcome consent{ConsentOutcome::accepted};  // consent
     EndReason reason{EndReason::idle};    // session_end
@@ -200,6 +205,9 @@ public:
     // active and its device (in the registry now) allows input, and at most
     // once per second.
     [[nodiscard]] bool secure_attention(time_point now);
+    // I2: logs one service_warning naming the device (a fixed text, never
+    // the error). Throws std::runtime_error for a device not listed.
+    void renewal_failed(const transport::PairingTag& tag);
     // The helper went away (exit, restart, broken pipe): an active session
     // is an unexpected drop (its grace is kept) and an in-flight pairing
     // ends without a cooldown.
@@ -297,6 +305,20 @@ class HelperBackoff {
 public:
     static constexpr std::chrono::seconds first{1};
     static constexpr std::chrono::seconds maximum{30};
+    [[nodiscard]] std::chrono::seconds next() noexcept;
+    void reset() noexcept { next_ = first; }
+
+private:
+    std::chrono::seconds next_{first};
+};
+
+// Final review I2: the helper's next reload after a pairing's credentials
+// could not be renewed: 30 s, doubling to 5 min (the hourly reload
+// otherwise). reset() once every pairing renews.
+class RenewalBackoff {
+public:
+    static constexpr std::chrono::seconds first{30};
+    static constexpr std::chrono::seconds maximum{300};
     [[nodiscard]] std::chrono::seconds next() noexcept;
     void reset() noexcept { next_ = first; }
 

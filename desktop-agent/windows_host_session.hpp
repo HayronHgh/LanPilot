@@ -102,6 +102,9 @@ public:
     virtual void pairing_end(host::PairingGate::Source source, bool approved) = 0;
     // Ctrl+Alt+Del for the active input session; true when it was sent.
     [[nodiscard]] virtual bool secure_attention() = 0;
+    // I2: a device's credentials could not be renewed (its first failure in
+    // a run); the service logs a warning naming the device.
+    virtual void renewal_failed(const transport::PairingTag& tag) = 0;
 };
 
 namespace detail {
@@ -133,6 +136,7 @@ public:
     }
     // No service in process: never sent.
     bool secure_attention() override { return core_.secure_attention(Clock::now()); }
+    void renewal_failed(const transport::PairingTag& tag) override { core_.renewal_failed(tag); }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -189,6 +193,9 @@ public:
         static_cast<void>(call({.op = host::HelperOp::pairing_end, .flag = approved, .source = source}, false));
     }
     bool secure_attention() override { return flag(call({.op = host::HelperOp::secure_attention}, true)); }
+    void renewal_failed(const transport::PairingTag& tag) override {
+        static_cast<void>(call({.op = host::HelperOp::renewal_failed, .tag = tag}, false));
+    }
 
 private:
     [[noreturn]] void fail(const char* what) {
@@ -999,8 +1006,7 @@ public:
                 }
             }
             auto registry_bytes = registry_snapshot();
-            reload();
-            auto next_reload = std::chrono::steady_clock::now() + 1h;
+            auto next_reload = std::chrono::steady_clock::now() + reload_delay(reload());
             if (broker_) consent_thread_ = std::jthread([this] { broker_->run(stop_.token()); });
             desktop_thread_ = std::jthread([this] { accept_desktop(); });
             pairing_thread_ = std::jthread([this] { accept_pairing_port(); });
@@ -1018,12 +1024,12 @@ public:
                 }
                 if (stop_.token().stop_requested()) break;
                 // Hot reload: the registry file changed (a device paired,
-                // removed or edited), or an hour passed (credential renewal).
+                // removed or edited), or an hour passed (credential renewal),
+                // or sooner after a failure (I2: 30 s, backing off to 5 min).
                 auto bytes = registry_snapshot();
                 if (requested || bytes != registry_bytes || std::chrono::steady_clock::now() >= next_reload) {
                     registry_bytes = std::move(bytes);
-                    reload();
-                    next_reload = std::chrono::steady_clock::now() + 1h;
+                    next_reload = std::chrono::steady_clock::now() + reload_delay(reload());
                 }
             }
         } catch (...) {
@@ -1177,8 +1183,9 @@ private:
     // briefly unavailable) keeps what it was served with, or is left out if
     // it never was. One whose pairing fails an integrity check
     // (PairingIntegrityError) is not served at all. The others are served
-    // either way.
-    void reload() {
+    // either way. True when something failed (the registry, or a pairing's
+    // renewal), so the next reload comes sooner (reload_delay).
+    bool reload() {
         std::lock_guard serial(reload_mutex_);
         std::vector<host::TrustedDevice> devices;
         std::string failure;
@@ -1238,6 +1245,17 @@ private:
                 credentials.push_back(served.back().credentials);
             }
         }
+        // I2: a device's first failure in a run is reported to the service
+        // (a warning naming the device; never the error text).
+        for (const auto& entry : failures) {
+            if (renewal_failures_.contains(entry.first)) continue;
+            try {
+                policy_->renewal_failed(entry.first);
+            } catch (const std::exception&) {
+                // Logged above; the retry does not depend on the warning.
+            }
+        }
+        const bool failed = !failures.empty() || !failure.empty();
         renewal_failures_ = std::move(failures);
         try {
             listener_->update_credentials(std::move(credentials));
@@ -1252,6 +1270,17 @@ private:
             served_ = std::move(served);
         }
         if (settings_.reloaded) settings_.reloaded(count);
+        return failed;
+    }
+
+    // The wait before the next reload: an hour, or after a failure 30 s,
+    // doubling to 5 min while it keeps failing.
+    [[nodiscard]] std::chrono::seconds reload_delay(const bool failed) noexcept {
+        if (!failed) {
+            renewal_backoff_.reset();
+            return std::chrono::hours{1};
+        }
+        return renewal_backoff_.next();
     }
 
     void request_reload() {
@@ -1819,6 +1848,7 @@ private:
     std::mutex reload_mutex_;
     std::string registry_failure_;
     std::map<transport::PairingTag, std::string> renewal_failures_;  // under reload_mutex_
+    host::RenewalBackoff renewal_backoff_;  // the run loop's only
     std::mutex reload_signal_mutex_;
     std::condition_variable reload_signal_;
     bool reload_requested_{};

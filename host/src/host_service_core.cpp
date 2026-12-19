@@ -191,6 +191,7 @@ std::vector<std::byte> encode_helper_request(const HelperRequest& request) {
             break;
         case HelperOp::session_start:
         case HelperOp::remember_always_accept:
+        case HelperOp::renewal_failed:
             out.raw(request.tag);
             break;
         case HelperOp::activity:
@@ -232,7 +233,7 @@ std::vector<std::byte> encode_helper_request(const HelperRequest& request) {
 HelperRequest decode_helper_request(const std::span<const std::byte> frame) {
     Reader in(frame);
     const auto op = in.kind();
-    if (op < static_cast<std::uint8_t>(HelperOp::decide) || op > static_cast<std::uint8_t>(HelperOp::secure_attention))
+    if (op < static_cast<std::uint8_t>(HelperOp::decide) || op > static_cast<std::uint8_t>(HelperOp::renewal_failed))
         malformed("helper op");
     HelperRequest request;
     request.op = static_cast<HelperOp>(op);
@@ -250,6 +251,7 @@ HelperRequest decode_helper_request(const std::span<const std::byte> frame) {
         }
         case HelperOp::session_start:
         case HelperOp::remember_always_accept:
+        case HelperOp::renewal_failed:
             in.raw(request.tag);
             break;
         case HelperOp::activity:
@@ -473,6 +475,14 @@ bool HostServiceCore::secure_attention(const time_point now) {
     return true;
 }
 
+void HostServiceCore::renewal_failed(const transport::PairingTag& tag) {
+    std::lock_guard lock(mutex_);
+    const auto registry = load();
+    const auto* device = registry.find_by_tag(tag);
+    if (!device) throw std::runtime_error("device is no longer trusted");
+    emit(HostEvent::service_warning, device->name, "its pairing credentials could not be renewed; retrying");
+}
+
 void HostServiceCore::on_helper_lost(const time_point now) {
     std::lock_guard lock(mutex_);
     policy_.on_session_lost(now);
@@ -525,6 +535,9 @@ HelperReply HostServiceCore::handle(const HelperRequest& request, const time_poi
                 return {};
             case HelperOp::secure_attention:
                 return value(secure_attention(now));
+            case HelperOp::renewal_failed:
+                renewal_failed(request.tag);
+                return {};
         }
     } catch (const std::exception&) {
         // Reported as error below: the helper refuses.
@@ -704,6 +717,12 @@ bool should_restart_helper(const SessionEventQueue::Drained& drained, const std:
     return std::any_of(drained.events.begin(), drained.events.end(), [&](const auto& change) {
         return should_restart_helper(change.first, change.second, console_session, helper_session);
     });
+}
+
+std::chrono::seconds RenewalBackoff::next() noexcept {
+    const auto delay = next_;
+    next_ = std::min(next_ * 2, maximum);
+    return delay;
 }
 
 std::chrono::seconds HelperBackoff::next() noexcept {

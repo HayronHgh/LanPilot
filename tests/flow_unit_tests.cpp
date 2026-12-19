@@ -7355,6 +7355,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("consent outcomes are told apart", host_service_tests::consent_outcomes_are_told_apart);
     runner.run("remove forgets the pairing after revoking",
                host_service_tests::remove_forgets_the_pairing_after_revoking);
+    runner.run("renewal retry backs off to 5 min", host_service_tests::renewal_retry_backs_off_to_5min);
+    runner.run("renewal failure logs a warning", host_service_tests::renewal_failure_logs_a_warning);
     runner.run("visual session end round-trips and rejects unknown reason",
                visual_session_end_round_trips_and_rejects_unknown_reason);
     runner.run("viewer reconnects only after ordinary session ends",

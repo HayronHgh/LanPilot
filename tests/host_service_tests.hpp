@@ -180,6 +180,7 @@ inline void helper_wire_round_trips_and_is_strict() {
     requests.push_back({.op = HelperOp::pairing_begin, .source = {std::byte{192}, std::byte{168}, std::byte{1}, std::byte{9}}});
     requests.push_back({.op = HelperOp::pairing_end, .flag = true, .source = {std::byte{10}, std::byte{0}, std::byte{0}, std::byte{1}}});
     requests.push_back({.op = HelperOp::secure_attention});
+    requests.push_back({.op = HelperOp::renewal_failed, .tag = tag(7)});
     for (const auto& request : requests) {
         const auto frame = rwn::host::encode_helper_request(request);
         RWN_CHECK(frame.size() <= rwn::host::maximum_helper_frame_bytes);
@@ -205,8 +206,8 @@ inline void helper_wire_round_trips_and_is_strict() {
     bad = valid;
     bad[4] = std::byte{0};
     refused(bad, "op 0");
-    bad[4] = std::byte{13};
-    refused(bad, "op 13");
+    bad[4] = std::byte{14};
+    refused(bad, "op 14");
     bad = valid;
     bad.back() = std::byte{2};
     refused(bad, "tray flag 2");
@@ -659,6 +660,37 @@ inline void remove_forgets_the_pairing_after_revoking() {
     // An unknown id forgets nothing.
     RWN_CHECK(core.manage("remove " + second).starts_with("error: "));
     RWN_CHECK(forgotten.size() == 3U);
+}
+
+// ---- final review ---------------------------------------------------------------
+
+// I2: a pairing whose credentials could not be renewed is retried in 30 s,
+// backing off to 5 min, instead of waiting for the hourly reload.
+inline void renewal_retry_backs_off_to_5min() {
+    rwn::host::RenewalBackoff backoff;
+    std::vector<std::chrono::seconds> delays;
+    for (int i = 0; i < 7; ++i) delays.push_back(backoff.next());
+    RWN_CHECK((delays == std::vector<std::chrono::seconds>{30s, 60s, 120s, 240s, 300s, 300s, 300s}));
+    backoff.reset();
+    RWN_CHECK(backoff.next() == 30s);
+    RWN_CHECK(rwn::host::RenewalBackoff::maximum < std::chrono::hours{1});
+}
+
+// I2: the helper reports a device's first renewal failure; the service logs
+// one warning with the device's name and a fixed text (never the error,
+// which may name a path or a store). A device no longer listed logs nothing.
+inline void renewal_failure_logs_a_warning() {
+    const Directory directory("renewal-failed");
+    save(directory.file(), {device(1, "Laptop")});
+    Events events;
+    HostServiceCore core(directory.file(), {.events = events.sink(), .send_secure_attention = {}});
+    const auto reply = core.handle({.op = HelperOp::renewal_failed, .tag = tag(1)}, t0());
+    RWN_CHECK(reply.status == HelperStatus::ok);
+    RWN_CHECK(events.count(HostEvent::service_warning) == 1U);
+    RWN_CHECK(events.list.back().device == "Laptop" &&
+              events.list.back().detail == "its pairing credentials could not be renewed; retrying");
+    RWN_CHECK(core.handle({.op = HelperOp::renewal_failed, .tag = tag(2)}, t0()).status == HelperStatus::error);
+    RWN_CHECK(events.count(HostEvent::service_warning) == 1U);
 }
 
 }  // namespace host_service_tests
