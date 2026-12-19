@@ -293,9 +293,11 @@ private:
 };
 
 // Version 1 members. Later plans add top-level members (for example
-// "hosting" and "audio"): list them here and read them in parse_document.
+// "audio"): list them here and read them in parse_document. "hosting" is
+// optional; a file without it (written before the service existed) hosts.
 constexpr std::array document_members{
     Member{"version", true},
+    Member{"hosting", false},
     Member{"devices", true},
 };
 constexpr std::array device_members{
@@ -339,14 +341,22 @@ constexpr std::array device_members{
     return device;
 }
 
-[[nodiscard]] std::vector<TrustedDevice> parse_document(const std::string_view text) {
+struct Document {
+    bool hosting{true};
+    std::vector<TrustedDevice> devices;
+};
+
+[[nodiscard]] Document parse_document(const std::string_view text) {
     if (!valid_utf8(text)) invalid_file("not valid UTF-8");
     JsonReader reader(text);
-    std::vector<TrustedDevice> devices;
+    Document document;
+    auto& devices = document.devices;
     reader.object(document_members, [&](const std::string_view member) {
         if (member == "version") {
             if (reader.unsigned_integer(maximum_version_value) != document_version)
                 invalid_file("unsupported version");
+        } else if (member == "hosting") {
+            document.hosting = reader.boolean();
         } else {  // devices
             reader.array(maximum_trusted_devices, [&] {
                 auto device = read_device(reader);
@@ -359,7 +369,7 @@ constexpr std::array device_members{
         }
     });
     reader.finish();
-    return devices;
+    return document;
 }
 
 void append_json_string(std::string& out, const std::string_view value) {
@@ -384,8 +394,10 @@ void append_json_string(std::string& out, const std::string_view value) {
 
 // Compact, with no trailing whitespace, so that any truncation removes at
 // least the closing brace and the file no longer parses.
-[[nodiscard]] std::string serialize(const std::vector<TrustedDevice>& devices) {
-    std::string out = R"({"version":1,"devices":[)";
+[[nodiscard]] std::string serialize(const bool hosting, const std::vector<TrustedDevice>& devices) {
+    // "hosting" is written only when off, so a hosting registry keeps the
+    // version 1 bytes exactly.
+    std::string out = hosting ? R"({"version":1,"devices":[)" : R"({"version":1,"hosting":false,"devices":[)";
     for (std::size_t index = 0; index < devices.size(); ++index) {
         const auto& device = devices[index];
         if (index != 0) out.push_back(',');
@@ -459,7 +471,9 @@ TrustRegistry TrustRegistry::load(const std::filesystem::path& path) {
     text.resize(count);
 
     TrustRegistry registry;
-    registry.devices_ = parse_document(text);
+    auto document = parse_document(text);
+    registry.hosting_ = document.hosting;
+    registry.devices_ = std::move(document.devices);
     return registry;
 }
 
@@ -471,7 +485,7 @@ void TrustRegistry::save(const std::filesystem::path& path) const {
     for (const auto& device : devices_)
         if (!valid_device_name(device.name) || !valid_paired_at(device.paired_at))
             throw std::runtime_error("trusted device record is invalid");
-    const auto text = serialize(devices_);
+    const auto text = serialize(hosting_, devices_);
     if (text.size() > maximum_trusted_devices_file_bytes)
         throw std::runtime_error("trusted devices file would exceed 64 KiB");
     detail::replace_file_atomically(staging_path(path), path, text);
@@ -505,5 +519,9 @@ bool TrustRegistry::remove(const transport::PairingTag& tag) {
 }
 
 const std::vector<TrustedDevice>& TrustRegistry::devices() const { return devices_; }
+
+bool TrustRegistry::hosting() const { return hosting_; }
+
+void TrustRegistry::set_hosting(const bool hosting) { hosting_ = hosting; }
 
 }  // namespace rwn::host

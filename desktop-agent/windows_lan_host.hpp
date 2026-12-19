@@ -46,6 +46,13 @@ static_assert(desktop::visual_session_end_idle == static_cast<std::uint8_t>(host
 struct SessionGrants {
     bool input{};
     bool audio{};
+    // The unattended host (SYSTEM): capture and input follow the input
+    // desktop (Default, Winlogon, UAC).
+    bool follow_input_desktop{};
+    // Ctrl+Alt+Del for an input session, empty otherwise: the service decides
+    // and sends it (true) or refuses it (false). Without it, or without
+    // input, secure_attention ends the session as not granted.
+    std::function<bool()> secure_attention{};
 };
 
 // Admission of one connection: the grants to serve it with, or busy, rejected
@@ -245,7 +252,7 @@ inline host::EndReason serve_windows_lan_connection(
         return *refused;
     }
     const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    platform::windows::WindowsDesktopCaptureBackend capture;
+    platform::windows::WindowsDesktopCaptureBackend capture(session.follow_input_desktop);
     control_io.write_all(transport::encode_channel_admission({id, generation, grants}), 5s);
 
     std::unique_ptr<platform::windows::SchannelDesktopChannel> audio_channel;
@@ -314,7 +321,7 @@ inline host::EndReason serve_windows_lan_connection(
         return reason;
     };
     std::jthread reader([&](const std::stop_token stop) {
-        platform::windows::WindowsInputBackend backend(false);
+        platform::windows::WindowsInputBackend backend(false, session.follow_input_desktop);
         InputReceiver input(backend);
         const core::AuthorizationResult authorization{
             .principal_matched = true, .workspace_allowed = true,
@@ -376,6 +383,15 @@ inline host::EndReason serve_windows_lan_connection(
                     if (!interactive)
                         throw std::invalid_argument("Windows desktop input unavailable");
                     static_cast<void>(input.reconcile_keys(decode_keyboard_state(payload), local_now_us()));
+                    continue;
+                }
+                if (header.type == ReverseControlType::secure_attention) {
+                    // Ctrl+Alt+Del: only in a session that was granted input,
+                    // and only through the service (R9.3). Not activity.
+                    if (!interactive || !session.secure_attention)
+                        throw std::invalid_argument("Windows secure attention was not granted");
+                    if (!session.secure_attention())
+                        std::cerr << "Windows secure attention refused by the host service\n";
                     continue;
                 }
                 if (header.type == ReverseControlType::text_clipboard)

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <exception>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -267,6 +268,30 @@ DWORD SecurePipe::client_process_id() const {
     ULONG process{};
     if (!GetNamedPipeClientProcessId(pipe_, &process)) fail("pipe client process unavailable");
     return process;
+}
+
+PipeClientIdentity SecurePipe::client_identity() const {
+    if (!ImpersonateNamedPipeClient(pipe_)) fail("pipe client identity unavailable");
+    HANDLE raw{};
+    const bool opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw) != FALSE;
+    const auto open_error = GetLastError();
+    // Never continue as the client.
+    if (!RevertToSelf()) std::terminate();
+    if (!opened) fail("pipe client token unavailable", open_error);
+    const Handle token(raw);
+    const auto member = [&](const WELL_KNOWN_SID_TYPE type) {
+        const auto sid = OwnedSid::well_known(type);
+        BOOL is_member{};
+        if (!CheckTokenMembership(token.value, sid.get(), &is_member)) fail("pipe client groups unavailable");
+        return is_member != FALSE;
+    };
+    const auto user = token_user(token.value);
+    PipeClientIdentity identity;
+    identity.interactive = member(WinInteractiveSid);
+    identity.service_account = member(WinServiceSid) || user == OwnedSid::well_known(WinLocalSystemSid) ||
+                               user == OwnedSid::well_known(WinLocalServiceSid) ||
+                               user == OwnedSid::well_known(WinNetworkServiceSid);
+    return identity;
 }
 
 SecurePipeServer::SecurePipeServer(std::wstring name, std::vector<PSID> allowed, const std::size_t maximum_message_bytes)

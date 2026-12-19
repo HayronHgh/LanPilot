@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <span>
+#include <string>
 
 namespace rwn::platform::windows {
 
@@ -54,9 +55,25 @@ struct WindowsH264QueueDepths {
     bool d3d11_output_active{};
 };
 
+// ---- Desktop following (the SYSTEM host helper) ------------------------------
+// The name (UOI_NAME) of the calling thread's desktop, e.g. Default or Winlogon.
+[[nodiscard]] std::wstring thread_desktop_name();
+// Moves the calling thread to the input desktop when its name differs from
+// the thread's desktop. True when it moved. Throws std::system_error when
+// the input desktop cannot be opened (a process that may not use the secure
+// desktop, or during a switch) or the thread cannot move (it owns a window
+// or a hook on its desktop).
+bool follow_input_desktop();
+
 class WindowsDesktopCaptureBackend final : public desktop::CaptureBackend {
 public:
-    WindowsDesktopCaptureBackend();
+    // With follow_input_desktop, every capture first checks (at most every
+    // 100 ms) whether the input desktop changed; on a change the capturing
+    // thread moves to it and the duplication is recreated. DXGI_ERROR_ACCESS_LOST
+    // is handled the same way. A desktop other than Default (Winlogon, UAC) is
+    // captured with GDI BitBlt; on Default, GDI also bridges a duplication that
+    // cannot be recreated yet, for at most 10 s.
+    explicit WindowsDesktopCaptureBackend(bool follow_input_desktop = false);
     ~WindowsDesktopCaptureBackend() override;
     WindowsDesktopCaptureBackend(const WindowsDesktopCaptureBackend&) = delete;
     WindowsDesktopCaptureBackend& operator=(const WindowsDesktopCaptureBackend&) = delete;
@@ -101,14 +118,19 @@ private:
 
 class WindowsInputBackend final : public desktop::InputBackend {
 public:
-    explicit WindowsInputBackend(bool virtual_desktop = true) : virtual_desktop_(virtual_desktop) {}
+    // With follow_input_desktop, each event first moves the calling thread to
+    // the input desktop when that changed, so input reaches the lock screen.
+    explicit WindowsInputBackend(bool virtual_desktop = true, bool follow_input_desktop = false)
+        : virtual_desktop_(virtual_desktop), follow_(follow_input_desktop) {}
     void raw_key(std::uint32_t hid_usage, bool pressed) override;
     void text_commit(std::string_view utf8) override;
     void pointer_move(std::uint16_t normalized_x, std::uint16_t normalized_y) override;
     void pointer_button(std::uint8_t button, bool pressed) override;
     void pointer_wheel(std::int32_t delta, bool horizontal) override;
 private:
+    void prepare() const;
     bool virtual_desktop_;
+    bool follow_;
 };
 
 class WindowsClipboardBackend final : public desktop::ClipboardBackend {

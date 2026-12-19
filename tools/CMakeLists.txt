@@ -71,6 +71,11 @@ if(WIN32 OR APPLE)
     target_compile_definitions(rwn-secure-pipe-probe PRIVATE LANPILOT_TEST_FIXTURES=1)
     target_link_libraries(rwn-secure-pipe-probe
       PRIVATE rwn::platform_windows rwn::host advapi32 gdi32 shell32 user32 rwn_project_options)
+    # Task 9: the LanPilotHost service's pipes, helper policy, desktop
+    # following and (elevated only) the LanPilotHostTest install.
+    add_executable(rwn-host-service-probe host_service_probe.cpp)
+    target_link_libraries(rwn-host-service-probe
+      PRIVATE rwn::platform_windows rwn::host advapi32 ole32 oleaut32 user32 rwn_project_options)
   else()
     target_link_libraries(rwn-diagnostics PRIVATE rwn::platform_macos)
     target_compile_definitions(rwn-diagnostics PRIVATE RWN_DIAGNOSTICS_MACOS=1)

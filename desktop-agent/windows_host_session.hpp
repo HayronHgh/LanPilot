@@ -14,8 +14,9 @@
 //    pairing comparisons and the "being controlled" bar.
 //
 // The helper creates no window or other UI: every prompt is the tray's.
-// Session policy, grace and registry writes go through HostPolicyChannel;
-// Task 9 moves them into the service behind the same interface.
+// Session policy, grace, the pairing gate, Ctrl+Alt+Del and registry writes
+// go through HostPolicyChannel: in the release helper, to the LanPilotHost
+// service over \\.\pipe\LanPilot.Helper.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -28,6 +29,7 @@
 #include "windows_lan_host.hpp"
 #include "rwn/core/enrollment_status.hpp"
 #include "rwn/host/consent_wire.hpp"
+#include "rwn/host/host_service_core.hpp"
 #include "rwn/host/session_policy.hpp"
 #include "rwn/host/trust_registry.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
@@ -35,6 +37,7 @@
 #include "rwn/platform/windows/enrollment_journal.hpp"
 #include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/windows/host_paths.hpp"
+#include "rwn/platform/windows/host_service.hpp"
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/platform/windows/secure_pipe.hpp"
 
@@ -66,10 +69,12 @@ namespace rwn::preview {
 
 // ---- Policy seam --------------------------------------------------------------
 
-// Admission, grace, idle expiry and registry writes for the helper. This
-// task's implementation runs in the helper; Task 9 replaces it with one
-// backed by the service over \\.\pipe\LanPilot.Helper, so a grace survives a
-// helper restart. Every call may throw; the helper then refuses (no session).
+// Admission, grace, idle expiry, the pairing gate, Ctrl+Alt+Del and registry
+// writes for the helper. The release helper uses PipeHostPolicy: the
+// LanPilotHost service holds this state (host::HostServiceCore), so a grace
+// or a cooldown survives a helper restart. Fixture runs and probes use the
+// same core in process. Every call may throw; the helper then refuses (no
+// session, no pairing).
 class HostPolicyChannel {
 public:
     virtual ~HostPolicyChannel() = default;
@@ -89,68 +94,134 @@ public:
     // is now. False (nothing written) when the device is no longer there, so
     // a removal made meanwhile is never undone.
     [[nodiscard]] virtual bool remember_always_accept(const transport::PairingTag& tag) = 0;
+    // PairingGate: false when a pairing is in flight or `source` cools down.
+    [[nodiscard]] virtual bool pairing_begin(host::PairingGate::Source source) = 0;
+    // `approved` false starts the source's cooldown.
+    virtual void pairing_end(host::PairingGate::Source source, bool approved) = 0;
+    // Ctrl+Alt+Del for the active input session; true when it was sent.
+    [[nodiscard]] virtual bool secure_attention() = 0;
 };
 
 namespace detail {
 
 class InProcessHostPolicy final : public HostPolicyChannel {
 public:
-    explicit InProcessHostPolicy(std::filesystem::path registry_path) : registry_path_(std::move(registry_path)) {}
+    explicit InProcessHostPolicy(std::filesystem::path registry_path) : core_(std::move(registry_path)) {}
 
     host::Admission decide(const host::TrustedDevice& device, const bool tray_available) override {
-        std::lock_guard lock(mutex_);
-        return policy_.decide(device, tray_available, Clock::now());
+        return core_.decide(device.tag, tray_available, Clock::now());
     }
     void on_consent(const transport::PairingTag& tag, const bool accepted) override {
-        std::lock_guard lock(mutex_);
-        policy_.on_consent(tag, accepted, Clock::now());
+        core_.on_consent(tag, accepted, Clock::now());
     }
-    void on_session_start(const transport::PairingTag& tag) override {
-        std::lock_guard lock(mutex_);
-        policy_.on_session_start(tag, Clock::now());
-    }
-    void on_activity() override {
-        std::lock_guard lock(mutex_);
-        policy_.on_activity(Clock::now());
-    }
-    bool expired() override {
-        std::lock_guard lock(mutex_);
-        return policy_.expired(Clock::now());
-    }
-    void on_session_end(const host::EndReason reason) override {
-        std::lock_guard lock(mutex_);
-        policy_.on_session_end(reason, Clock::now());
-    }
-    void on_session_lost() override {
-        std::lock_guard lock(mutex_);
-        policy_.on_session_lost(Clock::now());
-    }
-    // Reads the current file, so a registry that cannot be read is never
-    // overwritten with a partial list: the load throws and nothing is saved.
-    void upsert_device(host::TrustedDevice device) override {
-        std::lock_guard lock(mutex_);
-        auto registry = host::TrustRegistry::load(registry_path_);
-        registry.upsert(std::move(device));
-        registry.save(registry_path_);
-    }
+    void on_session_start(const transport::PairingTag& tag) override { core_.on_session_start(tag, Clock::now()); }
+    void on_activity() override { core_.on_activity(Clock::now()); }
+    bool expired() override { return core_.expired(Clock::now()); }
+    void on_session_end(const host::EndReason reason) override { core_.on_session_end(reason, Clock::now()); }
+    void on_session_lost() override { core_.on_session_lost(Clock::now()); }
+    void upsert_device(host::TrustedDevice device) override { core_.upsert_device(std::move(device)); }
     bool remember_always_accept(const transport::PairingTag& tag) override {
-        std::lock_guard lock(mutex_);
-        auto registry = host::TrustRegistry::load(registry_path_);
-        const auto* current = registry.find_by_tag(tag);
-        if (!current) return false;
-        if (current->always_accept) return true;
-        auto device = *current;
-        device.always_accept = true;
-        registry.upsert(std::move(device));
-        registry.save(registry_path_);
-        return true;
+        return core_.remember_always_accept(tag);
     }
+    bool pairing_begin(const host::PairingGate::Source source) override {
+        return core_.pairing_begin(source, Clock::now());
+    }
+    void pairing_end(const host::PairingGate::Source source, const bool approved) override {
+        core_.pairing_end(source, approved, Clock::now());
+    }
+    // No service in process: never sent.
+    bool secure_attention() override { return core_.secure_attention(Clock::now()); }
 
 private:
     using Clock = std::chrono::steady_clock;
+    host::HostServiceCore core_;
+};
+
+// The helper's end of \\.\pipe\LanPilot.Helper: one request at a time, each
+// answered within 5 s. Any transport failure, timeout or malformed reply
+// leaves it broken: every later call throws and `on_broken` runs once, so the
+// helper stops and the service restarts it. A refusal (status error or busy)
+// throws for that call only.
+class PipeHostPolicy final : public HostPolicyChannel {
+public:
+    PipeHostPolicy(std::wstring pipe_name, const platform::windows::PipeServerExpectation& expected,
+                   std::function<void()> on_broken)
+        : on_broken_(std::move(on_broken)) {
+        pipe_ = platform::windows::connect_secure_pipe(std::move(pipe_name), std::chrono::seconds{5},
+                                                       host::maximum_helper_frame_bytes);
+        if (!pipe_) throw std::runtime_error("the LanPilot host service is not running");
+        // R9.1 the other way round: only the service may hold the policy.
+        if (!platform::windows::pipe_server_matches(*pipe_, expected))
+            throw std::runtime_error("the helper pipe is not served by the LanPilot host service");
+    }
+
+    host::Admission decide(const host::TrustedDevice& device, const bool tray_available) override {
+        const auto value = call({.op = host::HelperOp::decide, .tag = device.tag, .flag = tray_available}, true);
+        if (*value < static_cast<std::uint8_t>(host::Admission::admit) ||
+            *value > static_cast<std::uint8_t>(host::Admission::reject_no_tray))
+            fail("host service admission out of range");
+        return static_cast<host::Admission>(*value);
+    }
+    void on_consent(const transport::PairingTag& tag, const bool accepted) override {
+        static_cast<void>(call({.op = host::HelperOp::consent, .tag = tag, .flag = accepted}, false));
+    }
+    void on_session_start(const transport::PairingTag& tag) override {
+        static_cast<void>(call({.op = host::HelperOp::session_start, .tag = tag}, false));
+    }
+    void on_activity() override { static_cast<void>(call({.op = host::HelperOp::activity}, false)); }
+    bool expired() override { return flag(call({.op = host::HelperOp::expired}, true)); }
+    void on_session_end(const host::EndReason reason) override {
+        static_cast<void>(call({.op = host::HelperOp::session_end, .reason = reason}, false));
+    }
+    void on_session_lost() override { static_cast<void>(call({.op = host::HelperOp::session_lost}, false)); }
+    void upsert_device(host::TrustedDevice device) override {
+        static_cast<void>(call({.op = host::HelperOp::upsert_device, .device = std::move(device)}, false));
+    }
+    bool remember_always_accept(const transport::PairingTag& tag) override {
+        return flag(call({.op = host::HelperOp::remember_always_accept, .tag = tag}, true));
+    }
+    bool pairing_begin(const host::PairingGate::Source source) override {
+        return flag(call({.op = host::HelperOp::pairing_begin, .source = source}, true));
+    }
+    void pairing_end(const host::PairingGate::Source source, const bool approved) override {
+        static_cast<void>(call({.op = host::HelperOp::pairing_end, .flag = approved, .source = source}, false));
+    }
+    bool secure_attention() override { return flag(call({.op = host::HelperOp::secure_attention}, true)); }
+
+private:
+    [[noreturn]] void fail(const char* what) {
+        if (!broken_.exchange(true) && on_broken_) on_broken_();
+        throw std::runtime_error(what);
+    }
+    [[nodiscard]] bool flag(const std::optional<std::uint8_t> value) {
+        if (*value > 1U) fail("host service reply out of range");
+        return *value == 1U;
+    }
+    // The reply's value; `valued` requires one, otherwise none is allowed.
+    std::optional<std::uint8_t> call(const host::HelperRequest& request, const bool valued) {
+        const auto frame = host::encode_helper_request(request);
+        std::lock_guard lock(mutex_);
+        if (broken_) throw std::runtime_error("the LanPilot host service connection was lost");
+        host::HelperReply reply;
+        try {
+            pipe_->write(frame, std::chrono::seconds{5});
+            const auto message = pipe_->read(std::chrono::seconds{5});
+            if (!message) fail("the LanPilot host service did not answer");
+            reply = host::decode_helper_reply(*message);
+        } catch (const std::exception& error) {
+            if (!broken_.exchange(true) && on_broken_) on_broken_();
+            throw std::runtime_error(std::string("the LanPilot host service connection failed: ") + error.what());
+        }
+        if (reply.status == host::HelperStatus::busy) throw std::logic_error("another session started first");
+        if (reply.status != host::HelperStatus::ok) throw std::runtime_error("the LanPilot host service refused");
+        if (reply.value.has_value() != valued) fail("host service reply has the wrong shape");
+        return reply.value;
+    }
+
+    std::unique_ptr<platform::windows::SecurePipe> pipe_;
+    std::function<void()> on_broken_;
     std::mutex mutex_;
-    host::SessionPolicy policy_;
-    std::filesystem::path registry_path_;
+    std::atomic_bool broken_{};
 };
 
 }  // namespace detail
@@ -778,37 +849,40 @@ private:
     bool completed_{};
 };
 
-// Holds PairingGate's one in-flight slot; every exit ends it. Only reject()
-// starts the source's cooldown: pair() calls it for an attempt that ended
-// without a pairing after its comparison was put to the user, and not when
-// no person saw a prompt (busy, no tray, or the helper stopping).
+// Holds PairingGate's one in-flight slot (kept by the policy, so in the
+// service); every exit ends it. Only reject() starts the source's cooldown:
+// pair() calls it for an attempt that ended without a pairing after its
+// comparison was put to the user, and not when no person saw a prompt (busy,
+// no tray, or the helper stopping).
 class PairingSlot {
 public:
-    using Clock = std::chrono::steady_clock;
-    [[nodiscard]] static std::optional<PairingSlot> begin(std::mutex& mutex, host::PairingGate& gate,
+    [[nodiscard]] static std::optional<PairingSlot> begin(HostPolicyChannel& policy,
                                                           const host::PairingGate::Source source) {
-        std::lock_guard lock(mutex);
-        if (!gate.try_begin(source, Clock::now())) return std::nullopt;
-        return PairingSlot(mutex, gate, source);
+        if (!policy.pairing_begin(source)) return std::nullopt;
+        return PairingSlot(policy, source);
     }
     PairingSlot(PairingSlot&& other) noexcept
-        : mutex_(other.mutex_), gate_(other.gate_), source_(other.source_), rejected_(other.rejected_),
+        : policy_(other.policy_), source_(other.source_), rejected_(other.rejected_),
           active_(std::exchange(other.active_, false)) {}
     PairingSlot& operator=(PairingSlot&&) = delete;
     PairingSlot(const PairingSlot&) = delete;
     ~PairingSlot() {
         if (!active_) return;
-        std::lock_guard lock(*mutex_);
-        // PairingGate::end's `approved` only decides the cooldown.
-        gate_->end(source_, !rejected_, Clock::now());
+        try {
+            // PairingGate::end's `approved` only decides the cooldown.
+            policy_->pairing_end(source_, !rejected_);
+        } catch (const std::exception& error) {
+            // The service is gone (the pipe policy then stops this helper,
+            // and the service ends the slot itself) or refused.
+            std::cerr << "LanPilot host: pairing slot not released: " << error.what() << '\n';
+        }
     }
     void reject() noexcept { rejected_ = true; }
 
 private:
-    PairingSlot(std::mutex& mutex, host::PairingGate& gate, const host::PairingGate::Source source)
-        : mutex_(&mutex), gate_(&gate), source_(source) {}
-    std::mutex* mutex_;
-    host::PairingGate* gate_;
+    PairingSlot(HostPolicyChannel& policy, const host::PairingGate::Source source)
+        : policy_(&policy), source_(source) {}
+    HostPolicyChannel* policy_;
     host::PairingGate::Source source_{};
     bool rejected_{};
     bool active_{true};
@@ -1277,7 +1351,20 @@ private:
         }
         if (broker_) broker_->notice({.device_name = device->name, .started = true});
         std::cerr << "LanPilot host: session started for " << device->name << '\n';
-        return SessionGrants{.input = device->allow_input, .audio = device->allow_audio};
+        SessionGrants grants{.input = device->allow_input, .audio = device->allow_audio,
+                             .follow_input_desktop = !settings_.fixture, .secure_attention = {}};
+        if (device->allow_input) {
+            grants.secure_attention = [this] {
+                try {
+                    return policy_->secure_attention();
+                } catch (const std::exception& error) {
+                    // Refused: not sent. A lost service also stops this helper.
+                    std::cerr << "LanPilot host: Ctrl+Alt+Del not sent: " << error.what() << '\n';
+                    return false;
+                }
+            };
+        }
+        return grants;
     }
 
     void remember_always_accept(const transport::PairingTag& tag) {
@@ -1372,7 +1459,7 @@ private:
         if (session_active()) return;
         if (pairing_running_) return;
         if (pairing_worker_.joinable()) pairing_worker_.join();
-        auto slot = PairingSlot::begin(gate_mutex_, gate_, peer.source);
+        auto slot = PairingSlot::begin(*policy_, peer.source);
         if (!slot) return;  // one at a time, or this source is cooling down
         if (!broker_ || !broker_->available()) return;  // no tray: refused, no cooldown
         pairing_running_ = true;
@@ -1586,8 +1673,6 @@ private:
     std::vector<ServedPairing> served_;
     std::optional<ActiveSession> active_;
 
-    std::mutex gate_mutex_;
-    host::PairingGate gate_;
     // A session starts, or a pairing begins, never both (ruling 3).
     std::mutex exclusive_mutex_;
 
@@ -1605,16 +1690,42 @@ private:
 
 }  // namespace detail
 
-// Serves until `stop` with the given settings and the in-process policy.
-inline int serve_host_session(HostSessionSettings settings, const core::CancellationToken stop) {
-    auto policy = make_in_process_policy(settings.data_root / L"trusted-devices.json");
+// Serves until `stop` with the given settings and policy.
+inline int serve_host_session(HostSessionSettings settings, std::unique_ptr<HostPolicyChannel> policy,
+                              const core::CancellationToken stop) {
     detail::HostSession session(std::move(settings), std::move(policy));
     return session.run(stop);
 }
 
-// `--host-session`.
+// Serves until `stop` with the given settings and the in-process policy.
+inline int serve_host_session(HostSessionSettings settings, const core::CancellationToken stop) {
+    auto policy = make_in_process_policy(settings.data_root / L"trusted-devices.json");
+    return serve_host_session(std::move(settings), std::move(policy), stop);
+}
+
+// `--host-session`. The release helper keeps no policy of its own: it holds
+// the LanPilotHost service's \\.\pipe\LanPilot.Helper (rwn-desktop-agent.exe
+// beside this one, as LocalSystem) or does not start, and stops when that
+// link breaks (exit 2), so the service restarts it. Fixture builds with
+// LANPILOT_HOST_DATA_ROOT use the in-process policy.
 inline int run_host_session(const core::CancellationToken stop) {
-    return serve_host_session(host_session_settings(), stop);
+    auto settings = host_session_settings();
+    if (settings.fixture) return serve_host_session(std::move(settings), stop);
+    core::CancellationSource local;
+    core::CancellationCallback link(stop, [&]() noexcept { local.request_stop(); });
+    std::atomic_bool broken{};
+    auto policy = std::make_unique<detail::PipeHostPolicy>(
+        std::wstring(platform::windows::host_helper_pipe_name), platform::windows::consent_server_expectation(),
+        [&]() noexcept {
+            broken = true;
+            local.request_stop();
+        });
+    const auto result = serve_host_session(std::move(settings), std::move(policy), local.token());
+    if (broken) {
+        std::cerr << "LanPilot host: the host service connection was lost\n";
+        return 2;
+    }
+    return result;
 }
 
 }  // namespace rwn::preview

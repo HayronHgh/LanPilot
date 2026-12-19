@@ -1,6 +1,7 @@
 #include "channel_session_tests.hpp"
 #include "text_clipboard_tests.hpp"
 #include "pairing_consent_tests.hpp"
+#include "host_service_tests.hpp"
 #include "rwn/core/audit.hpp"
 #include "rwn/audio/audio.hpp"
 #include "rwn/client/session_client.hpp"
@@ -1799,14 +1800,15 @@ void reverse_control_session_close_round_trips() {
         "session_close with a payload");
     // It is not activity: it never extends a session.
     RWN_CHECK(!rwn::host::counts_as_activity(ReverseControlType::session_close));
-    // The next value is still unknown. The type byte follows the 4-byte
-    // magic and the 2-byte version.
+    // The type byte follows the 4-byte magic and the 2-byte version. Type 9
+    // is now secure_attention (Task 9); the next unknown value, 10, is
+    // checked in host_service_tests.
     RWN_CHECK(wire.at(6) == std::byte{8});
     auto forged = wire;
-    forged.at(6) = std::byte{9};
+    forged.at(6) = std::byte{0};
     rwn::test::require_throws<std::invalid_argument>(
         [&] { static_cast<void>(decode_reverse_control_header(forged)); },
-        "reverse control type 9");
+        "reverse control type 0");
 }
 
 void visual_session_end_round_trips_and_rejects_unknown_reason() {
@@ -2547,6 +2549,80 @@ void trust_registry_save_survives_a_briefly_open_target() {
     RWN_CHECK(directory.entry_count() == 1U);
 }
 
+// Task 9 ruling 4: a save into a protected directory (the host data root,
+// SYSTEM and Administrators only) leaves the file with its own protected
+// DACL of the directory's file ACEs, not only an inherited one, and every
+// later save keeps it. Unelevated, the directory also grants this user, so
+// the test can read the file back. Unprotected directories (the fixtures)
+// are unchanged: the file inherits as before.
+void trust_registry_save_keeps_a_protected_dacl() {
+    const auto user = current_user_sid();
+    LPWSTR user_text{};
+    RWN_CHECK(ConvertSidToStringSidW(const_cast<std::byte*>(user.data()), &user_text));
+    const std::wstring user_sddl(user_text);
+    LocalFree(user_text);
+    const TrustRegistryDirectory parent("protected-save");
+    const auto directory = parent.root() / "host";
+    {
+        const auto sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + user_sddl + L")";
+        PSECURITY_DESCRIPTOR descriptor{};
+        RWN_CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor,
+                                                                      nullptr));
+        SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
+        const auto created = CreateDirectoryW(directory.c_str(), &attributes);
+        LocalFree(descriptor);
+        RWN_CHECK(created);
+    }
+    const auto file = directory / "trusted-devices.json";
+    const auto check_protected = [&] {
+        PACL dacl{};
+        PSECURITY_DESCRIPTOR raw{};
+        RWN_CHECK(GetNamedSecurityInfoW(file.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                        &dacl, nullptr, &raw) == ERROR_SUCCESS);
+        const std::unique_ptr<void, decltype(&LocalFree)> held(raw, LocalFree);
+        SECURITY_DESCRIPTOR_CONTROL control{};
+        DWORD revision{};
+        RWN_CHECK(GetSecurityDescriptorControl(raw, &control, &revision));
+        RWN_CHECK(dacl != nullptr && (control & SE_DACL_PROTECTED) != 0);
+        RWN_CHECK(dacl->AceCount == 3U);
+        std::array<std::byte, SECURITY_MAX_SID_SIZE> system{}, administrators{};
+        DWORD size = static_cast<DWORD>(system.size());
+        RWN_CHECK(CreateWellKnownSid(WinLocalSystemSid, nullptr, system.data(), &size));
+        size = static_cast<DWORD>(administrators.size());
+        RWN_CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators.data(), &size));
+        for (DWORD index = 0; index < dacl->AceCount; ++index) {
+            void* entry{};
+            RWN_CHECK(GetAce(dacl, index, &entry));
+            const auto* header = static_cast<const ACE_HEADER*>(entry);
+            RWN_CHECK(header->AceType == ACCESS_ALLOWED_ACE_TYPE && (header->AceFlags & INHERITED_ACE) == 0);
+            const auto sid = static_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(entry)->SidStart);
+            RWN_CHECK(EqualSid(sid, system.data()) || EqualSid(sid, administrators.data()) ||
+                      EqualSid(sid, const_cast<std::byte*>(user.data())));
+        }
+    };
+    rwn::host::TrustRegistry registry;
+    registry.upsert(trusted_device(1, "First"));
+    registry.save(file);
+    check_protected();
+    registry.upsert(trusted_device(2, "Second"));
+    registry.save(file);
+    check_protected();
+    RWN_CHECK(rwn::host::TrustRegistry::load(file).devices().size() == 2U);
+
+    // An ordinary directory: the file inherits, as before.
+    const auto plain = parent.root() / "trusted-devices.json";
+    registry.save(plain);
+    PSECURITY_DESCRIPTOR raw{};
+    PACL dacl{};
+    RWN_CHECK(GetNamedSecurityInfoW(plain.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+                                    nullptr, &raw) == ERROR_SUCCESS);
+    const std::unique_ptr<void, decltype(&LocalFree)> held(raw, LocalFree);
+    SECURITY_DESCRIPTOR_CONTROL control{};
+    DWORD revision{};
+    RWN_CHECK(GetSecurityDescriptorControl(raw, &control, &revision));
+    RWN_CHECK((control & SE_DACL_PROTECTED) == 0);
+}
+
 void host_device_id_is_32_lowercase_hex_and_malformed_is_an_error() {
     namespace host = rwn::platform::windows::detail;
     std::array<std::byte, 16> raw{};
@@ -2607,6 +2683,60 @@ void enrollment_scopes_keep_user_paths_and_fail_closed_unelevated() {
     } catch (const std::runtime_error&) {
     }
     RWN_CHECK(!opened);
+}
+
+// Elevated only (`rwn_flow_unit_tests --machine-scope`), Task 9 ruling 4:
+// the files the service writes in the protected host data directory stay
+// protected on their own after an atomic replace, and the pending pairing
+// directory keeps its protection once it is moved into pairings\<id>.
+void machine_scope_saves_keep_protection() {
+    using rwn::platform::windows::EnrollmentScope;
+    namespace host = rwn::platform::windows::detail;
+    const auto open_handle = [](const std::filesystem::path& path, const bool directory) {
+        const HANDLE handle = CreateFileW(path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                          OPEN_EXISTING,
+                                          directory ? FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+                                                    : FILE_FLAG_OPEN_REPARSE_POINT,
+                                          nullptr);
+        RWN_CHECK(handle != INVALID_HANDLE_VALUE);
+        return std::unique_ptr<void, decltype(&CloseHandle)>(handle, &CloseHandle);
+    };
+    const auto root = unique_host_fixture("machine-saves");
+    const auto registry = root / "trusted-devices.json";
+    const auto pairings = root / "pairings";
+    rwn::transport::PairingTag tag{};
+    tag[0] = std::byte{0x5a};
+    const auto moved = pairings / rwn::transport::pairing_id(tag);
+    const ScopeExit remove_root{[&] {
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
+    }};
+    host::ensure_protected_directory(root);
+
+    // trusted-devices.json, saved twice (the second save replaces the file).
+    rwn::host::TrustRegistry devices;
+    devices.upsert({.tag = tag, .name = "Office PC", .always_accept = false, .allow_input = true,
+                    .allow_audio = false, .paired_at = std::chrono::sys_seconds{std::chrono::seconds{1}}});
+    devices.save(registry);
+    devices.set_hosting(false);
+    devices.save(registry);
+    host::verify_protected_object(open_handle(registry, false).get(), false);
+    require_owner_system_or_administrators(read_security(registry).get());
+    RWN_CHECK(!rwn::host::TrustRegistry::load(registry).hosting());
+
+    // pairings\pending, created by the machine-scope journal, then renamed.
+    host::ensure_protected_directory(pairings);
+    {
+        auto journal = rwn::platform::windows::enrollment_journal_at(pairings / "pending", EnrollmentScope::machine);
+        RWN_CHECK(!journal->load().has_value());
+    }
+    std::error_code rename_error;
+    std::filesystem::rename(pairings / "pending", moved, rename_error);
+    RWN_CHECK(!rename_error);
+    host::verify_protected_object(open_handle(moved, true).get(), true);
+    host::verify_protected_object(open_handle(moved / "owner.lock", false).get(), false);
+    static_cast<void>(rwn::platform::windows::enrollment_journal_at(moved, EnrollmentScope::machine));
 }
 
 // Elevated only (`rwn_flow_unit_tests --machine-scope`).
@@ -6393,6 +6523,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
         }
         runner.run("enrollment journal at machine scope has SYSTEM and Administrators DACL",
                    enrollment_journal_at_machine_scope_dacl);
+        runner.run("machine-scope saves keep their protected DACL", machine_scope_saves_keep_protection);
         return runner.exit_code();
     }
 #endif
@@ -6487,6 +6618,24 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("policy activity extends 15min", policy_activity_extends_15min);
     runner.run("keyboard state and acks are not activity", keyboard_state_and_acks_are_not_activity);
     runner.run("reverse control session_close round-trips", reverse_control_session_close_round_trips);
+    runner.run("reverse control secure_attention round-trips",
+               host_service_tests::reverse_control_secure_attention_round_trips);
+    runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);
+    runner.run("helper wire round-trips and is strict", host_service_tests::helper_wire_round_trips_and_is_strict);
+    runner.run("service core decides from the registry and logs each step",
+               host_service_tests::service_core_decides_from_the_registry_and_logs_each_step);
+    runner.run("service core keeps grace across a helper restart",
+               host_service_tests::service_core_keeps_grace_across_a_helper_restart);
+    runner.run("service core pairing gate survives and resets on helper loss",
+               host_service_tests::service_core_pairing_gate_survives_and_resets_on_helper_loss);
+    runner.run("service core writes the registry with events",
+               host_service_tests::service_core_writes_the_registry_with_events);
+    runner.run("service core sends secure attention only in an input session",
+               host_service_tests::service_core_sends_secure_attention_only_in_an_input_session);
+    runner.run("service core management commands", host_service_tests::service_core_management_commands);
+    runner.run("management caller must be the console user",
+               host_service_tests::management_caller_must_be_the_console_user);
+    runner.run("helper backoff doubles to 30 s", host_service_tests::helper_backoff_doubles_to_30s);
     runner.run("visual session end round-trips and rejects unknown reason",
                visual_session_end_round_trips_and_rejects_unknown_reason);
     runner.run("viewer reconnects only after ordinary session ends",
@@ -6508,6 +6657,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
                host_storage_rejects_wider_access_foreign_owner_and_reparse_points);
     runner.run("trust registry save survives a briefly open target",
                trust_registry_save_survives_a_briefly_open_target);
+    runner.run("trust registry save keeps a protected DACL", trust_registry_save_keeps_a_protected_dacl);
     runner.run("host device id is 32 lowercase hex and malformed is an error",
                host_device_id_is_32_lowercase_hex_and_malformed_is_an_error);
     runner.run("enrollment scopes keep user paths and fail closed unelevated",

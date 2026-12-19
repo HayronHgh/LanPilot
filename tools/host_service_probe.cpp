@@ -1,0 +1,720 @@
+// Task 9 probe: the LanPilotHost service's pipes, helper policy, desktop
+// following and installation.
+//
+//   rwn-host-service-probe                      unelevated checks (ctest)
+//   rwn-host-service-probe --elevated <agent>   install, run, list, uninstall
+//                                               LanPilotHostTest; exit 77 (skip)
+//                                               when not elevated or when the
+//                                               production service is installed
+//
+// The unelevated part never touches the service control manager, the
+// firewall, HKLM or the event log.
+#include "../desktop-agent/windows_host_session.hpp"
+
+#include "rwn/platform/windows/desktop_runtime.hpp"
+#include "rwn/platform/windows/host_service.hpp"
+
+#include <netfw.h>
+#include <oleauto.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <source_location>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+namespace {
+
+namespace win = rwn::platform::windows;
+using Clock = std::chrono::steady_clock;
+
+struct ProbeFailure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+void check(const bool condition, const std::source_location where = std::source_location::current()) {
+    if (!condition) throw ProbeFailure("failed at line " + std::to_string(where.line()));
+}
+
+template <class Action>
+std::string error_of(Action&& action) {
+    try {
+        action();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return {};
+}
+
+struct Directory {
+    std::filesystem::path path;
+    Directory() {
+        path = std::filesystem::temp_directory_path() /
+               ("lanpilot-host-service-" + std::to_string(GetCurrentProcessId()) + "-" +
+                std::to_string(Clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(path);
+    }
+    ~Directory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+rwn::transport::PairingTag tag_of(const unsigned seed) {
+    rwn::transport::PairingTag tag{};
+    for (std::size_t index = 0; index < tag.size(); ++index) tag[index] = static_cast<std::byte>(seed + index);
+    return tag;
+}
+
+rwn::host::TrustedDevice device_of(const unsigned seed, std::string name, const bool input) {
+    return {.tag = tag_of(seed), .name = std::move(name), .always_accept = false, .allow_input = input,
+            .allow_audio = false, .paired_at = std::chrono::sys_seconds{std::chrono::seconds{1700000000}}};
+}
+
+std::filesystem::path own_executable() {
+    std::wstring path(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    check(length > 0 && length < path.size());
+    path.resize(length);
+    return path;
+}
+
+// What send_management_command and PipeHostPolicy require of a server: here
+// this probe itself, running as this user.
+win::PipeServerExpectation this_process() {
+    const auto self = own_executable();
+    return {self.filename().wstring(), self.parent_path(), win::OwnedSid::current_user()};
+}
+
+bool token_has(const HANDLE token, const WELL_KNOWN_SID_TYPE type) {
+    const auto sid = win::OwnedSid::well_known(type);
+    // CheckTokenMembership needs an impersonation token.
+    HANDLE impersonation{};
+    check(DuplicateToken(token, SecurityIdentification, &impersonation) != FALSE);
+    BOOL member{};
+    const bool checked = CheckTokenMembership(impersonation, sid.get(), &member) != FALSE;
+    CloseHandle(impersonation);
+    check(checked);
+    return member != FALSE;
+}
+
+std::wstring unique_pipe(const std::wstring_view kind) {
+    static std::atomic<unsigned> sequence{};
+    return L"\\\\.\\pipe\\LanPilot.Probe." + std::wstring(kind) + L"." + std::to_wstring(GetCurrentProcessId()) +
+           L"." + std::to_wstring(++sequence);
+}
+
+// ---- pure pieces --------------------------------------------------------------
+
+void fixed_strings() {
+    const std::filesystem::path agent = L"C:\\Program Files\\LanPilot\\rwn-desktop-agent.exe";
+    // R9.1: the helper's whole command line.
+    check(win::detail::helper_command_line(agent) ==
+          L"\"C:\\Program Files\\LanPilot\\rwn-desktop-agent.exe\" --host-session");
+    check(!error_of([] { static_cast<void>(win::detail::helper_command_line(L"relative.exe")); }).empty());
+    check(!error_of([] { static_cast<void>(win::detail::helper_command_line(L"C:\\a\"b.exe")); }).empty());
+    const auto production = win::detail::production_service_names();
+    const auto test = win::detail::test_service_names();
+    check(win::detail::service_command_line(agent, production) ==
+          L"\"C:\\Program Files\\LanPilot\\rwn-desktop-agent.exe\" --service");
+    check(win::detail::service_command_line(agent, test) ==
+          L"\"C:\\Program Files\\LanPilot\\rwn-desktop-agent.exe\" --service test");
+    check(production.service == L"LanPilotHost" && production.event_source == L"LanPilot");
+    check(production.firewall_rule == L"LanPilot Host 45443/45444");
+    check(production.management_pipe == L"\\\\.\\pipe\\LanPilot.Host");
+    check(production.helper_pipe == L"\\\\.\\pipe\\LanPilot.Helper");
+    check(production.run_helper && !test.run_helper && test.service == L"LanPilotHostTest");
+    check(win::detail::firewall_local_ports == L"45443,45444");
+    check(win::detail::service_names_for_argument(L"")->service == L"LanPilotHost");
+    check(win::detail::service_names_for_argument(L"test")->service == L"LanPilotHostTest");
+    check(!win::detail::service_names_for_argument(L"other"));
+
+    // R9.6: TXT holds v, id and os only.
+    const auto txt = win::detail::host_dns_sd_txt("0123456789abcdef0123456789abcdef");
+    check(txt.size() == 3);
+    check(txt[0] == std::pair<std::wstring, std::wstring>{L"v", L"2"});
+    check(txt[1] == std::pair<std::wstring, std::wstring>{L"id", L"0123456789abcdef0123456789abcdef"});
+    check(txt[2] == std::pair<std::wstring, std::wstring>{L"os", L"windows"});
+    check(!error_of([] { static_cast<void>(win::detail::host_dns_sd_txt("not-an-id")); }).empty());
+    check(win::detail::dns_sd_instance_name(L"OFFICE-PC") == L"OFFICE-PC._lanpilot._tcp.local");
+    check(!error_of([] { static_cast<void>(win::detail::dns_sd_instance_name(L"a.b")); }).empty());
+    check(!error_of([] { static_cast<void>(win::detail::dns_sd_instance_name(L"")); }).empty());
+    check(!error_of([] { static_cast<void>(win::detail::dns_sd_instance_name(std::wstring(64, L'x'))); }).empty());
+
+    check(win::detail::tailscale_interface({{L"Intel(R) Ethernet", L"Ethernet"},
+                                            {L"Tailscale Tunnel", L"Tailscale"}}) == L"Tailscale");
+    check(win::detail::tailscale_interface({{L"wintun TAILSCALE adapter", L"ts0"}}) == L"ts0");
+    check(!win::detail::tailscale_interface({{L"Intel(R) Ethernet", L"Ethernet"}}));
+
+    // R9.8: the name and the detail only, never expandable.
+    const auto text = win::detail::format_host_event(rwn::host::HostEvent::accepted, L"Pat's 100% PC", L"always accept");
+    check(text == L"Connection accepted: \"Pat's 100\xFF05 PC\", always accept");
+    check(text.find(L'%') == std::wstring::npos);
+    check(win::detail::format_host_event(rwn::host::HostEvent::trust_changed, L"", L"hosting turned off") ==
+          L"Trusted devices changed: hosting turned off");
+}
+
+// ---- R9.2: the management pipe --------------------------------------------------
+
+struct ManagementServer {
+    ManagementServer(rwn::host::HostServiceCore& core, std::vector<PSID> allowed, const DWORD console)
+        : name(unique_pipe(L"Host")),
+          server(name, std::move(allowed), win::host_management_message_bytes),
+          worker([this, &core, console](const std::stop_token stop) {
+              while (!stop.stop_requested()) {
+                  const auto pipe = server.accept(std::chrono::milliseconds{100});
+                  if (!pipe) continue;
+                  try {
+                      win::detail::serve_management_client(*pipe, core, console);
+                  } catch (const std::exception& error) {
+                      std::cerr << "management client: " << error.what() << '\n';
+                  }
+              }
+          }) {}
+    std::wstring name;
+    win::SecurePipeServer server;
+    std::jthread worker;
+};
+
+// One command sent from a thread impersonating `token` (or as this process).
+std::string send_as(const HANDLE token, const std::string_view command, const std::wstring& pipe) {
+    std::string reply;
+    std::string failure;
+    std::thread client([&] {
+        if (token && !ImpersonateLoggedOnUser(token)) {
+            failure = "impersonation failed";
+            return;
+        }
+        try {
+            reply = win::detail::send_management_command(command, pipe, this_process());
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        if (token && !RevertToSelf()) std::terminate();
+    });
+    client.join();
+    if (!failure.empty()) throw std::runtime_error(failure);
+    return reply;
+}
+
+void management_pipe() {
+    Directory data;
+    const auto registry_path = data.path / "trusted-devices.json";
+    std::vector<std::string> events;
+    rwn::host::HostServiceCore core(registry_path, {.events = [&](auto, const std::string_view device,
+                                                                   const std::string_view detail) {
+                                                        events.push_back(std::string(device) + "|" + std::string(detail));
+                                                    },
+                                                    .send_secure_attention = {}});
+    DWORD session{};
+    check(ProcessIdToSessionId(GetCurrentProcessId(), &session) != FALSE);
+    HANDLE raw{};
+    check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &raw) != FALSE);
+    const std::unique_ptr<void, decltype(&CloseHandle)> process_token(raw, &CloseHandle);
+    const bool interactive = token_has(process_token.get(), WinInteractiveSid);
+    check(interactive);  // ctest runs from a signed-in desktop session
+
+    // The service's own pipe ACL (SYSTEM, Administrators, INTERACTIVE) is
+    // accepted by SecurePipeServer, which refuses broad groups.
+    {
+        const auto sids = win::detail::management_pipe_sids();
+        check(sids.size() == 3);
+        std::vector<PSID> allowed;
+        for (const auto& sid : sids) allowed.push_back(sid.get());
+        // The service runs as SYSTEM, which may add instances; this probe
+        // must list itself for that.
+        const auto self = win::OwnedSid::current_user();
+        allowed.push_back(self.get());
+        ManagementServer service_acl(core, allowed, session);
+        check(send_as(nullptr, "list", service_acl.name) == "[]");
+    }
+
+    const auto user = win::OwnedSid::current_user();
+    {
+        // The console user: every command.
+        ManagementServer console(core, {user.get()}, session);
+        check(send_as(nullptr, "list", console.name) == "[]");
+        check(send_as(nullptr, "hosting", console.name) == "1");
+        check(send_as(nullptr, "hosting 0", console.name) == "ok");
+        check(send_as(nullptr, "hosting", console.name) == "0");
+        check(send_as(nullptr, "hosting 1", console.name) == "ok");
+        core.upsert_device(device_of(1, "Office PC", true));
+        const auto id = rwn::transport::pairing_id(tag_of(1));
+        check(send_as(nullptr, "set " + id + " always_accept 1", console.name) == "ok");
+        check(send_as(nullptr, "rename " + id + " Pat\xE2\x80\x99s laptop", console.name) == "ok");
+        const auto list = send_as(nullptr, "list", console.name);
+        check(list.find("\"name\":\"Pat\xE2\x80\x99s laptop\",\"always_accept\":true") != std::string::npos);
+        check(send_as(nullptr, "rename " + id + " ", console.name).starts_with("error: "));
+        check(send_as(nullptr, "bogus", console.name).starts_with("error: "));
+        check(send_as(nullptr, "remove " + id, console.name) == "ok");
+        check(send_as(nullptr, "list", console.name) == "[]");
+
+        // Not interactive: INTERACTIVE deny-only, everything else the same.
+        const auto interactive_sid = win::OwnedSid::well_known(WinInteractiveSid);
+        SID_AND_ATTRIBUTES deny{interactive_sid.get(), 0};
+        HANDLE restricted{};
+        check(CreateRestrictedToken(process_token.get(), 0, 1, &deny, 0, nullptr, 0, nullptr, &restricted) != FALSE);
+        const std::unique_ptr<void, decltype(&CloseHandle)> restricted_token(restricted, &CloseHandle);
+        check(!token_has(restricted, WinInteractiveSid));
+        const auto refused = send_as(restricted, "hosting 0", console.name);
+        check(refused.starts_with("error: only the user signed in"));
+        check(send_as(nullptr, "hosting", console.name) == "1");  // nothing changed
+    }
+    {
+        // Another session: the console is elsewhere.
+        ManagementServer elsewhere(core, {user.get()}, session + 1);
+        check(send_as(nullptr, "hosting 0", elsewhere.name).starts_with("error: only the user signed in"));
+        check(send_as(nullptr, "list", elsewhere.name).starts_with("error: only the user signed in"));
+        // No console session at all.
+        ManagementServer none(core, {user.get()}, 0xFFFFFFFFU);
+        check(send_as(nullptr, "list", none.name).starts_with("error: only the user signed in"));
+    }
+    check(core.hosting());
+    // A server that is not the expected process is refused by the client.
+    {
+        ManagementServer console(core, {user.get()}, session);
+        auto expected = this_process();
+        expected.image_name = L"rwn-desktop-agent.exe";
+        check(error_of([&] { static_cast<void>(win::detail::send_management_command("list", console.name, expected)); })
+                  .find("not served by the LanPilot host service") != std::string::npos);
+    }
+}
+
+// ---- Ruling 1: the helper's policy over the helper pipe -------------------------
+
+struct HelperServer {
+    explicit HelperServer(rwn::host::HostServiceCore& core)
+        : name(unique_pipe(L"Helper")),
+          server(name, {win::OwnedSid::current_user().get()}, rwn::host::maximum_helper_frame_bytes),
+          worker([this, &core](const std::stop_token stop) {
+              while (!stop.stop_requested() && !stopping) {
+                  const auto pipe = server.accept(std::chrono::milliseconds{100});
+                  if (!pipe) continue;
+                  const bool clean = win::detail::serve_helper_client(*pipe, core, stopping);
+                  if (!clean) ++dropped;
+              }
+          }) {}
+    ~HelperServer() { stopping = true; }
+    std::wstring name;
+    std::atomic_bool stopping{};
+    std::atomic<int> dropped{};
+    win::SecurePipeServer server;
+    std::jthread worker;
+};
+
+void helper_pipe_policy() {
+    Directory data;
+    const auto registry_path = data.path / "trusted-devices.json";
+    int sas_sent = 0;
+    rwn::host::HostServiceCore core(registry_path, {.events = {}, .send_secure_attention = [&] { ++sas_sent; }});
+    core.upsert_device(device_of(1, "Office PC", true));
+    core.upsert_device(device_of(2, "Viewer", false));
+    auto office = device_of(1, "Office PC", true);
+    auto viewer = device_of(2, "Viewer", false);
+
+    std::atomic<int> broken{};
+    {
+        HelperServer service(core);
+        {
+            rwn::preview::detail::PipeHostPolicy policy(service.name, this_process(), [&] { ++broken; });
+            using rwn::host::Admission;
+            check(policy.decide(office, true) == Admission::ask);
+            check(policy.decide(office, false) == Admission::reject_no_tray);
+            policy.on_consent(office.tag, true);
+            policy.on_session_start(office.tag);
+            // Another device while one is active: busy, as a logic_error.
+            check(policy.decide(viewer, true) == Admission::reject_busy);
+            check(!error_of([&] { policy.on_session_start(viewer.tag); }).empty());
+            check(!policy.expired());
+            policy.on_activity();
+            check(policy.secure_attention());          // input session
+            check(!policy.secure_attention());         // at most one per second
+            check(sas_sent == 1);
+            check(policy.remember_always_accept(office.tag));
+            check(rwn::host::TrustRegistry::load(registry_path).find_by_tag(office.tag)->always_accept);
+            policy.on_session_lost();
+            // Grace kept by the service: the same device is admitted at once.
+            check(policy.decide(office, false) == Admission::admit);
+            policy.on_session_start(office.tag);
+            policy.on_session_end(rwn::host::EndReason::viewer_closed);
+            // A view-only session never sends Ctrl+Alt+Del.
+            check(policy.decide(viewer, true) == Admission::ask);
+            policy.on_consent(viewer.tag, true);
+            policy.on_session_start(viewer.tag);
+            check(!policy.secure_attention());
+            policy.on_session_end(rwn::host::EndReason::viewer_closed);
+            check(sas_sent == 1);
+            // The pairing gate lives in the service.
+            const rwn::host::PairingGate::Source source{std::byte{192}, std::byte{168}, std::byte{1}, std::byte{9}};
+            check(policy.pairing_begin(source));
+            check(!policy.pairing_begin(source));      // one at a time
+            policy.pairing_end(source, false);         // rejected: cooldown
+            check(!policy.pairing_begin(source));
+            {
+                auto slot = rwn::preview::detail::PairingSlot::begin(policy, {std::byte{10}, std::byte{0}, std::byte{0},
+                                                                              std::byte{2}});
+                check(slot.has_value());
+            }
+            check(policy.pairing_begin({std::byte{10}, std::byte{0}, std::byte{0}, std::byte{2}}));  // no cooldown
+            policy.pairing_end({std::byte{10}, std::byte{0}, std::byte{0}, std::byte{2}}, true);
+            policy.upsert_device(device_of(3, "New", true));
+            check(rwn::host::TrustRegistry::load(registry_path).devices().size() == 3);
+            // Removed meanwhile: remember_always_accept writes nothing.
+            {
+                auto registry = rwn::host::TrustRegistry::load(registry_path);
+                registry.remove(tag_of(3));
+                registry.save(registry_path);
+            }
+            check(!policy.remember_always_accept(tag_of(3)));
+            check(!rwn::host::TrustRegistry::load(registry_path).find_by_tag(tag_of(3)));
+            // An unknown device is refused for that call only.
+            check(!error_of([&] { static_cast<void>(policy.decide(device_of(9, "Gone", true), true)); }).empty());
+            check(broken == 0);
+            check(policy.decide(office, false) == Admission::admit);  // still working
+        }
+        // The service serves one helper at a time; that one left. A
+        // malformed frame: the service drops the client without a reply.
+        {
+            const auto raw = win::connect_secure_pipe(service.name, std::chrono::seconds{2},
+                                                      rwn::host::maximum_helper_frame_bytes);
+            check(raw != nullptr);
+            const std::array<std::byte, 7> junk{std::byte{'L'}, std::byte{'H'}, std::byte{'P'}, std::byte{'1'},
+                                                std::byte{99}, std::byte{0}, std::byte{0}};
+            raw->write(junk, std::chrono::seconds{2});
+            check(!error_of([&] { static_cast<void>(raw->read(std::chrono::seconds{3})); }).empty());
+        }
+        service.stopping = true;
+    }
+    // The service went away: the policy breaks once and stays broken.
+    // (The server object is gone; its client end fails on the next call.)
+    // Recreate a policy against a stopped name: construction fails closed.
+    check(!error_of([&] {
+              rwn::preview::detail::PipeHostPolicy gone(unique_pipe(L"Helper"), this_process(), [] {});
+          }).empty());
+    {
+        HelperServer service(core);
+        rwn::preview::detail::PipeHostPolicy policy(service.name, this_process(), [&] { ++broken; });
+        policy.on_activity();  // working
+        service.stopping = true;
+        service.worker.join();  // the server thread returned and dropped its end
+        const auto deadline = Clock::now() + std::chrono::seconds{5};
+        bool failed = false;
+        while (!failed && Clock::now() < deadline) {
+            failed = !error_of([&] { static_cast<void>(policy.expired()); }).empty();
+            if (!failed) std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+        check(failed);
+        check(broken == 1);
+        check(!error_of([&] { static_cast<void>(policy.expired()); }).empty());
+        check(broken == 1);
+    }
+    // A server that is not the expected process is refused.
+    {
+        HelperServer service(core);
+        auto expected = this_process();
+        expected.user = win::OwnedSid::well_known(WinLocalSystemSid);
+        check(error_of([&] { rwn::preview::detail::PipeHostPolicy wrong(service.name, expected, [] {}); })
+                  .find("not served by the LanPilot host service") != std::string::npos);
+    }
+}
+
+// ---- R9.7 (unelevated part): following the input desktop ------------------------
+
+void desktop_following() {
+    const auto input = [] {
+        const HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        check(desktop != nullptr);
+        DWORD needed{};
+        wchar_t name[256]{};
+        check(GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed) != FALSE);
+        CloseDesktop(desktop);
+        return std::wstring(name);
+    }();
+    const std::wstring hidden_name = L"LanPilotFollowProbe" + std::to_wstring(GetCurrentProcessId());
+    const HDESK hidden = CreateDesktopW(hidden_name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    check(hidden != nullptr);
+    std::string failure;
+    std::thread worker([&] {
+        try {
+            check(SetThreadDesktop(hidden) != FALSE);
+            check(win::thread_desktop_name() == hidden_name);
+            check(win::follow_input_desktop());          // moved back to the input desktop
+            check(win::thread_desktop_name() == input);
+            check(!win::follow_input_desktop());         // already there
+            // Input follows before every event: a zero-delta wheel is refused
+            // after the follow, so nothing is sent.
+            win::WindowsInputBackend backend(false, true);
+            check(SetThreadDesktop(hidden) != FALSE);
+            check(!error_of([&] { backend.pointer_wheel(0, false); }).empty());
+            check(win::thread_desktop_name() == input);
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+    });
+    worker.join();
+    CloseDesktop(hidden);
+    if (!failure.empty()) throw ProbeFailure("desktop following: " + failure);
+}
+
+// ---- Elevated: LanPilotHostTest -------------------------------------------------
+
+bool elevated() {
+    HANDLE raw{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size{};
+    const bool ok = GetTokenInformation(raw, TokenElevation, &elevation, sizeof(elevation), &size) != FALSE;
+    CloseHandle(raw);
+    return ok && elevation.TokenIsElevated != 0;
+}
+
+struct Run {
+    DWORD exit_code{};
+    std::string output;
+};
+
+Run run(const std::filesystem::path& exe, const std::wstring& arguments) {
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    HANDLE read_end{};
+    HANDLE write_end{};
+    check(CreatePipe(&read_end, &write_end, &inherit, 0) != FALSE);
+    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = write_end;
+    startup.hStdError = write_end;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    std::wstring command = L"\"" + exe.wstring() + L"\" " + arguments;
+    PROCESS_INFORMATION process{};
+    const bool started = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                        nullptr, nullptr, &startup, &process) != FALSE;
+    CloseHandle(write_end);
+    if (!started) {
+        CloseHandle(read_end);
+        throw ProbeFailure("could not start the agent");
+    }
+    Run result;
+    char buffer[4096];
+    DWORD count{};
+    while (ReadFile(read_end, buffer, sizeof(buffer), &count, nullptr) && count > 0) result.output.append(buffer, count);
+    CloseHandle(read_end);
+    WaitForSingleObject(process.hProcess, 120000);
+    GetExitCodeProcess(process.hProcess, &result.exit_code);
+    CloseHandle(process.hProcess);
+    CloseHandle(process.hThread);
+    while (!result.output.empty() && (result.output.back() == '\n' || result.output.back() == '\r'))
+        result.output.pop_back();
+    return result;
+}
+
+struct Scm {
+    SC_HANDLE value{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    ~Scm() {
+        if (value) CloseServiceHandle(value);
+    }
+};
+
+std::optional<DWORD> service_state(const std::wstring& name) {
+    const Scm scm;
+    check(scm.value != nullptr);
+    const SC_HANDLE service = OpenServiceW(scm.value, name.c_str(), SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+    if (!service) {
+        check(GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+        return std::nullopt;
+    }
+    SERVICE_STATUS status{};
+    const bool ok = QueryServiceStatus(service, &status) != FALSE;
+    CloseServiceHandle(service);
+    check(ok);
+    return status.dwCurrentState;
+}
+
+bool wait_gone(const std::wstring& name, const std::chrono::seconds limit) {
+    const auto deadline = Clock::now() + limit;
+    while (Clock::now() < deadline) {
+        if (!service_state(name)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    return false;
+}
+
+bool wait_running(const std::wstring& name, const std::chrono::seconds limit) {
+    const auto deadline = Clock::now() + limit;
+    while (Clock::now() < deadline) {
+        if (service_state(name) == SERVICE_RUNNING) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    return false;
+}
+
+std::optional<DWORD> sas_policy() {
+    DWORD value{};
+    DWORD size = sizeof(value);
+    const auto status = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+                                     L"SoftwareSASGeneration", RRF_RT_REG_DWORD, nullptr, &value, &size);
+    if (status == ERROR_FILE_NOT_FOUND) return std::nullopt;
+    check(status == ERROR_SUCCESS);
+    return value;
+}
+
+bool event_source_registered(const std::wstring& source) {
+    HKEY key{};
+    const auto status = RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE, (L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\" + source).c_str(), 0,
+        KEY_READ, &key);
+    if (status == ERROR_SUCCESS) RegCloseKey(key);
+    return status == ERROR_SUCCESS;
+}
+
+// R9.4: the rule as installed, read back. Nothing is changed here.
+struct RuleView {
+    bool present{};
+    long protocol{};
+    std::wstring ports;
+    long profiles{};
+    long direction{};
+    long action{};
+    bool enabled{};
+    std::wstring remote_ports;
+};
+
+RuleView read_rule(const std::wstring& name) {
+    using Microsoft::WRL::ComPtr;
+    constexpr CLSID policy_clsid{0xe2b3c97f, 0x6ae1, 0x41ac, {0x81, 0x7a, 0xf6, 0xf9, 0x21, 0x66, 0xd7, 0xdd}};
+    const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    RuleView view;
+    {
+        ComPtr<INetFwPolicy2> policy;
+        check(SUCCEEDED(CoCreateInstance(policy_clsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2),
+                                         reinterpret_cast<void**>(policy.GetAddressOf()))));
+        ComPtr<INetFwRules> rules;
+        check(SUCCEEDED(policy->get_Rules(&rules)));
+        BSTR bname = SysAllocString(name.c_str());
+        ComPtr<INetFwRule> rule;
+        const auto found = rules->Item(bname, &rule);
+        SysFreeString(bname);
+        if (SUCCEEDED(found) && rule) {
+            view.present = true;
+            NET_FW_RULE_DIRECTION direction{};
+            NET_FW_ACTION action{};
+            VARIANT_BOOL enabled{};
+            BSTR ports{};
+            BSTR remote{};
+            check(SUCCEEDED(rule->get_Protocol(&view.protocol)));
+            check(SUCCEEDED(rule->get_LocalPorts(&ports)));
+            check(SUCCEEDED(rule->get_RemotePorts(&remote)));
+            check(SUCCEEDED(rule->get_Profiles(&view.profiles)));
+            check(SUCCEEDED(rule->get_Direction(&direction)));
+            check(SUCCEEDED(rule->get_Action(&action)));
+            check(SUCCEEDED(rule->get_Enabled(&enabled)));
+            view.ports = ports ? ports : L"";
+            view.remote_ports = remote ? remote : L"";
+            SysFreeString(ports);
+            SysFreeString(remote);
+            view.direction = direction;
+            view.action = action;
+            view.enabled = enabled == VARIANT_TRUE;
+        }
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return view;
+}
+
+int elevated_checks(const std::filesystem::path& agent) {
+    if (!elevated()) {
+        std::cout << "[SKIP] host service install: requires an elevated (administrator) process\n";
+        return 77;
+    }
+    if (service_state(L"LanPilotHost")) {
+        std::cout << "[SKIP] host service install: the production LanPilotHost service is installed\n";
+        return 77;
+    }
+    check(agent.is_absolute() && std::filesystem::is_regular_file(agent));
+    const auto names = win::detail::test_service_names();
+    const auto sas_before = sas_policy();
+    // Leftovers of an interrupted run.
+    static_cast<void>(run(agent, L"--uninstall-service --test-instance"));
+
+    // R9.5: a failed install rolls back everything it created.
+    for (const auto* failing : {"event_source", "service", "sas", "firewall"}) {
+        check(!error_of([&] {
+                  win::detail::install_host_service(agent, names, [&](const std::string_view step) {
+                      if (step == failing) throw std::runtime_error("injected failure");
+                  });
+              }).empty());
+        check(wait_gone(names.service, std::chrono::seconds{10}));
+        check(!event_source_registered(names.event_source));
+        check(!read_rule(names.firewall_rule).present);
+        check(!read_rule(names.firewall_tailscale_rule).present);
+        check(sas_policy() == sas_before);
+    }
+
+    // Install twice (idempotent), then the service runs within 10 s.
+    auto installed = run(agent, L"--install-service --test-instance");
+    check(installed.exit_code == 0);
+    installed = run(agent, L"--install-service --test-instance");
+    check(installed.exit_code == 0);
+    check(wait_running(names.service, std::chrono::seconds{10}));
+    check(event_source_registered(names.event_source));
+    check(sas_policy().has_value() && (*sas_policy() & 1U) == 1U);
+    const auto rule = read_rule(names.firewall_rule);
+    check(rule.present && rule.protocol == NET_FW_IP_PROTOCOL_TCP && rule.ports == L"45443,45444" &&
+          rule.profiles == NET_FW_PROFILE2_PRIVATE && rule.direction == NET_FW_RULE_DIR_IN &&
+          rule.action == NET_FW_ACTION_ALLOW && rule.enabled && rule.remote_ports == L"*");
+    const auto tailscale = read_rule(names.firewall_tailscale_rule);
+    if (tailscale.present)
+        check(tailscale.protocol == NET_FW_IP_PROTOCOL_TCP && tailscale.ports == L"45443,45444" &&
+              tailscale.direction == NET_FW_RULE_DIR_IN && tailscale.action == NET_FW_ACTION_ALLOW);
+
+    // The interactive administrator at the console may manage it.
+    const auto listed = run(agent, L"--host-admin --test-instance list");
+    std::cout << "host-admin list: " << listed.output << '\n';
+    check(listed.exit_code == 0 && listed.output == "[]");
+    check(run(agent, L"--host-admin --test-instance hosting").output == "1");
+
+    // Stop and uninstall, twice (idempotent); everything but the data is gone.
+    check(run(agent, L"--uninstall-service --test-instance").exit_code == 0);
+    check(run(agent, L"--uninstall-service --test-instance").exit_code == 0);
+    check(wait_gone(names.service, std::chrono::seconds{10}));
+    check(!event_source_registered(names.event_source));
+    check(!read_rule(names.firewall_rule).present);
+    check(!read_rule(names.firewall_tailscale_rule).present);
+    check(sas_policy() == sas_before);
+    std::cout << "host_service_elevated=PASS rollback=4 install_idempotent=1 running_within_10s=1 "
+                 "admin_list_empty=1 uninstall_idempotent=1\n";
+    return 0;
+}
+
+}  // namespace
+
+int main(const int argc, char** argv) {
+    try {
+        if (argc == 3 && std::string_view(argv[1]) == "--elevated") return elevated_checks(argv[2]);
+        if (argc != 1) {
+            std::cerr << "usage: rwn-host-service-probe [--elevated <rwn-desktop-agent.exe>]\n";
+            return 64;
+        }
+        const auto stage = [](const char* name, void (*action)()) {
+            try {
+                action();
+            } catch (const std::exception& error) {
+                throw ProbeFailure(std::string(name) + ": " + error.what());
+            }
+        };
+        stage("fixed strings", fixed_strings);
+        stage("management pipe", management_pipe);
+        stage("helper pipe policy", helper_pipe_policy);
+        stage("desktop following", desktop_following);
+        std::cout << "host_service_probe=PASS fixed_strings=1 management_console_only=1 "
+                     "helper_policy_over_pipe=1 desktop_following=1\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "host service probe: " << error.what() << '\n';
+        return 1;
+    }
+}

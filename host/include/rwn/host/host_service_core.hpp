@@ -1,0 +1,233 @@
+#pragma once
+
+#include "rwn/host/session_policy.hpp"
+#include "rwn/host/trust_registry.hpp"
+#include "rwn/transport/pairing_selector.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace rwn::host {
+
+// The LanPilotHost service's platform-free state: the one SessionPolicy and
+// PairingGate (so a grace or a cooldown survives a helper restart), every
+// trusted-devices.json write, the event stream and the management commands.
+// The Windows service serves it over \\.\pipe\LanPilot.Helper (the helper's
+// requests) and \\.\pipe\LanPilot.Host (management); fixture runs of the
+// helper use it in process.
+
+// Application log event ids (source LanPilot).
+enum class HostEvent : std::uint16_t {
+    request = 100,
+    accepted = 101,
+    rejected = 102,
+    session_started = 110,
+    session_ended = 111,
+    trust_changed = 120,
+    paired = 121,
+};
+
+// One event: the device name as in the registry (UTF-8, empty for a change
+// of the whole host) and a short detail. Neither ever holds a key, a
+// certificate, a pairing code or a path.
+using HostEventSink = std::function<void(HostEvent event, std::string_view device, std::string_view detail)>;
+
+// ---- \\.\pipe\LanPilot.Helper wire format ------------------------------------
+//
+// One pipe message is one frame, at most 512 bytes:
+//   request: "LHP1" | u8 op     | u16 payload length (big-endian) | payload
+//   reply:   "LHP1" | u8 status | u16 payload length (big-endian) | payload
+// Decoding is strict: the magic, a known op or status, a length equal to the
+// bytes that follow, every field in range, and no trailing data. Anything
+// else throws std::invalid_argument and the reader drops the connection.
+//
+// Request payloads (integers big-endian, booleans are 0 or 1):
+//   decide (1)                  tag[12] | u8 tray_available
+//   consent (2)                 tag[12] | u8 accepted
+//   session_start (3)           tag[12]
+//   activity (4), expired (5), session_lost (7), secure_attention (12): empty
+//   session_end (6)             u8 EndReason (1..6)
+//   upsert_device (8)           tag[12] | u8 flags (bit 0 always_accept,
+//                               bit 1 allow_input, bit 2 allow_audio) |
+//                               u64 paired_at seconds | u8 name length | name
+//   remember_always_accept (9)  tag[12]
+//   pairing_begin (10)          ipv4[4]
+//   pairing_end (11)            ipv4[4] | u8 approved
+// Reply payload: empty, or one byte (decide: the Admission; expired,
+// remember_always_accept, pairing_begin, secure_attention: 0 or 1).
+inline constexpr std::size_t maximum_helper_frame_bytes = 512;
+inline constexpr std::size_t helper_frame_header_bytes = 7;
+
+enum class HelperOp : std::uint8_t {
+    decide = 1,
+    consent = 2,
+    session_start = 3,
+    activity = 4,
+    expired = 5,
+    session_end = 6,
+    session_lost = 7,
+    upsert_device = 8,
+    remember_always_accept = 9,
+    pairing_begin = 10,
+    pairing_end = 11,
+    secure_attention = 12,
+};
+
+struct HelperRequest {
+    HelperOp op{HelperOp::activity};
+    transport::PairingTag tag{};          // decide, consent, session_start, remember_always_accept
+    bool flag{};                          // decide: tray; consent: accepted; pairing_end: approved
+    EndReason reason{EndReason::idle};    // session_end
+    std::array<std::byte, 4> source{};    // pairing_begin, pairing_end
+    TrustedDevice device{};               // upsert_device
+
+    friend bool operator==(const HelperRequest&, const HelperRequest&) = default;
+};
+
+// ok carries the result; busy is SessionPolicy's "another session started
+// first" (session_start only); error is any other failure, which the helper
+// treats as a refusal (no session, no trust).
+enum class HelperStatus : std::uint8_t { ok = 0, busy = 1, error = 2 };
+
+struct HelperReply {
+    HelperStatus status{HelperStatus::ok};
+    std::optional<std::uint8_t> value;
+
+    friend bool operator==(const HelperReply&, const HelperReply&) = default;
+};
+
+[[nodiscard]] std::vector<std::byte> encode_helper_request(const HelperRequest& request);
+[[nodiscard]] HelperRequest decode_helper_request(std::span<const std::byte> frame);
+[[nodiscard]] std::vector<std::byte> encode_helper_reply(const HelperReply& reply);
+[[nodiscard]] HelperReply decode_helper_reply(std::span<const std::byte> frame);
+
+// ---- Management (\\.\pipe\LanPilot.Host) --------------------------------------
+
+// One command per connection, one line of ASCII words separated by single
+// spaces (a rename's name is the rest of the line, UTF-8), at most 512
+// bytes:
+//   list                                     -> JSON array of the devices
+//   set <id> always_accept|allow_input|allow_audio 0|1
+//   remove <id>
+//   rename <id> <name>                       (valid_device_name rules)
+//   hosting                                  -> "1" or "0"
+//   hosting 0|1
+// <id> is the 24 lowercase hex pairing id. Every other command, and every
+// command that fails, gets "error: <reason>"; a change gets "ok".
+inline constexpr std::size_t maximum_management_command_bytes = 512;
+
+// Who sent a management command, as the service saw it on the pipe.
+struct ManagementCaller {
+    std::uint32_t session_id{};   // GetNamedPipeClientSessionId
+    bool interactive{};           // the impersonated token holds INTERACTIVE (S-1-5-4) enabled
+    bool service_account{};       // LocalSystem, LocalService, NetworkService or SERVICE (S-1-5-6)
+};
+
+// R9.2: only the interactive user of the active console session may manage
+// the host. A caller in any other session, a service account, a caller
+// without the INTERACTIVE group, and an unknown console session (0xFFFFFFFF)
+// are refused.
+[[nodiscard]] bool management_caller_allowed(const ManagementCaller& caller, std::uint32_t console_session) noexcept;
+
+// ---- Service state ---------------------------------------------------------------
+
+struct HostServiceHooks {
+    HostEventSink events;
+    // Called for an allowed secure_attention (the service: SendSAS(FALSE)).
+    std::function<void()> send_secure_attention;
+};
+
+// Thread-safe; every public call takes one mutex. Times are steady_clock
+// values passed in by the caller.
+class HostServiceCore {
+public:
+    using time_point = std::chrono::steady_clock::time_point;
+    // Refuse a secure_attention sooner than this after the last one sent.
+    static constexpr std::chrono::seconds secure_attention_interval{1};
+
+    explicit HostServiceCore(std::filesystem::path registry_path, HostServiceHooks hooks = {});
+
+    // The helper's requests. Each reads trusted-devices.json as it is now
+    // and throws when it cannot be read; decide and session_start also throw
+    // (std::runtime_error) for a device that is no longer trusted.
+    [[nodiscard]] Admission decide(const transport::PairingTag& tag, bool tray_available, time_point now);
+    void on_consent(const transport::PairingTag& tag, bool accepted, time_point now);
+    // Throws std::logic_error, like SessionPolicy, when a session is active.
+    void on_session_start(const transport::PairingTag& tag, time_point now);
+    void on_activity(time_point now);
+    [[nodiscard]] bool expired(time_point now);
+    void on_session_end(EndReason reason, time_point now);
+    void on_session_lost(time_point now);
+    void upsert_device(TrustedDevice device);
+    // Sets only always_accept on the registry as it is now; false (nothing
+    // written) when the device is gone, so a removal is never undone.
+    [[nodiscard]] bool remember_always_accept(const transport::PairingTag& tag);
+    [[nodiscard]] bool pairing_begin(PairingGate::Source source, time_point now);
+    void pairing_end(PairingGate::Source source, bool approved, time_point now);
+    // R9.3: true, after send_secure_attention ran, only while a session is
+    // active and its device (in the registry now) allows input, and at most
+    // once per second.
+    [[nodiscard]] bool secure_attention(time_point now);
+    // The helper went away (exit, restart, broken pipe): an active session
+    // is an unexpected drop (its grace is kept) and an in-flight pairing
+    // ends without a cooldown.
+    void on_helper_lost(time_point now);
+
+    // One decoded helper request. Never throws: failures become error.
+    [[nodiscard]] HelperReply handle(const HelperRequest& request, time_point now) noexcept;
+
+    // One management command (see above). Never throws.
+    [[nodiscard]] std::string manage(std::string_view command) noexcept;
+
+    // The registry's hosting flag; false when the registry cannot be read
+    // (fail closed: no helper, no advertising).
+    [[nodiscard]] bool hosting() noexcept;
+    [[nodiscard]] const std::filesystem::path& registry_path() const noexcept { return registry_path_; }
+
+private:
+    struct Active {
+        transport::PairingTag tag{};
+        std::string name;
+        time_point started{};
+    };
+
+    [[nodiscard]] TrustRegistry load() const;
+    [[nodiscard]] TrustedDevice trusted(const TrustRegistry& registry, const transport::PairingTag& tag) const;
+    void emit(HostEvent event, std::string_view device, std::string_view detail) noexcept;
+    void end_active(std::string_view reason, time_point now);
+    [[nodiscard]] std::string manage_locked(std::string_view command);
+
+    std::filesystem::path registry_path_;
+    HostServiceHooks hooks_;
+    std::mutex mutex_;
+    SessionPolicy policy_;
+    PairingGate gate_;
+    std::optional<PairingGate::Source> pairing_;
+    std::optional<Active> active_;
+    std::optional<time_point> last_secure_attention_;
+};
+
+// The service's restart delay for the helper: 1 s, doubling to 30 s. reset()
+// after a session change or a helper that ran long enough.
+class HelperBackoff {
+public:
+    static constexpr std::chrono::seconds first{1};
+    static constexpr std::chrono::seconds maximum{30};
+    [[nodiscard]] std::chrono::seconds next() noexcept;
+    void reset() noexcept { next_ = first; }
+
+private:
+    std::chrono::seconds next_{first};
+};
+
+}  // namespace rwn::host

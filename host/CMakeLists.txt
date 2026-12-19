@@ -3,11 +3,14 @@
 # compiled on Windows; every other build (macOS CI) uses the POSIX backend.
 add_library(rwn_host
   src/consent_wire.cpp
+  src/host_service_core.cpp
   src/session_policy.cpp
   src/trust_registry.cpp
 )
 if(WIN32)
   target_sources(rwn_host PRIVATE src/atomic_file_windows.cpp)
+  # The protected DACL of a file saved in the host data directory.
+  target_link_libraries(rwn_host PRIVATE advapi32)
 else()
   target_sources(rwn_host PRIVATE src/atomic_file_posix.cpp)
 endif()

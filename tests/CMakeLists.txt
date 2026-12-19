@@ -218,6 +218,15 @@ if(WIN32)
   add_test(NAME lanpilot-consent-tray COMMAND "$<TARGET_FILE:rwn-secure-pipe-probe>" --tray-prompt)
   set_tests_properties(lanpilot-consent-tray PROPERTIES
     LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "consent_tray=PASS")
+  add_test(NAME lanpilot-host-service COMMAND "$<TARGET_FILE:rwn-host-service-probe>")
+  set_tests_properties(lanpilot-host-service PROPERTIES
+    LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "host_service_probe=PASS")
+  # Elevated only: installs, runs and removes LanPilotHostTest (exit 77 =
+  # skipped when unelevated or when the production service is installed).
+  add_test(NAME lanpilot-host-service-elevated
+    COMMAND "$<TARGET_FILE:rwn-host-service-probe>" --elevated "$<TARGET_FILE:rwn-desktop-agent>")
+  set_tests_properties(lanpilot-host-service-elevated PROPERTIES
+    LABELS "workflow;security" TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
   add_test(NAME lanpilot-pairing-layout-workflow
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-pairing-layout)
   set_tests_properties(lanpilot-pairing-layout-workflow PROPERTIES

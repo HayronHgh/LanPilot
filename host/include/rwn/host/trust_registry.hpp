@@ -39,8 +39,9 @@ struct TrustedDevice {
 // consent prompt.
 [[nodiscard]] bool valid_device_name(std::string_view name) noexcept;
 
-// The host's list of paired controllers, persisted as
-// {"version":1,"devices":[{"id":"<24 lowercase hex>","name":"...",
+// The host's list of paired controllers and whether it hosts at all,
+// persisted as
+// {"version":1,["hosting":false,]"devices":[{"id":"<24 lowercase hex>","name":"...",
 //  "always_accept":false,"allow_input":true,"allow_audio":false,
 //  "paired_at":1766140800}]}
 //
@@ -68,9 +69,14 @@ public:
     void upsert(TrustedDevice device);
     bool remove(const transport::PairingTag& tag);
     [[nodiscard]] const std::vector<TrustedDevice>& devices() const;
+    // Whether the LanPilotHost service runs the helper (and advertises).
+    // A file without "hosting" hosts; save() writes it only when false.
+    [[nodiscard]] bool hosting() const;
+    void set_hosting(bool hosting);
 
 private:
     std::vector<TrustedDevice> devices_;
+    bool hosting_{true};
 };
 
 }  // namespace rwn::host

@@ -17,6 +17,8 @@
 #include "windows_host_session.hpp"
 #include "rwn/platform/windows/audio_runtime.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
+#include "rwn/platform/windows/host_service.hpp"
+#include <shellapi.h>
 #endif
 
 #include <chrono>
@@ -354,10 +356,13 @@ int stream_h264_stdio(
                     if (!read_stdin_exact(wire, stop, !cancel_network)) break;
                     const auto header =
                         rwn::desktop::decode_reverse_control_header(wire);
-                    // session_close is for Windows hosts only. This host
-                    // rejects it as it rejected every unknown type before.
+                    // session_close and secure_attention are for Windows
+                    // hosts only. This host rejects them as it rejected
+                    // every unknown type before.
                     if (header.type ==
-                        rwn::desktop::ReverseControlType::session_close) {
+                            rwn::desktop::ReverseControlType::session_close ||
+                        header.type ==
+                            rwn::desktop::ReverseControlType::secure_attention) {
                         throw std::invalid_argument(
                             "invalid reverse control header");
                     }
@@ -463,6 +468,7 @@ int stream_h264_stdio(
                                 monotonic_timestamp_us()));
                             break;
                         case rwn::desktop::ReverseControlType::session_close:
+                        case rwn::desktop::ReverseControlType::secure_attention:
                             // Rejected right after decoding; never reached.
                             throw std::invalid_argument(
                                 "invalid reverse control header");
@@ -2327,6 +2333,61 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
 #endif
         }
 #if defined(_WIN32)
+        // The LanPilotHost service. --test-instance (after the verb) selects
+        // the elevated probe's LanPilotHostTest; the SCM passes "test".
+        if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--service") {
+            const auto names = rwn::platform::windows::detail::service_names_for_argument(
+                argc == 3 && std::string_view(argv[2]) == "test" ? L"test" : L"");
+            if (!names || (argc == 3 && std::string_view(argv[2]) != "test"))
+                throw std::invalid_argument("unknown service instance");
+            return rwn::platform::windows::detail::run_host_service(*names);
+        }
+        if ((argc == 2 || argc == 3) && (std::string_view(argv[1]) == "--install-service" ||
+                                         std::string_view(argv[1]) == "--uninstall-service")) {
+            if (argc == 3 && std::string_view(argv[2]) != "--test-instance")
+                throw std::invalid_argument("unknown service option");
+            const auto names = argc == 3 ? rwn::platform::windows::detail::test_service_names()
+                                         : rwn::platform::windows::detail::production_service_names();
+            if (std::string_view(argv[1]) == "--install-service") {
+                std::wstring path(32768, L'\0');
+                const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+                if (length == 0 || length >= path.size()) throw std::runtime_error("agent path unavailable");
+                path.resize(length);
+                rwn::platform::windows::detail::install_host_service(path, names);
+                std::cout << "LanPilotHost service installed\n";
+            } else {
+                rwn::platform::windows::detail::uninstall_host_service(names);
+                std::cout << "LanPilotHost service removed\n";
+            }
+            return 0;
+        }
+        if (argc >= 3 && std::string_view(argv[1]) == "--host-admin") {
+            int first = 2;
+            const bool test_instance = std::string_view(argv[2]) == "--test-instance";
+            if (test_instance) ++first;
+            if (first >= argc) throw std::invalid_argument("--host-admin needs a command");
+            // The words as UTF-8 (a rename may hold any name), from the wide
+            // command line rather than the ANSI argv.
+            int wide_count{};
+            const std::unique_ptr<LPWSTR, decltype(&LocalFree)> wide(
+                CommandLineToArgvW(GetCommandLineW(), &wide_count), &LocalFree);
+            if (!wide || wide_count != argc) throw std::runtime_error("command line unavailable");
+            std::string command;
+            for (int index = first; index < argc; ++index) {
+                const std::wstring_view word(wide.get()[index]);
+                const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, word.data(),
+                                                     static_cast<int>(word.size()), nullptr, 0, nullptr, nullptr);
+                if (size <= 0 && !word.empty()) throw std::invalid_argument("command is not valid Unicode");
+                std::string utf8(static_cast<std::size_t>(size), '\0');
+                WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, word.data(), static_cast<int>(word.size()),
+                                    utf8.data(), size, nullptr, nullptr);
+                if (!command.empty()) command.push_back(' ');
+                command += utf8;
+            }
+            const auto reply = rwn::platform::windows::send_host_admin_command(command, test_instance);
+            std::cout << reply << '\n';
+            return reply.starts_with("error:") ? 1 : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--host-session") {
             static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
             static_cast<void>(SetConsoleCtrlHandler(&stop_host_session, TRUE));

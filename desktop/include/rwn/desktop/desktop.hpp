@@ -409,6 +409,10 @@ enum class ReverseControlType : std::uint8_t {
     // disconnected). Empty payload. Sent only to a Windows host chosen by
     // selector; any other close of the channel is an unexpected drop.
     session_close = 8,
+    // Ctrl+Alt+Del (the secure attention sequence). Empty payload. Sent only
+    // to a Windows host chosen by selector, and served only in a session
+    // that was granted input; the LanPilotHost service then calls SendSAS.
+    secure_attention = 9,
 };
 
 struct ReverseControlHeader {

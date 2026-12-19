@@ -12,10 +12,14 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cwchar>
 #include <deque>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace rwn::platform::windows {
@@ -104,6 +108,35 @@ constexpr HidKey hid_keys[] = {
     {0xe1, VK_LSHIFT}, {0xe2, VK_LMENU}, {0xe3, VK_LWIN, true}, {0xe4, VK_RCONTROL, true},
     {0xe5, VK_RSHIFT}, {0xe6, VK_RMENU, true}, {0xe7, VK_RWIN, true},
 };
+
+
+// ---- Desktop following --------------------------------------------------------
+
+std::wstring desktop_object_name(const HDESK desktop) {
+    DWORD needed{};
+    static_cast<void>(GetUserObjectInformationW(desktop, UOI_NAME, nullptr, 0, &needed));
+    if (needed == 0 || needed > 1024)
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "desktop name unavailable");
+    std::wstring name(needed / sizeof(wchar_t) + 1U, L'\0');
+    if (!GetUserObjectInformationW(desktop, UOI_NAME, name.data(), needed, &needed))
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "desktop name unavailable");
+    name.resize(std::wcslen(name.c_str()));
+    return name;
+}
+
+bool same_desktop_name(const std::wstring& left, const std::wstring& right) {
+    return CompareStringOrdinal(left.c_str(), static_cast<int>(left.size()), right.c_str(),
+                                static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+// The desktop this thread was moved to; closed when the thread moves again.
+struct FollowedDesktop {
+    HDESK value{};
+    ~FollowedDesktop() {
+        if (value) static_cast<void>(CloseDesktop(value));
+    }
+};
+thread_local FollowedDesktop followed_desktop;
 
 void send_input_or_throw(INPUT& input) {
     if (SendInput(1, &input, sizeof(input)) != 1) {
@@ -242,7 +275,22 @@ std::vector<std::byte> repack_padded_nv12(
 
 class WindowsDesktopCaptureBackend::Impl {
 public:
-    Impl() {
+    explicit Impl(const bool follow) : follow_(follow) {
+        if (!follow_) {
+            open_duplication();
+            return;
+        }
+        static_cast<void>(follow_input_desktop());
+        enter_desktop(Clock::now());
+    }
+
+    void open_duplication() {
+        duplication_.Reset();
+        staging_.Reset();
+        context_.Reset();
+        device_.Reset();
+        width_ = 0;
+        height_ = 0;
         // The primary monitor may belong to an adapter other than the default.
         const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
         ComPtr<IDXGIFactory1> factory;
@@ -291,13 +339,38 @@ public:
             timeout.count() > std::numeric_limits<DWORD>::max()) {
             throw std::invalid_argument("capture timeout exceeds Windows limit");
         }
+        if (follow_) refresh_desktop();
+        if (!duplication_) {
+            // GDI: another desktop (Winlogon, UAC), or Default while the
+            // duplication cannot be recreated yet (at most 10 s).
+            if (on_default_) {
+                if (try_open_duplication()) {
+                    gdi_since_.reset();
+                    force_full_ = true;
+                } else if (gdi_since_ && Clock::now() - *gdi_since_ > desktop_recovery_budget) {
+                    throw std::runtime_error("Windows desktop duplication could not be recreated");
+                }
+            }
+            if (!duplication_) {
+                Sleep(static_cast<DWORD>(std::min<std::chrono::milliseconds::rep>(timeout.count(), 100)));
+                return capture_initial_desktop();
+            }
+        }
         DXGI_OUTDUPL_FRAME_INFO frame_info{};
         ComPtr<IDXGIResource> resource;
         const auto acquired = duplication_->AcquireNextFrame(
             static_cast<UINT>(timeout.count()), &frame_info, &resource);
+        if (acquired == DXGI_ERROR_ACCESS_LOST && follow_) {
+            // A desktop switch, a mode change or a full-screen app: move to
+            // the input desktop if it changed, recreate, and send a full frame.
+            static_cast<void>(follow_input_desktop());
+            enter_desktop(Clock::now());
+            return std::nullopt;
+        }
         if (acquired == DXGI_ERROR_WAIT_TIMEOUT) {
-            // An idle display may have no duplication update after admission.
-            if (frame_id_ == 0) return capture_initial_desktop();
+            // An idle display may have no duplication update after admission
+            // or after the duplication was recreated.
+            if (frame_id_ == 0 || std::exchange(force_full_, false)) return capture_initial_desktop();
             return std::nullopt;
         }
         require_hresult(acquired, "acquire duplicated frame");
@@ -363,6 +436,66 @@ public:
     std::optional<desktop::VisualCursorPosition> separate_pointer() const noexcept { return pointer_; }
 
 private:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto desktop_check_interval = std::chrono::milliseconds{100};
+    static constexpr auto desktop_recovery_budget = std::chrono::seconds{10};
+
+    // Try once; GDI bridges a failure (see capture).
+    bool try_open_duplication() noexcept {
+        try {
+            open_duplication();
+            return true;
+        } catch (const std::exception&) {
+            duplication_.Reset();
+            return false;
+        }
+    }
+
+    // The thread is on a new desktop: Default gets a new duplication; any
+    // other desktop is captured with GDI.
+    void enter_desktop(const Clock::time_point now) {
+        on_default_ = thread_desktop_name() == L"Default";
+        duplication_.Reset();
+        staging_.Reset();
+        width_ = 0;
+        height_ = 0;
+        force_full_ = true;
+        if (on_default_ && try_open_duplication()) {
+            gdi_since_.reset();
+            return;
+        }
+        if (!on_default_) {
+            gdi_since_.reset();
+            MONITORINFO monitor{};
+            monitor.cbSize = sizeof(monitor);
+            if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor))
+                throw std::runtime_error("Windows primary display unavailable");
+            initial_width_ = monitor.rcMonitor.right - monitor.rcMonitor.left;
+            initial_height_ = monitor.rcMonitor.bottom - monitor.rcMonitor.top;
+        } else if (!gdi_since_) {
+            gdi_since_ = now;
+        }
+    }
+
+    // At most every 100 ms: compare the input desktop with this thread's.
+    void refresh_desktop() {
+        const auto now = Clock::now();
+        if (now < next_desktop_check_) return;
+        next_desktop_check_ = now + desktop_check_interval;
+        bool moved{};
+        try {
+            moved = follow_input_desktop();
+            follow_failed_since_.reset();
+        } catch (const std::system_error&) {
+            // The input desktop cannot be opened while a switch is under way:
+            // keep the current one, for at most 10 s.
+            if (!follow_failed_since_) follow_failed_since_ = now;
+            if (now - *follow_failed_since_ > desktop_recovery_budget) throw;
+            return;
+        }
+        if (moved) enter_desktop(now);
+    }
+
     desktop::VisualCursorPosition pointer_position(const POINT position, const bool visible) const noexcept {
         return {
             .x = static_cast<std::uint32_t>(std::clamp(position.x, 0L, std::max(0L, initial_width_ - 1))),
@@ -440,10 +573,16 @@ private:
     std::uint32_t height_{};
     std::uint64_t frame_id_{};
     std::optional<desktop::VisualCursorPosition> pointer_;
+    bool follow_{};
+    bool on_default_{true};
+    bool force_full_{};
+    Clock::time_point next_desktop_check_{};
+    std::optional<Clock::time_point> gdi_since_;
+    std::optional<Clock::time_point> follow_failed_since_;
 };
 
-WindowsDesktopCaptureBackend::WindowsDesktopCaptureBackend()
-    : impl_(std::make_unique<Impl>()) {}
+WindowsDesktopCaptureBackend::WindowsDesktopCaptureBackend(const bool follow_input_desktop)
+    : impl_(std::make_unique<Impl>(follow_input_desktop)) {}
 
 WindowsDesktopCaptureBackend::~WindowsDesktopCaptureBackend() = default;
 
@@ -1002,8 +1141,43 @@ WindowsMediaFoundationH264Decoder::queue_depths() const noexcept {
     return impl_->queue_depths();
 }
 
+std::wstring thread_desktop_name() {
+    const HDESK current = GetThreadDesktop(GetCurrentThreadId());
+    if (!current)
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "thread desktop unavailable");
+    return desktop_object_name(current);
+}
+
+bool follow_input_desktop() {
+    const HDESK input = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+    if (!input)
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "input desktop unavailable");
+    try {
+        if (same_desktop_name(desktop_object_name(input), thread_desktop_name())) {
+            CloseDesktop(input);
+            return false;
+        }
+    } catch (...) {
+        CloseDesktop(input);
+        throw;
+    }
+    if (!SetThreadDesktop(input)) {
+        const auto error = GetLastError();
+        CloseDesktop(input);
+        throw std::system_error(static_cast<int>(error), std::system_category(), "thread cannot follow the input desktop");
+    }
+    if (followed_desktop.value) static_cast<void>(CloseDesktop(followed_desktop.value));
+    followed_desktop.value = input;
+    return true;
+}
+
+void WindowsInputBackend::prepare() const {
+    if (follow_) static_cast<void>(follow_input_desktop());
+}
+
 void WindowsInputBackend::raw_key(
     const std::uint32_t hid_usage, const bool pressed) {
+    prepare();
     const auto keyboard = make_windows_raw_key_input(hid_usage, pressed);
     if (!keyboard) throw std::invalid_argument("unsupported HID keyboard usage");
     INPUT input{};
@@ -1013,6 +1187,7 @@ void WindowsInputBackend::raw_key(
 }
 
 void WindowsInputBackend::text_commit(const std::string_view utf8) {
+    prepare();
     for (const auto code_unit : utf8_to_utf16(utf8)) {
         INPUT down{};
         down.type = INPUT_KEYBOARD;
@@ -1027,6 +1202,7 @@ void WindowsInputBackend::text_commit(const std::string_view utf8) {
 
 void WindowsInputBackend::pointer_move(
     const std::uint16_t normalized_x, const std::uint16_t normalized_y) {
+    prepare();
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dx = normalized_x;
@@ -1038,6 +1214,7 @@ void WindowsInputBackend::pointer_move(
 
 void WindowsInputBackend::pointer_button(
     const std::uint8_t button, const bool pressed) {
+    prepare();
     DWORD down{};
     DWORD up{};
     switch (button) {
@@ -1054,6 +1231,7 @@ void WindowsInputBackend::pointer_button(
 
 void WindowsInputBackend::pointer_wheel(
     const std::int32_t delta, const bool horizontal) {
+    prepare();
     if (delta == 0) {
         throw std::invalid_argument("pointer wheel delta is zero");
     }

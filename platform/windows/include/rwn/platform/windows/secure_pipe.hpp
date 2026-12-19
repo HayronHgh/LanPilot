@@ -57,6 +57,12 @@ private:
 class SecurePipe;
 struct PipeServerExpectation;
 
+// The client of a server end, read from its token at identification level.
+struct PipeClientIdentity {
+    bool interactive{};      // INTERACTIVE (S-1-5-4) is an enabled group
+    bool service_account{};  // LocalSystem, LocalService, NetworkService or SERVICE (S-1-5-6)
+};
+
 // Connects to a secure pipe. Returns nullptr when no server instance became
 // available within `timeout`; throws std::system_error for any other
 // failure (for example ERROR_ACCESS_DENIED when this user is not allowed)
@@ -93,6 +99,11 @@ public:
     [[nodiscard]] DWORD client_process_id() const;
     // GetNamedPipeServerProcessId (client end): the server's process id.
     [[nodiscard]] DWORD server_process_id() const;
+    // Server end, after a message was read: who the client is, from its
+    // token (ImpersonateNamedPipeClient at identification level, then
+    // RevertToSelf; a failed revert terminates the process). Throws
+    // std::system_error when the token cannot be read.
+    [[nodiscard]] PipeClientIdentity client_identity() const;
 
 private:
     SecurePipe(HANDLE pipe, std::size_t maximum_message_bytes);
