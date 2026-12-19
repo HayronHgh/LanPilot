@@ -504,7 +504,7 @@ private:
             text(dc, prompt.fonts.normal, L"Allow only if the other device shows the same code:",
                  {left, px(66, dpi), right, px(86, dpi)}, DT_LEFT | DT_VCENTER);
             const std::wstring code(prompt.request.comparison.begin(), prompt.request.comparison.end());
-            const auto half = host::pairing_comparison_text_bytes / 2U;  // 4 groups per line
+            const auto half = host::pairing_comparison_text_bytes / 2U;  // 8 groups per line
             text(dc, prompt.fonts.mono, std::wstring_view(code).substr(0, half),
                  {left, px(92, dpi), right, px(114, dpi)}, DT_LEFT | DT_VCENTER);
             text(dc, prompt.fonts.mono, std::wstring_view(code).substr(half + 1U),

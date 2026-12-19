@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include "pairing_client.hpp"
+#include "rwn/host/consent_wire.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
 #include "rwn/platform/windows/enrollment_key.hpp"
@@ -17,7 +18,7 @@ constexpr UINT comparison_message=WM_APP+21,status_message=WM_APP+22,done_messag
 struct State {
     HWND window{},status{},comparison{},allow{},cancel{};HFONT font{},mono{};
     std::atomic_bool cancelled{};bool done{};int result{1};std::thread worker;
-    std::shared_ptr<rwn::core::PairingConsent> model;
+    std::shared_ptr<rwn::core::PairingConsent> model;PairingTarget target{PairingTarget::mac};
 };
 std::wstring wide(std::string_view s){const auto n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0);if(n<=0)return L"Pairing status unavailable.";
     std::wstring out(static_cast<std::size_t>(n),L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),out.data(),n);return out;}
@@ -30,8 +31,19 @@ LRESULT CALLBACK procedure(HWND w,UINT m,WPARAM a,LPARAM b){
     if(m==status_message){std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(b));SetWindowTextW(s->status,text->c_str());return 0;}
     if(m==comparison_message){std::unique_ptr<std::shared_ptr<rwn::core::PairingConsent>> model(reinterpret_cast<std::shared_ptr<rwn::core::PairingConsent>*>(b));s->model=*model;
         if(s->cancelled){s->model->cancel(rwn::core::PairingConsent::Clock::now());return 0;}
-        std::wstring text;constexpr wchar_t digits[]=L"0123456789ABCDEF";const auto binding=s->model->binding();
-        for(std::size_t i=0;i<binding.size();++i){if(i && i%8==0)text+=L"\r\n";else if(i && i%2==0)text+=L' ';text+=digits[binding[i]>>4];text+=digits[binding[i]&15];}
+        std::wstring text;const auto binding=s->model->binding();
+        if(s->target==PairingTarget::mac){
+            // The Mac shows its own unchanged format; keep matching it.
+            constexpr wchar_t digits[]=L"0123456789ABCDEF";
+            for(std::size_t i=0;i<binding.size();++i){if(i && i%8==0)text+=L"\r\n";else if(i && i%2==0)text+=L' ';text+=digits[binding[i]>>4];text+=digits[binding[i]&15];}
+        }else{
+            // A Windows peer (host tray or pairing window) shows the consent-wire
+            // text: 16 groups of 4 lower-case hex digits, 8 groups per line.
+            const auto code=rwn::host::format_pairing_comparison(binding);
+            const auto half=rwn::host::pairing_comparison_text_bytes/2U;
+            text.assign(code.begin(),code.begin()+static_cast<std::ptrdiff_t>(half));text+=L"\r\n";
+            text.append(code.begin()+static_cast<std::ptrdiff_t>(half+1U),code.end());
+        }
         SetWindowTextW(s->comparison,text.c_str());SetWindowTextW(s->status,L"Compare all pairing information on both devices. Allow pairing when it matches.");EnableWindow(s->allow,TRUE);return 0;
     }
     if(m==WM_COMMAND && LOWORD(a)==1 && s->model && !s->cancelled && !s->done){
@@ -59,7 +71,7 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
         const auto initial=target==PairingTarget::mac?L"Connecting to the Mac. Open LanPilot there and choose Pair a Windows computer.":
             host?L"Opening pairing for two minutes. Enter this computer's IP on the other device.":
                  L"Connecting to the Windows host. Open pairing on that computer.";
-        State s;const auto window=CreateWindowExW(WS_EX_DLGMODALFRAME,type.lpszClassName,title,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        State s;s.target=target;const auto window=CreateWindowExW(WS_EX_DLGMODALFRAME,type.lpszClassName,title,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
             CW_USEDEFAULT,CW_USEDEFAULT,670,480,nullptr,nullptr,instance,&s);if(!window)return ERROR_INVALID_WINDOW_HANDLE;
         s.font=CreateFontW(-17,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
         s.mono=CreateFontW(-24,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
@@ -88,7 +100,18 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
             rwn::core::PairingConsent::Binding binding{};binding[0]=1;
             auto model=std::make_shared<rwn::core::PairingConsent>(binding,rwn::core::PairingConsent::Clock::now());
             SendMessageW(window,comparison_message,0,reinterpret_cast<LPARAM>(new std::shared_ptr<rwn::core::PairingConsent>(model)));
-            okay=okay && IsWindowEnabled(s.allow) && GetWindowTextLengthW(s.comparison)==82;
+            if(target==PairingTarget::mac){
+                okay=okay && IsWindowEnabled(s.allow) && GetWindowTextLengthW(s.comparison)==82;
+            }else{
+                // Windows peers: exactly the host tray's text, 8 groups per line.
+                const auto code=rwn::host::format_pairing_comparison(binding);
+                const auto half=rwn::host::pairing_comparison_text_bytes/2U;
+                const auto expected=std::wstring(code.begin(),code.begin()+static_cast<std::ptrdiff_t>(half))+L"\r\n"+
+                    std::wstring(code.begin()+static_cast<std::ptrdiff_t>(half+1U),code.end());
+                std::wstring shown(static_cast<std::size_t>(GetWindowTextLengthW(s.comparison))+1U,L'\0');
+                shown.resize(static_cast<std::size_t>(GetWindowTextW(s.comparison,shown.data(),static_cast<int>(shown.size()))));
+                okay=okay && IsWindowEnabled(s.allow) && shown==expected;
+            }
             SendMessageW(window,WM_KEYDOWN,VK_RETURN,0);SendMessageW(window,WM_COMMAND,1,0);
             okay=okay && model->state(rwn::core::PairingConsent::Clock::now())==rwn::core::PairingConsent::State::cancelled;
             DestroyWindow(window);DeleteObject(s.font);DeleteObject(s.mono);

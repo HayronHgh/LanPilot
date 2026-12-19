@@ -26,7 +26,7 @@ namespace rwn::host {
 // Payloads (integers big-endian, names 1..64 bytes, valid_device_name()):
 //   request (1): u64 id (non-zero) | u8 flags (bit 0 wants_input, bit 1
 //                pairing) | u8 name length | name | u8 comparison length |
-//                comparison (71 bytes when pairing, 0 bytes otherwise)
+//                comparison (79 bytes when pairing, 0 bytes otherwise)
 //   reply   (2): u64 id | u8 flags (bit 0 accept, bit 1 always_accept)
 //                always_accept requires accept. id 0 is the tray's
 //                Disconnect button and must refuse with no always_accept.
@@ -38,14 +38,14 @@ inline constexpr std::size_t maximum_consent_frame_bytes = 512;
 inline constexpr std::chrono::seconds consent_prompt_timeout{30};
 
 // The pairing comparison: the full 256-bit binding that both devices show,
-// as 8 groups of 4 binding bytes. Each group is 8 upper-case hex digits and
-// groups are separated by one space, so the text is exactly 71 bytes:
-//   "00010203 04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F"
-// Nothing is shortened; the hex digits are in the same order as the
-// existing controller pairing window shows them.
+// as 16 groups of 2 binding bytes. Each group is 4 lower-case hex digits and
+// groups are separated by one space, so the text is exactly 79 bytes:
+//   "0001 0203 0405 0607 0809 0a0b 0c0d 0e0f 1011 1213 1415 1617 1819 1a1b 1c1d 1e1f"
+// Nothing is shortened. The controller pairing window for a Windows peer
+// shows this same text, so the two screens can be compared side by side.
 using PairingBinding = std::array<std::uint8_t, 32>;
-inline constexpr std::size_t pairing_comparison_groups = 8;
-inline constexpr std::size_t pairing_comparison_group_bytes = 4;
+inline constexpr std::size_t pairing_comparison_groups = 16;
+inline constexpr std::size_t pairing_comparison_group_bytes = 2;
 inline constexpr std::size_t pairing_comparison_text_bytes =
     pairing_comparison_groups * pairing_comparison_group_bytes * 2U + pairing_comparison_groups - 1U;
 

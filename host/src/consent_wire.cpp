@@ -165,7 +165,7 @@ SessionNotice read_notice(Reader& reader) {
 }  // namespace
 
 std::string format_pairing_comparison(const PairingBinding& binding) {
-    constexpr char digits[] = "0123456789ABCDEF";
+    constexpr char digits[] = "0123456789abcdef";
     std::string text;
     text.reserve(pairing_comparison_text_bytes);
     for (std::size_t i = 0; i < binding.size(); ++i) {
@@ -186,7 +186,7 @@ bool valid_pairing_comparison(const std::string_view text) noexcept {
             if (character != ' ') return false;
             continue;
         }
-        if (!((character >= '0' && character <= '9') || (character >= 'A' && character <= 'F'))) return false;
+        if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'))) return false;
         nonzero |= character != '0';
     }
     return nonzero;

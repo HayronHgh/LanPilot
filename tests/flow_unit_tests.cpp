@@ -2024,19 +2024,27 @@ void consent_wire_round_trips_and_bounds() {
     PairingBinding binding{};
     for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(i);
     const auto comparison = format_pairing_comparison(binding);
-    // 8 groups of 4 binding bytes, 8 upper-case hex digits each: all 256 bits.
+    // 16 groups of 2 binding bytes, 4 lower-case hex digits each, single
+    // spaces: all 256 bits, exactly as the controller pairing window shows them.
     RWN_CHECK(comparison ==
-              "00010203 04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F");
-    RWN_CHECK(comparison.size() == pairing_comparison_text_bytes);
+              "0001 0203 0405 0607 0809 0a0b 0c0d 0e0f 1011 1213 1415 1617 1819 1a1b 1c1d 1e1f");
+    RWN_CHECK(comparison.size() == 79U && comparison.size() == pairing_comparison_text_bytes);
     RWN_CHECK(valid_pairing_comparison(comparison));
+    PairingBinding high{};
+    high.fill(0xab);
+    high[31] = 0xff;
+    RWN_CHECK(format_pairing_comparison(high) ==
+              "abab abab abab abab abab abab abab abab abab abab abab abab abab abab abab abff");
     for (const std::string_view bad : {
              std::string_view{},
-             std::string_view{"00010203 04050607 08090a0b 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F"},
-             std::string_view{"00010203-04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F"},
-             std::string_view{"0001020 304050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F"},
-             std::string_view{"00010203 04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1"},
-             std::string_view{"00010203 04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F "},
-             std::string_view{"00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000"}})
+             std::string_view{"0001 0203 0405 0607 0809 0A0B 0c0d 0e0f 1011 1213 1415 1617 1819 1a1b 1c1d 1e1f"},
+             std::string_view{"0001-0203 0405 0607 0809 0a0b 0c0d 0e0f 1011 1213 1415 1617 1819 1a1b 1c1d 1e1f"},
+             std::string_view{"000 10203 0405 0607 0809 0a0b 0c0d 0e0f 1011 1213 1415 1617 1819 1a1b 1c1d 1e1f"},
+             std::string_view{"0001 0203 0405 0607 0809 0a0b 0c0d 0e0f 1011 1213 1415 1617 1819 1a1b 1c1d 1e1"},
+             std::string_view{"0001 0203 0405 0607 0809 0a0b 0c0d 0e0f 1011 1213 1415 1617 1819 1a1b 1c1d 1e1f "},
+             std::string_view{"00010203 04050607 08090a0b 0c0d0e0f 10111213 14151617 18191a1b 1c1d1e1f"},
+             std::string_view{"00010203 04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F"},
+             std::string_view{"0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000"}})
         RWN_CHECK(!valid_pairing_comparison(bad));
 
     // Round trips of every message, including the longest valid name.
