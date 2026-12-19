@@ -7,7 +7,8 @@ if(WIN32)
   # pairing_client.cpp pairs LanPilotHost hosts into host_directory.cpp.
   # app_window.cpp is the one LanPilot window (--app / --tray); the probes
   # below compile main.cpp, so it travels with the other entry sources.
-  set(_viewer_entry_sources app_window.cpp host_directory.cpp host_tray.cpp pairing_client.cpp windows_lan_ui.cpp ui/ui_kit.cpp ui/theme.cpp)
+  # app_connect_tab.cpp and device_list_model.cpp are its connect tab.
+  set(_viewer_entry_sources app_window.cpp app_connect_tab.cpp device_list_model.cpp host_directory.cpp host_tray.cpp pairing_client.cpp windows_lan_ui.cpp ui/ui_kit.cpp ui/theme.cpp)
   add_executable(LanPilot WIN32 product_launcher.cpp)
   target_link_libraries(LanPilot PRIVATE shell32 ole32 user32 uuid rwn_project_options)
   if(MINGW)

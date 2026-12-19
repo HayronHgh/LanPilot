@@ -1,5 +1,5 @@
-// The one LanPilot window: tabs, device rows, the notification-area icon and
-// single instance. Owner-drawn with the UI kit (viewer/ui); every visible
+// The one LanPilot window: tabs, a scrolled content area (the connect tab,
+// app_connect_tab.cpp), the notification-area icon and single instance. Owner-drawn with the UI kit (viewer/ui); every visible
 // string comes from viewer/ui/strings.hpp. Controls are real child BUTTONs
 // (BS_OWNERDRAW) so each has an accessible name (its window text), takes
 // keyboard focus in visual order (creation order) and shows the kit's focus
@@ -7,16 +7,21 @@
 // that the kit draws outside the button is never clipped.
 #include "app_window.hpp"
 
+#include "app_connect_tab.hpp"
 #include "host_tray.hpp"
+#include "rwn/host/consent_wire.hpp"
 
 #include <shellapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <cstdint>
+#include <functional>
 #include <iterator>
+#include <mutex>
 #include <set>
 #include <string_view>
 #include <tuple>
@@ -31,15 +36,15 @@ namespace ui = rwn::ui;
 using ui::Scale;
 using ui::Str;
 
-// Layout grid (DIP). Tabs on top, then one section heading and a card.
+// Layout grid (DIP). Tabs on top, then the scrolled content area below them.
 constexpr int margin_dip = 24;
 constexpr int tab_top_dip = 16;
 constexpr int tab_width_dip = 240;
 constexpr int tab_height_dip = 40;
 constexpr int tab_gap_dip = 8;
-constexpr int heading_top_dip = 80;
+constexpr int viewport_top_dip = 72;  // tabs (16 + 40) and a 16 DIP gap
 constexpr int heading_height_dip = 24;
-constexpr int list_top_dip = 112;
+constexpr int line_scroll_dip = 40;
 constexpr int row_height_dip = 64;
 constexpr int row_padding_dip = 16;
 constexpr int line_height_dip = 24;
@@ -47,13 +52,13 @@ constexpr int dot_dip = 8;
 constexpr int status_width_dip = 64;
 constexpr int action_width_dip = 88;
 constexpr int action_height_dip = 32;
+constexpr int more_width_dip = 40;
 constexpr int focus_room_dip = 4;  // the kit's focus ring: 2 DIP outset + 2 DIP wide
 constexpr int initial_width_dip = 600;
 constexpr int initial_height_dip = 720;
 
 constexpr int tab_connect_id = 100;
 constexpr int tab_this_id = 101;
-constexpr int row_first_id = 200;
 constexpr UINT tray_callback = WM_APP + 61;
 constexpr UINT tray_icon_id = 1;
 constexpr UINT menu_open = 1;
@@ -123,6 +128,7 @@ void fill(const HDC dc, const RECT& rect, const COLORREF color) {
     case DeviceRow::State::offline: return theme.offline;
     case DeviceRow::State::error: return theme.error;
     case DeviceRow::State::nearby: return theme.accent;
+    case DeviceRow::State::paired: return theme.offline;
     }
     return theme.offline;
 }
@@ -134,6 +140,7 @@ void fill(const HDC dc, const RECT& rect, const COLORREF color) {
     case DeviceRow::State::offline: return theme.offline_text;
     case DeviceRow::State::error: return theme.error_text;
     case DeviceRow::State::nearby: return theme.text;
+    case DeviceRow::State::paired: return theme.offline_text;
     }
     return theme.text;
 }
@@ -144,6 +151,7 @@ void fill(const HDC dc, const RECT& rect, const COLORREF color) {
     case DeviceRow::State::offline: return Str::status_offline;
     case DeviceRow::State::error: return Str::status_error;
     case DeviceRow::State::nearby: return Str::status_nearby;
+    case DeviceRow::State::paired: return Str::status_paired;
     }
     return Str::status_offline;
 }
@@ -234,8 +242,15 @@ LayoutResult layout_device_list(const std::vector<DeviceRow>& rows, const Scale 
         const int middle = top + scale.px(row_height_dip) / 2;
         at.action = {right - scale.px(action_width_dip), middle - scale.px(action_height_dip) / 2, right,
                      middle - scale.px(action_height_dip) / 2 + scale.px(action_height_dip)};
-        // Text stops a full grid step before the button (4 DIP of it is the ring).
-        const int text_right = std::max(left + 1, static_cast<int>(at.action.left) - scale.px(row_padding_dip));
+        int buttons_left = at.action.left;
+        if (rows[i].more) {
+            // A square "⋯" one grid step left of the action (rings never touch).
+            const int more_right = static_cast<int>(at.action.left) - scale.px(ui::grid_dip + focus_room_dip);
+            at.more = {more_right - scale.px(more_width_dip), at.action.top, more_right, at.action.bottom};
+            buttons_left = at.more.left;
+        }
+        // Text stops a full grid step before the buttons (4 DIP of it is the ring).
+        const int text_right = std::max(left + 1, buttons_left - scale.px(row_padding_dip));
         const int line1 = top + scale.px(row_padding_dip / 2);
         const int line2 = line1 + scale.px(line_height_dip);
         at.name = {left, line1, text_right, line2};
@@ -285,6 +300,32 @@ std::wstring ellipsize(const HDC dc, const HFONT font, const std::wstring_view t
 HFONT row_name_font(const Scale scale) { return ui::font(scale, 14, FW_SEMIBOLD); }
 HFONT row_small_font(const Scale scale) { return ui::font(scale, ui::FontRole::small); }
 
+std::wstring_view status_label(const DeviceRow::State state, const ui::Language language) {
+    return ui::text(status_key(state), language);
+}
+
+void draw_device_rows(const HDC dc, const std::vector<DeviceRow>& rows, const LayoutResult& layout, const POINT origin,
+                      const Scale scale, const ui::Theme& theme) {
+    const auto name_font = row_name_font(scale);
+    const auto small_font = row_small_font(scale);
+    for (std::size_t i = 0; i < rows.size() && i < layout.rows.size(); ++i) {
+        const auto& row = rows[i];
+        const auto& at = layout.rows[i];
+        if (i > 0) {
+            const RECT divider{origin.x + at.row.left + scale.px(row_padding_dip), origin.y + at.row.top,
+                               origin.x + at.row.right - scale.px(row_padding_dip), origin.y + at.row.top + 1};
+            fill(dc, divider, theme.border);
+        }
+        const auto name_box = offset(at.name, origin.x, origin.y);
+        ui::draw_text(dc, name_box, ellipsize(dc, name_font, row.name, name_box.right - name_box.left), name_font,
+                      theme.text);
+        ui::draw_status_dot(dc, offset(at.dot, origin.x, origin.y), dot_color(row.state, theme));
+        ui::draw_text(dc, offset(at.status, origin.x, origin.y), ui::text(status_key(row.state)), small_font,
+                      status_text_color(row.state, theme));
+        ui::draw_text(dc, offset(at.detail, origin.x, origin.y), row.detail, small_font, theme.muted);
+    }
+}
+
 AppNames production_app_names() { return {L"Local\\LanPilot.App", L"LanPilot.App.v1"}; }
 
 UINT activation_message() {
@@ -325,8 +366,12 @@ struct AppWindow::State {
     Options options;
     HWND window{};
     HWND tabs[2]{};
-    std::vector<HWND> row_buttons;
-    std::vector<DeviceRow> rows;
+    // Below the tabs: the scrolled content (WS_EX_CONTROLPARENT, so dialog
+    // navigation walks into it after the tabs).
+    HWND viewport{};
+    std::unique_ptr<ConnectTab> connect;
+    int scroll{};
+    int content{};
     Tab tab{Tab::connect};
     ui::Theme theme{ui::Theme::current()};
     int activations{};
@@ -382,10 +427,22 @@ struct AppWindow::State {
         }
     }
 
-    [[nodiscard]] int list_width() const {
+    [[nodiscard]] RECT viewport_client() const {
         RECT client{};
-        GetClientRect(window, &client);
-        return std::max(1, static_cast<int>(client.right) - 2 * scale().px(margin_dip));
+        if (viewport) GetClientRect(viewport, &client);
+        return client;
+    }
+
+    // The selected tab says so to assistive technology: its accessible name
+    // (window text) is "連到其他電腦（已選取）"; the content pane is named after it.
+    void name_tabs() {
+        for (const auto& [index, key, which] : {std::tuple{0, Str::tab_connect, Tab::connect},
+                                                std::tuple{1, Str::tab_this, Tab::this_pc}}) {
+            const auto name = tab == which ? ui::format(Str::tab_selected, ui::text(key)) : std::wstring(ui::text(key));
+            if (tabs[index]) SetWindowTextW(tabs[index], name.c_str());
+        }
+        if (viewport)
+            SetWindowTextW(viewport, std::wstring(ui::text(tab == Tab::connect ? Str::tab_connect : Str::tab_this)).c_str());
     }
 
     void layout_children() {
@@ -397,85 +454,69 @@ struct AppWindow::State {
             SetWindowPos(handle, nullptr, outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        const auto list = layout_device_list(rows, s, list_width());
-        for (std::size_t i = 0; i < row_buttons.size() && i < list.rows.size(); ++i) {
-            const auto outer = grown(offset(list.rows[i].action, s.px(margin_dip), s.px(list_top_dip)), room);
-            SetWindowPos(row_buttons[i], nullptr, outer.left, outer.top, outer.right - outer.left,
-                         outer.bottom - outer.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            ShowWindow(row_buttons[i], tab == Tab::connect ? SW_SHOWNA : SW_HIDE);
-        }
+        RECT client{};
+        GetClientRect(window, &client);
+        const int top = s.px(viewport_top_dip);
+        if (viewport)
+            SetWindowPos(viewport, nullptr, 0, top, client.right, std::max(0, static_cast<int>(client.bottom) - top),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        layout_content();
     }
 
-    void rebuild_row_buttons() {
-        for (const auto button : row_buttons) DestroyWindow(button);
-        row_buttons.clear();
-        const auto instance = GetModuleHandleW(nullptr);
-        for (std::size_t i = 0; i < rows.size(); ++i) {
-            // Accessible name: the action and the device it acts on.
-            const auto name = rows[i].action + L" " + rows[i].name;
-            const auto button = CreateWindowExW(0, L"BUTTON", name.c_str(),
-                                                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1, window,
-                                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(row_first_id + i)),
-                                                instance, nullptr);
-            if (button) row_buttons.push_back(button);
-        }
-        layout_children();
-    }
-
-    void paint(const HDC dc, const RECT& client) const {
+    // Lays the content out at the current scroll offset (clamped to the
+    // content) and updates the scroll bar, which always shows so the content
+    // width never changes under the user.
+    void layout_content() {
+        if (!viewport) return;
         const auto s = scale();
-        const auto& t = theme;
-        fill(dc, client, t.background);
-        const int left = s.px(margin_dip), right = client.right - s.px(margin_dip);
-        const RECT heading{left, s.px(heading_top_dip), right, s.px(heading_top_dip + heading_height_dip)};
-        const auto heading_font = ui::font(s, 16, FW_SEMIBOLD);
+        const auto client = viewport_client();
+        const int this_pc = s.px(8 + heading_height_dip + 24);
+        int height = tab == Tab::this_pc ? this_pc : 0;
+        if (connect) {
+            const int connect_height = connect->layout(s, client.right, scroll, tab == Tab::connect);
+            if (tab == Tab::connect) height = connect_height;
+        }
+        content = height;
+        const int clamped = clamp_scroll(scroll, content, client.bottom);
+        if (clamped != scroll) {
+            scroll = clamped;
+            if (connect) connect->layout(s, client.right, scroll, tab == Tab::connect);
+        }
+        SCROLLINFO info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SIF_ALL | SIF_DISABLENOSCROLL;
+        info.nMax = std::max(0, content - 1);
+        info.nPage = static_cast<UINT>(std::max(0L, client.bottom));
+        info.nPos = scroll;
+        SetScrollInfo(viewport, SB_VERT, &info, TRUE);
+    }
+
+    void scroll_to(const int offset) {
+        const int next = clamp_scroll(offset, content, viewport_client().bottom);
+        if (next == scroll) return;
+        scroll = next;
+        layout_content();
+        if (viewport) InvalidateRect(viewport, nullptr, FALSE);
+    }
+
+    void paint_viewport(const HDC dc, const RECT& client) const {
+        fill(dc, client, theme.background);
+        const auto s = scale();
         if (tab == Tab::this_pc) {
             // Task 4 fills this tab (hosting switch, trusted devices).
-            ui::draw_text(dc, heading, ui::text(Str::allow_remote), heading_font, t.text);
+            const RECT heading{s.px(margin_dip), s.px(8) - scroll, client.right - s.px(margin_dip),
+                               s.px(8 + heading_height_dip) - scroll};
+            ui::draw_text(dc, heading, ui::text(Str::allow_remote), ui::font(s, 16, FW_SEMIBOLD), theme.text);
             return;
         }
-        ui::draw_text(dc, heading, ui::text(Str::section_my_devices), heading_font, t.text);
-        const int top = s.px(list_top_dip);
-        if (rows.empty()) {
-            const RECT card{left, top, right, top + s.px(row_height_dip)};
-            ui::draw_card(dc, card, t, s);
-            RECT inner = card;
-            InflateRect(&inner, -s.px(row_padding_dip), 0);
-            ui::draw_text(dc, inner, ui::text(Str::devices_empty), ui::font(s, 14, FW_NORMAL), t.muted);
-            return;
-        }
-        const auto list = layout_device_list(rows, s, right - left);
-        ui::draw_card(dc, {left, top, right, top + list.height}, t, s);
-        const auto name_font = row_name_font(s);
-        const auto small_font = row_small_font(s);
-        for (std::size_t i = 0; i < rows.size(); ++i) {
-            const auto& row = rows[i];
-            const auto& at = list.rows[i];
-            if (i > 0) {
-                const RECT divider{left + s.px(row_padding_dip), top + at.row.top,
-                                   right - s.px(row_padding_dip), top + at.row.top + 1};
-                fill(dc, divider, t.border);
-            }
-            const auto name_box = offset(at.name, left, top);
-            ui::draw_text(dc, name_box, ellipsize(dc, name_font, row.name, name_box.right - name_box.left), name_font,
-                          t.text);
-            ui::draw_status_dot(dc, offset(at.dot, left, top), dot_color(row.state, t));
-            ui::draw_text(dc, offset(at.status, left, top), ui::text(status_key(row.state)), small_font,
-                          status_text_color(row.state, t));
-            ui::draw_text(dc, offset(at.detail, left, top), row.detail, small_font, t.muted);
-        }
+        if (connect) connect->paint(dc, s, theme, client.right, scroll);
     }
 
-    void draw_item(const DRAWITEMSTRUCT& item) const {
+    void draw_tab(const DRAWITEMSTRUCT& item) const {
         const auto s = scale();
         const auto id = static_cast<int>(item.CtlID);
-        const bool is_tab = id == tab_connect_id || id == tab_this_id;
-        std::wstring_view label;
-        if (id == tab_connect_id) label = ui::text(Str::tab_connect);
-        else if (id == tab_this_id) label = ui::text(Str::tab_this);
-        else if (id >= row_first_id && static_cast<std::size_t>(id - row_first_id) < rows.size())
-            label = rows[static_cast<std::size_t>(id - row_first_id)].action;
-        fill(item.hDC, item.rcItem, is_tab ? theme.background : theme.surface);
+        const auto label = ui::text(id == tab_connect_id ? Str::tab_connect : Str::tab_this);
+        fill(item.hDC, item.rcItem, theme.background);
         RECT visual = item.rcItem;
         InflateRect(&visual, -s.px(focus_room_dip), -s.px(focus_room_dip));
         const bool selected_tab = (id == tab_connect_id && tab == Tab::connect) ||
@@ -529,7 +570,7 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             const auto buffer_dc = CreateCompatibleDC(dc);
             const auto bitmap = CreateCompatibleBitmap(dc, std::max(1L, client.right), std::max(1L, client.bottom));
             const auto old = SelectObject(buffer_dc, bitmap);
-            state.paint(buffer_dc, client);
+            fill(buffer_dc, client, state.theme.background);  // the tabs and content are children
             BitBlt(dc, 0, 0, client.right, client.bottom, buffer_dc, 0, 0, SRCCOPY);
             SelectObject(buffer_dc, old);
             DeleteObject(bitmap);
@@ -538,8 +579,12 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             return 0;
         }
         case WM_DRAWITEM:
-            state.draw_item(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam));
+            state.draw_tab(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam));
             return TRUE;
+        case WM_MOUSEWHEEL:
+            // The wheel scrolls the content wherever the pointer is.
+            if (state.viewport) return SendMessageW(state.viewport, message, wparam, lparam);
+            return 0;
         case WM_SIZE:
             state.layout_children();
             InvalidateRect(window, nullptr, FALSE);
@@ -567,7 +612,8 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             const int id = LOWORD(wparam);
             if (id == tab_connect_id) self->show_tab(Tab::connect);
             else if (id == tab_this_id) self->show_tab(Tab::this_pc);
-            // IDOK (Enter) and the row actions do nothing here; Task 3 wires rows.
+            // Nothing else acts here: IDOK (Enter) included. The content's
+            // controls report to the content window (ConnectTab::handle).
             return 0;
         }
         case tray_callback:
@@ -632,16 +678,128 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
     AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, FALSE, WS_EX_CONTROLPARENT, s.dpi);
     SetWindowPos(window, nullptr, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    // Creation order is the tab order: the tabs, then the rows top to bottom.
+    // Creation order is the tab order: the tabs, then the content (its own
+    // controls in visual order).
     for (const auto& [index, id, key] : {std::tuple{0, tab_connect_id, Str::tab_connect},
                                          std::tuple{1, tab_this_id, Str::tab_this}}) {
         state.tabs[index] = CreateWindowExW(0, L"BUTTON", std::wstring(ui::text(key)).c_str(),
                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1, window,
                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
     }
+    WNDCLASSEXW content{};
+    content.cbSize = sizeof(content);
+    content.lpfnWndProc = [](const HWND pane, const UINT message, const WPARAM wparam, const LPARAM lparam) -> LRESULT {
+        if (message == WM_NCCREATE)
+            SetWindowLongPtrW(pane, GWLP_USERDATA,
+                              reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lparam)->lpCreateParams));
+        auto* owner = reinterpret_cast<State*>(GetWindowLongPtrW(pane, GWLP_USERDATA));
+        if (!owner) return DefWindowProcW(pane, message, wparam, lparam);
+        auto& view = *owner;
+        const auto scale = view.scale();
+        switch (message) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            const auto dc = BeginPaint(pane, &paint);
+            RECT client{};
+            GetClientRect(pane, &client);
+            const auto buffer_dc = CreateCompatibleDC(dc);
+            const auto bitmap = CreateCompatibleBitmap(dc, std::max(1L, client.right), std::max(1L, client.bottom));
+            const auto old = SelectObject(buffer_dc, bitmap);
+            view.paint_viewport(buffer_dc, client);
+            BitBlt(dc, 0, 0, client.right, client.bottom, buffer_dc, 0, 0, SRCCOPY);
+            SelectObject(buffer_dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(buffer_dc);
+            EndPaint(pane, &paint);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            if (view.connect) view.connect->draw_item(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam), scale, view.theme);
+            return TRUE;
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLOREDIT: {
+            // The panel's label and address field on the card.
+            const auto dc = reinterpret_cast<HDC>(wparam);
+            SetTextColor(dc, view.theme.text);
+            SetBkColor(dc, view.theme.surface);
+            SetDCBrushColor(dc, view.theme.surface);
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+        }
+        case WM_VSCROLL: {
+            SCROLLINFO info{};
+            info.cbSize = sizeof(info);
+            info.fMask = SIF_ALL;
+            GetScrollInfo(pane, SB_VERT, &info);
+            const int page = std::max(scale.px(line_scroll_dip), static_cast<int>(info.nPage) - scale.px(line_scroll_dip));
+            int next = view.scroll;
+            switch (LOWORD(wparam)) {
+            case SB_LINEUP: next -= scale.px(line_scroll_dip); break;
+            case SB_LINEDOWN: next += scale.px(line_scroll_dip); break;
+            case SB_PAGEUP: next -= page; break;
+            case SB_PAGEDOWN: next += page; break;
+            case SB_THUMBTRACK:
+            case SB_THUMBPOSITION: next = info.nTrackPos; break;
+            case SB_TOP: next = 0; break;
+            case SB_BOTTOM: next = view.content; break;
+            default: break;
+            }
+            view.scroll_to(next);
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            const int notches = GET_WHEEL_DELTA_WPARAM(wparam);
+            view.scroll_to(view.scroll - MulDiv(notches, scale.px(line_scroll_dip), WHEEL_DELTA));
+            return 0;
+        }
+        case WM_COMMAND:
+            // A control that takes the keyboard focus scrolls into view.
+            if (HIWORD(wparam) == BN_SETFOCUS || HIWORD(wparam) == EN_SETFOCUS) {
+                if (view.connect)
+                    if (const auto rect = view.connect->content_rect_of(reinterpret_cast<HWND>(lparam)))
+                        view.scroll_to(scroll_into_view(view.scroll, *rect, view.viewport_client().bottom,
+                                                         scale.px(ui::grid_dip)));
+                return 0;
+            }
+            break;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(pane, GWLP_USERDATA, 0);
+            return DefWindowProcW(pane, message, wparam, lparam);
+        default:
+            break;
+        }
+        LRESULT result{};
+        if (view.connect && view.connect->handle(message, wparam, lparam, &result)) return result;
+        return DefWindowProcW(pane, message, wparam, lparam);
+    };
+    content.hInstance = instance;
+    content.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    const auto content_class = state.options.window_class + L".Content";
+    content.lpszClassName = content_class.c_str();
+    if (RegisterClassExW(&content) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS)
+        state.viewport = CreateWindowExW(WS_EX_CONTROLPARENT, content_class.c_str(), L"",
+                                         WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN, 0, 0, 1, 1, window,
+                                         nullptr, instance, &state);
+    if (state.viewport)
+        state.connect = std::make_unique<ConnectTab>(ConnectTab::Options{
+            .viewport = state.viewport,
+            .probe = state.options.probe,
+            .data_root = state.options.data_root,
+            .launcher = state.options.launcher,
+            .engine = state.options.pairing_engine,
+            .resolver = state.options.resolver,
+            .changed =
+                [&state] {
+                    state.layout_content();
+                    if (state.viewport) InvalidateRect(state.viewport, nullptr, FALSE);
+                },
+        });
     apply_title_bar(window, state.theme.dark);
     state.build_icons();
+    state.name_tabs();
     state.layout_children();
+    if (state.connect) state.connect->refresh();
     state.tray_icon(NIM_ADD);
 }
 
@@ -660,7 +818,9 @@ HWND AppWindow::window() const { return state_->window; }
 
 void AppWindow::show_tab(const Tab tab) {
     auto& state = *state_;
+    if (state.tab != tab) state.scroll = 0;
     state.tab = tab;
+    state.name_tabs();
     state.layout_children();
     state.redraw();
 }
@@ -671,16 +831,24 @@ void AppWindow::refresh() {
     if (state.window) apply_title_bar(state.window, state.theme.dark);
     state.build_icons();
     state.tray_icon(NIM_MODIFY);
+    if (state.connect) state.connect->refresh();
     state.layout_children();
     state.redraw();
 }
 
-void AppWindow::set_devices(std::vector<DeviceRow> rows) {
+void AppWindow::set_devices(std::vector<DeviceEntry> entries) {
     auto& state = *state_;
-    state.rows = std::move(rows);
-    state.rebuild_row_buttons();
+    if (state.connect) state.connect->set_entries(std::move(entries));
+    state.layout_content();
     state.redraw();
 }
+
+ConnectTab& AppWindow::connect_tab() { return *state_->connect; }
+HWND AppWindow::viewport() const { return state_->viewport; }
+int AppWindow::scroll() const { return state_->scroll; }
+int AppWindow::content_height() const { return state_->content; }
+void AppWindow::scroll_to(const int offset) { state_->scroll_to(offset); }
+HWND AppWindow::tab_button(const Tab tab) const { return state_->tabs[tab == Tab::connect ? 0 : 1]; }
 
 void AppWindow::activate() {
     auto& state = *state_;
@@ -690,6 +858,7 @@ void AppWindow::activate() {
         ShowWindow(state.window, SW_RESTORE);
     else
         ShowWindow(state.window, SW_SHOW);
+    if (state.connect) state.connect->refresh();
     SetForegroundWindow(state.window);
     const auto focused = GetFocus();
     if (!focused || !IsChild(state.window, focused)) SetFocus(state.tabs[state.tab == Tab::connect ? 0 : 1]);
@@ -745,6 +914,7 @@ int run_app_instance(const AppNames& names, const AppLaunch& launch) {
         result = 1;
     }
     ui::release_fonts();
+    release_connect_fonts();
     CloseHandle(mutex);
     return result;
 }
@@ -804,14 +974,314 @@ std::size_t utf8_bytes(std::wstring_view text) {
     return static_cast<std::size_t>(
         WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr));
 }
-std::wstring_view status_label(DeviceRow::State state, Language language) {
-    switch (state) {
-    case DeviceRow::State::online: return rwn::ui::text(Str::status_online, language);
-    case DeviceRow::State::offline: return rwn::ui::text(Str::status_offline, language);
-    case DeviceRow::State::error: return rwn::ui::text(Str::status_error, language);
-    case DeviceRow::State::nearby: return rwn::ui::text(Str::status_nearby, language);
+// ui::format in a given language (format uses the current one).
+std::wstring fill_slot(const Str key, const Language language, const std::wstring_view value) {
+    std::wstring out(rwn::ui::text(key, language));
+    if (const auto at = out.find(L"{0}"); at != std::wstring::npos) out.replace(at, 3, value);
+    return out;
+}
+
+// ---- Task 3: the connect tab in the real (hidden) window ----
+
+using Expect = std::function<void(bool, const char*)>;
+using ProbeClock = std::chrono::steady_clock;
+
+// Stands in for the enrollment: the other computer's authenticated
+// confirmation arrives at once, so only the local decision is left; it
+// returns, once the probe releases it, 0 if that approved (ready to persist).
+struct FakeEnrollment {
+    std::atomic_int calls{0};
+    std::atomic_int resolves{0};
+    std::atomic_bool running{false};
+    std::atomic_bool release{false};
+    std::mutex mutex;
+    std::shared_ptr<rwn::core::PairingConsent> model;
+    Ipv4 address{};
+    rwn::core::PairingConsent::Binding binding = [] {
+        rwn::core::PairingConsent::Binding value{};
+        for (std::size_t i = 0; i < value.size(); ++i) value[i] = static_cast<std::uint8_t>(0xa0U + i);
+        return value;
+    }();
+    [[nodiscard]] std::shared_ptr<rwn::core::PairingConsent> current() {
+        const std::lock_guard lock(mutex);
+        return model;
     }
-    return {};
+    [[nodiscard]] Ipv4 last_address() {
+        const std::lock_guard lock(mutex);
+        return address;
+    }
+};
+
+PairingEngine fake_engine(const std::shared_ptr<FakeEnrollment>& fake) {
+    return [fake](const Ipv4 address, const PairingEvents& events, const std::atomic_bool& cancelled) {
+        using State = rwn::core::PairingConsent::State;
+        ++fake->calls;
+        fake->running = true;
+        auto model = std::make_shared<rwn::core::PairingConsent>(fake->binding, ProbeClock::now());
+        {
+            const std::lock_guard lock(fake->mutex);
+            fake->model = model;
+            fake->address = address;
+        }
+        static_cast<void>(model->authenticated_peer_confirmed(fake->binding, ProbeClock::now()));
+        events.progress("enrollment progress text the panel never shows");
+        events.show_comparison(model);
+        // PairingConsent fails a call whose time is older than the last one it
+        // saw, so two threads must not race to it: this one reads the state only
+        // once the probe, done with the panel, releases it.
+        while (!cancelled && !fake->release) Sleep(5);
+        fake->release = false;
+        const int result = !cancelled && model->state(ProbeClock::now()) == State::ready_to_persist ? 0 : 1;
+        fake->running = false;
+        return result;
+    };
+}
+
+NameResolver fake_resolver(const std::shared_ptr<FakeEnrollment>& fake) {
+    return [fake](const std::wstring_view name) -> std::vector<Ipv4> {
+        ++fake->resolves;
+        if (name == L"evil.example") return {Ipv4{std::byte{203}, std::byte{0}, std::byte{113}, std::byte{5}}};
+        return {Ipv4{std::byte{100}, std::byte{101}, std::byte{1}, std::byte{2}}};
+    };
+}
+
+[[nodiscard]] Ipv4 ipv4_of(const unsigned a, const unsigned b, const unsigned c, const unsigned d) {
+    return {static_cast<std::byte>(a), static_cast<std::byte>(b), static_cast<std::byte>(c), static_cast<std::byte>(d)};
+}
+
+constexpr std::string_view office_id = "0123456789abcdef01234567";
+
+// 我的裝置: Office-PC (online), the long name (offline), `extra` more, the
+// Mac; 附近的裝置: Sneaky-Name (192.168.0.77) and Link-Local (169.254.3.3).
+std::vector<DeviceEntry> probe_entries(const std::wstring& long_name, const int extra) {
+    using Kind = DeviceEntry::Kind;
+    std::vector<DeviceEntry> out{
+        {Kind::windows, std::string(office_id), L"Office-PC", true, true, std::string("192.168.0.15")},
+        {Kind::windows, "89abcdef0123456789abcdef", long_name, true, false, std::string("100.96.8.10")},
+    };
+    for (int i = 0; i < extra; ++i) {
+        char key[32]{};
+        std::snprintf(key, sizeof(key), "%024x", 0x1000 + i);
+        out.push_back({Kind::windows, key, L"Extra-PC-" + std::to_wstring(i), true, false,
+                       "10.0.0." + std::to_string(i + 1)});
+    }
+    out.push_back({Kind::mac, std::string(mac_device_key), L"", true, false, std::nullopt});
+    out.push_back({Kind::windows, "00112233445566778899aabbccddeeff", L"Sneaky-Name", false, true,
+                   std::string("192.168.0.77")});
+    out.push_back({Kind::windows, "ffeeddccbbaa99887766554433221100", L"Link-Local", false, true,
+                   std::string("169.254.3.3")});
+    return out;
+}
+
+[[nodiscard]] bool shows(const HWND control) {
+    return control && (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
+}
+
+bool pump_until(const std::function<bool()>& done, const ULONGLONG milliseconds = 5000) {
+    const auto deadline = GetTickCount64() + milliseconds;
+    MSG message{};
+    while (!done() && GetTickCount64() < deadline) {
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        Sleep(5);
+    }
+    return done();
+}
+
+void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring& long_name, const Expect& expect) {
+    using Panel = ConnectTab::Panel;
+    using ConsentState = rwn::core::PairingConsent::State;
+    auto& tab = app.connect_tab();
+    const HWND viewport = app.viewport();
+    const HWND window = app.window();
+    // What a mouse click or Space on the control sends its parent.
+    const auto click = [&](const HWND control) {
+        SendMessageW(viewport, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(control), BN_CLICKED),
+                     reinterpret_cast<LPARAM>(control));
+    };
+    const auto text = [](const Str key) { return std::wstring(rwn::ui::text(key)); };
+    const auto panel_is = [&](const Panel panel) { return [&tab, panel] { return tab.panel() == panel; }; };
+
+    // R3.5 / Review Focus 4: the Mac row, its error state and its ⋯.
+    expect(tab.rows().mine.size() == 3 && tab.rows().mine[2].state == DeviceRow::State::paired &&
+               tab.rows().mine[2].more && tab.rows().mine[2].name == text(Str::device_mac),
+           "the Mac row is paired, named and has its more button");
+    auto buttons = tab.row_buttons();
+    expect(buttons.size() == 5, "one action button per row");
+    if (buttons.size() != 5) return;
+    click(buttons[2]);  // no LanPilot.exe next to a development build
+    expect(tab.failed(std::string(mac_device_key)) && tab.rows().mine[2].state == DeviceRow::State::error,
+           "a Mac connect that fails shows the error state on its row");
+    expect(shows(tab.more_buttons()[2]), "the failed Mac row keeps its more button (diagnostics)");
+    expect(mac_command(L"C:\\Program Files\\LanPilot\\LanPilot.exe", L"", false) ==
+                   L"\"C:\\Program Files\\LanPilot\\LanPilot.exe\" --connection tls" &&
+               mac_command(L"C:\\Program Files\\LanPilot\\LanPilot.exe", L"D:\\Lan Pilot", true) ==
+                   L"\"C:\\Program Files\\LanPilot\\LanPilot.exe\" --connection configure --data-root \"D:\\Lan Pilot\"",
+           "the Mac connect is LanPilot.exe --connection tls; diagnostics --connection configure");
+    click(buttons[0]);  // Office-PC: a probe starts nothing, it only records the command
+    expect(tab.last_command().ends_with(L" --connect-host 0123456789abcdef01234567 interactive") && !tab.busy() &&
+               !tab.failed(std::string(office_id)),
+           "a Windows host connects with --connect-host <pairing id> interactive");
+    expect(windows_connect_command(L"C:\\LanPilot\\runtime\\rwn-viewer.exe", std::string(office_id)) ==
+               L"\"C:\\LanPilot\\runtime\\rwn-viewer.exe\" --connect-host 0123456789abcdef01234567 interactive",
+           "the Windows connect command line is fixed");
+
+    // R3.3: ＋ 用位址新增.
+    const HWND edit = tab.control(ConnectTab::edit_id);
+    const HWND label = tab.control(ConnectTab::label_id);
+    click(tab.add_button());
+    expect(tab.panel() == Panel::address && shows(edit) && shows(label) && !shows(buttons[0]) &&
+               !shows(tab.add_button()),
+           "add by address opens the panel in place of the list");
+    expect(GetWindow(edit, GW_HWNDPREV) == label && GetWindowTextLengthW(label) > 0,
+           "the address field is named by the label before it");
+    const auto submit = [&](const wchar_t* typed) {
+        SetWindowTextW(edit, typed);
+        click(tab.control(ConnectTab::pair_id));
+    };
+    submit(L"8.8.8.8");
+    expect(tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_refused) && fake.calls == 0 &&
+               fake.resolves == 0,
+           "a public address is refused before any lookup or connection");
+    submit(L"evil.example");
+    pump_until(panel_is(Panel::address));
+    expect(tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_refused) && fake.calls == 0 &&
+               fake.resolves == 1,
+           "a name that resolves outside the ranges is refused and nothing connects");
+    submit(L"no such name!");
+    pump_until(panel_is(Panel::address));
+    expect(tab.panel_message() == text(Str::pairing_malformed) && fake.calls == 0 && fake.resolves == 1,
+           "a malformed address is refused without a lookup");
+
+    // R3.2 / R3.4: a typed LAN address; the comparison is the transcript's.
+    submit(L"192.168.0.15");
+    expect(pump_until(panel_is(Panel::compare)), "the comparison appears in the window");
+    auto model = fake.current();
+    expect(fake.calls == 1 && fake.last_address() == ipv4_of(192, 168, 0, 15), "it pairs with the typed address");
+    const auto code = rwn::host::format_pairing_comparison(fake.binding);
+    const auto lines = comparison_lines(fake.binding);
+    auto texts = tab.panel_texts();
+    expect(lines[0] + L" " + lines[1] == std::wstring(code.begin(), code.end()) && lines[0].size() == 39 &&
+               std::ranges::count(texts, lines[0]) == 1 && std::ranges::count(texts, lines[1]) == 1,
+           "the panel shows all 16 groups, 8 per line");
+    expect(shows(tab.control(ConnectTab::match_id)) && shows(tab.control(ConnectTab::cancel_id)) && !shows(edit),
+           "the comparison offers match and cancel");
+    // Enter (the dialog manager's IDOK) never approves; only a click does.
+    const HWND match = tab.control(ConnectTab::match_id);
+    SendMessageW(window, WM_COMMAND, IDOK, 0);
+    SendMessageW(viewport, WM_COMMAND, IDOK, 0);
+    SendMessageW(viewport, WM_COMMAND, MAKEWPARAM(ConnectTab::match_id, BN_CLICKED), 0);
+    SendMessageW(match, WM_KEYDOWN, VK_RETURN, 0);
+    MSG enter{match, WM_KEYDOWN, VK_RETURN, 0, 0, {}};
+    IsDialogMessageW(window, &enter);
+    pump_until([] { return false; }, 100);
+    expect(model && model->state(ProbeClock::now()) == ConsentState::awaiting_local && tab.panel() == Panel::compare,
+           "Enter and IDOK never approve a pairing");
+    click(match);
+    fake.release = true;
+    expect(pump_until([&] { return tab.panel() == Panel::closed && !fake.running; }),
+           "match, pair completes the pairing and closes the panel");
+    expect(model && model->state(ProbeClock::now()) == ConsentState::ready_to_persist,
+           "match, pair is the local approval");
+
+    // R3.2: 配對 on a nearby device; its discovered name stays out of the panel.
+    buttons = tab.row_buttons();
+    click(buttons[3]);
+    expect(pump_until(panel_is(Panel::compare)), "pairing a nearby device shows the comparison");
+    expect(fake.last_address() == ipv4_of(192, 168, 0, 77), "a nearby device pairs at its discovered address");
+    texts = tab.panel_texts();
+    expect(!texts.empty() && std::ranges::none_of(texts, [](const std::wstring& shown) {
+               return shown.find(L"Sneaky") != std::wstring::npos;
+           }),
+           "no discovered name inside the comparison panel");
+    model = fake.current();
+    click(tab.control(ConnectTab::cancel_id));
+    expect(tab.panel() == Panel::closed && model && model->state(ProbeClock::now()) == ConsentState::denied,
+           "cancel is the local decline");
+    pump_until([&] { return !fake.running; });
+
+    // A link-local discovered address is admissible to a listener but never a route.
+    const int before = fake.calls;
+    click(tab.row_buttons()[4]);
+    expect(tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_refused) && fake.calls == before,
+           "a nearby device outside the routes is refused, nothing connects");
+    click(tab.control(ConnectTab::cancel_id));
+
+    // The 120 s countdown; its end declines, and a late click cannot approve.
+    click(tab.add_button());
+    submit(L"10.0.0.7");
+    expect(pump_until(panel_is(Panel::compare)), "a second comparison appears");
+    model = fake.current();
+    tab.tick(ProbeClock::now() + std::chrono::seconds{60});
+    texts = tab.panel_texts();
+    expect(std::ranges::count(texts, rwn::ui::format(Str::pairing_countdown, L"60")) +
+                   std::ranges::count(texts, rwn::ui::format(Str::pairing_countdown, L"59")) ==
+               1,
+           "the countdown shows the seconds left");
+    tab.tick(ProbeClock::now() + std::chrono::seconds{121});
+    expect(tab.panel() == Panel::failed && tab.panel_message() == text(Str::pairing_failed) && !shows(match) &&
+               shows(tab.control(ConnectTab::close_id)),
+           "the end of the countdown declines the pairing");
+    const auto after_timeout = model ? model->state(ProbeClock::now()) : ConsentState::paired;
+    click(match);
+    expect(model && after_timeout != ConsentState::ready_to_persist && after_timeout != ConsentState::awaiting_local &&
+               model->state(ProbeClock::now()) == after_timeout,
+           "a late match click cannot approve");
+    click(tab.control(ConnectTab::close_id));
+    expect(tab.panel() == Panel::closed, "close returns to the list");
+    pump_until([&] { return !fake.running; });
+
+    // Scrolling: a long list scrolls, by wheel, bar and keyboard focus.
+    app.set_devices(probe_entries(long_name, 16));
+    RECT client{};
+    GetClientRect(viewport, &client);
+    const auto in_view = [&](const HWND control) {
+        RECT rect{};
+        GetWindowRect(control, &rect);
+        MapWindowPoints(nullptr, viewport, reinterpret_cast<POINT*>(&rect), 2);
+        return rect.top >= 0 && rect.bottom <= client.bottom;
+    };
+    expect(app.content_height() > client.bottom, "a long list is taller than the content area");
+    app.scroll_to(0);
+    expect(app.scroll() == 0 && !in_view(tab.add_button()), "the add button starts below the fold");
+    SendMessageW(viewport, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), 0);
+    expect(app.scroll() > 0, "the mouse wheel scrolls the list");
+    SendMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(WHEEL_DELTA)), 0);
+    expect(app.scroll() == 0, "the wheel over the tabs scrolls the list too");
+    SendMessageW(viewport, WM_VSCROLL, SB_BOTTOM, 0);
+    expect(app.scroll() == app.content_height() - client.bottom && in_view(tab.add_button()),
+           "scrolled to the end, the add button is in view");
+    SCROLLINFO info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SIF_ALL;
+    GetScrollInfo(viewport, SB_VERT, &info);
+    expect(info.nMax + 1 == app.content_height() && static_cast<int>(info.nPage) == client.bottom &&
+               info.nPos == app.scroll(),
+           "the scroll bar matches the content");
+    const HWND top_button = tab.row_buttons().front();
+    const int bottom_scroll = app.scroll();
+    SendMessageW(viewport, WM_COMMAND, MAKEWPARAM(ConnectTab::row_first_id, BN_SETFOCUS),
+                 reinterpret_cast<LPARAM>(top_button));
+    expect(app.scroll() < bottom_scroll && in_view(top_button), "a control that takes the focus scrolls into view");
+    SendMessageW(viewport, WM_VSCROLL, SB_TOP, 0);
+    expect(app.scroll() == 0 && in_view(top_button), "the scroll bar returns to the top");
+    app.scroll_to(1 << 20);
+    app.set_devices(probe_entries(long_name, 0));
+    expect(app.scroll() == std::max(0, app.content_height() - static_cast<int>(client.bottom)),
+           "a shorter list clamps the scroll");
+    expect(clamp_scroll(-5, 100, 50) == 0 && clamp_scroll(80, 100, 50) == 50 && clamp_scroll(10, 40, 50) == 0 &&
+               scroll_into_view(0, RECT{0, 120, 10, 160}, 100, 8) == 68 &&
+               scroll_into_view(100, RECT{0, 50, 10, 90}, 100, 8) == 42 &&
+               scroll_into_view(0, RECT{0, 10, 10, 20}, 100, 8) == 0,
+           "scroll helpers clamp and bring a target into view");
+    const auto shown_at = ProbeClock::now();
+    expect(pairing_seconds_left(shown_at, shown_at) == 120 &&
+               pairing_seconds_left(shown_at, shown_at + std::chrono::seconds{1}) == 119 &&
+               pairing_seconds_left(shown_at, shown_at + std::chrono::seconds{120}) == 0 &&
+               pairing_seconds_left(shown_at, shown_at + std::chrono::seconds{500}) == 0,
+           "the countdown runs 120 s");
 }
 
 }  // namespace
@@ -841,6 +1311,9 @@ int check_app_layout() {
             {L"MacBook Air", L"100.96.8.10 (Tailscale)", DeviceRow::State::offline, connect},
             {L"Studio", L"10.0.0.7", DeviceRow::State::error, connect},
             {long_name, L"192.168.1.44", DeviceRow::State::nearby, pair},
+            // Task 3: the Mac row (paired, with "⋯"), also with the long name.
+            {std::wstring(rwn::ui::text(Str::device_mac, language)), L"", DeviceRow::State::paired, connect, true},
+            {long_name, L"10.0.0.8", DeviceRow::State::error, connect, true},
         };
         for (const UINT dpi : {96U, 144U, 192U}) {
             const Scale scale{dpi};
@@ -866,6 +1339,26 @@ int check_app_layout() {
                     expect(contains(at.row, ringed), "focus ring room around the action button");
                     for (const auto part : {at.name, at.dot, at.status, at.detail})
                         expect(!overlaps(ringed, part), "action button never overlaps text");
+                    expect(row.more == (width_of(at.more) > 0), "a more button exactly where the row has one");
+                    if (row.more) {
+                        RECT more = at.more;
+                        InflateRect(&more, ring, ring);
+                        expect(contains(at.row, more), "focus ring room around the more button");
+                        expect(!overlaps(more, ringed), "more and action rings never touch");
+                        for (const auto part : {at.name, at.dot, at.status, at.detail})
+                            expect(!overlaps(more, part), "more button never overlaps text");
+                        WORD glyph{};
+                        const auto old_font = SelectObject(dc, button_font);
+                        const auto more_label = rwn::ui::text(Str::row_more, language);
+                        expect(more_label.size() == 1 &&
+                                   GetGlyphIndicesW(dc, more_label.data(), 1, &glyph, GGI_MARK_NONEXISTING_GLYPHS) == 1 &&
+                                   glyph != 0xFFFF,
+                               "the more label has a glyph in the kit font");
+                        SelectObject(dc, old_font);
+                        expect(rwn::ui::measure_text(dc, button_font, rwn::ui::text(Str::row_more, language)).cx <=
+                                   width_of(at.more) - 2 * scale.px(rwn::ui::grid_dip),
+                               "more label fits its button");
+                    }
                     expect(!overlaps(at.name, at.status) && !overlaps(at.name, at.detail) &&
                                !overlaps(at.name, at.dot) && !overlaps(at.dot, at.status) &&
                                !overlaps(at.status, at.detail),
@@ -908,6 +1401,122 @@ int check_app_layout() {
                 expect(rwn::ui::measure_text(dc, button_font, rwn::ui::text(key, language)).cx <=
                            width_of(rect) - 2 * scale.px(rwn::ui::grid_dip),
                        "tab label fits");
+            // Task 3 (G3): the connect tab and its pairing panel at the
+            // content width of the minimum window (scroll bar included) and a
+            // wide one, filled and empty.
+            const int bar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+            const HFONT heading_font = rwn::ui::font(scale, 16, FW_SEMIBOLD);
+            const HFONT body_font = rwn::ui::font(scale, 14, FW_NORMAL);
+            const auto ringed = [&](RECT r) {
+                InflateRect(&r, ring, ring);
+                return r;
+            };
+            const auto wrapped_height = [&](const HFONT font, const std::wstring_view text, const int width) {
+                const auto old = SelectObject(dc, font);
+                RECT box{0, 0, width, 0};
+                DrawTextW(dc, text.data(), static_cast<int>(text.size()), &box,
+                          DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT);
+                SelectObject(dc, old);
+                return std::pair{static_cast<int>(box.right), static_cast<int>(box.bottom)};
+            };
+            const std::vector<DeviceRow> mine(rows.begin(), rows.begin() + 3);
+            const std::vector<DeviceRow> nearby{rows[3]};
+            for (const int width : {scale.px(rwn::ui::min_window_width_dip) - bar, scale.px(900)}) {
+                for (const bool filled : {true, false}) {
+                    const auto& m = filled ? mine : std::vector<DeviceRow>{};
+                    const auto& n = filled ? nearby : std::vector<DeviceRow>{};
+                    const auto c = layout_connect_tab(m, n, scale, width);
+                    const RECT area{0, 0, width, c.height};
+                    for (const auto part : {c.my_heading, c.my_card, c.nearby_heading, c.nearby_card})
+                        expect(contains(area, part), "connect sections inside the content");
+                    expect(c.my_heading.bottom <= c.my_card.top && c.my_card.bottom <= c.nearby_heading.top &&
+                               c.nearby_heading.bottom <= c.nearby_card.top,
+                           "connect sections stack in visual order");
+                    expect(contains(area, ringed(c.add)) && ringed(c.add).top >= c.nearby_card.bottom,
+                           "add button below the lists with focus-ring room");
+                    expect(rwn::ui::measure_text(dc, button_font, rwn::ui::text(Str::add_by_address, language)).cx <=
+                               width_of(c.add) - 2 * scale.px(rwn::ui::grid_dip),
+                           "add label fits its button");
+                    for (const auto& [box, key] : {std::pair{c.my_heading, Str::section_my_devices},
+                                                   std::pair{c.nearby_heading, Str::section_nearby}})
+                        expect(rwn::ui::measure_text(dc, heading_font, rwn::ui::text(key, language)).cx <=
+                                       width_of(box) &&
+                                   line_height(dc, heading_font) <= height_of(box),
+                               "section heading fits");
+                    expect(c.mine.rows.size() == m.size() && c.nearby.rows.size() == n.size(),
+                           "one row layout per device");
+                    if (filled) {
+                        expect(height_of(c.my_card) == c.mine.height && height_of(c.nearby_card) == c.nearby.height,
+                               "cards hold their rows");
+                    } else {
+                        for (const auto key : {Str::devices_empty, Str::hosts_unreadable, Str::nearby_empty})
+                            expect(rwn::ui::measure_text(dc, body_font, rwn::ui::text(key, language)).cx <=
+                                           width_of(c.my_card) - 2 * scale.px(16) &&
+                                       line_height(dc, body_font) <= height_of(c.my_card),
+                                   "empty-list message fits its card");
+                    }
+                }
+                // The pairing panel: one rectangle per part; a mode shows a subset.
+                const auto p = layout_pairing_panel(scale, width);
+                expect(contains(RECT{0, 0, width, p.height}, p.card), "pairing panel inside the content");
+                for (const auto part : {p.heading, p.message, p.label, p.edit, p.code[0], p.code[1], p.countdown,
+                                        ringed(p.cancel), ringed(p.primary)})
+                    expect(contains(p.card, part), "panel parts inside the card with focus-ring room");
+                expect(!overlaps(ringed(p.cancel), ringed(p.primary)) && p.cancel.right <= p.primary.left,
+                       "cancel left of the primary action, rings apart");
+                const std::vector<RECT> address{p.heading, p.message, p.label, p.edit, ringed(p.cancel)};
+                const std::vector<RECT> compare{p.heading, p.message, p.code[0], p.code[1], p.countdown,
+                                                ringed(p.cancel)};
+                for (const auto* parts : {&address, &compare})
+                    for (std::size_t i = 0; i < parts->size(); ++i)
+                        for (std::size_t j = i + 1; j < parts->size(); ++j)
+                            expect(!overlaps((*parts)[i], (*parts)[j]), "panel parts of one mode never overlap");
+                for (const auto part : {p.label, p.edit, p.code[0], p.code[1], p.countdown})
+                    expect(!overlaps(part, ringed(p.primary)), "panel parts clear of the primary action");
+                expect(rwn::ui::measure_text(dc, heading_font, rwn::ui::text(Str::pairing_title, language)).cx <=
+                               width_of(p.heading) &&
+                           line_height(dc, heading_font) <= height_of(p.heading),
+                       "pairing title fits");
+                const auto message_font = pairing_message_font(scale);
+                for (const auto& message :
+                     {std::wstring(rwn::ui::text(Str::pairing_compare, language)),
+                      std::wstring(rwn::ui::text(Str::pairing_waiting_peer, language)),
+                      std::wstring(rwn::ui::text(Str::pairing_failed, language)),
+                      std::wstring(rwn::ui::text(Str::pairing_refused, language)),
+                      std::wstring(rwn::ui::text(Str::pairing_not_found, language)),
+                      std::wstring(rwn::ui::text(Str::pairing_malformed, language)),
+                      fill_slot(Str::pairing_connecting, language, L"office-pc.tail1234.ts.net")}) {
+                    const auto [w, h] = wrapped_height(message_font, message, width_of(p.message));
+                    expect(w <= width_of(p.message) && h <= height_of(p.message) &&
+                               h <= line_height(dc, message_font) * pairing_message_lines,
+                           "panel message fits its lines");
+                }
+                expect(rwn::ui::measure_text(dc, message_font, rwn::ui::text(Str::address_label, language)).cx <=
+                               width_of(p.label) &&
+                           line_height(dc, message_font) <= height_of(p.label),
+                       "address label fits");
+                expect(line_height(dc, message_font) + 2 * GetSystemMetricsForDpi(SM_CYEDGE, dpi) + 2 <=
+                           height_of(p.edit),
+                       "address field holds a line");
+                rwn::core::PairingConsent::Binding widest{};
+                widest.fill(0xdb);  // "dbdb" groups: wide glyphs in any font; monospace anyway
+                const auto code_font = pairing_code_font(scale);
+                for (std::size_t i = 0; i < 2; ++i)
+                    expect(rwn::ui::measure_text(dc, code_font, comparison_lines(widest)[i]).cx <= width_of(p.code[i]) &&
+                               line_height(dc, code_font) <= height_of(p.code[i]),
+                           "8 comparison groups fit one line");
+                const auto countdown = fill_slot(Str::pairing_countdown, language, L"120");
+                expect(rwn::ui::measure_text(dc, small_font, countdown).cx <= width_of(p.countdown) &&
+                           line_height(dc, small_font) <= height_of(p.countdown),
+                       "countdown fits");
+                expect(rwn::ui::measure_text(dc, button_font, rwn::ui::text(Str::pairing_cancel, language)).cx <=
+                           width_of(p.cancel) - 2 * scale.px(rwn::ui::grid_dip),
+                       "cancel label fits");
+                for (const auto key : {Str::pairing_match, Str::pair, Str::pairing_close})
+                    expect(rwn::ui::measure_text(dc, button_font, rwn::ui::text(key, language)).cx <=
+                               width_of(p.primary) - 2 * scale.px(rwn::ui::grid_dip),
+                           "primary label fits");
+            }
         }
     }
     expect(truncated_at_200 >= 2, "64-byte CJK name truncates in a narrow list at 200% (both languages)");
@@ -916,14 +1525,17 @@ int check_app_layout() {
     // The real window, never shown: accessible names, tab order, close = hide.
     const auto probe_class = L"LanPilot.AppProbe." + std::to_wstring(GetCurrentProcessId());
     {
-        AppWindow app({.window_class = probe_class, .probe = true, .data_root = {}});
+        auto fake = std::make_shared<FakeEnrollment>();
+        AppWindow app({.window_class = probe_class,
+                       .probe = true,
+                       .data_root = {},
+                       .launcher = std::nullopt,
+                       .pairing_engine = fake_engine(fake),
+                       .resolver = fake_resolver(fake)});
         const HWND window = app.window();
         expect(window != nullptr && !IsWindowVisible(window), "probe window exists and stays hidden");
         if (window) {
-            app.set_devices({{L"Office-PC", L"192.168.1.20", DeviceRow::State::online,
-                              std::wstring(rwn::ui::text(Str::connect))},
-                             {long_name, L"192.168.1.44", DeviceRow::State::nearby,
-                              std::wstring(rwn::ui::text(Str::pair))}});
+            app.set_devices(probe_entries(long_name, 0));
             MINMAXINFO limits{};
             SendMessageW(window, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&limits));
             const Scale scale = Scale::for_window(window);
@@ -932,23 +1544,43 @@ int check_app_layout() {
                    "minimum window size 560x640 DIP");
             int stops = 0;
             POINT previous{-1, -1};
+            std::vector<std::wstring> stop_names;
             const HWND first = GetNextDlgTabItem(window, nullptr, FALSE);
             for (HWND item = first; item;) {
                 ++stops;
                 wchar_t name[256]{};
                 expect(GetWindowTextW(item, name, 256) > 0, "every control has an accessible name");
+                stop_names.emplace_back(name);
                 RECT rect{};
                 GetWindowRect(item, &rect);
                 const POINT at{rect.left, rect.top};
                 expect(at.y > previous.y || (at.y == previous.y && at.x > previous.x), "tab order follows visual order");
                 previous = at;
                 item = GetNextDlgTabItem(window, item, FALSE);
-                if (item == first || stops > 16) break;
+                if (item == first || stops > 32) break;
             }
-            expect(stops == 4, "two tabs and two row buttons are tab stops");
+            // 2 tabs; 連線 ×2; the Mac's ⋯ and 連線; 配對 ×2; ＋ 用位址新增.
+            expect(stops == 9, "tabs, row buttons and the add button are tab stops");
+            const auto connect_name = std::wstring(rwn::ui::text(Str::tab_connect));
+            expect(stop_names.size() == 9 && stop_names[0] == rwn::ui::format(Str::tab_selected, connect_name) &&
+                       stop_names[1] == rwn::ui::text(Str::tab_this),
+                   "the selected tab says so in its accessible name");
+            expect(stop_names.size() == 9 &&
+                       stop_names[4] == std::wstring(rwn::ui::text(Str::row_more_name)) + L" " +
+                                       std::wstring(rwn::ui::text(Str::device_mac)) &&
+                       stop_names[5] == std::wstring(rwn::ui::text(Str::connect)) + L" " +
+                                       std::wstring(rwn::ui::text(Str::device_mac)) &&
+                       stop_names[8] == rwn::ui::text(Str::add_by_address),
+                   "row buttons are named after their action and device");
             app.show_tab(Tab::this_pc);
             expect(app.tab() == Tab::this_pc, "show_tab switches tabs");
+            wchar_t tab_name[128]{};
+            GetWindowTextW(app.tab_button(Tab::this_pc), tab_name, 128);
+            expect(tab_name == rwn::ui::format(Str::tab_selected, rwn::ui::text(Str::tab_this)) &&
+                       GetWindowTextLengthW(app.tab_button(Tab::connect)) == static_cast<int>(connect_name.size()),
+                   "the selected state follows the tab");
             app.show_tab(Tab::connect);
+            probe_connect_tab(app, *fake, long_name, expect);
             app.set_controlled(true, L"Office-PC");
             expect(app.controlled(), "controlled icon during a session");
             app.set_controlled(false, {});
@@ -1032,9 +1664,62 @@ int check_app_layout() {
             DestroyIcon(icon);
         }
     }
+    release_connect_fonts();
     rwn::ui::release_fonts();
     std::printf("app_layout=%s dpi_checked=96,144,192 languages=zh-TW,en window_shown=0\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
+
+int check_app_mac_connect(const std::wstring& launcher, const std::wstring& data_root) {
+    // Only a LanPilot.exe and a data root at absolute local paths.
+    if (!local_path(launcher) || !local_path(data_root) ||
+        _wcsicmp(std::filesystem::path(launcher).filename().c_str(), L"LanPilot.exe") != 0)
+        return 64;
+    int result = 1;
+    {
+        AppWindow app({.window_class = L"LanPilot.AppMacProbe." + std::to_wstring(GetCurrentProcessId()),
+                       .probe = true,
+                       .data_root = data_root,
+                       .launcher = std::filesystem::path(launcher),
+                       .pairing_engine = {},
+                       .resolver = {}});
+        auto& tab = app.connect_tab();
+        app.set_devices(merge_device_lists({}, mac_profile_present(data_root), {}));
+        const auto& mine = tab.rows().mine;
+        if (mine.size() != 1 || !mine[0].more || tab.row_buttons().size() != 1) {
+            std::printf("app_mac_connect=FAIL reason=no_mac_row\n");
+        } else {
+            const auto wait = [&tab] {
+                const auto deadline = GetTickCount64() + 90000;
+                while (tab.busy() && GetTickCount64() < deadline) {
+                    pump_until([] { return false; }, 20);
+                    tab.poll_processes();
+                }
+                return !tab.busy();
+            };
+            // 連線 on the Mac row: what a click (or Space) sends.
+            const HWND connect = tab.row_buttons()[0];
+            SendMessageW(app.viewport(), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(connect), BN_CLICKED),
+                         reinterpret_cast<LPARAM>(connect));
+            const bool started = tab.busy();
+            const bool finished = wait();
+            const auto state = tab.rows().mine[0].state;
+            std::printf("app_mac_connect started=%d finished=%d row=%s\n", started ? 1 : 0, finished ? 1 : 0,
+                        state == DeviceRow::State::error    ? "error"
+                        : state == DeviceRow::State::paired ? "paired"
+                                                            : "other");
+            // ⋯ 診斷: the existing form with its Diagnostics.
+            tab.run_diagnostics();
+            const bool diagnostics = tab.busy() && wait();
+            std::printf("app_mac_connect diagnostics=%d more_button=%d\n", diagnostics ? 1 : 0,
+                        tab.more_buttons()[0] ? 1 : 0);
+            std::printf("app_mac_connect=DONE\n");
+            result = started && finished && diagnostics ? 0 : 1;
+        }
+    }
+    rwn::ui::release_fonts();
+    release_connect_fonts();
+    return result;
+}
 }  // namespace rwn::app

@@ -61,6 +61,68 @@ LRESULT CALLBACK procedure(HWND w,UINT m,WPARAM a,LPARAM b){
     return DefWindowProcW(w,m,a,b);
 }
 }
+// The enrollment, unchanged from the pairing window: the in-window panel of
+// the LanPilot app (app_connect_tab.cpp) runs exactly this for a
+// LanPilotHost host, with its own comparison view.
+int run_pairing_enrollment(const std::array<std::byte,4> address,const PairingTarget target,const PairingEvents& events,const std::atomic_bool& cancelled){
+    int result=1;const bool host=target==PairingTarget::windows_host;
+    namespace win=rwn::platform::windows;
+    namespace tcp=rwn::platform::enrollment;
+    const auto slot=host?win::EnrollmentSlot::windows_host:
+        target==PairingTarget::windows_client?win::EnrollmentSlot::windows_client:win::EnrollmentSlot::mac_client;
+    const auto role=host?e::PairRole::host:e::PairRole::client;
+    // A Windows computer running LanPilotHost gets a record of its
+    // own: paired in hosts\pending, then moved to hosts\<pairing-id>.
+    const bool unattended=target==PairingTarget::unattended_host;
+    std::filesystem::path staging;
+    std::optional<win::DnsSdDiscovery> discovery;
+    if(unattended){
+        staging=rwn::viewer::hosts_root()/L"pending";
+        // A pairing that completed but was not moved into place.
+        if(std::filesystem::exists(staging))static_cast<void>(rwn::viewer::promote_paired_host(staging,{}));
+        // Discovery only names the new record and gives its device id.
+        try{discovery.emplace();discovery->start();}catch(const std::exception&){discovery.reset();}
+    }
+    auto file=unattended?win::enrollment_journal_at(staging,win::EnrollmentScope::user):win::enrollment_journal(slot);
+    auto keys=win::enrollment_key_store();
+    auto identities=win::enrollment_identity_store();auto verifier=win::enrollment_pairing_verifier();
+    if(!host && e::EnrollmentConfigurationHandoff::recover(*file,*keys,*identities,*verifier)){result=0;}
+    else {
+        e::prepare_enrollment_retry(*file,*keys,*identities,*verifier,role);
+        std::unique_ptr<e::EnrollmentChannel> channel;
+        if(host){
+            auto listener=tcp::listen(address,tcp::pairing_port);
+            const auto until=rwn::core::PairingConsent::Clock::now()+std::chrono::seconds{120};
+            while(!cancelled && !channel && rwn::core::PairingConsent::Clock::now()<until)
+                channel=listener->accept(std::chrono::milliseconds{50});
+            if(!channel || cancelled)throw std::runtime_error("Windows pairing window closed");
+        }else{
+            channel=tcp::connect(address,tcp::pairing_port,std::chrono::seconds{10},cancelled);
+        }
+        e::EnrollmentSetupCallbacks callbacks;callbacks.random=tcp::secure_random;
+        callbacks.progress=events.progress;
+        callbacks.show_comparison=events.show_comparison;
+        if(const auto pending=e::DurablePairing::inspect(*file,*verifier)){
+            if(pending->staged.role!=role)throw std::runtime_error("invalid local pairing role");
+            auto proof=e::recover_enrollment(*channel,*file,*keys,*identities,*verifier,address,callbacks,cancelled,!host);
+            if(proof){(void)e::EnrollmentConfigurationHandoff::persist(*file,*proof,*identities,*verifier);result=0;}
+            else if(!host){e::prepare_enrollment_retry(*file,*keys,*identities,*verifier,role);
+                (void)e::enroll_client(*channel,*file,*keys,*identities,*verifier,address,callbacks,cancelled);result=0;}
+        }else{
+            if(host)(void)e::enroll_host(*channel,*file,*keys,*identities,*verifier,{address,45443},callbacks,cancelled);
+            else (void)e::enroll_client(*channel,*file,*keys,*identities,*verifier,address,callbacks,cancelled);
+            result=0;
+        }
+    }
+    if(unattended && result==0){
+        file.reset();
+        std::vector<win::DiscoveredHost> found;
+        if(discovery){found=discovery->hosts();discovery->stop();}
+        if(!rwn::viewer::promote_paired_host(staging,found))throw std::runtime_error("pairing did not complete");
+    }
+    return result;
+}
+
 int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,PairingTarget target){
     try {
         const auto instance=GetModuleHandleW(nullptr);std::string ip;for(auto c:address_text){if(c>127)return ERROR_INVALID_PARAMETER;ip+=static_cast<char>(c);}
@@ -125,61 +187,11 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
             return okay?0:1;
         }
         ShowWindow(window,SW_SHOW);UpdateWindow(window);
-        s.worker=std::thread([&s,address,target,host]{int result=1;try{
-            namespace win=rwn::platform::windows;
-            namespace tcp=rwn::platform::enrollment;
-            const auto slot=host?win::EnrollmentSlot::windows_host:
-                target==PairingTarget::windows_client?win::EnrollmentSlot::windows_client:win::EnrollmentSlot::mac_client;
-            const auto role=host?e::PairRole::host:e::PairRole::client;
-            // A Windows computer running LanPilotHost gets a record of its
-            // own: paired in hosts\pending, then moved to hosts\<pairing-id>.
-            const bool unattended=target==PairingTarget::unattended_host;
-            std::filesystem::path staging;
-            std::optional<win::DnsSdDiscovery> discovery;
-            if(unattended){
-                staging=rwn::viewer::hosts_root()/L"pending";
-                // A pairing that completed but was not moved into place.
-                if(std::filesystem::exists(staging))static_cast<void>(rwn::viewer::promote_paired_host(staging,{}));
-                // Discovery only names the new record and gives its device id.
-                try{discovery.emplace();discovery->start();}catch(const std::exception&){discovery.reset();}
-            }
-            auto file=unattended?win::enrollment_journal_at(staging,win::EnrollmentScope::user):win::enrollment_journal(slot);
-            auto keys=win::enrollment_key_store();
-            auto identities=win::enrollment_identity_store();auto verifier=win::enrollment_pairing_verifier();
-            if(!host && e::EnrollmentConfigurationHandoff::recover(*file,*keys,*identities,*verifier)){result=0;}
-            else {
-                e::prepare_enrollment_retry(*file,*keys,*identities,*verifier,role);
-                std::unique_ptr<e::EnrollmentChannel> channel;
-                if(host){
-                    auto listener=tcp::listen(address,tcp::pairing_port);
-                    const auto until=rwn::core::PairingConsent::Clock::now()+std::chrono::seconds{120};
-                    while(!s.cancelled && !channel && rwn::core::PairingConsent::Clock::now()<until)
-                        channel=listener->accept(std::chrono::milliseconds{50});
-                    if(!channel || s.cancelled)throw std::runtime_error("Windows pairing window closed");
-                }else{
-                    channel=tcp::connect(address,tcp::pairing_port,std::chrono::seconds{10},s.cancelled);
-                }
-                e::EnrollmentSetupCallbacks callbacks;callbacks.random=tcp::secure_random;
-                callbacks.progress=[window=s.window](std::string_view text){post_status(window,text);};
-                callbacks.show_comparison=[window=s.window](auto model){auto* owned=new std::shared_ptr<rwn::core::PairingConsent>(std::move(model));if(!PostMessageW(window,comparison_message,0,reinterpret_cast<LPARAM>(owned))){(*owned)->cancel(rwn::core::PairingConsent::Clock::now());delete owned;}};
-                if(const auto pending=e::DurablePairing::inspect(*file,*verifier)){
-                    if(pending->staged.role!=role)throw std::runtime_error("invalid local pairing role");
-                    auto proof=e::recover_enrollment(*channel,*file,*keys,*identities,*verifier,address,callbacks,s.cancelled,!host);
-                    if(proof){(void)e::EnrollmentConfigurationHandoff::persist(*file,*proof,*identities,*verifier);result=0;}
-                    else if(!host){e::prepare_enrollment_retry(*file,*keys,*identities,*verifier,role);
-                        (void)e::enroll_client(*channel,*file,*keys,*identities,*verifier,address,callbacks,s.cancelled);result=0;}
-                }else{
-                    if(host)(void)e::enroll_host(*channel,*file,*keys,*identities,*verifier,{address,45443},callbacks,s.cancelled);
-                    else (void)e::enroll_client(*channel,*file,*keys,*identities,*verifier,address,callbacks,s.cancelled);
-                    result=0;
-                }
-            }
-            if(unattended && result==0){
-                file.reset();
-                std::vector<win::DiscoveredHost> found;
-                if(discovery){found=discovery->hosts();discovery->stop();}
-                if(!rwn::viewer::promote_paired_host(staging,found))throw std::runtime_error("pairing did not complete");
-            }
+        s.worker=std::thread([&s,address,target]{int result=1;try{
+            PairingEvents events;
+            events.progress=[window=s.window](std::string_view text){post_status(window,text);};
+            events.show_comparison=[window=s.window](auto model){auto* owned=new std::shared_ptr<rwn::core::PairingConsent>(std::move(model));if(!PostMessageW(window,comparison_message,0,reinterpret_cast<LPARAM>(owned))){(*owned)->cancel(rwn::core::PairingConsent::Clock::now());delete owned;}};
+            result=run_pairing_enrollment(address,target,events,s.cancelled);
         }catch(...){result=1;}PostMessageW(s.window,done_message,static_cast<WPARAM>(result),0);});
         MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){
             if(message.message==WM_KEYDOWN && (message.wParam==VK_ESCAPE || message.wParam==VK_RETURN)){

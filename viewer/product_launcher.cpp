@@ -5,7 +5,8 @@
 // (bootstrap -CheckOnly: recovery and integrity) runs first; only when it
 // passes does this start <own directory>\runtime\rwn-viewer.exe with the fixed
 // argument --app or --tray (the one LanPilot window). --maintenance,
-// --check-startup and an explicit --connection keep the PowerShell bootstrap.
+// --check-startup and an explicit --connection keep the PowerShell bootstrap
+// (--connection tls is the app's Mac connect: Start-LanPilot.ps1 -Connection tls).
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -87,7 +88,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         }
         LocalFree(argv);
         if(!valid || (check&&maintenance) || (tray&&(check||maintenance||connection_seen)) ||
-           (connection!=L"configure"&&connection!=L"ssh"))return ERROR_INVALID_PARAMETER;
+           (connection!=L"configure"&&connection!=L"ssh"&&connection!=L"tls"))return ERROR_INVALID_PARAMETER;
         if(data.empty()){
             PWSTR known{};
             if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DEFAULT,nullptr,&known)))return ERROR_PATH_NOT_FOUND;

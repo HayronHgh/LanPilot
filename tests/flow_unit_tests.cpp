@@ -80,6 +80,7 @@
 #include "rwn/platform/windows/update_signature.hpp"
 #include "rwn/platform/windows/dns_sd_discovery.hpp"
 #include "../viewer/host_directory.hpp"
+#include "../viewer/device_list_model.hpp"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -2537,6 +2538,103 @@ void host_directory_routes_exclude_link_local() {
     const auto path = files.root() / "hosts.json";
     write_trust_file(path, hosts_document(host_json(R"(["169.254.1.2"])")));
     RWN_CHECK(hosts_load_rejects(path));
+}
+
+// ---- Plan 2 Task 3: the connect tab's model (devices, nearby, add by address) ----
+
+[[nodiscard]] rwn::viewer::DiscoveredHost seen(const std::string_view instance, const std::string_view device_id,
+                                               const std::array<std::byte, 4> address) {
+    return {.instance = std::string(instance), .device_id = std::string(device_id), .ipv4 = address, .port = 45443};
+}
+
+void merge_device_lists_deduplicates_by_device_id() {
+    using rwn::app::DeviceEntry;
+    constexpr std::string_view other_device = "ffeeddccbbaa99887766554433221100";
+    constexpr std::string_view third_device = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
+    // Paired at 192.168.0.15; discovery sees the same device id at another
+    // address (and twice), under another name, next to a new device.
+    const std::vector<rwn::viewer::PairedHost> paired{paired_host({"192.168.0.15"})};
+    const std::vector<rwn::viewer::DiscoveredHost> found{
+        seen("Renamed-PC", paired_host_device, ipv4(192, 168, 0, 40)),
+        seen("Zeta", other_device, ipv4(10, 0, 0, 9)),
+        seen("Renamed-PC", paired_host_device, ipv4(100, 96, 8, 10)),
+        seen("Zeta", other_device, ipv4(10, 0, 0, 10)),
+        seen("Alpha", third_device, ipv4(192, 168, 0, 77)),
+    };
+    const auto merged = rwn::app::merge_device_lists(paired, false, found);
+    RWN_CHECK(merged.size() == 3);
+    if (merged.size() != 3) return;
+    // Once, under My devices, online, with its paired name and the discovered address.
+    RWN_CHECK((merged[0] == DeviceEntry{DeviceEntry::Kind::windows, std::string(paired_host_id), L"Office-PC", true,
+                                        true, std::string("192.168.0.40")}));
+    RWN_CHECK(std::ranges::count_if(merged, [](const DeviceEntry& entry) {
+                  return entry.key == paired_host_device || entry.name == L"Renamed-PC";
+              }) == 0);
+    // Nearby devices: one entry per device id, sorted by name, never paired.
+    RWN_CHECK((merged[1] == DeviceEntry{DeviceEntry::Kind::windows, std::string(third_device), L"Alpha", false, true,
+                                        std::string("192.168.0.77")}));
+    RWN_CHECK((merged[2] == DeviceEntry{DeviceEntry::Kind::windows, std::string(other_device), L"Zeta", false, true,
+                                        std::string("10.0.0.9")}));
+    // Not seen: offline at its most recent stored address.
+    const auto offline = rwn::app::merge_device_lists(paired, false, {seen("Zeta", other_device, ipv4(10, 0, 0, 9))});
+    RWN_CHECK(offline.size() == 2 && offline[0].paired && !offline[0].online &&
+              offline[0].address == std::optional<std::string>("192.168.0.15") && !offline[1].paired);
+    // A record without a device id matches by a stored address.
+    const std::vector<rwn::viewer::PairedHost> unknown{paired_host({"192.168.0.15", "192.168.0.16"}, "")};
+    const auto by_address =
+        rwn::app::merge_device_lists(unknown, false, {seen("Office-PC", other_device, ipv4(192, 168, 0, 16)),
+                                                      seen("Office-PC", other_device, ipv4(10, 0, 0, 3))});
+    RWN_CHECK(by_address.size() == 1 && by_address[0].paired && by_address[0].online &&
+              by_address[0].address == std::optional<std::string>("192.168.0.16"));
+    // Discovery never changes what the record says (R10.1, G4).
+    RWN_CHECK(paired.front() == paired_host({"192.168.0.15"}));
+}
+
+void merge_device_lists_includes_mac_when_profile_present() {
+    using rwn::app::DeviceEntry;
+    const std::vector<rwn::viewer::PairedHost> paired{paired_host({"192.168.0.15"})};
+    const auto with_mac = rwn::app::merge_device_lists(paired, true, {});
+    RWN_CHECK(with_mac.size() == 2);
+    if (with_mac.size() != 2) return;
+    RWN_CHECK(with_mac[0].kind == DeviceEntry::Kind::windows && with_mac[0].paired);
+    RWN_CHECK((with_mac[1] == DeviceEntry{DeviceEntry::Kind::mac, std::string(rwn::app::mac_device_key), L"", true,
+                                          false, std::nullopt}));
+    RWN_CHECK(rwn::app::merge_device_lists({}, false, {}).empty());
+    const auto only_mac = rwn::app::merge_device_lists({}, true, {});
+    RWN_CHECK(only_mac.size() == 1 && only_mac[0].kind == DeviceEntry::Kind::mac);
+}
+
+// R3.3: only a LAN / Tailscale address is ever paired with; a literal is
+// never resolved, and a name is refused unless it resolves into range.
+void pairing_address_refuses_outside_admissible_ranges() {
+    using Outcome = rwn::app::PairAddress::Outcome;
+    int resolver_calls = 0;
+    std::vector<std::array<std::byte, 4>> answer;
+    const rwn::app::NameResolver resolve = [&](std::wstring_view) {
+        ++resolver_calls;
+        return answer;
+    };
+    for (const auto* literal : {L"192.168.0.15", L" 10.0.0.7 ", L"172.16.4.4", L"100.96.8.10", L"127.0.0.1"}) {
+        const auto chosen = rwn::app::choose_pairing_address(literal, resolve);
+        RWN_CHECK(chosen.outcome == Outcome::accepted);
+    }
+    RWN_CHECK(rwn::app::choose_pairing_address(L"100.96.8.10", resolve).ipv4 == ipv4(100, 96, 8, 10));
+    for (const auto* outside : {L"8.8.8.8", L"169.254.1.2", L"100.128.0.1", L"172.32.0.1", L"0.0.0.0",
+                                L"255.255.255.255", L"224.0.0.251"})
+        RWN_CHECK(rwn::app::choose_pairing_address(outside, resolve).outcome == Outcome::not_admissible);
+    for (const auto* bad : {L"", L"   ", L"192.168.0", L"192.168.0.015", L"192.168.0.256", L"1.2.3.4.5",
+                            L"pc name", L"-pc", L"pc..ts.net", L"pc/1", L"pc:45444", L"\u9019\u53f0"})
+        RWN_CHECK(rwn::app::choose_pairing_address(bad, resolve).outcome == Outcome::malformed);
+    RWN_CHECK(resolver_calls == 0);
+    // A MagicDNS name: the first address in range wins.
+    answer = {ipv4(203, 0, 113, 5), ipv4(100, 101, 1, 2), ipv4(192, 168, 0, 9)};
+    const auto magic = rwn::app::choose_pairing_address(L"office-pc.tail1234.ts.net", resolve);
+    RWN_CHECK(magic.outcome == Outcome::accepted && magic.ipv4 == ipv4(100, 101, 1, 2) && resolver_calls == 1);
+    answer = {ipv4(203, 0, 113, 5), ipv4(169, 254, 3, 3)};
+    RWN_CHECK(rwn::app::choose_pairing_address(L"evil.example", resolve).outcome == Outcome::not_admissible);
+    answer = {};
+    RWN_CHECK(rwn::app::choose_pairing_address(L"missing", resolve).outcome == Outcome::not_found);
+    RWN_CHECK(rwn::app::looks_like_ipv4(L"8.8.8.8") && !rwn::app::looks_like_ipv4(L"pc.local"));
 }
 
 // Fix r1 M2: only an error before the host proved the pairing moves on to
@@ -7501,6 +7599,11 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("host directory forged discovery keeps every stored route",
                host_directory_forged_discovery_keeps_every_stored_route);
     runner.run("host directory routes exclude link-local", host_directory_routes_exclude_link_local);
+    runner.run("merge device lists deduplicates by device id", merge_device_lists_deduplicates_by_device_id);
+    runner.run("merge device lists includes the Mac when its profile is present",
+               merge_device_lists_includes_mac_when_profile_present);
+    runner.run("pairing address refuses outside the admissible ranges",
+               pairing_address_refuses_outside_admissible_ranges);
     runner.run("connect first route retries only before the host is verified",
                connect_first_route_retries_only_before_the_host_is_verified);
     runner.run("connect first route reports a changed identity", connect_first_route_reports_a_changed_identity);

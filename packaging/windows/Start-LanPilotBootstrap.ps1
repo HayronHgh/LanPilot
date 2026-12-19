@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param([string]$DataRoot='',
-      [ValidateSet('configure','ssh')][string]$Connection='configure',
+      [ValidateSet('configure','ssh','tls')][string]$Connection='configure',
       [switch]$CheckOnly,[switch]$Maintenance)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -17,7 +17,11 @@ try {
     } elseif($Maintenance){
         & (Join-Path $runtime.Directory 'Invoke-LanPilotTrustMaintenance.ps1') -DataRoot $DataRoot
     } else {
+        $global:LASTEXITCODE=0
         & (Join-Path $runtime.Directory 'Start-LanPilot.ps1') -DataRoot $DataRoot -Connection $Connection
+        # The app's Mac row (LanPilot.exe --connection tls) shows a failed
+        # connect (e.g. trust renewal) as its error state: pass the code on.
+        if($Connection -eq 'tls' -and $LASTEXITCODE){exit $LASTEXITCODE}
     }
 } catch {
     if($CheckOnly){

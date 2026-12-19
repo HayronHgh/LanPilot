@@ -3648,8 +3648,29 @@ int check_ui_kit() {
                     case Str::launch_runtime_missing: spec = {400, 14, FW_NORMAL, 6}; break;
                     case Str::consent_title: value = format(key, L"DESKTOP-ABC"); spec = {360, 16, FW_SEMIBOLD, 2}; break;
                     case Str::controlled_bar: value = format(key, L"DESKTOP-ABC"); spec = {360, 14, FW_SEMIBOLD, 1}; break;
+                    // Task 3 (app_connect_tab.cpp). Accessible names only (never drawn) get a wide box.
+                    case Str::tab_selected: case Str::row_more_name: spec = {400, 14, FW_NORMAL, 1}; break;
+                    case Str::device_mac: spec = {200, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::status_paired: spec = {64, 13, FW_NORMAL, 1}; break;
+                    case Str::nearby_empty: case Str::hosts_unreadable: case Str::address_label: spec = {400, 14, FW_NORMAL, 1}; break;
+                    case Str::detail_tailscale: case Str::pairing_countdown: spec = {240, 13, FW_NORMAL, 1}; break;
+                    case Str::row_more: spec = {24, 14, FW_SEMIBOLD, 1}; break;  // the 40 DIP "⋯" button
+                    case Str::diagnostics: spec = {240, 14, FW_NORMAL, 1}; break;
+                    case Str::pairing_title: spec = {360, 16, FW_SEMIBOLD, 1}; break;
+                    case Str::pairing_connecting: case Str::pairing_compare: case Str::pairing_waiting_peer:
+                    case Str::pairing_failed: case Str::pairing_refused: case Str::pairing_not_found:
+                    case Str::pairing_malformed: spec = {400, 14, FW_NORMAL, 3}; break;
+                    case Str::pairing_close: spec = {80, 14, FW_SEMIBOLD, 1}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }
+                // The one runtime slot, in this language: a long Tailscale name, an
+                // address, the full countdown or a tab name.
+                if (const auto slot = value.find(L"{0}"); slot != std::wstring::npos &&
+                    key != Str::consent_title && key != Str::controlled_bar)
+                    value.replace(slot, 3, key == Str::pairing_countdown ? L"120"
+                                       : key == Str::detail_tailscale  ? L"100.101.102.103"
+                                       : key == Str::tab_selected      ? std::wstring(text(Str::tab_connect, language))
+                                                                       : L"office-pc.tail1234.ts.net");
                 if (!fits(dc, value, spec, scale)) {
                     expect(false, "string clipped in its role box");
                     std::printf("  clipped: key=%zu lang=%s dpi=%u\n", i, language == Language::en ? "en" : "zh-TW", dpi);
@@ -3752,6 +3773,11 @@ int WINAPI wWinMain(
         }
         if(argc==2 && std::wstring_view(argv[1])==L"--check-app-layout"){
             hidden_probe=true;LocalFree(argv);return rwn::app::check_app_layout();
+        }
+        // The Mac row of a hidden app window, through a given LanPilot.exe (tests only).
+        if(argc==4 && std::wstring_view(argv[1])==L"--check-app-mac-connect"){
+            hidden_probe=true;const std::wstring launcher(argv[2]),root(argv[3]);LocalFree(argv);
+            return rwn::app::check_app_mac_connect(launcher,root);
         }
         // One LanPilot window per session; --tray (sign-in) starts hidden in the tray.
         if(argc>=2 && (std::wstring_view(argv[1])==L"--app" || std::wstring_view(argv[1])==L"--tray")){

@@ -42,6 +42,27 @@ enum class Str : std::uint16_t {
     launch_bootstrap_missing,
     launch_check_failed,
     launch_runtime_missing,
+    // Task 3: the 連到其他電腦 tab.
+    tab_selected,
+    device_mac,
+    status_paired,
+    nearby_empty,
+    hosts_unreadable,
+    detail_tailscale,
+    row_more,
+    row_more_name,
+    diagnostics,
+    pairing_title,
+    address_label,
+    pairing_connecting,
+    pairing_compare,
+    pairing_countdown,
+    pairing_waiting_peer,
+    pairing_failed,
+    pairing_refused,
+    pairing_not_found,
+    pairing_malformed,
+    pairing_close,
     count_
 };
 
@@ -91,6 +112,32 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
      L"LanPilot could not start. Its installation check failed: an unfinished update could not be recovered, or program files were changed. Run the LanPilot installer again. Your saved connection and identity were not replaced."},
     {Str::launch_runtime_missing, L"LanPilot 無法啟動：安裝尚未完成。請重新執行 LanPilot 安裝程式。你儲存的連線與身分沒有被更動。",
      L"LanPilot could not start. Its installation is not complete. Run the LanPilot installer again. Your saved connection and identity were not replaced."},
+    // The 連到其他電腦 tab (app_connect_tab.cpp). tab_selected is the selected
+    // tab's accessible name.
+    {Str::tab_selected, L"{0}（已選取）", L"{0} (selected)"},
+    {Str::device_mac, L"Mac", L"Mac"},
+    {Str::status_paired, L"已配對", L"Paired"},
+    {Str::nearby_empty, L"附近沒有找到其他 LanPilot 電腦", L"No other LanPilot computers found nearby"},
+    {Str::hosts_unreadable, L"無法讀取已配對的裝置清單", L"The list of paired devices could not be read"},
+    {Str::detail_tailscale, L"{0}（Tailscale）", L"{0} (Tailscale)"},
+    // The "⋯" (more) button shows U+2026: Segoe UI has no U+22EF glyph.
+    {Str::row_more, L"\u2026", L"\u2026"},
+    {Str::row_more_name, L"更多動作", L"More actions"},
+    {Str::diagnostics, L"診斷", L"Diagnostics"},
+    {Str::pairing_title, L"配對新的電腦", L"Pair a new computer"},
+    {Str::address_label, L"IPv4 位址或 Tailscale 名稱", L"IPv4 address or Tailscale name"},
+    {Str::pairing_connecting, L"正在連線到 {0}…", L"Connecting to {0}…"},
+    {Str::pairing_compare, L"比對兩台電腦上顯示的配對碼。每一組都相符，才選「相符，配對」。",
+     L"Compare the pairing code shown on both computers. Choose Match, pair only if every group matches."},
+    {Str::pairing_countdown, L"剩餘 {0} 秒", L"{0} s left"},
+    {Str::pairing_waiting_peer, L"正在等待另一台電腦確認…", L"Waiting for the other computer to confirm…"},
+    {Str::pairing_failed, L"配對沒有完成。現有的設定沒有變更。", L"Pairing did not finish. Existing settings were not changed."},
+    {Str::pairing_refused, L"這個位址不在區域網路或 Tailscale 範圍內，沒有連線。",
+     L"This address is not on the local network or Tailscale. Nothing was connected."},
+    {Str::pairing_not_found, L"找不到這個名稱，沒有連線。", L"This name was not found. Nothing was connected."},
+    {Str::pairing_malformed, L"請輸入 IPv4 位址（例如 192.168.1.20）或 Tailscale 名稱。",
+     L"Enter an IPv4 address (such as 192.168.1.20) or a Tailscale name."},
+    {Str::pairing_close, L"關閉", L"Close"},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

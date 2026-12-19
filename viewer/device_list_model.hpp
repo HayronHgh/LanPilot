@@ -1,0 +1,78 @@
+#pragma once
+// The "連到其他電腦" tab's model: which devices it lists, under which section,
+// and which address a pairing may go to. Pure: no window, no file and no
+// network (the name resolver is injected), so it is unit-tested headless.
+//
+// Trust stays where Plan 1 put it. A paired Windows device is a hosts.json
+// record (its pairing id, name and label never change here); the Mac is the
+// existing profile; discovery only says that a device is online now and
+// where. A discovered name is a hint shown in the list, never used to pair.
+#include "host_directory.hpp"
+
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace rwn::app {
+
+struct DeviceEntry {
+    enum class Kind { windows, mac } kind{Kind::windows};
+    // A paired Windows device: its pairing id. A nearby one: its DNS-SD
+    // device id. The Mac: mac_device_key.
+    std::string key;
+    // A paired Windows device: the record's name. A nearby one: the
+    // discovered instance label (a hint only). The Mac: empty (the UI names it).
+    std::wstring name;
+    bool paired{};
+    bool online{};
+    // Where it is: the discovered IPv4 while online, else the paired
+    // device's most recent stored address. None for the Mac.
+    std::optional<std::string> address;
+
+    friend bool operator==(const DeviceEntry&, const DeviceEntry&) = default;
+};
+
+inline constexpr std::string_view mac_device_key = "mac";
+
+// 我的裝置 = the paired Windows devices (hosts.json order), then the Mac when
+// its profile exists. 附近的裝置 = the discovered hosts that match no paired
+// device, one per device id, sorted by name. A discovered host matches a
+// paired record by device id, or (for a record whose device id is unknown)
+// by one of the record's stored addresses; a match marks the record online
+// and is never listed again under 附近的裝置.
+[[nodiscard]] std::vector<DeviceEntry> merge_device_lists(const std::vector<rwn::viewer::PairedHost>& paired,
+                                                          bool mac_profile_present,
+                                                          const std::vector<rwn::viewer::DiscoveredHost>& discovered);
+
+// ---- "＋ 用位址新增" ----
+
+using Ipv4 = std::array<std::byte, 4>;
+// A name's IPv4 addresses (GetAddrInfoW, AF_INET in the app; a fake in tests).
+using NameResolver = std::function<std::vector<Ipv4>(std::wstring_view name)>;
+
+struct PairAddress {
+    enum class Outcome {
+        accepted,        // `ipv4` is the address to pair with
+        malformed,       // neither a dotted IPv4 nor a DNS name
+        not_found,       // a name that resolves to no IPv4
+        not_admissible,  // only addresses outside the LAN / Tailscale ranges
+    } outcome{Outcome::malformed};
+    Ipv4 ipv4{};
+};
+
+// True when `text` is written as a dotted IPv4 (digits and dots only): it is
+// then checked as an address and never handed to a resolver.
+[[nodiscard]] bool looks_like_ipv4(std::wstring_view text) noexcept;
+
+// What the user typed (surrounding blanks ignored): a strict dotted IPv4, or
+// a DNS / MagicDNS name resolved through `resolve`. The result is accepted
+// only for an address that is both a route (private LAN, 100.64/10 or
+// loopback) and admissible_source_ipv4; for a name, the first such address
+// it resolves to. Nothing else is ever connected to.
+[[nodiscard]] PairAddress choose_pairing_address(std::wstring_view text, const NameResolver& resolve);
+
+}  // namespace rwn::app

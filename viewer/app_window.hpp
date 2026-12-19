@@ -5,10 +5,14 @@
 // 結束 LanPilot, one process per user session (Local\LanPilot.App), and the
 // Plan 1 consent client (prompt and "being controlled" bar) in the same
 // process. Closing the window hides it; only the tray menu quits.
+#include "device_list_model.hpp"
+#include "pairing_client.hpp"
 #include "ui/ui_kit.hpp"
 
 #include <windows.h>
 
+#include <atomic>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -23,15 +27,20 @@ enum class Tab { connect, this_pc };
 struct DeviceRow {
     std::wstring name;
     std::wstring detail;
-    enum class State { online, offline, error, nearby } state{State::offline};
+    // paired: a paired device whose presence is not discovered (the Mac).
+    enum class State { online, offline, error, nearby, paired } state{State::offline};
     std::wstring action;
+    bool more{};  // a "⋯" button before the action (the Mac row's 診斷)
+
+    friend bool operator==(const DeviceRow&, const DeviceRow&) = default;
 };
 
 // Rectangles of one row, in pixels relative to the list origin. The status
-// dot always sits next to its text label (kit rule); `action` is the visible
-// button and keeps a free focus-ring margin of 4 DIP inside the row.
+// dot always sits next to its text label (kit rule); `action` (and `more`,
+// empty unless the row has one) are the visible buttons and keep a free
+// focus-ring margin of 4 DIP inside the row.
 struct RowLayout {
-    RECT row{}, name{}, dot{}, status{}, detail{}, action{};
+    RECT row{}, name{}, dot{}, status{}, detail{}, action{}, more{};
 };
 struct LayoutResult {
     std::vector<RowLayout> rows;
@@ -55,6 +64,17 @@ std::wstring ellipsize(HDC dc, HFONT font, std::wstring_view text, int width);
 HFONT row_name_font(rwn::ui::Scale scale);
 HFONT row_small_font(rwn::ui::Scale scale);
 
+// Draws one card of rows laid out by layout_device_list, its top-left at
+// `origin`: names (ellipsized), status dot with its label, details, dividers.
+void draw_device_rows(HDC dc, const std::vector<DeviceRow>& rows, const LayoutResult& layout, POINT origin,
+                      rwn::ui::Scale scale, const rwn::ui::Theme& theme);
+// The status label a row shows for its state.
+std::wstring_view status_label(DeviceRow::State state, rwn::ui::Language language);
+
+class ConnectTab;
+// One pairing on a worker thread (the enrollment; a fake in probes).
+using PairingEngine = std::function<int(Ipv4, const PairingEvents&, const std::atomic_bool&)>;
+
 struct AppNames {
     std::wstring mutex;         // Local\LanPilot.App
     std::wstring window_class;  // LanPilot.App.v1
@@ -67,6 +87,12 @@ public:
         std::wstring window_class;
         bool probe{};  // never shown; an activation request is only counted
         std::wstring data_root;  // forwarded by LanPilot.exe; empty = default
+        // Probes only (empty = the real ones): the Mac launcher, the pairing
+        // enrollment and the name resolver of the connect tab. A probe never
+        // reads hosts.json, browses DNS-SD or starts a Windows connect.
+        std::optional<std::filesystem::path> launcher{};
+        PairingEngine pairing_engine{};
+        NameResolver resolver{};
     };
     explicit AppWindow(Options options);
     ~AppWindow();
@@ -76,8 +102,15 @@ public:
     [[nodiscard]] HWND window() const;
     void show_tab(Tab tab);
     void refresh();
-    // Task 3 fills the rows; the shell lays out, draws and names them.
-    void set_devices(std::vector<DeviceRow> rows);
+    // The connect tab's devices (the app reloads them itself; probes set them).
+    void set_devices(std::vector<DeviceEntry> entries);
+    [[nodiscard]] ConnectTab& connect_tab();
+    // The scrolled content area below the tabs, and its scroll offset (px).
+    [[nodiscard]] HWND viewport() const;
+    [[nodiscard]] int scroll() const;
+    [[nodiscard]] int content_height() const;
+    void scroll_to(int offset);
+    [[nodiscard]] HWND tab_button(Tab tab) const;
     // Brings the window forward (or, in a probe, only counts the request).
     void activate();
     [[nodiscard]] Tab tab() const;
@@ -125,5 +158,9 @@ int run_app(const AppLaunch& launch);
 int run_app_instance(const AppNames& names, const AppLaunch& launch);
 // `rwn-viewer.exe --check-app-layout`: headless layout and single-instance probe.
 int check_app_layout();
+// `rwn-viewer.exe --check-app-mac-connect <LanPilot.exe> <data root>`: the
+// Mac row of a hidden probe window connects through that launcher (and opens
+// its diagnostics); prints the row state the exit codes gave it.
+int check_app_mac_connect(const std::wstring& launcher, const std::wstring& data_root);
 
 }  // namespace rwn::app

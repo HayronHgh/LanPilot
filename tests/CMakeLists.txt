@@ -104,7 +104,8 @@ if(WIN32)
   )
   # The controller's paired-hosts directory (viewer/host_directory.cpp) has
   # headless unit tests here; the Viewer itself is Windows-only.
-  target_sources(rwn_flow_unit_tests PRIVATE ../viewer/host_directory.cpp)
+  # The connect tab's model (viewer/device_list_model.cpp) is tested with it.
+  target_sources(rwn_flow_unit_tests PRIVATE ../viewer/host_directory.cpp ../viewer/device_list_model.cpp)
   target_link_libraries(rwn_flow_unit_tests PRIVATE rwn::platform_windows ncrypt)
   target_compile_definitions(rwn_flow_unit_tests PRIVATE RWN_TEST_WINDOWS_PLATFORM=1)
   # Machine-scope CNG keys and the SYSTEM/Administrators DACL need an
@@ -277,6 +278,15 @@ if(WIN32)
       -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
   set_tests_properties(lanpilot-launcher-app-route PROPERTIES
     LABELS "workflow;packaging;security" TIMEOUT 180 PASS_REGULAR_EXPRESSION "launcher_app_route=PASS")
+  # The app's Mac row through the real launcher and bootstrap (Plan 2 Task 3).
+  add_test(NAME lanpilot-app-mac-connect
+    COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
+      -File "${CMAKE_CURRENT_SOURCE_DIR}/app_mac_connect_workflow.ps1"
+      -Launcher "$<TARGET_FILE:LanPilot>"
+      -Viewer "$<TARGET_FILE:rwn-viewer>"
+      -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
+  set_tests_properties(lanpilot-app-mac-connect PROPERTIES
+    LABELS "workflow;packaging;security" TIMEOUT 300 PASS_REGULAR_EXPRESSION "app_mac_connect=PASS")
   add_dependencies(rwn_flow_unit_tests rwn-maintenance-launcher LanPilot)
   add_test(NAME lanpilot-maintenance-launcher-workflow
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
