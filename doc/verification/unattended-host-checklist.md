@@ -81,6 +81,13 @@ Passes when:
 - After `Remove-Item`, the second `--install-service` succeeds and the
   service is `Running`.
 
+While the folder stays weakened, the Service Control Manager keeps
+restarting the refused service by its recovery actions: after 5 s, then
+30 s, then about once a minute (until 24 h pass without a failure). Each
+start is refused again and logs one more event 130, so several 130 entries
+within a few minutes are expected here, not a fault (N5). They stop once
+the folder is reinstalled. Count them in step 7.
+
 ## 2. Firewall rules (R9.4)
 
 ```powershell
@@ -209,7 +216,8 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='LanPilot'} 
 Passes when, for the connections above, the log has exactly one entry for each
 request (100), accept (101), reject (102), session start (110) and session end
 (111), and one entry for each trust change (120) and pairing (121). The
-only error entries are the event 130 entries from step 1b, and there is no
+only error entries are the event 130 entries from step 1b (one per refused
+start, see there), and there is no
 warning 131 ("Host service problem"). A rejected request names why (fix
 M7): `declined at the prompt`, `no answer at the prompt in time`,
 `the prompt closed without an answer`, `nobody signed in to answer` or
@@ -261,6 +269,12 @@ Passes when:
 - The event source key is gone.
 - The program folder is gone: the first `Test-Path` prints `False`.
 - The data is kept: the second `Test-Path` prints `True`.
+
+If the uninstall ran from the program folder itself, its files are only
+deleted at the next restart. Until then `--install-service` refuses with
+`an earlier uninstall left the program folder to be deleted at the next
+restart; restart Windows, then install again` (N3); after the restart it
+succeeds.
 
 ## 9. Automated elevated checks
 
