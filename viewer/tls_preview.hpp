@@ -63,6 +63,17 @@ public:
                 throw std::runtime_error("TLS desktop admission rejected");
         }
         std::array<std::byte,transport::channel_admission_bytes> admission{};
+        // A Windows host chosen by selector sends the admission after its
+        // policy decision, which can wait up to 30 s on a consent prompt:
+        // wait up to 45 s for it to start. Other hosts keep the 10 s read.
+        if (options.pairing_tag) {
+            const auto until = std::chrono::steady_clock::now() + 45s;
+            while (!io_[1]->wait_message_start(1s)) {
+                if (std::chrono::steady_clock::now() >= until)
+                    throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::timeout,
+                                                             "TLS desktop admission timed out");
+            }
+        }
         io_[1]->read_exact(admission,10s);
         const auto admitted = transport::decode_channel_admission(admission);
         transport::validate_channel_admission(admitted, issued, request_input);

@@ -88,11 +88,14 @@ inline void send_windows_lan_session_end(transport::TlsStreamIo& visual_io,
 
 // Serves one connection accepted from `listener` and reports how it ended.
 //
-// decide(tag) runs once, after TLS identified both channels' device and before
-// any channel admission or session data. Grants serve the session. busy,
-// rejected or revoked refuse it: the channels are admitted without capture,
-// input backend or audio, the Viewer receives session_end(reason), and the
-// host closes. Any other refusal reason is std::invalid_argument.
+// decide(tag) runs once, after TLS identified both channels' device and the
+// channel hello and both echoes were exchanged, and before the admission
+// message or any session data. It may block for a consent prompt (up to 30 s;
+// the owner must also return when host_stop is requested). Grants serve the
+// session. busy, rejected or revoked refuse it: the channels are admitted
+// without capture, input backend or audio, the Viewer receives
+// session_end(reason), and the host closes. Any other refusal reason is
+// std::invalid_argument.
 //
 // on_activity runs for each granted control message that
 // host::counts_as_activity accepts (input_event and release_all_input;
@@ -135,6 +138,40 @@ inline host::EndReason serve_windows_lan_connection(
     const auto tag = visual->pairing_tag();
     if (control->pairing_tag() != tag)
         throw std::runtime_error("Windows desktop channels belong to different pairings");
+    transport::TlsStreamIo visual_io(*visual);
+    transport::TlsStreamIo control_io(*control);
+    transport::ChannelSessionId id{};
+    if (BCryptGenRandom(nullptr, id.data(), static_cast<ULONG>(id.size()),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        throw std::runtime_error("desktop session random generation failed");
+    constexpr std::uint64_t generation = 1;
+    const auto admit = [&](transport::TcpChannelSession& session, transport::TlsStreamIo& io,
+                           transport::TlsByteChannel& channel, const transport::TcpChannel role,
+                           const std::uint64_t socket_id, const std::chrono::milliseconds timeout) {
+        std::array<std::byte, transport::channel_hello_bytes> wire{};
+        io.read_exact(wire, timeout);
+        const auto hello = transport::decode_channel_hello(wire);
+        if (hello.channel != role || io.buffered_bytes() != 0 ||
+            !session.attach(hello, channel.peer(), socket_id, Clock::now()))
+            throw std::runtime_error("Windows desktop channel admission failed");
+        io.write_all(wire, timeout);
+        return hello;
+    };
+    // The channel hello and both echoes come before the policy decision: the
+    // Viewer waits only 10 s for them, while decide() may wait up to 30 s on a
+    // consent prompt. A Viewer that sends a selector waits 45 s for the
+    // admission message, which follows the decision. These two channels are
+    // checked here against the visual and control grants only; they are bound
+    // again below to the session that carries the decided grants.
+    std::array<transport::ChannelHello, 2> desktop_hellos{};
+    {
+        transport::TcpChannelSession channels(id, generation, visual->peer().certificate_sha256,
+                                              {.visual = true, .control = true}, Clock::now() + 1min);
+        visual_io.write_all(transport::encode_channel_hello(
+            {transport::TcpChannel::visual, id, generation}), 5s);
+        desktop_hellos[0] = admit(channels, visual_io, *visual, transport::TcpChannel::visual, 1, 5s);
+        desktop_hellos[1] = admit(channels, control_io, *control, transport::TcpChannel::control, 2, 5s);
+    }
     const auto decision = decide(tag);
     std::optional<host::EndReason> refused;
     SessionGrants session{};
@@ -148,13 +185,6 @@ inline host::EndReason serve_windows_lan_connection(
     }
     const bool interactive = session.input;
     const bool allow_audio = session.audio;
-    transport::TlsStreamIo visual_io(*visual);
-    transport::TlsStreamIo control_io(*control);
-    transport::ChannelSessionId id{};
-    if (BCryptGenRandom(nullptr, id.data(), static_cast<ULONG>(id.size()),
-                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-        throw std::runtime_error("desktop session random generation failed");
-    constexpr std::uint64_t generation = 1;
     // Only bounds when the two or three channels may attach. How long the
     // session lasts is decided by `should_end`.
     const auto attach_until = Clock::now() + 1min;
@@ -167,21 +197,9 @@ inline host::EndReason serve_windows_lan_connection(
     };
     transport::TcpChannelSession admission(id, generation, visual->peer().certificate_sha256,
                                            grants, attach_until);
-    visual_io.write_all(transport::encode_channel_hello(
-        {transport::TcpChannel::visual, id, generation}), 5s);
-    const auto admit = [&](transport::TlsStreamIo& io, transport::TlsByteChannel& channel,
-                           const transport::TcpChannel role, const std::uint64_t socket_id,
-                           const std::chrono::milliseconds timeout) {
-        std::array<std::byte, transport::channel_hello_bytes> wire{};
-        io.read_exact(wire, timeout);
-        const auto hello = transport::decode_channel_hello(wire);
-        if (hello.channel != role || io.buffered_bytes() != 0 ||
-            !admission.attach(hello, channel.peer(), socket_id, Clock::now()))
-            throw std::runtime_error("Windows desktop channel admission failed");
-        io.write_all(wire, timeout);
-    };
-    admit(visual_io, *visual, transport::TcpChannel::visual, 1, 5s);
-    admit(control_io, *control, transport::TcpChannel::control, 2, 5s);
+    if (!admission.attach(desktop_hellos[0], visual->peer(), 1, Clock::now()) ||
+        !admission.attach(desktop_hellos[1], control->peer(), 2, Clock::now()))
+        throw std::runtime_error("Windows desktop channel admission failed");
     if (refused) {
         control_io.write_all(transport::encode_channel_admission({id, generation, grants}), 5s);
         send_windows_lan_session_end(visual_io, generation, 0, 1, *refused);
@@ -205,7 +223,7 @@ inline host::EndReason serve_windows_lan_connection(
             audio_channel = listener.accept(3s, host_stop);
             core::CancellationCallback stop_audio(host_stop, [&] { audio_channel->cancel(); });
             transport::TlsStreamIo io(*audio_channel);
-            admit(io, *audio_channel, transport::TcpChannel::audio, 3, 2s);
+            static_cast<void>(admit(admission, io, *audio_channel, transport::TcpChannel::audio, 3, 2s));
             audio_worker = std::jthread([&, channel = audio_channel.get()](std::stop_token stop) {
                 std::uint64_t written{};
                 try {

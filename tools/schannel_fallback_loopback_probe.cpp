@@ -703,11 +703,88 @@ int pairing_selector_probe() {
     }
 }
 
+// The host sends the channel hello and echoes before its policy decision, so
+// a decision that waits on a consent prompt (up to 30 s) delays only the
+// admission message. A Viewer that sends a selector waits 45 s for it: a 20 s
+// decision admits the Viewer on its first connection, with no reconnect and
+// one decision. Captures the desktop; run it in an interactive session.
+int admission_delay_probe() {
+    using namespace rwn;
+    using namespace rwn::platform::windows;
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    try {
+        static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+        const WinsockSession winsock;
+        const LoopbackPairing pairing;
+        const auto tag = transport::pairing_tag(pairing.root);
+        SchannelDesktopListener listener(std::vector{SchannelDesktopServerOptions{
+            .server_certificate_sha1 = pairing.server_sha1,
+            .paired_client_sha256 = pairing.client_sha256,
+            .root_der = pairing.root,
+            .crl_der = pairing.crl,
+        }}, "127.0.0.1", 0);
+        const transport::TransportEndpoint endpoint{
+            "127.0.0.1", listener.listen_port(), transport::NetworkPath::lan};
+        constexpr auto decision_delay = 20s;
+        core::CancellationSource stop;
+        std::atomic_uint decisions{};
+        auto host = std::async(std::launch::async, [&] {
+            return preview::serve_windows_lan_connection(
+                listener,
+                [&](const transport::PairingTag& selected) -> preview::WindowsLanAdmission {
+                    ++decisions;
+                    if (selected != tag) return host::EndReason::rejected;
+                    std::this_thread::sleep_for(decision_delay);
+                    return preview::SessionGrants{};
+                },
+                stop.token(), 10s, [] {}, []() -> std::optional<host::EndReason> { return std::nullopt; });
+        });
+        const auto started = Clock::now();
+        std::unique_ptr<viewer::TlsPreviewConnection> client;
+        try {
+            client = std::make_unique<viewer::TlsPreviewConnection>(SchannelFallbackClientOptions{
+                .client_certificate_sha1 = pairing.client_sha1,
+                .allowed_server_certificate_sha256 = {pairing.server_sha256},
+                .exclusive_root_der = pairing.root,
+                .exclusive_crl_der = pairing.crl,
+                .pairing_tag = tag,
+            }, endpoint, false);
+        } catch (...) {
+            stop.request_stop();
+            host.wait();
+            throw;
+        }
+        const auto admitted_after = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+        std::array<std::byte, desktop::visual_message_header_size> raw{};
+        client->read(raw, true);
+        const auto first = desktop::decode_visual_message_header(raw);
+        stop.request_stop();
+        const auto reason = host.get();
+        if (admitted_after < decision_delay)
+            throw std::runtime_error("Viewer was admitted before the decision returned");
+        if (decisions.load() != 1) throw std::runtime_error("Viewer connected more than once");
+        if (first.type != desktop::VisualMessageType::state_reset)
+            throw std::runtime_error("admitted session did not start with a state reset");
+        if (reason != host::EndReason::host_disconnect)
+            throw std::runtime_error("admitted session did not end by host stop");
+        std::cout << "admission_delay=PASS decision_ms=" << std::chrono::milliseconds{decision_delay}.count()
+                  << " admitted_after_ms=" << admitted_after.count()
+                  << " decisions=1 reconnects=0 first_message=state_reset\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "admission_delay=FAIL " << error.what() << '\n';
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(const int argc, const char* const argv[]) {
     if (argc == 2 && std::string_view(argv[1]) == "--label-mismatch")
         return label_address_probe();
+    if (argc == 2 && std::string_view(argv[1]) == "--admission-delay")
+        return admission_delay_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--selector")
         return pairing_selector_probe();
     if (argc >= 7 && argc <= 9 && std::string_view(argv[1]) == "--desktop-reopen") {
