@@ -6,7 +6,9 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <ncrypt.h>
+#include <tbs.h>
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -89,6 +91,11 @@ public:
     }
 private:Handle provider_;
 };
+std::string hex_status(SECURITY_STATUS status){
+    std::array<char,8> text{};
+    const auto end=std::to_chars(text.data(),text.data()+text.size(),static_cast<unsigned long>(status),16).ptr;
+    return {text.data(),end};
+}
 // Once per process and without key names: which provider holds host keys is
 // useful to an administrator, the names are not.
 void log_software_fallback(SECURITY_STATUS status){
@@ -98,12 +105,22 @@ void log_software_fallback(SECURITY_STATUS status){
                  <<static_cast<unsigned long>(status)<<std::dec<<"); using the software key storage provider\n";
     });
 }
+// TBS itself reports TBS_E_TPM_NOT_FOUND only when the machine has no TPM.
+bool tbs_reports_no_tpm(){
+    constexpr auto tbs_tpm_not_found=static_cast<TBS_RESULT>(0x8028400FL); // TBS_E_TPM_NOT_FOUND
+    TPM_DEVICE_INFO info{};
+    return Tbsi_GetDeviceInfo(sizeof(info),&info)==tbs_tpm_not_found;
+}
 // Statuses that prove no TPM exists, so no key can be in it. Any other TPM
 // failure (not ready, service stopped, access denied) proves nothing.
 bool tpm_not_present(SECURITY_STATUS status){
     constexpr auto tbs_tpm_not_found=static_cast<SECURITY_STATUS>(0x8028400FL); // TBS_E_TPM_NOT_FOUND
-    return status==NTE_DEVICE_NOT_FOUND || status==NTE_PROV_DLL_NOT_FOUND || status==NTE_BAD_PROVIDER ||
-        status==tbs_tpm_not_found;
+    if(status==NTE_DEVICE_NOT_FOUND || status==NTE_PROV_DLL_NOT_FOUND || status==NTE_BAD_PROVIDER ||
+        status==tbs_tpm_not_found)return true;
+    // The TPM provider returns NTE_DEVICE_NOT_READY both on a machine with no
+    // TPM (e.g. a VM without a virtual TPM) and for a TPM that exists but is
+    // not ready; only TBS confirming the absence makes it a proof.
+    return status==NTE_DEVICE_NOT_READY && tbs_reports_no_tpm();
 }
 // Unattended host keys: NCRYPT_MACHINE_KEY_FLAG in the TPM provider when it
 // can create a P-256 key, otherwise in the software KSP. The export policy is
@@ -117,7 +134,9 @@ public:
         if(tpm_status_!=ERROR_SUCCESS){
             tpm_.value=0;
             // A TPM that exists but cannot be opened may hold keys.
-            require(tpm_not_present(tpm_status_));
+            if(!tpm_not_present(tpm_status_))
+                throw std::runtime_error("protected enrollment key operation failed: TPM key storage unavailable (status 0x"+
+                    hex_status(tpm_status_)+")");
             return;
         }
         // The provider can open without a working TPM behind it. Only a TPM

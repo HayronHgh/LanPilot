@@ -25,7 +25,7 @@ target_link_libraries(rwn_platform_windows PUBLIC
   rwn::audio rwn::core rwn::desktop rwn::transport)
 target_link_libraries(rwn_platform_windows PRIVATE
   advapi32 bcrypt crypt32 d3d11 dnsapi dxgi gdi32 mfplat mfuuid ncrypt ole32 secur32 shell32
-  strmiids wmcodecdspuuid ws2_32
+  strmiids tbs wmcodecdspuuid ws2_32
   rwn_project_options
 )
 add_library(rwn::platform_windows ALIAS rwn_platform_windows)
