@@ -89,6 +89,15 @@ public:
     // that is not a route (valid_route_ipv4).
     void record_success(const std::string& pairing_id, std::string address);
 
+    // Final review C4 (--add-host-route): adds `address` as one more route
+    // of `pairing_id`, after its stored routes (candidates() still tries
+    // private LAN before 100.64/10). Only the address list changes: never
+    // the label, name, device id or selector, and the pins live in the
+    // journal. False (nothing changed) when the address is already listed.
+    // Throws std::invalid_argument, with a message for the user, for an
+    // unknown pairing, an address that is not a route (valid_route_ipv4),
+    // or a record that already has 8 addresses (nothing is dropped).
+    bool add_route(const std::string& pairing_id, std::string address);
     // Addresses to try, in order, at most 8: ONE discovered address of this
     // host's device id (by stored address when the id is unknown), then the
     // stored addresses with private LAN before 100.64/10 (each most recent
@@ -158,6 +167,14 @@ auto connect_first_route(const std::vector<std::string>& routes, Stopped&& stopp
 [[nodiscard]] std::vector<std::string> paired_host_routes(const std::filesystem::path& hosts_file,
                                                           const std::string& pairing_id,
                                                           const std::vector<DiscoveredHost>& discovered);
+
+// `rwn-viewer --add-host-route <pairing-id> <ipv4>`: HostDirectory::add_route
+// on `hosts_file` as it is now, saved with the atomic replace (the same
+// load, change, save as every other hosts.json write) only when it changed.
+// Errors name the paired hosts file.
+enum class AddRouteResult { added, already_present };
+AddRouteResult add_host_route(const std::filesystem::path& hosts_file, const std::string& pairing_id,
+                              const std::string& address);
 
 // ---- the current user's directory (Windows) ----
 

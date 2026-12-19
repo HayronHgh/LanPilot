@@ -25,6 +25,9 @@ Placeholders used below:
 - On the controller, run the Viewer commands in PowerShell from the folder
   that holds `rwn-viewer.exe` (the per-user install,
   `%LOCALAPPDATA%\Programs\LanPilot`, or a build folder).
+- `rwn-viewer.exe` is a Windows (not console) program: pipe the commands
+  that print a result to `Out-String` (`.\rwn-viewer.exe --list-hosts |
+  Out-String`), so PowerShell waits for them and shows what they print.
 
 ## 0. Before you start
 
@@ -154,7 +157,7 @@ The tray must be running (section 0a). On the controller:
 | 2 | Compare the code on both screens, group by group | all 16 groups are identical, in the same order | | |
 | 3 | Click **Decline** on the host | the host window closes; the controller says `Pairing did not finish. ...`; `.\rwn-desktop-agent.exe --host-admin list` on the host does not list the controller | | |
 | 4 | Within 60 s of step 3, run the command on the controller again | no window appears on the host; the controller's pairing does not finish (R8.2: the same address is refused for 60 s) | | |
-| 5 | Wait until at least 60 s after step 3, run the command again, check the code, click **Accept** on the host (more than 0.75 s after it appears; earlier presses are ignored) and **Both match - Allow pairing** on the controller | the controller's window closes; on the host `--host-admin list` lists the controller; on the controller `.\rwn-viewer.exe --list-hosts` prints a record with `"selector":true`, `"label_ipv4":"<host IP>"` and `"addresses":["<host IP>"]` | | |
+| 5 | Wait until at least 60 s after step 3, run the command again, check the code, click **Accept** on the host (more than 0.75 s after it appears; earlier presses are ignored) and **Both match - Allow pairing** on the controller | the controller's window closes; on the host `--host-admin list` lists the controller; on the controller `.\rwn-viewer.exe --list-hosts | Out-String` prints a record with `"selector":true`, `"label_ipv4":"<host IP>"` and `"addresses":["<host IP>"]` | | |
 
 Then, in the administrator window on the host:
 
@@ -331,34 +334,38 @@ wait.
 
 ## 15. Networks: Tailscale, LAN discovery, Public
 
-Close every Viewer on the controller before editing `hosts.json`.
-
 **Tailscale, no new pairing.** Both PCs on the same tailnet; the controller
-off the host's LAN (for example on a phone hotspot). Plan 1 has no command
-that adds an address to a paired host, so add the host's Tailscale IPv4 to
-the record by hand, then connect:
+off the host's LAN (for example on a phone hotspot). The host's Tailscale
+IPv4 is shown by `tailscale ip -4` on the host. Tell the controller's record
+about it once, then connect:
 
 ```powershell
-$file = "$env:LOCALAPPDATA\LanPilot\hosts\hosts.json"
 $id = '<id>'
-$doc = Get-Content -Raw $file | ConvertFrom-Json
-$record = $doc.hosts | Where-Object pairing_id -eq $id
-$record.addresses = @($record.addresses) + '<host Tailscale IPv4>'
-[IO.File]::WriteAllText($file, ($doc | ConvertTo-Json -Depth 5 -Compress))
-.\rwn-viewer.exe --list-hosts
+.\rwn-viewer.exe --add-host-route $id <host Tailscale IPv4> | Out-String
+$LASTEXITCODE
+.\rwn-viewer.exe --add-host-route $id <host Tailscale IPv4> | Out-String
+.\rwn-viewer.exe --list-hosts | Out-String
 .\rwn-viewer.exe --connect-host $id interactive
 ```
 
 | Step | Action | Pass when | Result | Time |
 | --- | --- | --- | --- | --- |
-| 1 | The commands above | `--list-hosts` prints the record with both addresses (the file still loads); the Viewer connects through Tailscale with no new pairing | | |
-| 2 | After the session, `.\rwn-viewer.exe --list-hosts` | the Tailscale address is now first in `addresses` (the address that worked last) | | |
+| 1 | The first `--add-host-route` | prints `Added <host Tailscale IPv4> for paired host <id>`; `$LASTEXITCODE` is `0` | | |
+| 2 | The second `--add-host-route` | prints `Already listed: <host Tailscale IPv4> for paired host <id>` (nothing changes) | | |
+| 3 | `--list-hosts` | the record has both addresses; its `label_ipv4`, `name`, `host_device_id` and `selector` are as in section 10 | | |
+| 4 | `--connect-host` | the Viewer connects through Tailscale with no new pairing | | |
+| 5 | After the session, `.\rwn-viewer.exe --list-hosts \| Out-String` | the Tailscale address is now first in `addresses` (the address that worked last) | | |
+| 6 | `.\rwn-viewer.exe --add-host-route $id 8.8.8.8 \| Out-String`, then `$LASTEXITCODE` | prints `Not added: Not an address LanPilot connects to: use the host's private LAN (10.x, 172.16-31.x, 192.168.x) or Tailscale (100.64.0.0/10) IPv4 address.`; `$LASTEXITCODE` is `1`; `--list-hosts` is unchanged | | |
+| 7 | `.\rwn-viewer.exe --add-host-route ffffffffffffffffffffffff <host Tailscale IPv4> \| Out-String` | prints `Not added: No paired Windows host has this pairing id. Run --list-hosts to see them.` | | |
 
 **LAN discovery.** Back on the host's LAN, with Tailscale off on the
-controller. Remove the host's LAN address from the record, so only DNS-SD
-can supply it:
+controller. There is no command that removes an address, so, only to
+simulate a host whose LAN address changed, remove the host's LAN address
+from the record by hand (close every Viewer on the controller first). Then
+only DNS-SD can supply it:
 
 ```powershell
+$file = "$env:LOCALAPPDATA\LanPilot\hosts\hosts.json"
 $doc = Get-Content -Raw $file | ConvertFrom-Json
 $record = $doc.hosts | Where-Object pairing_id -eq $id
 $record.addresses = @($record.addresses | Where-Object { $_ -ne '<host IP>' })
@@ -368,7 +375,7 @@ $record.addresses = @($record.addresses | Where-Object { $_ -ne '<host IP>' })
 
 | Step | Action | Pass when | Result | Time |
 | --- | --- | --- | --- | --- |
-| 3 | The commands above | the Viewer connects (the host's address came from DNS-SD); afterwards `--list-hosts` shows `<host IP>` in `addresses` again | | |
+| 8 | The commands above | the Viewer connects (the host's address came from DNS-SD); afterwards `--list-hosts` shows `<host IP>` in `addresses` again | | |
 
 **A Public network is refused.** On the host, in the administrator window:
 
@@ -379,9 +386,9 @@ Set-NetConnectionProfile -InterfaceAlias '<the LAN adapter>' -NetworkCategory Pu
 
 | Step | Action | Pass when | Result | Time |
 | --- | --- | --- | --- | --- |
-| 4 | Connect from the controller on the LAN (Tailscale off) | the connection fails after the connect timeouts; record the Viewer's message; no prompt on the host | | |
-| 5 | Browse as in section 4 | within 30 s the host is no longer listed | | |
-| 6 | `Set-NetConnectionProfile -InterfaceAlias '<the LAN adapter>' -NetworkCategory Private`; connect again | the session starts | | |
+| 9 | Connect from the controller on the LAN (Tailscale off) | the connection fails after the connect timeouts; record the Viewer's message; no prompt on the host | | |
+| 10 | Browse as in section 4 | within 30 s the host is no longer listed | | |
+| 11 | `Set-NetConnectionProfile -InterfaceAlias '<the LAN adapter>' -NetworkCategory Private`; connect again | the session starts | | |
 
 ## 7. Event log (R9.8)
 

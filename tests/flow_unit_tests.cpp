@@ -2676,6 +2676,84 @@ void host_directory_save_errors_name_the_hosts_file() {
     RWN_CHECK(files.entry_count() == 1);  // no temporary file left behind
 }
 
+[[nodiscard]] std::string read_file_text(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// Final review C4: --add-host-route adds an address (for example the host's
+// Tailscale IPv4) to a paired host's record, so it is reached over that
+// route with no new pairing. Only the address list changes.
+void add_host_route_adds_only_an_admissible_address() {
+    using rwn::viewer::AddRouteResult;
+    const TrustRegistryDirectory files("hosts-add-route");
+    const auto path = files.root() / "hosts.json";
+    const std::string id(paired_host_id);
+    rwn::viewer::HostDirectory hosts;
+    hosts.add(paired_host({"192.168.0.15"}));
+    auto other = paired_host({"192.168.0.77"}, std::string(32, 'a'), "abcdefabcdefabcdefabcdef");
+    other.name = "Den-PC";
+    hosts.add(other);
+    hosts.save(path);
+    const auto before = rwn::viewer::HostDirectory::load(path);
+
+    // Success: added after the stored routes; the record is otherwise unchanged.
+    RWN_CHECK(rwn::viewer::add_host_route(path, id, "100.101.102.103") == AddRouteResult::added);
+    auto after = rwn::viewer::HostDirectory::load(path);
+    auto expected = *before.find(id);
+    expected.addresses = {"192.168.0.15", "100.101.102.103"};
+    RWN_CHECK(*after.find(id) == expected);
+    RWN_CHECK(*after.find("abcdefabcdefabcdefabcdef") == *before.find("abcdefabcdefabcdefabcdef"));
+    // LAN before Tailscale when connecting, whatever order they were added in.
+    RWN_CHECK(rwn::viewer::add_host_route(path, id, "10.0.0.9") == AddRouteResult::added);
+    RWN_CHECK((rwn::viewer::paired_host_routes(path, id, {}) ==
+               std::vector<std::string>{"192.168.0.15", "10.0.0.9", "100.101.102.103"}));
+    // A duplicate is a no-op: the file is not rewritten.
+    const auto written = std::filesystem::last_write_time(path);
+    const auto text = read_file_text(path);
+    RWN_CHECK(rwn::viewer::add_host_route(path, id, "100.101.102.103") == AddRouteResult::already_present);
+    RWN_CHECK(read_file_text(path) == text && std::filesystem::last_write_time(path) == written);
+
+    const auto refused = [&](const std::string& pairing_id, const std::string& address, const std::string& expect) {
+        std::string error;
+        try {
+            static_cast<void>(rwn::viewer::add_host_route(path, pairing_id, address));
+        } catch (const std::invalid_argument& failure) {
+            error = failure.what();
+        }
+        RWN_CHECK(error == expect);
+        RWN_CHECK(read_file_text(path) == text);  // nothing written
+    };
+    const std::string not_route =
+        "Not an address LanPilot connects to: use the host's private LAN (10.x, 172.16-31.x, 192.168.x) or "
+        "Tailscale (100.64.0.0/10) IPv4 address.";
+    for (const auto* bad : {"8.8.8.8", "169.254.10.20", "0.0.0.0", "255.255.255.255", "192.168.0.1x",
+                            "192.168.00.1", "::1", "office-pc", ""})
+        refused(id, bad, not_route);
+    refused("ffffffffffffffffffffffff", "100.101.102.103",
+            "No paired Windows host has this pairing id. Run --list-hosts to see them.");
+    refused("not-an-id", "100.101.102.103",
+            "No paired Windows host has this pairing id. Run --list-hosts to see them.");
+
+    // The cap: 8 addresses. A ninth is refused; nothing is dropped.
+    for (unsigned last = 1; last <= 5; ++last)
+        RWN_CHECK(rwn::viewer::add_host_route(path, id, "192.168.1." + std::to_string(last)) == AddRouteResult::added);
+    RWN_CHECK(rwn::viewer::HostDirectory::load(path).find(id)->addresses.size() == rwn::viewer::maximum_host_addresses);
+    const auto full = read_file_text(path);
+    std::string error;
+    try {
+        static_cast<void>(rwn::viewer::add_host_route(path, id, "100.64.0.1"));
+    } catch (const std::invalid_argument& failure) {
+        error = failure.what();
+    }
+    RWN_CHECK(error == "This paired Windows host already has 8 addresses.");
+    RWN_CHECK(read_file_text(path) == full);
+    // A duplicate is still a no-op when full.
+    RWN_CHECK(rwn::viewer::add_host_route(path, id, "192.168.1.3") == AddRouteResult::already_present);
+    // The label (the pairing's verification name) never changes.
+    RWN_CHECK(rwn::viewer::HostDirectory::load(path).find(id)->label_ipv4 == "192.168.0.15");
+}
+
 void dns_sd_discovery_accepts_only_the_host_shape() {
     using rwn::platform::windows::detail::discovered_host;
     constexpr std::wstring_view service = L"_lanpilot._tcp.local";
@@ -7428,6 +7506,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("connect first route reports a changed identity", connect_first_route_reports_a_changed_identity);
     runner.run("paired host routes reread the directory", paired_host_routes_reread_the_directory);
     runner.run("host directory save errors name the hosts file", host_directory_save_errors_name_the_hosts_file);
+    runner.run("add host route adds only an admissible address", add_host_route_adds_only_an_admissible_address);
     runner.run("host storage rejects wider access, foreign owner and reparse points",
                host_storage_rejects_wider_access_foreign_owner_and_reparse_points);
     runner.run("trust registry save survives a briefly open target",

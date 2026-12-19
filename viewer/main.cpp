@@ -3575,6 +3575,28 @@ int WINAPI wWinMain(
             const std::wstring address(argv[2]);LocalFree(argv);
             return run_pairing_client_ui(address,false,PairingTarget::unattended_host);
         }
+        // Final review C4: one more address (for example the host's
+        // Tailscale IPv4) for a paired Windows host, so --connect-host
+        // reaches it there with no new pairing. Only the record's address
+        // list changes. One line on stdout; exit 0 when the address is
+        // listed afterwards, 1 when it was refused.
+        if(argc==4 && std::wstring_view(argv[1])==L"--add-host-route"){
+            const auto ascii=[](const std::wstring_view text){
+                std::string out;
+                for(const auto c:text){if(c<0x20 || c>0x7e)return std::string();out.push_back(static_cast<char>(c));}
+                return out;
+            };
+            const auto id=ascii(argv[2]),address=ascii(argv[3]);LocalFree(argv);hidden_probe=true;
+            try{
+                const auto result=rwn::viewer::add_host_route(rwn::viewer::hosts_file(),id,address);
+                std::cout<<(result==rwn::viewer::AddRouteResult::added?"Added ":"Already listed: ")<<address
+                         <<" for paired host "<<id<<'\n'<<std::flush;
+                return std::cout.good()?0:1;
+            }catch(const std::exception& error){
+                std::cout<<"Not added: "<<error.what()<<'\n'<<std::flush;
+                return 1;
+            }
+        }
         // The paired Windows hosts as JSON on stdout (no pins, keys or paths).
         if(argc==2 && std::wstring_view(argv[1])==L"--list-hosts"){
             LocalFree(argv);hidden_probe=true;

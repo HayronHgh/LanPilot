@@ -253,6 +253,22 @@ void HostDirectory::record_success(const std::string& pairing_id, std::string ad
     if (addresses.size() > maximum_host_addresses) addresses.resize(maximum_host_addresses);
 }
 
+bool HostDirectory::add_route(const std::string& pairing_id, std::string address) {
+    const auto found = std::ranges::find(hosts_, pairing_id, &PairedHost::pairing_id);
+    if (found == hosts_.end())
+        throw std::invalid_argument("No paired Windows host has this pairing id. Run --list-hosts to see them.");
+    if (!valid_route_ipv4(address))
+        throw std::invalid_argument(
+            "Not an address LanPilot connects to: use the host's private LAN (10.x, 172.16-31.x, 192.168.x) or "
+            "Tailscale (100.64.0.0/10) IPv4 address.");
+    auto& addresses = found->addresses;
+    if (std::ranges::find(addresses, address) != addresses.end()) return false;
+    if (addresses.size() >= maximum_host_addresses)
+        throw std::invalid_argument("This paired Windows host already has 8 addresses.");
+    addresses.push_back(std::move(address));
+    return true;
+}
+
 std::vector<std::string> HostDirectory::candidates(const std::string& pairing_id,
                                                    const std::vector<DiscoveredHost>& discovered) const {
     const auto* host = find(pairing_id);
@@ -302,6 +318,14 @@ std::string HostDirectory::list_json() const {
 std::vector<std::string> paired_host_routes(const std::filesystem::path& hosts_file, const std::string& pairing_id,
                                             const std::vector<DiscoveredHost>& discovered) {
     return HostDirectory::load(hosts_file).candidates(pairing_id, discovered);
+}
+
+AddRouteResult add_host_route(const std::filesystem::path& hosts_file, const std::string& pairing_id,
+                              const std::string& address) {
+    auto directory = HostDirectory::load(hosts_file);
+    if (!directory.add_route(pairing_id, address)) return AddRouteResult::already_present;
+    directory.save(hosts_file);
+    return AddRouteResult::added;
 }
 
 // ---- the current user's directory ----

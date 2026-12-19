@@ -83,9 +83,17 @@ of its own in `%LOCALAPPDATA%\LanPilot\hosts\hosts.json`, with its pairing
 state in `hosts\<pairing-id>\`. `--list-hosts` prints the records as JSON.
 `--connect-host <pairing-id> [view-only|interactive]` then reaches the host
 by any route: the address DNS-SD reports for its device id, then the
-addresses that worked before, LAN before Tailscale. Every route is verified
-with the same pairing and the paired address as the certificate label, so
-pairing over the LAN and connecting over Tailscale needs no new pairing. An
+record's stored addresses (the paired address, those added with
+`--add-host-route` and those that worked before), LAN before Tailscale.
+DNS-SD does not cross Tailscale, so to reach a host paired over the LAN
+through its Tailscale address, add that address once with
+`--add-host-route <pairing-id> <ipv4>` (`tailscale ip -4` on the host shows
+it). The command accepts only a private LAN or Tailscale (100.64/10) IPv4,
+for a pairing id that `--list-hosts` shows, and at most 8 addresses per
+host; it changes nothing but the record's address list. Every route is
+verified with the same pairing and the paired address as the certificate
+label, so pairing over the LAN and connecting over Tailscale needs no new
+pairing. An
 interactive session adds **傳送 Ctrl+Alt+Del** to the window menu.
 
 On first use, a pairing saved by `--pair-windows-lan` is imported as the
