@@ -233,6 +233,29 @@ private:
     std::atomic_bool broken_{};
 };
 
+// How an admitted session's end reaches the policy. `reason` is empty when
+// the session threw; `by_user` is the tray's Disconnect; `stopping` is this
+// helper stopping. The Disconnect is final however the session then ends:
+// a throw after it (an ACK timeout, a transport error before should_end
+// was polled again) is still host_disconnect, which cancels the grace and
+// sets the 10 s cooldown, never a drop that keeps the grace.
+inline void record_session_end(HostPolicyChannel& policy, const std::optional<host::EndReason> reason,
+                               const bool by_user, const bool stopping) {
+    if (!reason) {
+        // An admitted session that ended without a reason is an
+        // unexpected drop: the device keeps its grace.
+        if (by_user)
+            policy.on_session_end(host::EndReason::host_disconnect);
+        else
+            policy.on_session_lost();
+        return;
+    }
+    if (*reason == host::EndReason::host_disconnect && stopping && !by_user)
+        policy.on_session_lost();
+    else
+        policy.on_session_end(*reason);
+}
+
 }  // namespace detail
 
 [[nodiscard]] inline std::unique_ptr<HostPolicyChannel> make_in_process_policy(std::filesystem::path registry_path) {
@@ -1418,11 +1441,13 @@ private:
                         return std::nullopt;
                     });
             } catch (...) {
-                // An admitted session that ended without a reason is an
-                // unexpected drop: the device keeps its grace.
+                // Read the tray's Disconnect before end_active clears it: a
+                // throw after it (an ACK timeout, a transport error before
+                // should_end was polled) still ends the session for good.
                 if (admitted) {
+                    const bool by_user = disconnect_requested();
                     end_active(*admitted);
-                    policy_->on_session_lost();
+                    detail::record_session_end(*policy_, std::nullopt, by_user, stopping());
                 }
                 throw;
             }
@@ -1432,10 +1457,7 @@ private:
                 // Stopping the helper (logoff, restart) is not the user's
                 // Disconnect (which ends the session through should_end, with
                 // session_end sent): the device keeps its grace.
-                if (reason == host::EndReason::host_disconnect && stopping() && !by_user)
-                    policy_->on_session_lost();
-                else
-                    policy_->on_session_end(reason);
+                detail::record_session_end(*policy_, reason, by_user, stopping());
             }
             std::cerr << "LanPilot host: connection from pairing " << transport::pairing_id(tag) << " ended ("
                       << static_cast<unsigned>(reason) << ")\n";

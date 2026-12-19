@@ -850,6 +850,74 @@ int host_session_loopback(const bool capture) {
         check(rwn::host::TrustRegistry::load(path).devices().empty());
         std::filesystem::remove(path);
     }
+    // Re-review follow-up: how an admitted session's end reaches the
+    // policy. The tray's Disconnect counts even when the session then
+    // throws (an ACK timeout, a transport error) before should_end is
+    // polled: host_disconnect (no grace, the 10 s cooldown), not a drop.
+    std::size_t disconnect_survives_throw{};
+    {
+        struct Recording final : rwn::preview::HostPolicyChannel {
+            std::vector<std::string> calls;
+            rwn::host::Admission decide(const rwn::host::TrustedDevice&, bool) override {
+                return rwn::host::Admission::ask;
+            }
+            void on_consent(const rwn::transport::PairingTag&, rwn::host::ConsentOutcome) override {}
+            void on_session_start(const rwn::transport::PairingTag&) override {}
+            void on_activity() override {}
+            bool expired() override { return false; }
+            void on_session_end(const rwn::host::EndReason reason) override {
+                calls.push_back("end " + std::to_string(static_cast<unsigned>(reason)));
+            }
+            void on_session_lost() override { calls.push_back("lost"); }
+            void upsert_device(rwn::host::TrustedDevice) override {}
+            bool remember_always_accept(const rwn::transport::PairingTag&) override { return false; }
+            bool pairing_begin(rwn::host::PairingGate::Source) override { return false; }
+            void pairing_end(rwn::host::PairingGate::Source, bool) override {}
+            bool secure_attention() override { return false; }
+            void renewal_failed(const rwn::transport::PairingTag&) override {}
+        };
+        using rwn::host::EndReason;
+        const auto recorded = [](const std::optional<EndReason> reason, const bool by_user, const bool stopping) {
+            Recording policy;
+            rwn::preview::detail::record_session_end(policy, reason, by_user, stopping);
+            check(policy.calls.size() == 1U);
+            return policy.calls.front();
+        };
+        // The session threw (no reason) after the tray's Disconnect.
+        check(recorded(std::nullopt, true, false) == "end 5");
+        check(recorded(std::nullopt, true, true) == "end 5");
+        // It threw with no Disconnect: an unexpected drop keeps the grace.
+        check(recorded(std::nullopt, false, false) == "lost");
+        // Ended through should_end, as before.
+        check(recorded(EndReason::host_disconnect, true, false) == "end 5");
+        check(recorded(EndReason::idle, false, false) == "end 1");
+        check(recorded(EndReason::viewer_closed, false, false) == "end 6");
+        // The helper stopping (logoff, restart) is not a Disconnect.
+        check(recorded(EndReason::host_disconnect, false, true) == "lost");
+        check(recorded(EndReason::host_disconnect, true, true) == "end 5");
+        // The same through the service's policy: the cooldown is set at once.
+        const auto policy_root = root / "disconnect-throw";
+        std::filesystem::create_directories(policy_root);
+        rwn::host::TrustRegistry registry;
+        rwn::host::TrustedDevice device{.tag = {}, .name = "Probe", .always_accept = true, .allow_input = true,
+                                        .allow_audio = false,
+                                        .paired_at = std::chrono::sys_seconds{std::chrono::seconds{1766140800}}};
+        device.tag[0] = std::byte{7};
+        registry.upsert(device);
+        registry.save(policy_root / "trusted-devices.json");
+        for (const bool by_user : {true, false}) {
+            auto policy = rwn::preview::make_in_process_policy(policy_root / "trusted-devices.json");
+            check(policy->decide(device, true) == rwn::host::Admission::admit);
+            policy->on_session_start(device.tag);
+            rwn::preview::detail::record_session_end(*policy, std::nullopt, by_user, false);
+            // After the Disconnect even an always-accept device is refused
+            // for 10 s; after a plain drop it is admitted again.
+            check(policy->decide(device, true) ==
+                  (by_user ? rwn::host::Admission::reject_cooldown : rwn::host::Admission::admit));
+        }
+        std::filesystem::remove_all(policy_root);
+        ++disconnect_survives_throw;
+    }
     std::size_t bar_replayed{};
     // Final review C2: a tray that connects while a session is already
     // running (the tray started late, or the helper restarted) is sent the
@@ -1660,6 +1728,7 @@ int host_session_loopback(const bool capture) {
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
                   << " tray_disconnect_final=" << tray_disconnect_final
                   << " bar_replayed_to_late_tray=" << bar_replayed
+                  << " disconnect_survives_throw=" << disconnect_survives_throw
                   << " prompt_cancelled_by_session=" << prompt_cancelled_by_session
                   << " unreadable_registry_dropped=" << unreadable_registry_dropped
                   << " locked_screen_no_tray=" << locked_refused
