@@ -99,9 +99,12 @@ inline void send_windows_lan_session_end(transport::TlsStreamIo& visual_io,
 // text_clipboard, its third type, is never granted here) and for nothing
 // else, so keyboard_state reports, frame ACKs and snapshot requests never
 // extend the session, and input refused for a view-only device is not
-// activity. expired is polled by the visual loop, at least every
-// 4 s; true sends session_end(idle) and closes. This call runs the two under
-// one mutex, so they never overlap each other; they must not block.
+// activity. should_end is polled by the visual loop, at least every 4 s. The
+// owner returns idle once the activity deadline passed, or revoked once the
+// device left the trust list; the host then sends session_end(reason) and
+// closes. Any other returned reason is std::invalid_argument and ends the
+// session as an error. This call runs the two under one mutex, so they never
+// overlap each other; they must not block.
 //
 // Result, and how a drop is reported:
 //  - idle, busy, rejected, revoked: session_end(reason) was sent, then closed.
@@ -118,11 +121,12 @@ inline host::EndReason serve_windows_lan_connection(
     platform::windows::SchannelDesktopListener& listener,
     const std::function<WindowsLanAdmission(const transport::PairingTag&)>& decide,
     core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
-    const std::function<void()>& on_activity, const std::function<bool()>& expired) {
+    const std::function<void()>& on_activity,
+    const std::function<std::optional<host::EndReason>()>& should_end) {
     using namespace std::chrono_literals;
     using namespace desktop;
     using Clock = std::chrono::steady_clock;
-    if (!decide || !on_activity || !expired)
+    if (!decide || !on_activity || !should_end)
         throw std::invalid_argument("Windows desktop session needs admission and idle hooks");
     auto visual = listener.accept(accept_timeout, host_stop);
     core::CancellationCallback stop_visual(host_stop, [&]() noexcept { visual->cancel(); });
@@ -152,7 +156,7 @@ inline host::EndReason serve_windows_lan_connection(
         throw std::runtime_error("desktop session random generation failed");
     constexpr std::uint64_t generation = 1;
     // Only bounds when the two or three channels may attach. How long the
-    // session lasts is decided by `expired`.
+    // session lasts is decided by `should_end`.
     const auto attach_until = Clock::now() + 1min;
     // A refused connection never reads a control message and never creates an
     // input backend. Its admission offers input only so that an interactive
@@ -245,9 +249,12 @@ inline host::EndReason serve_windows_lan_connection(
         std::lock_guard lock(hooks_mutex);
         on_activity();
     };
-    const auto idle_expired = [&] {
+    const auto owner_ends = [&]() -> std::optional<host::EndReason> {
         std::lock_guard lock(hooks_mutex);
-        return expired();
+        const auto reason = should_end();
+        if (reason && *reason != host::EndReason::idle && *reason != host::EndReason::revoked)
+            throw std::invalid_argument("Windows desktop session can only end as idle or revoked");
+        return reason;
     };
     std::jthread reader([&](const std::stop_token stop) {
         platform::windows::WindowsInputBackend backend(false);
@@ -387,10 +394,7 @@ inline host::EndReason serve_windows_lan_connection(
     std::optional<host::EndReason> ended;
     try {
         while (!host_stop.stop_requested()) {
-            if (idle_expired()) {
-                ended = host::EndReason::idle;
-                break;
-            }
+            if ((ended = owner_ends())) break;
             bool send_recovery{};
             {
                 std::unique_lock lock(mutex);
@@ -471,7 +475,7 @@ inline host::EndReason serve_windows_lan_connection(
         }
     } catch (...) {
         stop_reader();
-        // The host had already ended the session as idle; only delivering
+        // The host had already ended the session (idle or revoked); only delivering
         // the session_end failed, and the session is over either way.
         if (ended) return *ended;
         if (host_stop.stop_requested()) return host::EndReason::host_disconnect;
@@ -483,7 +487,9 @@ inline host::EndReason serve_windows_lan_connection(
     std::cerr << "Windows desktop session snapshots=" << snapshots << " rects=" << rectangles
               << " cursor_messages=" << cursor_messages << " acknowledged_frames=" << acknowledged_frames << '\n';
     if (ended) {
-        std::cerr << "Windows desktop session ended without activity\n";
+        std::cerr << (*ended == host::EndReason::revoked
+                          ? "Windows desktop session ended: device no longer trusted\n"
+                          : "Windows desktop session ended without activity\n");
         return *ended;
     }
     if (host_stop.stop_requested()) return host::EndReason::host_disconnect;
@@ -495,10 +501,11 @@ inline host::EndReason serve_windows_lan_connection(
 inline host::EndReason serve_windows_lan_session(
     platform::windows::SchannelDesktopListener& listener, const SessionGrants grants,
     core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
-    const std::function<void()>& on_activity, const std::function<bool()>& expired) {
+    const std::function<void()>& on_activity,
+    const std::function<std::optional<host::EndReason>()>& should_end) {
     return serve_windows_lan_connection(
         listener, [grants](const transport::PairingTag&) -> WindowsLanAdmission { return grants; },
-        host_stop, accept_timeout, on_activity, expired);
+        host_stop, accept_timeout, on_activity, should_end);
 }
 
 // The --host-windows paths (one pairing, no consent): every connection is
@@ -519,7 +526,10 @@ inline host::EndReason serve_paired_windows_lan_session(
                 return grants;
             },
             host_stop, accept_timeout, [&] { policy.on_activity(Clock::now()); },
-            [&] { return policy.expired(Clock::now()); });
+            [&]() -> std::optional<host::EndReason> {
+                if (policy.expired(Clock::now())) return host::EndReason::idle;
+                return std::nullopt;
+            });
         policy.on_session_end(reason, Clock::now());
         return reason;
     } catch (...) {

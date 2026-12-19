@@ -221,6 +221,8 @@ struct SessionEndProbe {
     std::atomic_uint cycle{};
     std::atomic_uint activity{};
     std::atomic_bool expire{};
+    // The device was removed from the trust list while connected.
+    std::atomic_bool revoke{};
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<std::string> ended;
@@ -397,7 +399,11 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                                 }
                             }, sharing_stop, 5s,
                             [&] { ++probe.activity; probe.expire = true; },
-                            [&] { return probe.expire.load(); });
+                            [&]() -> std::optional<EndReason> {
+                                if (probe.revoke) return EndReason::revoked;
+                                if (probe.expire) return EndReason::idle;
+                                return std::nullopt;
+                            });
                         probe.record("reason=" + std::to_string(static_cast<unsigned>(reason)));
                         return reason;
                     } catch (const rwn::transport::TlsTransportInterrupted& error) {
@@ -450,6 +456,21 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                 }
                 check(probe.take() == "Windows desktop input unavailable");
                 check(probe.activity.load() == 1 && !probe.expire.load());
+                // Cycle 3: the device is revoked while its session runs. The
+                // Viewer reads session_end(revoked), which never reconnects.
+                probe.cycle = 3;
+                {
+                    auto viewer = connect(status_port, false);
+                    ProbeStream wire;
+                    check(!pump_windows_stream(*viewer, wire, true));
+                    probe.revoke = true;
+                    const auto reason = pump_windows_stream(*viewer, wire, false);
+                    check(reason == visual_session_end_revoked);
+                    check(!visual_session_end_allows_reconnect(*reason));
+                    reject([&] { static_cast<void>(pump_windows_stream(*viewer, wire, false)); });
+                }
+                check(probe.take() == "reason=2");
+                probe.revoke = false;
             });
             host.file = host.directory.open();
             check(get_reference(host, true) == host_reference &&
@@ -462,7 +483,8 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
         std::cout<<"windows_lan_pairing=PASS native_keys=1 saved_both=1 signed_status=1 installed_changes=0"
                  <<" snapshot_acks_sent="<<(stream?2:0)<<" repaired_legacy_bindings="<<(stream?2:0)<<" input_injected=0";
         if (stream)
-            std::cout<<" session_end_idle=1 keyboard_state_activity=0 session_end_busy=1 view_only_input_rejected=1";
+            std::cout<<" session_end_idle=1 keyboard_state_activity=0 session_end_busy=1 view_only_input_rejected=1"
+                     <<" session_end_revoked=1";
         std::cout<<'\n';
         return 0;
     }catch(...){stop=true;throw;}
