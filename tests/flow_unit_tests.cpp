@@ -2945,11 +2945,12 @@ void input_desktop_follower_rate_limits_and_budgets_failures() {
     RWN_CHECK(!follower.before_event(t0 + 200ms + 10s, follow));
     // Past the 10 s budget the session ends.
     RWN_CHECK(throws([&] { static_cast<void>(follower.before_event(t0 + 200ms + 10s + 100ms, follow)); }));
-    // A success resets the budget.
+    // A delivered event resets the budget (N1: a check alone does not).
     InputDesktopFollower recovering;
     RWN_CHECK(!recovering.before_event(t0, follow));
     failing = false;
     RWN_CHECK(recovering.before_event(t0 + 9s, follow));
+    recovering.after_send_succeeded();
     failing = true;
     RWN_CHECK(!recovering.before_event(t0 + 18s, follow));
     RWN_CHECK(!recovering.before_event(t0 + 27s, follow));
@@ -2963,6 +2964,20 @@ void input_desktop_follower_rate_limits_and_budgets_failures() {
     RWN_CHECK(sending.before_event(t0 + 20ms, follow) && calls == before + 1);
     sending.after_send_failed(t0 + 30ms);
     RWN_CHECK(throws([&] { sending.after_send_failed(t0 + 30ms + 10s + 1ms); }));
+    // N1: a successful check between two send failures does not restart
+    // the budget; only a delivered event does. Sends that keep failing
+    // end the session after 10 s.
+    InputDesktopFollower stuck;
+    RWN_CHECK(stuck.before_event(t0, follow));
+    stuck.after_send_failed(t0 + 10ms);
+    RWN_CHECK(stuck.before_event(t0 + 5s, follow));
+    RWN_CHECK(throws([&] { stuck.after_send_failed(t0 + 11s); }));
+    InputDesktopFollower delivered;
+    RWN_CHECK(delivered.before_event(t0, follow));
+    delivered.after_send_failed(t0 + 10ms);
+    RWN_CHECK(delivered.before_event(t0 + 5s, follow));
+    delivered.after_send_succeeded();
+    RWN_CHECK(!throws([&] { delivered.after_send_failed(t0 + 11s); }));
 }
 
 // Task 9 fix I2: the LocalSystem service's image directory may be written by

@@ -72,7 +72,9 @@ bool follow_input_desktop();
 // (follow_input_desktop) at most every 100 ms. While a check or a send
 // fails (a desktop switch under way), events are dropped, one at a time,
 // rather than ending the session; only 10 s of failures end it, as for
-// capture. Not thread-safe: one per input thread.
+// capture. The failure run ends only when an event is delivered (N1): a
+// successful check while every send still fails does not restart it. Not
+// thread-safe: one per input thread.
 class InputDesktopFollower {
 public:
     using Clock = std::chrono::steady_clock;
@@ -83,18 +85,22 @@ public:
     // check's std::system_error once failures have lasted over the budget.
     template <class Follow>
     [[nodiscard]] bool before_event(const Clock::time_point now, Follow&& follow) {
-        if (next_check_ && now < *next_check_) return !failed_since_;
+        if (next_check_ && now < *next_check_) return reachable_;
         next_check_ = now + check_interval;
         try {
             static_cast<void>(follow());
         } catch (const std::system_error&) {
+            reachable_ = false;
             if (!failed_since_) failed_since_ = now;
             if (now - *failed_since_ > failure_budget) throw;
             return false;
         }
-        failed_since_.reset();
+        reachable_ = true;
         return true;
     }
+
+    // An event was delivered: the failure run (if any) is over.
+    void after_send_succeeded() noexcept { failed_since_.reset(); }
 
     // A send failed: the desktop may have switched since the last check.
     // The event is dropped and the next one checks again. Throws
@@ -110,6 +116,7 @@ public:
 private:
     std::optional<Clock::time_point> next_check_;
     std::optional<Clock::time_point> failed_since_;
+    bool reachable_{};
 };
 
 class WindowsDesktopCaptureBackend final : public desktop::CaptureBackend {

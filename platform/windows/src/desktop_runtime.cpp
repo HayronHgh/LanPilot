@@ -1171,7 +1171,10 @@ bool WindowsInputBackend::prepare() {
 }
 
 bool WindowsInputBackend::send(INPUT& input) {
-    if (SendInput(1, &input, sizeof(input)) == 1) return true;
+    if (SendInput(1, &input, sizeof(input)) == 1) {
+        if (follow_) follower_.after_send_succeeded();
+        return true;
+    }
     if (!follow_) throw std::runtime_error("SendInput failed");
     // Following: the desktop may have switched since the last check.
     follower_.after_send_failed(InputDesktopFollower::Clock::now());
