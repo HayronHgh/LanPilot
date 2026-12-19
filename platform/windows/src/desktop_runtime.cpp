@@ -79,35 +79,31 @@ std::string utf16_to_utf8(const std::wstring_view text) {
     return result;
 }
 
-WORD hid_usage_to_virtual_key(const std::uint32_t usage) {
-    if (usage >= 0x04U && usage <= 0x1dU) {
-        return static_cast<WORD>('A' + (usage - 0x04U));
-    }
-    if (usage >= 0x1eU && usage <= 0x26U) {
-        return static_cast<WORD>('1' + (usage - 0x1eU));
-    }
-    if (usage == 0x27U) return '0';
-    switch (usage) {
-        case 0x28U: return VK_RETURN;
-        case 0x29U: return VK_ESCAPE;
-        case 0x2aU: return VK_BACK;
-        case 0x2bU: return VK_TAB;
-        case 0x2cU: return VK_SPACE;
-        case 0x4fU: return VK_RIGHT;
-        case 0x50U: return VK_LEFT;
-        case 0x51U: return VK_DOWN;
-        case 0x52U: return VK_UP;
-        case 0xe0U: return VK_LCONTROL;
-        case 0xe1U: return VK_LSHIFT;
-        case 0xe2U: return VK_LMENU;
-        case 0xe3U: return VK_LWIN;
-        case 0xe4U: return VK_RCONTROL;
-        case 0xe5U: return VK_RSHIFT;
-        case 0xe6U: return VK_RMENU;
-        case 0xe7U: return VK_RWIN;
-        default: throw std::invalid_argument("unsupported HID keyboard usage");
-    }
-}
+struct HidKey {
+    std::uint32_t usage;
+    WORD virtual_key;
+    bool extended{};
+};
+
+// Shared by Viewer capture and host injection. Raw Input resolves generic
+// modifiers and ambiguous keypad events using their scan code before lookup.
+constexpr HidKey hid_keys[] = {
+    {0x27, '0'}, {0x28, VK_RETURN}, {0x29, VK_ESCAPE}, {0x2a, VK_BACK}, {0x2b, VK_TAB},
+    {0x2c, VK_SPACE}, {0x2d, VK_OEM_MINUS}, {0x2e, VK_OEM_PLUS}, {0x2f, VK_OEM_4}, {0x30, VK_OEM_6},
+    {0x31, VK_OEM_5}, {0x33, VK_OEM_1}, {0x34, VK_OEM_7}, {0x35, VK_OEM_3},
+    {0x36, VK_OEM_COMMA}, {0x37, VK_OEM_PERIOD}, {0x38, VK_OEM_2}, {0x39, VK_CAPITAL},
+    {0x46, VK_SNAPSHOT, true}, {0x47, VK_SCROLL}, {0x48, VK_PAUSE}, {0x49, VK_INSERT, true},
+    {0x4a, VK_HOME, true}, {0x4b, VK_PRIOR, true}, {0x4c, VK_DELETE, true}, {0x4d, VK_END, true},
+    {0x4e, VK_NEXT, true}, {0x4f, VK_RIGHT, true}, {0x50, VK_LEFT, true}, {0x51, VK_DOWN, true},
+    {0x52, VK_UP, true}, {0x53, VK_NUMLOCK}, {0x54, VK_DIVIDE, true}, {0x55, VK_MULTIPLY},
+    {0x56, VK_SUBTRACT}, {0x57, VK_ADD}, {0x59, VK_NUMPAD1}, {0x5a, VK_NUMPAD2}, {0x5b, VK_NUMPAD3},
+    {0x5c, VK_NUMPAD4}, {0x5d, VK_NUMPAD5}, {0x5e, VK_NUMPAD6}, {0x5f, VK_NUMPAD7},
+    {0x60, VK_NUMPAD8}, {0x61, VK_NUMPAD9}, {0x62, VK_NUMPAD0}, {0x63, VK_DECIMAL},
+    {0x64, VK_OEM_102}, {0x65, VK_APPS, true}, {0x7f, VK_VOLUME_MUTE, true},
+    {0x80, VK_VOLUME_UP, true}, {0x81, VK_VOLUME_DOWN, true}, {0xe0, VK_LCONTROL},
+    {0xe1, VK_LSHIFT}, {0xe2, VK_LMENU}, {0xe3, VK_LWIN, true}, {0xe4, VK_RCONTROL, true},
+    {0xe5, VK_RSHIFT}, {0xe6, VK_RMENU, true}, {0xe7, VK_RWIN, true},
+};
 
 void send_input_or_throw(INPUT& input) {
     if (SendInput(1, &input, sizeof(input)) != 1) {
@@ -132,6 +128,30 @@ bool has_hardware_transform(const GUID& category) {
 }
 
 }  // namespace
+
+std::optional<KEYBDINPUT> make_windows_raw_key_input(
+    const std::uint32_t usage, const bool pressed) noexcept {
+    KEYBDINPUT input{};
+    input.dwFlags = pressed ? 0U : KEYEVENTF_KEYUP;
+    // The keypad scan code and its E0 flag distinguish the two Enter keys.
+    if (usage == 0x58U) {
+        input.wScan = 0x1c;
+        input.dwFlags |= KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY;
+        return input;
+    }
+    if (usage >= 0x04U && usage <= 0x1dU) input.wVk = static_cast<WORD>('A' + usage - 0x04U);
+    else if (usage >= 0x1eU && usage <= 0x26U) input.wVk = static_cast<WORD>('1' + usage - 0x1eU);
+    else if (usage >= 0x3aU && usage <= 0x45U) input.wVk = static_cast<WORD>(VK_F1 + usage - 0x3aU);
+    else if (usage >= 0x68U && usage <= 0x6fU) input.wVk = static_cast<WORD>(VK_F13 + usage - 0x68U);
+    else {
+        const auto key = std::ranges::find(hid_keys, usage, &HidKey::usage);
+        if (key == std::end(hid_keys)) return std::nullopt;
+        input.wVk = key->virtual_key;
+        if (key->extended) input.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    input.wScan = static_cast<WORD>(MapVirtualKeyW(input.wVk, MAPVK_VK_TO_VSC));
+    return input;
+}
 
 std::optional<std::uint32_t> map_windows_raw_keyboard_to_hid_usage(
     const std::uint16_t make_code,
@@ -171,71 +191,15 @@ std::optional<std::uint32_t> map_windows_raw_keyboard_to_hid_usage(
         }
     }
     switch (virtual_key) {
-        case '0': return 0x27U;
         case VK_RETURN: return extended ? 0x58U : 0x28U;
-        case VK_ESCAPE: return 0x29U;
-        case VK_BACK: return 0x2aU;
-        case VK_TAB: return 0x2bU;
-        case VK_SPACE: return 0x2cU;
-        case VK_OEM_MINUS: return 0x2dU;
-        case VK_OEM_PLUS: return 0x2eU;
-        case VK_OEM_4: return 0x2fU;
-        case VK_OEM_6: return 0x30U;
-        case VK_OEM_5: return 0x31U;
-        case VK_OEM_1: return 0x33U;
-        case VK_OEM_7: return 0x34U;
-        case VK_OEM_3: return 0x35U;
-        case VK_OEM_COMMA: return 0x36U;
-        case VK_OEM_PERIOD: return 0x37U;
-        case VK_OEM_2: return 0x38U;
-        case VK_CAPITAL: return 0x39U;
-        case VK_SNAPSHOT: return 0x46U;
-        case VK_SCROLL: return 0x47U;
-        case VK_PAUSE: return 0x48U;
-        case VK_INSERT: return 0x49U;
-        case VK_HOME: return 0x4aU;
-        case VK_PRIOR: return 0x4bU;
-        case VK_DELETE: return 0x4cU;
-        case VK_END: return 0x4dU;
-        case VK_NEXT: return 0x4eU;
-        case VK_RIGHT: return 0x4fU;
-        case VK_LEFT: return 0x50U;
-        case VK_DOWN: return 0x51U;
-        case VK_UP: return 0x52U;
-        case VK_NUMLOCK: return 0x53U;
-        case VK_DIVIDE: return 0x54U;
-        case VK_MULTIPLY: return 0x55U;
-        case VK_SUBTRACT: return 0x56U;
-        case VK_ADD: return 0x57U;
-        case VK_NUMPAD1: return 0x59U;
-        case VK_NUMPAD2: return 0x5aU;
-        case VK_NUMPAD3: return 0x5bU;
-        case VK_NUMPAD4: return 0x5cU;
-        case VK_NUMPAD5: return 0x5dU;
-        case VK_NUMPAD6: return 0x5eU;
-        case VK_NUMPAD7: return 0x5fU;
-        case VK_NUMPAD8: return 0x60U;
-        case VK_NUMPAD9: return 0x61U;
-        case VK_NUMPAD0: return 0x62U;
-        case VK_DECIMAL: return 0x63U;
-        case VK_OEM_102: return 0x64U;
-        case VK_APPS: return 0x65U;
-        case VK_VOLUME_MUTE: return 0x7fU;
-        case VK_VOLUME_UP: return 0x80U;
-        case VK_VOLUME_DOWN: return 0x81U;
         case VK_SHIFT: return make_code == 0x36U ? 0xe5U : 0xe1U;
         case VK_CONTROL: return extended ? 0xe4U : 0xe0U;
         case VK_MENU: return extended ? 0xe6U : 0xe2U;
-        case VK_LCONTROL: return 0xe0U;
-        case VK_LSHIFT: return 0xe1U;
-        case VK_LMENU: return 0xe2U;
-        case VK_LWIN: return 0xe3U;
-        case VK_RCONTROL: return 0xe4U;
-        case VK_RSHIFT: return 0xe5U;
-        case VK_RMENU: return 0xe6U;
-        case VK_RWIN: return 0xe7U;
-        default: return std::nullopt;
+        default: break;
     }
+    const auto key = std::ranges::find(hid_keys, virtual_key, &HidKey::virtual_key);
+    if (key == std::end(hid_keys)) return std::nullopt;
+    return key->usage;
 }
 
 std::vector<std::byte> repack_padded_nv12(
@@ -1007,10 +971,11 @@ WindowsMediaFoundationH264Decoder::queue_depths() const noexcept {
 
 void WindowsInputBackend::raw_key(
     const std::uint32_t hid_usage, const bool pressed) {
+    const auto keyboard = make_windows_raw_key_input(hid_usage, pressed);
+    if (!keyboard) throw std::invalid_argument("unsupported HID keyboard usage");
     INPUT input{};
     input.type = INPUT_KEYBOARD;
-    input.ki.wVk = hid_usage_to_virtual_key(hid_usage);
-    input.ki.dwFlags = pressed ? 0U : KEYEVENTF_KEYUP;
+    input.ki = *keyboard;
     send_input_or_throw(input);
 }
 

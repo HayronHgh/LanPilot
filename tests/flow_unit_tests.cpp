@@ -1728,6 +1728,7 @@ void windows_raw_keyboard_maps_full_standard_layout() {
     };
     RWN_CHECK(map(0x1e, 0, 'A') == 0x04U);
     RWN_CHECK(map(0x0c, 0, VK_OEM_MINUS) == 0x2dU);
+    RWN_CHECK(map(0x2b, 0, VK_OEM_5) == 0x31U);
     RWN_CHECK(map(0x1c, 0, VK_RETURN) == 0x28U);
     RWN_CHECK(map(0x1c, RI_KEY_E0, VK_RETURN) == 0x58U);
     RWN_CHECK(map(0x1d, 0, VK_CONTROL) == 0xe0U);
@@ -1740,6 +1741,39 @@ void windows_raw_keyboard_maps_full_standard_layout() {
     RWN_CHECK(!map(0, 0, VK_F21));
     RWN_CHECK(map(0, 0, VK_VOLUME_UP) == 0x80U);
     RWN_CHECK(!map(0, 0, 0xffU));
+
+    using rwn::platform::windows::make_windows_raw_key_input;
+    const auto check_key = [](std::uint32_t usage, WORD virtual_key, DWORD flags = 0) {
+        const auto down = make_windows_raw_key_input(usage, true);
+        const auto up = make_windows_raw_key_input(usage, false);
+        RWN_CHECK(down && up);
+        RWN_CHECK(down->wVk == virtual_key && up->wVk == virtual_key);
+        RWN_CHECK(down->dwFlags == flags);
+        RWN_CHECK(up->dwFlags == (flags | KEYEVENTF_KEYUP));
+    };
+    check_key(*map(0x0c, 0, VK_OEM_MINUS), VK_OEM_MINUS);
+    check_key(0x31, VK_OEM_5);
+    check_key(0x6f, VK_F20);
+    check_key(0x4c, VK_DELETE, KEYEVENTF_EXTENDEDKEY);
+    check_key(0xe4, VK_RCONTROL, KEYEVENTF_EXTENDEDKEY);
+    check_key(0xe5, VK_RSHIFT);
+    check_key(0x60, VK_NUMPAD8);
+    check_key(0x54, VK_DIVIDE, KEYEVENTF_EXTENDEDKEY);
+    check_key(0x80, VK_VOLUME_UP, KEYEVENTF_EXTENDEDKEY);
+    check_key(0x28, VK_RETURN);
+    check_key(0x58, 0, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY);
+    RWN_CHECK(make_windows_raw_key_input(0x58, true)->wScan == 0x1c);
+    RWN_CHECK(make_windows_raw_key_input(0x58, false)->wScan == 0x1c);
+    RWN_CHECK(!make_windows_raw_key_input(0, true));
+    RWN_CHECK(!make_windows_raw_key_input(0xffff, false));
+    for (std::uint16_t vk = 1; vk < 0xffU; ++vk) {
+        for (const auto flags : {std::uint16_t{0}, std::uint16_t{RI_KEY_E0}}) {
+            if (const auto usage = map(0, flags, vk)) {
+                RWN_CHECK(make_windows_raw_key_input(*usage, true).has_value());
+                RWN_CHECK(make_windows_raw_key_input(*usage, false).has_value());
+            }
+        }
+    }
 }
 
 void windows_cng_verifies_rfc6979_p256_signature() {

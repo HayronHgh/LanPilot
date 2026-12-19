@@ -43,6 +43,10 @@ map_windows_raw_keyboard_to_hid_usage(
     std::uint16_t flags,
     std::uint16_t virtual_key) noexcept;
 
+// Builds the keyboard input used by the host without sending an event.
+[[nodiscard]] std::optional<KEYBDINPUT> make_windows_raw_key_input(
+    std::uint32_t hid_usage, bool pressed) noexcept;
+
 struct WindowsH264QueueDepths {
     std::size_t compressed_lineage{};
     std::size_t decoded_ready{};
