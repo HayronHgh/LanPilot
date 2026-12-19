@@ -147,12 +147,13 @@ struct ManagementCaller {
     std::uint32_t session_id{};   // GetNamedPipeClientSessionId
     bool interactive{};           // the impersonated token holds INTERACTIVE (S-1-5-4) enabled
     bool service_account{};       // LocalSystem, LocalService, NetworkService or SERVICE (S-1-5-6)
+    bool console_user{};          // its token user is the user signed in at the console (WTSQueryUserToken)
 };
 
 // R9.2: only the interactive user of the active console session may manage
 // the host. A caller in any other session, a service account, a caller
-// without the INTERACTIVE group, and an unknown console session (0xFFFFFFFF)
-// are refused.
+// without the INTERACTIVE group, another user than the one signed in at the
+// console (M8), and an unknown console session (0xFFFFFFFF) are refused.
 [[nodiscard]] bool management_caller_allowed(const ManagementCaller& caller, std::uint32_t console_session) noexcept;
 
 // ---- Service state ---------------------------------------------------------------

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -166,15 +167,17 @@ void fixed_strings() {
 // ---- R9.2: the management pipe --------------------------------------------------
 
 struct ManagementServer {
-    ManagementServer(rwn::host::HostServiceCore& core, std::vector<PSID> allowed, const DWORD console)
+    // `console_user`: the user signed in at the console (default: this one).
+    ManagementServer(rwn::host::HostServiceCore& core, std::vector<PSID> allowed, const DWORD console,
+                     std::optional<win::OwnedSid> console_user = win::OwnedSid::current_user())
         : name(unique_pipe(L"Host")),
           server(name, std::move(allowed), win::host_management_message_bytes),
-          worker([this, &core, console](const std::stop_token stop) {
+          worker([this, &core, console, console_user](const std::stop_token stop) {
               while (!stop.stop_requested()) {
                   const auto pipe = server.accept(std::chrono::milliseconds{100});
                   if (!pipe) continue;
                   try {
-                      win::detail::serve_management_client(*pipe, core, console);
+                      win::detail::serve_management_client(*pipe, core, console, console_user);
                   } catch (const std::exception& error) {
                       std::cerr << "management client: " << error.what() << '\n';
                   }
@@ -268,6 +271,15 @@ void management_pipe() {
         const auto refused = send_as(restricted, "hosting 0", console.name);
         check(refused.starts_with("error: only the user signed in"));
         check(send_as(nullptr, "hosting", console.name) == "1");  // nothing changed
+    }
+    {
+        // M8: right session, interactive, but another user is signed in at
+        // the console (or nobody is).
+        ManagementServer other_user(core, {user.get()}, session, win::OwnedSid::well_known(WinLocalServiceSid));
+        check(send_as(nullptr, "hosting 0", other_user.name).starts_with("error: only the user signed in"));
+        ManagementServer nobody(core, {user.get()}, session, std::nullopt);
+        check(send_as(nullptr, "hosting 0", nobody.name).starts_with("error: only the user signed in"));
+        check(core.hosting());
     }
     {
         // Another session: the console is elsewhere.

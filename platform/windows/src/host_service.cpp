@@ -584,7 +584,8 @@ private:
                 const auto pipe = server.accept(std::chrono::milliseconds{500});
                 if (!pipe) continue;
                 try {
-                    detail::serve_management_client(*pipe, core_, WTSGetActiveConsoleSessionId());
+                    const auto console = WTSGetActiveConsoleSessionId();
+                    detail::serve_management_client(*pipe, core_, console, detail::console_user_sid(console));
                 } catch (const std::exception&) {
                     // That client went away or could not be identified: it
                     // got no answer and nothing changed.
@@ -687,10 +688,10 @@ private:
             // A logon, logoff or console connect in the console session: the
             // helper starts again for the user now signed in (I1).
             bool restart = false;
+            const auto helper_session =
+                helper_ ? std::optional<std::uint32_t>(helper_->session) : std::optional<std::uint32_t>{};
             for (const auto& [event, session] : take_session_events_())
-                restart = restart || host::should_restart_helper(event, session, console,
-                                                                 helper_ ? std::optional<std::uint32_t>(helper_->session)
-                                                                         : std::nullopt);
+                restart = restart || host::should_restart_helper(event, session, console, helper_session);
             if (helper_ && (restart || !wanted || helper_->session != console)) {
                 // Hosting off, the console moved to another session, or its
                 // user changed: the helper follows the console at once.
@@ -943,7 +944,22 @@ std::vector<OwnedSid> management_pipe_sids() {
     return sids;
 }
 
-void serve_management_client(SecurePipe& pipe, host::HostServiceCore& core, const DWORD console_session) {
+std::optional<OwnedSid> console_user_sid(const DWORD session) noexcept {
+    if (session == 0xFFFFFFFFU) return std::nullopt;
+    try {
+        // SYSTEM and the signed-in user, in that order (R7.2).
+        auto sids = consent_pipe_allowed_sids(session);
+        if (sids.size() != 2U) return std::nullopt;
+        return std::move(sids[1]);
+    } catch (const std::exception&) {
+        // Nobody signed in (the logon screen) or not SYSTEM: no console user,
+        // so every caller is refused.
+        return std::nullopt;
+    }
+}
+
+void serve_management_client(SecurePipe& pipe, host::HostServiceCore& core, const DWORD console_session,
+                             const std::optional<OwnedSid>& console_user) {
     const auto message = pipe.read(management_read_timeout);
     if (!message) return;
     std::string reply;
@@ -952,7 +968,10 @@ void serve_management_client(SecurePipe& pipe, host::HostServiceCore& core, cons
     } else {
         // Identified only now that its message was read.
         const auto identity = pipe.client_identity();
-        const host::ManagementCaller caller{pipe.client_session_id(), identity.interactive, identity.service_account};
+        // M8: the console's own user, not only someone in its session.
+        const bool is_console_user = console_user && identity.user && *identity.user == *console_user;
+        const host::ManagementCaller caller{pipe.client_session_id(), identity.interactive, identity.service_account,
+                                            is_console_user};
         if (!host::management_caller_allowed(caller, console_session)) {
             reply = "error: only the user signed in at this computer's console may manage it";
         } else {

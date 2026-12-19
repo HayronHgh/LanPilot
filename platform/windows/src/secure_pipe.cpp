@@ -293,6 +293,7 @@ PipeClientIdentity SecurePipe::client_identity() const {
     identity.service_account = member(WinServiceSid) || user == OwnedSid::well_known(WinLocalSystemSid) ||
                                user == OwnedSid::well_known(WinLocalServiceSid) ||
                                user == OwnedSid::well_known(WinNetworkServiceSid);
+    identity.user = user;
     return identity;
 }
 

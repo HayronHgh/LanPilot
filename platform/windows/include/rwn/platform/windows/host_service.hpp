@@ -197,8 +197,14 @@ void serve_pipe_with_retry(const std::function<void()>& serve,
                            const std::function<bool(std::chrono::milliseconds)>& stopped_within,
                            const std::function<void()>& report);
 // One management command from `pipe` (a server end), answered on it. The
-// caller must pass host::management_caller_allowed for `console_session`.
-void serve_management_client(SecurePipe& pipe, host::HostServiceCore& core, DWORD console_session);
+// caller must pass host::management_caller_allowed for `console_session`,
+// its token user being `console_user` (the user signed in at the console:
+// console_user_sid; nullopt when nobody is, which refuses everyone).
+void serve_management_client(SecurePipe& pipe, host::HostServiceCore& core, DWORD console_session,
+                             const std::optional<OwnedSid>& console_user);
+// The token user of the user signed in to `session` (WTSQueryUserToken,
+// SYSTEM only), or nullopt when there is none or it cannot be read.
+[[nodiscard]] std::optional<OwnedSid> console_user_sid(DWORD session) noexcept;
 // Serves helper requests on `pipe` until it fails, a frame is malformed
 // (both: false) or `stop` is set (true).
 [[nodiscard]] bool serve_helper_client(SecurePipe& pipe, host::HostServiceCore& core, const std::atomic_bool& stop);

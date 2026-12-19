@@ -314,7 +314,7 @@ HelperReply decode_helper_reply(const std::span<const std::byte> frame) {
 
 bool management_caller_allowed(const ManagementCaller& caller, const std::uint32_t console_session) noexcept {
     return console_session != 0xFFFFFFFFU && caller.session_id == console_session && caller.interactive &&
-           !caller.service_account;
+           !caller.service_account && caller.console_user;
 }
 
 // ---- state ----------------------------------------------------------------------

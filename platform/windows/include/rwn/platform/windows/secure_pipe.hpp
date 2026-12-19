@@ -61,6 +61,7 @@ struct PipeServerExpectation;
 struct PipeClientIdentity {
     bool interactive{};      // INTERACTIVE (S-1-5-4) is an enabled group
     bool service_account{};  // LocalSystem, LocalService, NetworkService or SERVICE (S-1-5-6)
+    std::optional<OwnedSid> user;  // the token user
 };
 
 // Connects to a secure pipe. Returns nullptr when no server instance became

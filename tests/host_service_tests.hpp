@@ -461,17 +461,25 @@ inline void service_core_management_commands() {
 inline void management_caller_must_be_the_console_user() {
     using rwn::host::ManagementCaller;
     using rwn::host::management_caller_allowed;
-    RWN_CHECK(management_caller_allowed({.session_id = 1, .interactive = true, .service_account = false}, 1));
+    RWN_CHECK(management_caller_allowed(
+        {.session_id = 1, .interactive = true, .service_account = false, .console_user = true}, 1));
+    // M8: the console session, interactive, but not the user signed in there
+    // (another account's token, for example via runas /netonly or a
+    // scheduled task with "run only when logged on").
+    RWN_CHECK(!management_caller_allowed({.session_id = 1, .interactive = true, .service_account = false}, 1));
     // Another session (a second signed-in user, a remote desktop session).
-    RWN_CHECK(!management_caller_allowed({.session_id = 2, .interactive = true, .service_account = false}, 1));
+    RWN_CHECK(!management_caller_allowed(
+        {.session_id = 2, .interactive = true, .service_account = false, .console_user = true}, 1));
     // Session 0 services and service accounts.
     RWN_CHECK(!management_caller_allowed({.session_id = 0, .interactive = false, .service_account = true}, 1));
-    RWN_CHECK(!management_caller_allowed({.session_id = 1, .interactive = true, .service_account = true}, 1));
+    RWN_CHECK(!management_caller_allowed(
+        {.session_id = 1, .interactive = true, .service_account = true, .console_user = true}, 1));
     // A non-interactive token (batch, network logon) in the console session.
-    RWN_CHECK(!management_caller_allowed({.session_id = 1, .interactive = false, .service_account = false}, 1));
+    RWN_CHECK(!management_caller_allowed(
+        {.session_id = 1, .interactive = false, .service_account = false, .console_user = true}, 1));
     // No console session (switching).
-    RWN_CHECK(!management_caller_allowed({.session_id = 0xFFFFFFFFU, .interactive = true, .service_account = false},
-                                         0xFFFFFFFFU));
+    RWN_CHECK(!management_caller_allowed(
+        {.session_id = 0xFFFFFFFFU, .interactive = true, .service_account = false, .console_user = true}, 0xFFFFFFFFU));
 }
 
 inline void helper_backoff_doubles_to_30s() {

@@ -223,12 +223,14 @@ std::vector<std::wstring> imported_names(const std::filesystem::path& image) {
     for (std::size_t index = 0;; ++index) {
         if (index >= maximum_import_descriptors) throw std::runtime_error("image imports too many DLLs");
         const auto offset = std::uint64_t{imports.VirtualAddress} + index * sizeof(IMAGE_IMPORT_DESCRIPTOR);
-        if (offset + sizeof(IMAGE_IMPORT_DESCRIPTOR) > size) throw std::runtime_error("image import table is malformed");
+        if (offset + sizeof(IMAGE_IMPORT_DESCRIPTOR) > size)
+            throw std::runtime_error("image import table is malformed");
         const auto* descriptor = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + offset);
         if (descriptor->Name == 0) break;
         if (descriptor->Name >= size) throw std::runtime_error("image import table is malformed");
         const auto* name = reinterpret_cast<const char*>(base + descriptor->Name);
-        const auto limit = static_cast<std::size_t>(std::min<std::uint64_t>(maximum_import_name, size - descriptor->Name));
+        const auto limit =
+            static_cast<std::size_t>(std::min<std::uint64_t>(maximum_import_name, size - descriptor->Name));
         std::size_t length = 0;
         while (length < limit && name[length] != '\0') ++length;
         if (length == 0 || length == limit) throw std::runtime_error("image import table is malformed");
