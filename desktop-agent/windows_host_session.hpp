@@ -1393,6 +1393,10 @@ private:
         std::shared_ptr<core::PairingConsent> shown;
         std::optional<ConsentAnswer> decided;
         std::shared_ptr<core::PairingConsent> seen;  // the comparison shown, to tell its expiry
+        // Set once the exchange with the controller is complete: what fails
+        // after it (the completion check, the move into place, the trust
+        // entry) fails on this host, after the user accepted.
+        bool enrolled{};
         // Declared last: joined before anything it refers to goes away.
         std::jthread prompt;
         try {
@@ -1463,6 +1467,7 @@ private:
             };
             static_cast<void>(e::enroll_host(channel, *file, *keys, *identities, *verifier,
                                              {peer.local, desktop_port_}, callbacks, cancelled));
+            enrolled = true;
             prompt_stop.request_stop();
             if (prompt.joinable()) prompt.join();
             if (!completed_pairing(*file, *verifier)) throw std::runtime_error("pairing did not complete");
@@ -1477,10 +1482,15 @@ private:
             // down: the user's Decline, the timeout, and also a controller
             // that left or failed while the prompt was up. It does not when
             // no person saw a prompt: no comparison yet, the tray was busy,
-            // there was no tray (or it went away), or this helper is stopping.
+            // there was no tray (or it went away), or this helper is stopping;
+            // nor when the controller was done and this host then failed
+            // (the user accepted, so nothing was rejected).
             bool rejected = seen != nullptr && !stopping();
             {
                 std::lock_guard lock(decision_mutex);
+                if (enrolled && decided &&
+                    (*decided == ConsentAnswer::accept || *decided == ConsentAnswer::accept_always))
+                    rejected = false;
                 if (decided && (*decided == ConsentAnswer::busy || *decided == ConsentAnswer::no_tray ||
                                 *decided == ConsentAnswer::dropped))
                     rejected = false;

@@ -1199,6 +1199,49 @@ int host_session_loopback(const bool capture) {
             check(tray2->count() == before + 1);
         }
 
+        // Task 8 fix B: a failure on the host's side after the user accepted
+        // (here the trust entry cannot be written: the registry is corrupt)
+        // is not the user's reject, so the source does not cool down and
+        // may pair again at once.
+        {
+            tray2->answer = ScriptedTray::Answer::accept;
+            const auto good = rwn::host::TrustRegistry::load(registry_path);
+            {
+                std::ofstream corrupt(registry_path, std::ios::binary | std::ios::trunc);
+                corrupt << "{\"version\":1,\"devices\":[";
+            }
+            wait_served(0);
+            const auto moved = [&] {
+                std::size_t count{};
+                for (const auto& entry : std::filesystem::directory_iterator(root / "pairings"))
+                    count += entry.path().filename() != L"pending" ? 1U : 0U;
+                return count;
+            };
+            const auto moved_before = moved();
+            const auto before = tray2->count();
+            HostSessionController unsaved, again;
+            // 127.0.0.1: its name resolves at once, so the host writes the
+            // trust entry right after it moves the pairing into place.
+            static_cast<void>(pair(unsaved, "127.0.0.1"));
+            check(tray2->count() == before + 1 && tray2->last().pairing);
+            const auto moved_deadline = std::chrono::steady_clock::now() + 15s;
+            while (moved() == moved_before) {
+                check(std::chrono::steady_clock::now() < moved_deadline);
+                std::this_thread::sleep_for(20ms);
+            }
+            std::this_thread::sleep_for(1s);  // the trust entry write fails meanwhile
+            good.save(registry_path);
+            wait_served(devices);
+            check(rwn::host::TrustRegistry::load(registry_path).devices().size() == devices);
+            check(pair(again, "127.0.0.1"));
+            check(tray2->count() == before + 2 && tray2->last().pairing);
+            wait_served(++devices);
+            auto registry = rwn::host::TrustRegistry::load(registry_path);
+            check(registry.remove(again.tag()));
+            registry.save(registry_path);
+            wait_served(--devices);
+        }
+
         // Fix M1: an unanswered desktop prompt is a reject after the consent
         // timeout (4 s here, 30 s in the product), an unanswered pairing
         // comparison only after the pairing timeout (10 s here, 120 s).
@@ -1261,7 +1304,7 @@ int host_session_loopback(const bool capture) {
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
-                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1" << '\n';
+                  << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1" << '\n';
     } catch (...) {
         stop = true;
         host_stop.request_stop();
