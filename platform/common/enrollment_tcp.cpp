@@ -117,7 +117,7 @@ std::array<std::byte,4> parse_private_ipv4(std::string_view s){
         const auto part=s.substr(start,end==std::string_view::npos?end:end-start);unsigned n{};const auto parsed=std::from_chars(part.data(),part.data()+part.size(),n);
         require(!part.empty() && (part.size()==1 || part.front()!='0') && parsed.ec==std::errc{} && parsed.ptr==part.data()+part.size() && n<=255);result[i]=static_cast<std::byte>(n);start=end+1;
     }
-    const auto a=std::to_integer<unsigned>(result[0]),b=std::to_integer<unsigned>(result[1]);require(a==10 || a==127 || (a==172 && b>=16 && b<=31) || (a==192 && b==168));return result;
+    require(result[0]==std::byte{127} || is_private_lan_ipv4(result));return result;
 }
 void secure_random(std::span<std::byte> bytes){require(!bytes.empty() && bytes.size()<=4096);
 #if defined(_WIN32)

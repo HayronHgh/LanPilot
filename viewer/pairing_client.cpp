@@ -65,7 +65,10 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
         s.mono=CreateFontW(-24,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
         s.status=CreateWindowW(L"STATIC",initial,WS_CHILD|WS_VISIBLE,24,24,610,72,window,nullptr,instance,nullptr);
         s.comparison=CreateWindowW(L"STATIC",L"Waiting for authenticated pairing information…",WS_CHILD|WS_VISIBLE,24,115,610,145,window,nullptr,instance,nullptr);
-        const auto note=CreateWindowW(L"STATIC",L"Pairing saves the connection. The host controls whether a session allows keyboard and mouse. Enter and Escape decline.",WS_CHILD|WS_VISIBLE,24,285,610,76,window,nullptr,instance,nullptr);
+        const auto pairing_note = host
+            ? L"Enter " + std::wstring(address_text) + L" on the Viewer. Compare the information on both screens before allowing pairing. Enter and Escape decline."
+            : std::wstring(L"Pairing saves the connection. The host controls whether a session allows keyboard and mouse. Enter and Escape decline.");
+        const auto note=CreateWindowW(L"STATIC",pairing_note.c_str(),WS_CHILD|WS_VISIBLE,24,285,610,76,window,nullptr,instance,nullptr);
         s.allow=CreateWindowW(L"BUTTON",L"Both match - Allow pairing",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,286,380,345,36,window,reinterpret_cast<HMENU>(1),instance,nullptr);
         s.cancel=CreateWindowW(L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,24,380,150,36,window,reinterpret_cast<HMENU>(2),instance,nullptr);
         for(auto control:{s.status,note,s.allow,s.cancel}){

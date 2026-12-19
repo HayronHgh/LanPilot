@@ -3,6 +3,12 @@
 
 namespace rwn::platform::enrollment {
 inline constexpr std::uint16_t pairing_port=45444;
+constexpr bool is_private_lan_ipv4(const std::array<std::byte,4>& ip) noexcept {
+    const auto first = std::to_integer<unsigned>(ip[0]);
+    const auto second = std::to_integer<unsigned>(ip[1]);
+    return first == 10 || (first == 172 && second >= 16 && second <= 31) ||
+        (first == 192 && second == 168);
+}
 std::array<std::byte,4> parse_private_ipv4(std::string_view);
 void secure_random(std::span<std::byte>);
 class Listener {

@@ -3203,8 +3203,9 @@ int WINAPI wWinMain(
         int argc{};
         auto** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (argv == nullptr) throw std::runtime_error("parse command line failed");
-        if(argc==2 && std::wstring_view(argv[1])==L"--check-windows-lan-layout"){
-            hidden_probe=true;LocalFree(argv);return check_windows_lan_layout();
+        const bool probe_local_adapters = argc == 3 && std::wstring_view(argv[2]) == L"local-adapters";
+        if((argc==2 || probe_local_adapters) && std::wstring_view(argv[1])==L"--check-windows-lan-layout"){
+            hidden_probe=true;LocalFree(argv);return check_windows_lan_layout(probe_local_adapters);
         }
         if(argc==2 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             LocalFree(argv);return run_pairing_client_ui(L"127.0.0.1",true);

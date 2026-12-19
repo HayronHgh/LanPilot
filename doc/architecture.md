@@ -43,9 +43,10 @@ session and input privileges.
 
 1. Open **LanPilot → Windows LAN** on both computers. With the portable build,
    open `rwn-viewer.exe`.
-2. Enter the host's private IPv4 address on both computers. Choose **Pair
-   this computer as host** on the host and **Pair with a Windows host** on the
-   Viewer. Approve after comparing the information on both screens.
+2. On the host, choose its detected Wi-Fi or Ethernet IPv4 address and click
+   **Pair this computer as host**. Enter the address shown in the host's
+   pairing window on the Viewer, then click **Pair with a Windows host**.
+   Approve after comparing the information on both screens.
 3. Click **Start sharing** on the host and **Connect to saved Windows host** on
    the Viewer. Either device can select keyboard and mouse control before starting.
    The host must allow it before the Viewer can use it.
