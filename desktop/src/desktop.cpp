@@ -799,8 +799,9 @@ std::uint8_t decode_visual_session_end(
 }
 
 bool visual_session_end_allows_reconnect(const std::uint8_t reason) noexcept {
-    return reason == visual_session_end_host_disconnect ||
-           reason == visual_session_end_viewer_closed;
+    // host_disconnect is sent only for the host user's Disconnect; a helper
+    // that stops sends nothing, which is an ordinary drop.
+    return reason == visual_session_end_viewer_closed;
 }
 
 std::vector<std::byte> encode_frame_commit_ack(const FrameCommitAck& ack) {

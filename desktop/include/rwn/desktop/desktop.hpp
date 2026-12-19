@@ -218,10 +218,10 @@ inline constexpr std::uint8_t visual_session_end_viewer_closed = 6;
     std::uint8_t reason);
 [[nodiscard]] std::uint8_t decode_visual_session_end(
     std::span<const std::byte> payload);
-// The Viewer's reconnect decision after a session_end. idle, busy, rejected
-// and revoked are final: reconnecting would only repeat them. host_disconnect
-// and viewer_closed are handled like an ordinary drop. Any other value is not
-// a reason to reconnect.
+// The Viewer's reconnect decision after a session_end. idle, busy, rejected,
+// revoked and host_disconnect (the person at the host pressed Disconnect)
+// are final: reconnecting would only repeat them. viewer_closed is handled
+// like an ordinary drop. Any other value is not a reason to reconnect.
 [[nodiscard]] bool visual_session_end_allows_reconnect(
     std::uint8_t reason) noexcept;
 

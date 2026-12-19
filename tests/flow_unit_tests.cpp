@@ -1912,8 +1912,11 @@ void viewer_reconnects_only_after_ordinary_session_ends() {
     RWN_CHECK(!allows(EndReason::busy));
     RWN_CHECK(!allows(EndReason::rejected));
     RWN_CHECK(!allows(EndReason::revoked));
-    // The same as an ordinary drop, which keeps today's reconnect.
-    RWN_CHECK(allows(EndReason::host_disconnect));
+    // Final review C1: the person at the host pressed Disconnect. A helper
+    // that stops (logon, logoff, service stop) sends nothing and is an
+    // ordinary drop, which keeps today's reconnect.
+    RWN_CHECK(!allows(EndReason::host_disconnect));
+    // The same as an ordinary drop.
     RWN_CHECK(allows(EndReason::viewer_closed));
     // Anything else is not a reason to reconnect.
     for (const unsigned value : {0U, 7U, 0xffU})

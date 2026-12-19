@@ -87,10 +87,20 @@ bool safe_remote_token(const std::wstring_view value, const bool absolute_path) 
     });
 }
 
+// A Chinese Windows display language: the messages that the spec words in
+// Chinese are shown in Chinese, otherwise in English.
+bool chinese_ui() noexcept {
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+}
+
 // What the Viewer shows when a Windows host ends the session on purpose.
 // Only reasons that do not reconnect reach here.
 std::wstring session_end_text(const std::uint8_t reason) {
     switch (reason) {
+        case rwn::desktop::visual_session_end_host_disconnect:
+            // The person at the host pressed Disconnect (final review C1).
+            return chinese_ui() ? L"\u9060\u7aef\u96fb\u8166\u7684\u4f7f\u7528\u8005\u5df2\u4e2d\u65b7\u9023\u7dda"
+                                : L"The person at the remote computer ended the session.";
         case rwn::desktop::visual_session_end_idle:
             return L"Disconnected after 15 minutes without activity.";
         case rwn::desktop::visual_session_end_busy:
