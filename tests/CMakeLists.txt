@@ -77,7 +77,7 @@ target_compile_definitions(rwn_flow_unit_tests PRIVATE
   RWN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
   RWN_PROCESS_FIXTURE="$<TARGET_FILE:rwn_process_fixture>"
 )
-target_link_libraries(rwn_flow_unit_tests PRIVATE rwn::audio rwn::client_service rwn::core rwn::desktop rwn::node_service rwn::protocol rwn_project_options)
+target_link_libraries(rwn_flow_unit_tests PRIVATE rwn::audio rwn::client_service rwn::core rwn::desktop rwn::host rwn::node_service rwn::protocol rwn_project_options)
 add_dependencies(rwn_flow_unit_tests rwn_process_fixture)
 add_test(NAME workflow-unit COMMAND rwn_flow_unit_tests)
 set_tests_properties(workflow-unit PROPERTIES LABELS "unit;workflow")

@@ -38,6 +38,7 @@
 #include "rwn/desktop/snapshot_upload.hpp"
 #include "rwn/desktop/visual_evidence.hpp"
 #include "rwn/desktop/visual_trace.hpp"
+#include "rwn/host/trust_registry.hpp"
 #include "rwn/node/control_service.hpp"
 #include "rwn/node/build_service.hpp"
 #include "rwn/node/artifact_service.hpp"
@@ -1079,6 +1080,429 @@ void pairing_selector_round_trips_and_rejects_bad_magic() {
     try { static_cast<void>(rwn::transport::pairing_tag({})); }
     catch (const std::invalid_argument&) { empty_rejected = true; }
     RWN_CHECK(empty_rejected);
+}
+
+class TrustRegistryDirectory {
+public:
+    explicit TrustRegistryDirectory(const std::string_view name)
+        : root_(std::filesystem::temp_directory_path() /
+                ("rwn-trust-registry-" + std::string(name) + "-" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+        std::filesystem::create_directories(root_);
+    }
+    ~TrustRegistryDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(root_, ignored);
+    }
+    TrustRegistryDirectory(const TrustRegistryDirectory&) = delete;
+    TrustRegistryDirectory& operator=(const TrustRegistryDirectory&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& root() const { return root_; }
+    [[nodiscard]] std::filesystem::path file() const { return root_ / "trusted-devices.json"; }
+    [[nodiscard]] std::size_t entry_count() const {
+        return static_cast<std::size_t>(std::distance(
+            std::filesystem::directory_iterator(root_), std::filesystem::directory_iterator()));
+    }
+
+private:
+    std::filesystem::path root_;
+};
+
+[[nodiscard]] rwn::transport::PairingTag trust_tag(const unsigned seed) {
+    rwn::transport::PairingTag tag{};
+    for (std::size_t i = 0; i < tag.size(); ++i)
+        tag[i] = static_cast<std::byte>((seed * 31U + static_cast<unsigned>(i) * 7U + 1U) & 0xffU);
+    return tag;
+}
+
+void write_trust_file(const std::filesystem::path& path, const std::string_view text) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    out.close();
+    RWN_CHECK(!out.fail());
+}
+
+[[nodiscard]] std::string read_trust_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    RWN_CHECK(in.is_open());
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// An invalid file must surface as std::runtime_error from load, never as an
+// empty or partial registry.
+[[nodiscard]] bool trust_load_rejects(const std::filesystem::path& path) {
+    try {
+        static_cast<void>(rwn::host::TrustRegistry::load(path));
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] rwn::host::TrustedDevice trusted_device(const unsigned seed, std::string name) {
+    rwn::host::TrustedDevice device;
+    device.tag = trust_tag(seed);
+    device.name = std::move(name);
+    device.paired_at = std::chrono::sys_seconds{std::chrono::seconds{1766140800 + seed}};
+    return device;
+}
+
+[[nodiscard]] std::string trust_document(const std::string_view devices) {
+    return std::string(R"({"version":1,"devices":[)") + std::string(devices) + "]}";
+}
+
+[[nodiscard]] std::string trust_device_json(const std::string_view id, const std::string_view name,
+                                            const std::string_view extra = {}) {
+    return std::string(R"({"id":")") + std::string(id) + R"(","name":")" + std::string(name) +
+           R"(","always_accept":false,"allow_input":true,"allow_audio":false,"paired_at":1766140800)" +
+           std::string(extra) + "}";
+}
+
+void trust_registry_round_trips_devices() {
+    const TrustRegistryDirectory directory("round-trip");
+    rwn::host::TrustRegistry registry;
+    auto office = trusted_device(1, "Office PC \"main\" \\ desk");
+    office.always_accept = true;
+    office.allow_audio = true;
+    auto laptop = trusted_device(2, "Caf\xC3\xA9 \xE7\xAD\x86\xE9\x9B\xBB \xF0\x9F\x98\x80");
+    laptop.allow_input = false;
+    registry.upsert(office);
+    registry.upsert(laptop);
+    registry.save(directory.file());
+    // No trailing whitespace: removing any byte of the end makes it invalid.
+    const auto saved = read_trust_file(directory.file());
+    RWN_CHECK(!saved.empty() && saved.back() == '}');
+
+    const auto loaded = rwn::host::TrustRegistry::load(directory.file());
+    RWN_CHECK(loaded.devices() == registry.devices());
+    RWN_CHECK(loaded.devices().size() == 2U);
+    RWN_CHECK(loaded.devices()[0] == office && loaded.devices()[1] == laptop);
+    const auto* found = loaded.find_by_tag(trust_tag(2));
+    RWN_CHECK(found != nullptr && *found == laptop);
+    RWN_CHECK(loaded.find_by_tag(trust_tag(3)) == nullptr);
+
+    // Saving again replaces the file and leaves no temporary behind.
+    auto replaced = loaded;
+    auto renamed = office;
+    renamed.name = "Renamed";
+    replaced.upsert(renamed);
+    replaced.save(directory.file());
+    RWN_CHECK(directory.entry_count() == 1U);
+    const auto reloaded = rwn::host::TrustRegistry::load(directory.file());
+    RWN_CHECK(reloaded.devices() == replaced.devices());
+    RWN_CHECK(reloaded.devices()[0].name == "Renamed");
+
+    // The documented on-disk format loads unchanged and saves byte-identically.
+    const auto documented = trust_document(
+        R"({"id":"000102030405060708090a0b","name":"Office PC","always_accept":false,)"
+        R"("allow_input":true,"allow_audio":false,"paired_at":1766140800})");
+    write_trust_file(directory.file(), documented);
+    const auto parsed = rwn::host::TrustRegistry::load(directory.file());
+    RWN_CHECK(parsed.devices().size() == 1U);
+    RWN_CHECK(rwn::transport::pairing_id(parsed.devices()[0].tag) == "000102030405060708090a0b");
+    RWN_CHECK(parsed.devices()[0].paired_at.time_since_epoch().count() == 1766140800);
+    parsed.save(directory.file());
+    RWN_CHECK(read_trust_file(directory.file()) == documented);
+
+    // Save failures throw and remove their temporary file: the destination is
+    // a directory, or the parent directory is missing.
+    const auto blocked = directory.root() / "blocked.json";
+    std::filesystem::create_directory(blocked);
+    const auto before = directory.entry_count();
+    bool blocked_failed = false;
+    try { registry.save(blocked); } catch (const std::runtime_error&) { blocked_failed = true; }
+    RWN_CHECK(blocked_failed);
+    RWN_CHECK(directory.entry_count() == before);
+    RWN_CHECK(std::filesystem::is_directory(blocked));
+    bool missing_parent_failed = false;
+    try { registry.save(directory.root() / "missing" / "trusted-devices.json"); }
+    catch (const std::runtime_error&) { missing_parent_failed = true; }
+    RWN_CHECK(missing_parent_failed);
+}
+
+void trust_registry_rejects_truncated_file() {
+    const TrustRegistryDirectory directory("truncated");
+    rwn::host::TrustRegistry registry;
+    registry.upsert(trusted_device(1, "Office PC"));
+    registry.upsert(trusted_device(2, "Laptop"));
+    registry.save(directory.file());
+    const auto complete = read_trust_file(directory.file());
+    RWN_CHECK(complete.size() > 1U);
+
+    // Power loss: the last byte is missing.
+    std::filesystem::resize_file(directory.file(), complete.size() - 1U);
+    RWN_CHECK(trust_load_rejects(directory.file()));
+
+    // Every shorter prefix, including an empty file, fails closed as well.
+    for (std::size_t length = 0; length < complete.size(); ++length) {
+        write_trust_file(directory.file(), std::string_view(complete).substr(0, length));
+        if (!trust_load_rejects(directory.file()))
+            throw std::runtime_error("truncated trusted-devices.json of " +
+                                     std::to_string(length) + " bytes was accepted");
+    }
+    write_trust_file(directory.file(), complete);
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices() == registry.devices());
+}
+
+void trust_registry_remove_hides_device() {
+    rwn::host::TrustRegistry registry;
+    registry.upsert(trusted_device(1, "Office PC"));
+    registry.upsert(trusted_device(2, "Laptop"));
+    RWN_CHECK(registry.find_by_tag(trust_tag(1)) != nullptr);
+    RWN_CHECK(registry.remove(trust_tag(1)));
+    RWN_CHECK(registry.find_by_tag(trust_tag(1)) == nullptr);
+    RWN_CHECK(!registry.remove(trust_tag(1)));
+    RWN_CHECK(registry.devices().size() == 1U && registry.devices()[0].tag == trust_tag(2));
+
+    // The removal survives a save and load: a revoked tag stays unknown.
+    const TrustRegistryDirectory directory("remove");
+    registry.save(directory.file());
+    const auto loaded = rwn::host::TrustRegistry::load(directory.file());
+    RWN_CHECK(loaded.find_by_tag(trust_tag(1)) == nullptr);
+    RWN_CHECK(loaded.find_by_tag(trust_tag(2)) != nullptr);
+}
+
+void trust_registry_missing_file_is_empty() {
+    const TrustRegistryDirectory directory("missing");
+    const auto registry = rwn::host::TrustRegistry::load(directory.file());
+    RWN_CHECK(registry.devices().empty());
+    RWN_CHECK(registry.find_by_tag(trust_tag(1)) == nullptr);
+    // A missing parent directory is also "no file yet".
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.root() / "absent" / "trusted-devices.json")
+                  .devices().empty());
+    // Something that exists but is not a regular file is not "missing".
+    std::filesystem::create_directory(directory.file());
+    RWN_CHECK(trust_load_rejects(directory.file()));
+}
+
+void trust_registry_defaults_and_name_bounds() {
+    // R4.3 defaults for a new device.
+    const rwn::host::TrustedDevice fresh;
+    RWN_CHECK(!fresh.always_accept);
+    RWN_CHECK(fresh.allow_input);
+    RWN_CHECK(!fresh.allow_audio);
+
+    // R4.4 names on upsert: 1..64 bytes, well-formed UTF-8, no control chars.
+    rwn::host::TrustRegistry registry;
+    registry.upsert(trusted_device(1, std::string(64, 'n')));
+    registry.upsert(trusted_device(2, "\xE7\xAD\x86\xE9\x9B\xBB"));
+    // 63 ASCII bytes plus a 2-byte character is 65 bytes.
+    for (const std::string_view bad : {
+             std::string_view{}, std::string_view{"\x01", 1}, std::string_view{"a\nb"},
+             std::string_view{"tab\there"}, std::string_view{"nul\0x", 5}, std::string_view{"del\x7f"},
+             std::string_view{"c1\xC2\x85"}, std::string_view{"overlong\xC0\xAF"},
+             std::string_view{"surrogate\xED\xA0\x80"}, std::string_view{"cut\xE7\xAD"},
+             std::string_view{"rlo\xE2\x80\xAE"}, std::string_view{"line\xE2\x80\xA8"}}) {
+        bool rejected = false;
+        try { registry.upsert(trusted_device(3, std::string(bad))); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        RWN_CHECK(rejected);
+        RWN_CHECK(!rwn::host::valid_device_name(bad));
+    }
+    for (const auto& too_long : {std::string(65, 'n'), std::string(63, 'n') + "\xC3\xA9"}) {
+        bool rejected = false;
+        try { registry.upsert(trusted_device(3, too_long)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        RWN_CHECK(rejected);
+    }
+    RWN_CHECK(rwn::host::valid_device_name(std::string(62, 'n') + "\xC3\xA9"));
+    RWN_CHECK(registry.devices().size() == 2U && registry.find_by_tag(trust_tag(3)) == nullptr);
+
+    // paired_at outside [0, 9999-12-31T23:59:59Z] is rejected on upsert.
+    for (const std::int64_t seconds : {std::int64_t{-1}, rwn::host::maximum_paired_at_seconds + 1}) {
+        auto device = trusted_device(3, "Clock");
+        device.paired_at = std::chrono::sys_seconds{std::chrono::seconds{seconds}};
+        bool rejected = false;
+        try { registry.upsert(device); } catch (const std::invalid_argument&) { rejected = true; }
+        RWN_CHECK(rejected);
+    }
+
+    // Upsert of a known tag replaces in place and keeps the order.
+    auto changed = trusted_device(1, "Changed");
+    changed.always_accept = true;
+    registry.upsert(changed);
+    RWN_CHECK(registry.devices().size() == 2U && registry.devices()[0] == changed);
+
+    // At most 64 devices; a 65th new tag is refused, replacing still works.
+    for (unsigned seed = 3; registry.devices().size() < rwn::host::maximum_trusted_devices; ++seed)
+        registry.upsert(trusted_device(seed, "Device"));
+    bool full = false;
+    try { registry.upsert(trusted_device(1000, "One too many")); }
+    catch (const std::length_error&) { full = true; }
+    RWN_CHECK(full);
+    RWN_CHECK(registry.devices().size() == rwn::host::maximum_trusted_devices);
+    registry.upsert(trusted_device(2, "Still replaceable"));
+    RWN_CHECK(registry.find_by_tag(trust_tag(2))->name == "Still replaceable");
+
+    // A full registry saves within the file cap and loads back.
+    const TrustRegistryDirectory directory("full");
+    registry.save(directory.file());
+    RWN_CHECK(std::filesystem::file_size(directory.file()) <= rwn::host::maximum_trusted_devices_file_bytes);
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices() == registry.devices());
+}
+
+void trust_registry_load_is_strict() {
+    const TrustRegistryDirectory directory("strict");
+    constexpr std::string_view id = "000102030405060708090a0b";
+    const auto valid_device = trust_device_json(id, "Office PC");
+    const auto other_device = trust_device_json("0c0d0e0f1011121314151617", "Laptop");
+    const auto many_devices = [&](const std::size_t count) {
+        std::string devices;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (i != 0) devices += ',';
+            std::string device_id = "00000000000000000000";
+            constexpr char digits[] = "0123456789abcdef";
+            for (const auto shift : {12U, 8U, 4U, 0U}) device_id += digits[(i >> shift) & 0x0fU];
+            devices += trust_device_json(device_id, "Device");
+        }
+        return trust_document(devices);
+    };
+    const auto padded = [&](const std::size_t total) {
+        auto text = trust_document(valid_device);
+        text.insert(1, total - text.size(), ' ');
+        return text;
+    };
+    const auto with_name = [&](const std::string_view name) {
+        return trust_document(trust_device_json(id, name));
+    };
+    const auto with_paired_at = [&](const std::string_view value) {
+        return trust_document(std::string(R"({"id":")") + std::string(id) +
+                              R"(","name":"Office PC","always_accept":false,"allow_input":true,)"
+                              R"("allow_audio":false,"paired_at":)" + std::string(value) + "}");
+    };
+    const auto with_flag = [&](const std::string_view value) {
+        return trust_document(std::string(R"({"id":")") + std::string(id) +
+                              R"(","name":"Office PC","always_accept":)" + std::string(value) +
+                              R"(,"allow_input":true,"allow_audio":false,"paired_at":1766140800})");
+    };
+
+    const std::vector<std::pair<std::string_view, std::string>> rejected{
+        // Trailing data, duplicate keys, unknown keys.
+        {"trailing data", trust_document(valid_device) + "x"},
+        {"second root value", trust_document(valid_device) + "{}"},
+        {"trailing NUL", trust_document(valid_device) + std::string(1, '\0')},
+        {"duplicate top-level key", R"({"version":1,"version":1,"devices":[]})"},
+        {"duplicate devices key", R"({"version":1,"devices":[],"devices":[]})"},
+        {"duplicate device key", trust_document(trust_device_json(id, "Office PC", R"(,"allow_input":true)"))},
+        {"duplicate key spelled with escape", trust_document(trust_device_json(id, "Office PC", R"(,"n\u0061me":"x")"))},
+        {"unknown top-level key", R"({"version":1,"devices":[],"extra":0})"},
+        {"unknown device key", trust_document(trust_device_json(id, "Office PC", R"(,"admin":true)"))},
+        // Non-boolean flags.
+        {"numeric flag", with_flag("1")},
+        {"string flag", with_flag(R"("true")")},
+        {"null flag", with_flag("null")},
+        {"capitalised flag", with_flag("True")},
+        // Numbers out of range or not plain non-negative integers.
+        {"paired_at beyond year 9999", with_paired_at("253402300800")},
+        {"paired_at overflow", with_paired_at("99999999999999999999999999")},
+        {"paired_at negative", with_paired_at("-1")},
+        {"paired_at negative zero", with_paired_at("-0")},
+        {"paired_at fraction", with_paired_at("1766140800.0")},
+        {"paired_at exponent", with_paired_at("1766140800e0")},
+        {"paired_at leading zero", with_paired_at("01766140800")},
+        {"paired_at string", with_paired_at(R"("1766140800")")},
+        {"paired_at missing value", with_paired_at("")},
+        {"unknown version", R"({"version":2,"devices":[]})"},
+        {"version zero", R"({"version":0,"devices":[]})"},
+        {"version fraction", R"({"version":1.0,"devices":[]})"},
+        {"version leading zero", R"({"version":01,"devices":[]})"},
+        {"version string", R"({"version":"1","devices":[]})"},
+        // Missing members.
+        {"missing version", R"({"devices":[]})"},
+        {"missing devices", R"({"version":1})"},
+        {"missing device member", trust_document(
+            std::string(R"({"id":")") + std::string(id) +
+            R"(","name":"Office PC","always_accept":false,"allow_input":true,"allow_audio":false})")},
+        // Nesting beyond the schema and wrong value types.
+        {"name is an object", trust_document(std::string(R"({"id":")") + std::string(id) +
+            R"(","name":{"a":"b"},"always_accept":false,"allow_input":true,"allow_audio":false,"paired_at":1})")},
+        {"device is an array", trust_document("[" + valid_device + "]")},
+        {"devices nested arrays", R"({"version":1,"devices":[[[]]]})"},
+        {"deep nesting", std::string(R"({"version":1,"devices":)") + std::string(4096, '[') +
+                             std::string(4096, ']') + "}"},
+        {"devices is an object", R"({"version":1,"devices":{}})"},
+        {"root is an array", "[]"},
+        {"root is null", "null"},
+        // Not JSON at all, or JSON with extensions.
+        {"empty file", ""},
+        {"whitespace only", " \n\t "},
+        {"byte order mark", "\xEF\xBB\xBF" + trust_document(valid_device)},
+        {"comment", "/**/" + trust_document(valid_device)},
+        {"trailing comma in array", trust_document(valid_device + ",")},
+        {"trailing comma in object", R"({"version":1,"devices":[],})"},
+        {"single quotes", R"({'version':1,'devices':[]})"},
+        {"form feed whitespace", "{\f\"version\":1,\"devices\":[]}"},
+        // Invalid UTF-8, raw or after unescaping.
+        {"overlong encoding", with_name("a\xC0\xAF")},
+        {"overlong three-byte", with_name("a\xE0\x80\xAF")},
+        {"encoded surrogate", with_name("a\xED\xA0\x80")},
+        {"beyond U+10FFFF", with_name("a\xF4\x90\x80\x80")},
+        {"lone continuation byte", with_name("a\x80")},
+        {"truncated sequence", with_name("a\xE7\xAD")},
+        {"invalid byte FF", with_name("a\xFF")},
+        {"lone high surrogate escape", with_name(R"(a\ud800)")},
+        {"lone low surrogate escape", with_name(R"(a\udc00)")},
+        {"high surrogate then letter", with_name(R"(a\ud800\u0041)")},
+        {"reversed surrogate pair", with_name(R"(a\ude00\ud83d)")},
+        {"unknown escape", with_name(R"(a\x41)")},
+        {"short unicode escape", with_name(R"(a\u41)")},
+        {"non-hex unicode escape", with_name(R"(a\u00g1)")},
+        // Names: control characters (raw or escaped), empty, too long.
+        {"raw control character", with_name("a\tb")},
+        {"escaped control character", with_name(R"(a\u0007b)")},
+        {"escaped newline", with_name(R"(a\nb)")},
+        {"escaped NUL", with_name(R"(a\u0000b)")},
+        {"escaped DEL", with_name(R"(a\u007fb)")},
+        {"escaped C1 control", with_name(R"(a\u0085b)")},
+        {"escaped bidi override", with_name(R"(a\u202eb)")},
+        {"empty name", with_name("")},
+        {"65-byte name", with_name(std::string(65, 'n'))},
+        {"65 bytes after unescaping", with_name(std::string(63, 'n') + R"(\u00e9)")},
+        // Ids.
+        {"uppercase id", trust_document(trust_device_json("000102030405060708090A0B", "Office PC"))},
+        {"short id", trust_document(trust_device_json("000102030405060708090a0", "Office PC"))},
+        {"long id", trust_document(trust_device_json("000102030405060708090a0b0", "Office PC"))},
+        {"non-hex id", trust_document(trust_device_json("000102030405060708090a0g", "Office PC"))},
+        {"empty id", trust_document(trust_device_json("", "Office PC"))},
+        {"duplicate ids", trust_document(valid_device + "," + trust_device_json(id, "Laptop"))},
+        // Counts and sizes.
+        {"65 devices", many_devices(rwn::host::maximum_trusted_devices + 1U)},
+        {"file over 64 KiB", padded(rwn::host::maximum_trusted_devices_file_bytes + 1U)},
+    };
+    for (const auto& [label, text] : rejected) {
+        write_trust_file(directory.file(), text);
+        if (!trust_load_rejects(directory.file()))
+            throw std::runtime_error("accepted malformed trusted-devices.json: " + std::string(label));
+    }
+
+    // Strict is not brittle: JSON whitespace, any member order, escapes and
+    // surrogate pairs, and the exact caps are all accepted.
+    write_trust_file(directory.file(),
+        "{\r\n \"devices\" : [\n  " + other_device + " ,\t" +
+        R"({"paired_at":0,"allow_audio":true,"allow_input":false,"always_accept":true,)"
+        R"("name":"Caf\u00E9 \ud83d\ude00 \"q\" \\ \/ \u7B46","id":"\u003000102030405060708090a0b"})" +
+        "\n ],\n \"version\" : 1\n}");
+    const auto loaded = rwn::host::TrustRegistry::load(directory.file());
+    RWN_CHECK(loaded.devices().size() == 2U);
+    const auto& escaped = loaded.devices()[1];
+    RWN_CHECK(rwn::transport::pairing_id(escaped.tag) == id);
+    RWN_CHECK(escaped.name == "Caf\xC3\xA9 \xF0\x9F\x98\x80 \"q\" \\ / \xE7\xAD\x86");
+    RWN_CHECK(escaped.always_accept && !escaped.allow_input && escaped.allow_audio);
+    RWN_CHECK(escaped.paired_at.time_since_epoch().count() == 0);
+    RWN_CHECK(loaded.devices()[0].name == "Laptop");
+
+    write_trust_file(directory.file(), with_paired_at("253402300799"));
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices()[0].paired_at.time_since_epoch().count() ==
+              rwn::host::maximum_paired_at_seconds);
+    write_trust_file(directory.file(), with_name(std::string(64, 'n')));
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices()[0].name == std::string(64, 'n'));
+    write_trust_file(directory.file(), many_devices(rwn::host::maximum_trusted_devices));
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices().size() ==
+              rwn::host::maximum_trusted_devices);
+    write_trust_file(directory.file(), padded(rwn::host::maximum_trusted_devices_file_bytes));
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices().size() == 1U);
+    write_trust_file(directory.file(), R"({"version":1,"devices":[]})");
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices().empty());
 }
 
 #if defined(RWN_TEST_WINDOWS_PLATFORM)
@@ -5316,6 +5740,12 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("Node control stream opens policy-scoped session", node_control_stream_opens_policy_scoped_session);
     runner.run("Apple Network contract accepts explicit paired identities", apple_network_contract_accepts_explicit_paired_identities);
     runner.run("pairing selector round-trips and rejects bad magic", pairing_selector_round_trips_and_rejects_bad_magic);
+    runner.run("trust registry round-trips devices", trust_registry_round_trips_devices);
+    runner.run("trust registry rejects truncated file", trust_registry_rejects_truncated_file);
+    runner.run("trust registry remove hides device", trust_registry_remove_hides_device);
+    runner.run("trust registry missing file is empty", trust_registry_missing_file_is_empty);
+    runner.run("trust registry defaults and name bounds", trust_registry_defaults_and_name_bounds);
+    runner.run("trust registry load is strict", trust_registry_load_is_strict);
     runner.run("envelope preserves unknown fields", envelope_round_trip_preserves_unknown_fields);
     runner.run("protocol and release security gates accept valid corpora", protocol_mutation_and_release_security_gates_pass_valid_corpora);
     runner.run("release compatibility verifies signed package binding", release_compatibility_and_signed_update_bind_real_package);
