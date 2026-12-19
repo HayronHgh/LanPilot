@@ -760,6 +760,44 @@ void dns_sd_registration_lifetime() {
     }
 }
 
+// ---- pipe name squatting (Task 9 fix M6) ----------------------------------------
+
+// A pipe server that cannot be created (another process holds the name) is
+// retried with a 1 s backoff doubling to 30 s, reported once per run of
+// failures, and never stops the service; stopping ends the retries.
+void pipe_retry_backs_off_and_reports_once() {
+    int serves = 0;
+    int reports = 0;
+    std::vector<std::chrono::milliseconds> waits;
+    // Fails five times (the name is held), then serves until stopped.
+    win::detail::serve_pipe_with_retry(
+        [&] {
+            if (++serves <= 5) throw std::runtime_error("pipe name unavailable");
+        },
+        [&](const std::chrono::milliseconds delay) {
+            waits.push_back(delay);
+            return false;
+        },
+        [&] { ++reports; });
+    check(serves == 6 && reports == 1);
+    check(waits == std::vector<std::chrono::milliseconds>{std::chrono::seconds{1}, std::chrono::seconds{2},
+                                                          std::chrono::seconds{4}, std::chrono::seconds{8},
+                                                          std::chrono::seconds{16}});
+    // Stopping during a wait ends it with no further attempt.
+    serves = 0;
+    reports = 0;
+    win::detail::serve_pipe_with_retry([&] {
+        ++serves;
+        throw std::runtime_error("pipe name unavailable");
+    }, [&](std::chrono::milliseconds) { return serves == 3; }, [&] { ++reports; });
+    check(serves == 3 && reports == 1);
+    // The real squat: a server holding the name makes a second one fail.
+    const auto name = unique_pipe(L"Squat");
+    const auto me = win::OwnedSid::current_user();
+    const win::SecurePipeServer squatter(name, {me.get()});
+    check(!error_of([&] { const win::SecurePipeServer second(name, {me.get()}); }).empty());
+}
+
 // ---- event source registration (Task 9 fix M2) -----------------------------------
 
 // The undo of a newly created event source key is registered before any of
@@ -932,9 +970,10 @@ int main(const int argc, char** argv) {
         stage("program folder", program_folder);
         stage("event source undo", event_source_undo_registered_at_create);
         stage("DNS-SD registration lifetime", dns_sd_registration_lifetime);
+        stage("pipe retry", pipe_retry_backs_off_and_reports_once);
         std::cout << "host_service_probe=PASS fixed_strings=1 management_console_only=1 "
                      "helper_policy_over_pipe=1 desktop_following=1 program_folder=1 "
-                     "event_source_undo_at_create=1 dns_sd_lifetime=1\n";
+                     "event_source_undo_at_create=1 dns_sd_lifetime=1 pipe_retry=1\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "host service probe: " << error.what() << '\n';

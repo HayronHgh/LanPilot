@@ -29,6 +29,7 @@ std::wstring_view event_label(const HostEvent event) noexcept {
         case HostEvent::trust_changed: return L"Trusted devices changed";
         case HostEvent::paired: return L"Device paired";
         case HostEvent::refused: return L"Host refused to run";
+        case HostEvent::service_warning: return L"Host service problem";
     }
     return L"LanPilot";
 }
@@ -83,7 +84,7 @@ void report_host_event(const HostEvent event, const std::wstring_view device, co
         if (!log) return;
         const wchar_t* strings[] = {text.c_str()};
         const WORD type = event == HostEvent::refused    ? EVENTLOG_ERROR_TYPE
-                          : event == HostEvent::rejected ? EVENTLOG_WARNING_TYPE
+                          : event == HostEvent::rejected || event == HostEvent::service_warning ? EVENTLOG_WARNING_TYPE
                                                          : EVENTLOG_INFORMATION_TYPE;
         static_cast<void>(ReportEventW(log, type, 0, static_cast<DWORD>(event), nullptr, 1, 0, strings, nullptr));
         static_cast<void>(DeregisterEventSource(log));

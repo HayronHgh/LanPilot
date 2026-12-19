@@ -528,8 +528,36 @@ private:
         }
     }
 
-    void serve_helper_pipe() noexcept {
+    // M6: a pipe that cannot be created (another process holds the name) is
+    // retried with backoff and reported once; the service keeps running.
+    void serve_pipe(const wchar_t* which, const std::function<void()>& serve) noexcept {
         try {
+            detail::serve_pipe_with_retry(
+                serve,
+                [this](const std::chrono::milliseconds delay) {
+                    // In slices, so a stop without the event (Finish) ends it too.
+                    for (auto left = delay; left > std::chrono::milliseconds::zero() && !stopping_;
+                         left -= std::chrono::milliseconds{500}) {
+                        const auto slice = std::min(left, std::chrono::milliseconds{500});
+                        if (WaitForSingleObject(stop_event_, static_cast<DWORD>(slice.count())) == WAIT_OBJECT_0)
+                            return true;
+                    }
+                    return stopping_.load();
+                },
+                [which] {
+                    report_host_event(HostEvent::service_warning, L"",
+                                      std::wstring(L"the ") + which +
+                                          L" pipe is unavailable (another process may hold its name); retrying");
+                });
+        } catch (const std::exception&) {
+            // Out of memory or the like: stop, and let the SCM restart it.
+            failed_ = true;
+            SetEvent(stop_event_);
+        }
+    }
+
+    void serve_helper_pipe() noexcept {
+        serve_pipe(L"helper", [this] {
             const auto system = OwnedSid::well_known(WinLocalSystemSid);
             SecurePipeServer server(names_.helper_pipe, {system.get()}, host::maximum_helper_frame_bytes);
             while (!stopping_) {
@@ -543,16 +571,11 @@ private:
                 // decide anything without it, so it is restarted.
                 if (!stopping_ && helper_pid_.load() == pid) SetEvent(kill_event_.value);
             }
-        } catch (const std::exception&) {
-            // Without the helper pipe the service cannot host: stop, and let
-            // the SCM's failure actions restart it.
-            failed_ = true;
-            SetEvent(stop_event_);
-        }
+        });
     }
 
     void serve_management_pipe() noexcept {
-        try {
+        serve_pipe(L"management", [this] {
             const auto sids = detail::management_pipe_sids();
             std::vector<PSID> allowed;
             for (const auto& sid : sids) allowed.push_back(sid.get());
@@ -568,10 +591,7 @@ private:
                 }
                 SetEvent(wake_event_);  // hosting may have changed
             }
-        } catch (const std::exception&) {
-            failed_ = true;
-            SetEvent(stop_event_);
-        }
+        });
     }
 
     void launch_helper(const DWORD session) {
@@ -860,6 +880,31 @@ std::optional<HostServiceNames> service_names_for_argument(const std::wstring_vi
     if (argument.empty()) return production_service_names();
     if (argument == L"test") return test_service_names();
     return std::nullopt;
+}
+
+void serve_pipe_with_retry(const std::function<void()>& serve,
+                           const std::function<bool(std::chrono::milliseconds)>& stopped_within,
+                           const std::function<void()>& report) {
+    host::HelperBackoff backoff;
+    bool reported = false;
+    for (;;) {
+        const auto started = Clock::now();
+        try {
+            serve();
+            return;
+        } catch (const std::exception&) {
+            // Retried below: a held or broken pipe never stops the service.
+        }
+        if (Clock::now() - started >= helper_healthy_after) {
+            backoff.reset();
+            reported = false;
+        }
+        if (!reported) {
+            reported = true;
+            report();
+        }
+        if (stopped_within(backoff.next())) return;
+    }
 }
 
 std::wstring helper_command_line(const std::filesystem::path& agent_exe) {

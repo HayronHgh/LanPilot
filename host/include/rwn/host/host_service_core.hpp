@@ -37,6 +37,8 @@ enum class HostEvent : std::uint16_t {
     paired = 121,
     // The service or helper would not run (its image is not protected).
     refused = 130,
+    // A service problem it recovers from by itself (a pipe name held).
+    service_warning = 131,
 };
 
 // One event: the device name as in the registry (UTF-8, empty for a change

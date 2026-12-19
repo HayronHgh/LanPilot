@@ -187,6 +187,15 @@ inline constexpr std::wstring_view firewall_local_ports = L"45443,45444";
 // SYSTEM, Administrators and INTERACTIVE: who may open the management pipe.
 // The service then checks the caller itself (management_caller_allowed).
 [[nodiscard]] std::vector<OwnedSid> management_pipe_sids();
+// M6: runs `serve` (create a pipe server and serve until the service stops;
+// it throws when the server cannot be created, for example because another
+// process holds the name, or breaks) until it returns. After each throw it
+// waits through `stopped_within` (true: the service is stopping, so give up)
+// 1 s, doubling to 30 s, and tries again; one that served 60 s resets that.
+// `report` runs on the first failure of each run of failures only.
+void serve_pipe_with_retry(const std::function<void()>& serve,
+                           const std::function<bool(std::chrono::milliseconds)>& stopped_within,
+                           const std::function<void()>& report);
 // One management command from `pipe` (a server end), answered on it. The
 // caller must pass host::management_caller_allowed for `console_session`.
 void serve_management_client(SecurePipe& pipe, host::HostServiceCore& core, DWORD console_session);
