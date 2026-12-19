@@ -207,6 +207,12 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --selector)
   set_tests_properties(lanpilot-schannel-pairing-selector PROPERTIES
     LABELS "workflow;security" TIMEOUT 90 PASS_REGULAR_EXPRESSION "schannel_pairing_selector=PASS")
+  add_test(NAME lanpilot-secure-pipe COMMAND "$<TARGET_FILE:rwn-secure-pipe-probe>")
+  set_tests_properties(lanpilot-secure-pipe PROPERTIES
+    LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "secure_pipe=PASS")
+  add_test(NAME lanpilot-consent-tray COMMAND "$<TARGET_FILE:rwn-secure-pipe-probe>" --tray-prompt)
+  set_tests_properties(lanpilot-consent-tray PROPERTIES
+    LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "consent_tray=PASS")
   add_test(NAME lanpilot-pairing-layout-workflow
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-pairing-layout)
   set_tests_properties(lanpilot-pairing-layout-workflow PROPERTIES

@@ -59,6 +59,14 @@ if(WIN32 OR APPLE)
       schannel_fallback_loopback_probe.cpp)
     target_link_libraries(rwn-schannel-fallback-loopback-probe
       PRIVATE rwn::platform_windows rwn::host rwn_project_options)
+    # Consent pipe and tray prompt probe. It is the only target that compiles
+    # the tray with LANPILOT_TEST_FIXTURES, so the fixture tray (which trusts
+    # a pipe server running as the current user) exists only in this probe;
+    # rwn-viewer.exe never contains it.
+    add_executable(rwn-secure-pipe-probe secure_pipe_probe.cpp ../viewer/host_tray.cpp)
+    target_compile_definitions(rwn-secure-pipe-probe PRIVATE LANPILOT_TEST_FIXTURES=1)
+    target_link_libraries(rwn-secure-pipe-probe
+      PRIVATE rwn::platform_windows rwn::host advapi32 gdi32 shell32 user32 rwn_project_options)
   else()
     target_link_libraries(rwn-diagnostics PRIVATE rwn::platform_macos)
     target_compile_definitions(rwn-diagnostics PRIVATE RWN_DIAGNOSTICS_MACOS=1)

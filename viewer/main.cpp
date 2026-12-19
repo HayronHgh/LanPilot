@@ -7,6 +7,7 @@
 #include "d3d11_renderer.hpp"
 #include "tls_preview.hpp"
 #include "connection_startup.hpp"
+#include "host_tray.hpp"
 #include "pairing_client.hpp"
 #include "rwn/platform/windows/enrollment_status.hpp"
 
@@ -3401,6 +3402,9 @@ int WINAPI wWinMain(
         }
         if(argc==2 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             LocalFree(argv);return run_pairing_client_ui(L"127.0.0.1",true);
+        }
+        if(argc==2 && std::wstring_view(argv[1])==L"--tray"){
+            LocalFree(argv);return run_host_tray();
         }
         if(argc==3 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             const auto role=std::wstring_view(argv[2]);

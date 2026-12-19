@@ -1,7 +1,10 @@
 if(WIN32)
   # windows_lan_ui.cpp hosts through desktop-agent/windows_lan_host.hpp, which
   # names the host session policy; every target below that compiles it links it.
-  set(_viewer_entry_sources pairing_client.cpp windows_lan_ui.cpp)
+  # host_tray.cpp (the --tray entry) is built here without
+  # LANPILOT_TEST_FIXTURES: these tray copies trust only the SYSTEM helper.
+  # The fixture tray exists only in tools/rwn-secure-pipe-probe.
+  set(_viewer_entry_sources host_tray.cpp pairing_client.cpp windows_lan_ui.cpp)
   add_executable(LanPilot WIN32 product_launcher.cpp)
   target_link_libraries(LanPilot PRIVATE shell32 ole32 user32 uuid rwn_project_options)
   if(MINGW)

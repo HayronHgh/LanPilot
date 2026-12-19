@@ -2,6 +2,7 @@
 # header except the one atomic-replace backend selected below, which is only
 # compiled on Windows; every other build (macOS CI) uses the POSIX backend.
 add_library(rwn_host
+  src/consent_wire.cpp
   src/session_policy.cpp
   src/trust_registry.cpp
 )

@@ -38,6 +38,7 @@
 #include "rwn/desktop/snapshot_upload.hpp"
 #include "rwn/desktop/visual_evidence.hpp"
 #include "rwn/desktop/visual_trace.hpp"
+#include "rwn/host/consent_wire.hpp"
 #include "rwn/host/session_policy.hpp"
 #include "rwn/host/trust_registry.hpp"
 #include "rwn/node/control_service.hpp"
@@ -1986,6 +1987,194 @@ void policy_record_table_overflow_fails_closed() {
     policy.on_consent(overflow.tag, false, t0 + 20s);
     RWN_CHECK(policy.decide(overflow, true, t0 + 29s) == Admission::reject_cooldown);
     RWN_CHECK(policy.decide(other, true, t0 + 21s) == Admission::ask);
+}
+
+[[nodiscard]] std::vector<std::byte> consent_frame(const std::uint8_t kind,
+                                                   const std::vector<std::byte>& payload,
+                                                   const std::size_t length_field) {
+    std::vector<std::byte> frame{std::byte{'L'}, std::byte{'P'}, std::byte{'C'}, std::byte{'1'},
+                                 std::byte{kind},
+                                 static_cast<std::byte>((length_field >> 8U) & 0xffU),
+                                 static_cast<std::byte>(length_field & 0xffU)};
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    return frame;
+}
+
+[[nodiscard]] std::vector<std::byte> consent_bytes(const std::string_view text) {
+    std::vector<std::byte> bytes;
+    for (const auto character : text) bytes.push_back(static_cast<std::byte>(character));
+    return bytes;
+}
+
+template <typename Decode>
+[[nodiscard]] bool consent_decode_rejects(const std::vector<std::byte>& frame, Decode&& decode) {
+    try {
+        static_cast<void>(decode(std::span<const std::byte>(frame)));
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+void consent_wire_round_trips_and_bounds() {
+    using namespace rwn::host;
+    const auto decode_any = [](const std::span<const std::byte> frame) {
+        return decode_consent_message(frame);
+    };
+    PairingBinding binding{};
+    for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(i);
+    const auto comparison = format_pairing_comparison(binding);
+    // 8 groups of 4 binding bytes, 8 upper-case hex digits each: all 256 bits.
+    RWN_CHECK(comparison ==
+              "00010203 04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F");
+    RWN_CHECK(comparison.size() == pairing_comparison_text_bytes);
+    RWN_CHECK(valid_pairing_comparison(comparison));
+    for (const std::string_view bad : {
+             std::string_view{},
+             std::string_view{"00010203 04050607 08090a0b 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F"},
+             std::string_view{"00010203-04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F"},
+             std::string_view{"0001020 304050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F"},
+             std::string_view{"00010203 04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1"},
+             std::string_view{"00010203 04050607 08090A0B 0C0D0E0F 10111213 14151617 18191A1B 1C1D1E1F "},
+             std::string_view{"00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000"}})
+        RWN_CHECK(!valid_pairing_comparison(bad));
+
+    // Round trips of every message, including the longest valid name.
+    const ConsentRequest control{.id = 7, .device_name = "Office \xE7\xAD\x86\xE9\x9B\xBB",
+                                 .wants_input = true, .pairing = false, .comparison = {}};
+    const ConsentRequest pairing{.id = 0xfedcba9876543210ULL, .device_name = std::string(64, 'n'),
+                                 .wants_input = false, .pairing = true, .comparison = comparison};
+    for (const auto& request : {control, pairing}) {
+        const auto frame = encode_consent_message(request);
+        RWN_CHECK(frame.size() <= maximum_consent_frame_bytes);
+        RWN_CHECK(decode_consent_request(frame) == request);
+        RWN_CHECK(std::get<ConsentRequest>(decode_consent_message(frame)) == request);
+    }
+    for (const ConsentReply reply : {ConsentReply{.id = 7, .accept = true, .always_accept = true},
+                                     ConsentReply{.id = 7, .accept = true, .always_accept = false},
+                                     ConsentReply{.id = 9, .accept = false, .always_accept = false},
+                                     ConsentReply{.id = 0, .accept = false, .always_accept = false}}) {
+        const auto frame = encode_consent_message(reply);
+        RWN_CHECK(decode_consent_reply(frame) == reply);
+        RWN_CHECK(std::get<ConsentReply>(decode_consent_message(frame)) == reply);
+    }
+    for (const auto& notice : {SessionNotice{.device_name = "Laptop", .started = true},
+                               SessionNotice{.device_name = "Laptop", .started = false}}) {
+        const auto frame = encode_consent_message(notice);
+        RWN_CHECK(decode_session_notice(frame) == notice);
+        RWN_CHECK(std::get<SessionNotice>(decode_consent_message(frame)) == notice);
+    }
+
+    // Exact layout: LPC1 | u8 kind | u16 big-endian payload length | payload.
+    const auto reply_frame = encode_consent_message(ConsentReply{.id = 0x0102, .accept = true});
+    RWN_CHECK(reply_frame == consent_frame(2, {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0},
+                                               std::byte{0}, std::byte{0}, std::byte{1}, std::byte{2},
+                                               std::byte{1}},
+                                           9));
+    const auto notice_frame = encode_consent_message(SessionNotice{.device_name = "A", .started = true});
+    RWN_CHECK(notice_frame == consent_frame(3, {std::byte{1}, std::byte{1}, std::byte{'A'}}, 3));
+
+    // A 65-byte name, a bidi override and a control character are refused
+    // when encoding and when decoding.
+    for (const std::string& bad_name : {std::string(65, 'n'), std::string("rlo\xE2\x80\xAE"),
+                                        std::string("a\nb"), std::string{}}) {
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] {
+                static_cast<void>(encode_consent_message(
+                    ConsentRequest{.id = 1, .device_name = bad_name, .wants_input = true, .comparison = {}}));
+            },
+            "request with a bad device name");
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] {
+                static_cast<void>(encode_consent_message(
+                    SessionNotice{.device_name = bad_name, .started = true}));
+            },
+            "notice with a bad device name");
+        auto payload = std::vector<std::byte>{std::byte{1}, static_cast<std::byte>(bad_name.size())};
+        const auto name = consent_bytes(bad_name);
+        payload.insert(payload.end(), name.begin(), name.end());
+        RWN_CHECK(consent_decode_rejects(consent_frame(3, payload, payload.size()), decode_any));
+    }
+
+    // Field rules: request id 0 is reserved for the disconnect reply, a
+    // comparison is present exactly when pairing, always_accept implies
+    // accept, and id 0 replies can only refuse.
+    for (const auto& bad : {ConsentRequest{.id = 0, .device_name = "A", .comparison = {}},
+                            ConsentRequest{.id = 1, .device_name = "A", .comparison = comparison},
+                            ConsentRequest{.id = 1, .device_name = "A", .pairing = true, .comparison = {}},
+                            ConsentRequest{.id = 1, .device_name = "A", .pairing = true,
+                                           .comparison = comparison.substr(1)}})
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { static_cast<void>(encode_consent_message(bad)); }, "invalid consent request");
+    for (const auto& bad : {ConsentReply{.id = 1, .accept = false, .always_accept = true},
+                            ConsentReply{.id = 0, .accept = true, .always_accept = false}})
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { static_cast<void>(encode_consent_message(bad)); }, "invalid consent reply");
+
+    // Every truncation of a valid frame is refused, as is trailing data.
+    for (const auto& valid : {encode_consent_message(pairing), reply_frame, notice_frame}) {
+        for (std::size_t size = 0; size < valid.size(); ++size) {
+            const std::vector<std::byte> truncated(valid.begin(),
+                                                   valid.begin() + static_cast<std::ptrdiff_t>(size));
+            RWN_CHECK(consent_decode_rejects(truncated, decode_any));
+        }
+        auto longer = valid;
+        longer.push_back(std::byte{0});
+        RWN_CHECK(consent_decode_rejects(longer, decode_any));
+    }
+    // Length fields that disagree with the frame: too large (claims bytes
+    // that are not there), too small (trailing bytes) and the u16 maximum.
+    const std::vector<std::byte> reply_payload(reply_frame.begin() + 7, reply_frame.end());
+    for (const std::size_t length : {std::size_t{0}, std::size_t{8}, std::size_t{10},
+                                     std::size_t{505}, std::size_t{0xffff}})
+        RWN_CHECK(consent_decode_rejects(consent_frame(2, reply_payload, length), decode_any));
+    // The payload length field is consistent, but the frame is over 512 bytes.
+    const std::vector<std::byte> oversized_payload(maximum_consent_frame_bytes - 7 + 1, std::byte{0});
+    const auto oversized = consent_frame(2, oversized_payload, oversized_payload.size());
+    RWN_CHECK(oversized.size() == maximum_consent_frame_bytes + 1U);
+    RWN_CHECK(consent_decode_rejects(oversized, decode_any));
+    // A frame of exactly 512 bytes passes the size cap and still fails on
+    // its payload, which proves the cap is "more than 512".
+    const std::vector<std::byte> full_payload(maximum_consent_frame_bytes - 7, std::byte{0});
+    RWN_CHECK(consent_decode_rejects(consent_frame(2, full_payload, full_payload.size()), decode_any));
+
+    // Unknown kinds, a wrong magic, and a kind that disagrees with the decoder.
+    for (const unsigned kind : {0U, 4U, 0x7fU, 0xffU})
+        RWN_CHECK(consent_decode_rejects(
+            consent_frame(static_cast<std::uint8_t>(kind), reply_payload, reply_payload.size()),
+            decode_any));
+    auto wrong_magic = reply_frame;
+    wrong_magic[3] = std::byte{'2'};
+    RWN_CHECK(consent_decode_rejects(wrong_magic, decode_any));
+    RWN_CHECK(consent_decode_rejects(reply_frame, [](const std::span<const std::byte> frame) {
+        return decode_consent_request(frame);
+    }));
+    RWN_CHECK(consent_decode_rejects(notice_frame, [](const std::span<const std::byte> frame) {
+        return decode_consent_reply(frame);
+    }));
+
+    // Flags: only the defined bits, so a bool cannot be smuggled as 2..255.
+    auto reply_flags = reply_frame;
+    reply_flags.back() = std::byte{0x04};
+    RWN_CHECK(consent_decode_rejects(reply_flags, decode_any));
+    auto notice_flags = notice_frame;
+    notice_flags[7] = std::byte{0x02};
+    RWN_CHECK(consent_decode_rejects(notice_flags, decode_any));
+    // An id 0 request and an always-accept-without-accept reply on the wire.
+    auto zero_request = encode_consent_message(control);
+    for (std::size_t i = 7; i < 15; ++i) zero_request[i] = std::byte{0};
+    RWN_CHECK(consent_decode_rejects(zero_request, decode_any));
+    auto always_only = reply_frame;
+    always_only.back() = std::byte{0x02};
+    RWN_CHECK(consent_decode_rejects(always_only, decode_any));
+    // A comparison on a non-pairing request, and a corrupt one on a pairing
+    // request, are refused on the wire too.
+    auto pairing_frame = encode_consent_message(pairing);
+    pairing_frame[pairing_frame.size() - 1] = std::byte{'g'};
+    RWN_CHECK(consent_decode_rejects(pairing_frame, decode_any));
+    auto unpaired = encode_consent_message(pairing);
+    unpaired[15] = std::byte{0x00};  // clear the pairing flag, keep the comparison
+    RWN_CHECK(consent_decode_rejects(unpaired, decode_any));
 }
 
 #if defined(RWN_TEST_WINDOWS_PLATFORM)
@@ -6243,6 +6432,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("pairing gate single flight and 60s cooldown", pairing_gate_single_flight_and_60s_cooldown);
     runner.run("pairing gate cooldowns are bounded", pairing_gate_cooldowns_are_bounded);
     runner.run("policy record table overflow fails closed", policy_record_table_overflow_fails_closed);
+    runner.run("consent wire round-trips and bounds", consent_wire_round_trips_and_bounds);
     runner.run("envelope preserves unknown fields", envelope_round_trip_preserves_unknown_fields);
     runner.run("protocol and release security gates accept valid corpora", protocol_mutation_and_release_security_gates_pass_valid_corpora);
     runner.run("release compatibility verifies signed package binding", release_compatibility_and_signed_update_bind_real_package);
