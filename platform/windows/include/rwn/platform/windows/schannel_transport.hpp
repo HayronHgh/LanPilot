@@ -87,7 +87,9 @@ public:
     // The unattended host's listener (--host-session): selector sets only,
     // possibly none at all (every selector is then reset, here and after an
     // update to no set), and it alone may bind 0.0.0.0, with a fixed port.
-    // Source admission applies as for every listener.
+    // Source admission applies as for every listener. Its accept() timeout
+    // bounds only the wait for a connection: an accepted one always gets the
+    // full selector (5 s) and handshake time.
     struct HostListener {
         explicit HostListener() = default;
     };

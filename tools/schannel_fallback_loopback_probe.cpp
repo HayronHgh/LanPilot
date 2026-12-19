@@ -703,6 +703,24 @@ int pairing_selector_probe() {
         rejected([&] { SchannelDesktopListener l(std::vector{credentials(a)}, "0.0.0.0", 45443); });
         rejected([&] { SchannelDesktopListener l(Host{}, std::vector<SchannelDesktopServerOptions>{}, "0.0.0.0", 0); });
         if (invalid != 13) throw std::runtime_error("host listener accepted an invalid configuration");
+        // The host listener waits in short accept windows. A connection that
+        // arrives late in a window still gets the whole selector and
+        // handshake time: here its handshake only starts after the window.
+        {
+            host.update_credentials(std::vector{credentials(a)});
+            const transport::TransportEndpoint host_endpoint{
+                "127.0.0.1", host.listen_port(), transport::NetworkPath::lan};
+            HoldingRelay relay(host_endpoint.port);
+            const transport::TransportEndpoint relayed{"127.0.0.1", relay.port(), transport::NetworkPath::lan};
+            const auto window = std::chrono::steady_clock::now() + 1s;
+            auto late = serve(host, 1s);
+            auto in_flight = std::async(std::launch::async, [&] { echo(client(a, a, tag_a), relayed); });
+            relay.wait_selector_forwarded();
+            std::this_thread::sleep_until(window + 500ms);
+            relay.release();
+            in_flight.get();
+            expect_tag(late, tag_a, "host listener cut a handshake at its accept window");
+        }
 
         std::cout << "schannel_pairing_selector=PASS selected_a=1 selected_b=1 "
                      "client_pin_enforced=1 server_pin_enforced=1 unknown_tag_reset=1 "

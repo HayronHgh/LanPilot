@@ -1994,7 +1994,9 @@ public:
             std::optional<transport::PairingTag> selected;
             if (!legacy_) {
                 const auto selector = read_pairing_selector(accepted.get(),
-                    std::min(deadline, std::chrono::steady_clock::now() + pairing_selector_timeout), stop);
+                    host_listener_ ? std::chrono::steady_clock::now() + pairing_selector_timeout
+                                   : std::min(deadline, std::chrono::steady_clock::now() + pairing_selector_timeout),
+                    stop);
                 if (selector) selected = transport::decode_pairing_selector(*selector);
                 if (!selected) {
                     reset_connection(std::move(accepted));
@@ -2012,12 +2014,18 @@ public:
             }
             auto credentials = chosen->options;
             credentials.establishment_stop = stop;
-            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-                deadline - std::chrono::steady_clock::now());
-            if (remaining <= std::chrono::milliseconds::zero())
-                throw transport::TlsTransportInterrupted(
-                    transport::TlsTransportInterrupted::Reason::timeout, "desktop TLS accept timed out");
-            credentials.connect_timeout = std::min(credentials.connect_timeout, remaining);
+            // The host listener is polled in short accept windows: `timeout`
+            // bounds only the wait for a connection there, and every accepted
+            // one gets the whole selector and handshake time, however late
+            // in the window it arrived. Elsewhere it bounds the whole accept.
+            if (!host_listener_) {
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+                if (remaining <= std::chrono::milliseconds::zero())
+                    throw transport::TlsTransportInterrupted(
+                        transport::TlsTransportInterrupted::Reason::timeout, "desktop TLS accept timed out");
+                credentials.connect_timeout = std::min(credentials.connect_timeout, remaining);
+            }
             return std::make_unique<AcceptedDesktopChannel>(
                 std::make_unique<NativeSchannelChannel>(credentials, std::move(accepted)),
                 chosen->tag);
