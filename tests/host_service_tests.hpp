@@ -501,4 +501,31 @@ inline void helper_restarts_on_console_session_changes() {
     RWN_CHECK(!should_restart_helper(99, console, console, console));
 }
 
+// M1: `hosting 0` ends the active session as a disconnect on this computer,
+// so no grace lets the device back in without a prompt when hosting returns.
+inline void hosting_off_ends_the_session_without_grace() {
+    const Directory directory("hosting-off");
+    save(directory.file(), {device(1, "Laptop")});
+    Events events;
+    HostServiceCore core(directory.file(), {.events = events.sink(), .send_secure_attention = {}});
+    const auto now = t0();
+    RWN_CHECK(core.decide(tag(1), true, now) == Admission::ask);
+    core.on_consent(tag(1), true, now);
+    core.on_session_start(tag(1), now);
+    RWN_CHECK(core.manage("hosting 0", now + 1min) == "ok");
+    RWN_CHECK(events.count(HostEvent::session_ended) == 1U);
+    RWN_CHECK(events.list.back().event == HostEvent::trust_changed);
+    for (const auto& entry : events.list)
+        if (entry.event == HostEvent::session_ended)
+            RWN_CHECK(entry.device == "Laptop" && entry.detail.starts_with("disconnected on this computer"));
+    // The service then stops the helper; nothing more ends.
+    core.on_helper_lost(now + 1min);
+    RWN_CHECK(events.count(HostEvent::session_ended) == 1U);
+    RWN_CHECK(core.manage("hosting 1", now + 2min) == "ok");
+    RWN_CHECK(core.decide(tag(1), false, now + 2min) == Admission::reject_no_tray);
+    // With no session, hosting 0 ends nothing.
+    RWN_CHECK(core.manage("hosting 0", now + 3min) == "ok");
+    RWN_CHECK(events.count(HostEvent::session_ended) == 1U);
+}
+
 }  // namespace host_service_tests

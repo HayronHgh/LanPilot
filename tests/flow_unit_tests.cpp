@@ -7104,6 +7104,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("helper backoff doubles to 30 s", host_service_tests::helper_backoff_doubles_to_30s);
     runner.run("helper restarts on console session changes",
                host_service_tests::helper_restarts_on_console_session_changes);
+    runner.run("hosting off ends the session without grace",
+               host_service_tests::hosting_off_ends_the_session_without_grace);
     runner.run("visual session end round-trips and rejects unknown reason",
                visual_session_end_round_trips_and_rejects_unknown_reason);
     runner.run("viewer reconnects only after ordinary session ends",

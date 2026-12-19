@@ -188,8 +188,10 @@ public:
     // One decoded helper request. Never throws: failures become error.
     [[nodiscard]] HelperReply handle(const HelperRequest& request, time_point now) noexcept;
 
-    // One management command (see above). Never throws.
+    // One management command (see above). Never throws. `hosting 0` ends
+    // the active session as EndReason::host_disconnect (no grace).
     [[nodiscard]] std::string manage(std::string_view command) noexcept;
+    [[nodiscard]] std::string manage(std::string_view command, time_point now) noexcept;
 
     // The registry's hosting flag; false when the registry cannot be read
     // (fail closed: no helper, no advertising).
@@ -207,7 +209,7 @@ private:
     [[nodiscard]] TrustedDevice trusted(const TrustRegistry& registry, const transport::PairingTag& tag) const;
     void emit(HostEvent event, std::string_view device, std::string_view detail) noexcept;
     void end_active(std::string_view reason, time_point now);
-    [[nodiscard]] std::string manage_locked(std::string_view command);
+    [[nodiscard]] std::string manage_locked(std::string_view command, time_point now);
 
     std::filesystem::path registry_path_;
     HostServiceHooks hooks_;

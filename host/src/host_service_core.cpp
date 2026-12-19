@@ -504,9 +504,13 @@ HelperReply HostServiceCore::handle(const HelperRequest& request, const time_poi
 }
 
 std::string HostServiceCore::manage(const std::string_view command) noexcept {
+    return manage(command, std::chrono::steady_clock::now());
+}
+
+std::string HostServiceCore::manage(const std::string_view command, const time_point now) noexcept {
     try {
         std::lock_guard lock(mutex_);
-        return manage_locked(command);
+        return manage_locked(command, now);
     } catch (const std::invalid_argument& error) {
         return std::string("error: ") + error.what();
     } catch (const std::exception&) {
@@ -515,7 +519,7 @@ std::string HostServiceCore::manage(const std::string_view command) noexcept {
     }
 }
 
-std::string HostServiceCore::manage_locked(const std::string_view command) {
+std::string HostServiceCore::manage_locked(const std::string_view command, const time_point now) {
     const auto unknown = [] { return std::invalid_argument("unknown command"); };
     if (command.empty() || command.size() > maximum_management_command_bytes) throw unknown();
     const auto device_id = [](const std::string_view id) {
@@ -573,9 +577,16 @@ std::string HostServiceCore::manage_locked(const std::string_view command) {
     if (args[0] == "hosting" && args.size() == 2U) {
         if (args[1] != "0" && args[1] != "1") throw unknown();
         auto registry = load();
-        registry.set_hosting(args[1] == "1");
+        const bool on = args[1] == "1";
+        registry.set_hosting(on);
         registry.save(registry_path_);
-        emit(HostEvent::trust_changed, "", args[1] == "1" ? "hosting turned on" : "hosting turned off");
+        // M1: the session ends here as a disconnect on this computer (no
+        // grace), before the service stops the helper.
+        if (!on && active_) {
+            policy_.on_session_end(EndReason::host_disconnect, now);
+            end_active(end_reason_text(EndReason::host_disconnect), now);
+        }
+        emit(HostEvent::trust_changed, "", on ? "hosting turned on" : "hosting turned off");
         return "ok";
     }
     if (args[0] == "remove" && args.size() == 2U) {
