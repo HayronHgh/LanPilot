@@ -1,7 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
-#include <netioapi.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include "pairing_client.hpp"
 #include "../desktop-agent/windows_lan_host.hpp"
 
