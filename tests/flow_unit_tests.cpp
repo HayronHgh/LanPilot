@@ -1708,7 +1708,8 @@ void policy_idle_expiry_cancels_grace() {
         RWN_CHECK(policy.decide(a, true, t0 + 4s) == Admission::ask);
     }
     // host_disconnect, viewer_closed and revoked cancel as well, and so does
-    // any value that is not an enumerator.
+    // any value that is not an enumerator. (host_disconnect also cools the
+    // device down for 10 s: policy_host_disconnect_cools_down_10s.)
     for (const auto reason : {EndReason::host_disconnect, EndReason::viewer_closed, EndReason::revoked,
                               static_cast<EndReason>(0), static_cast<EndReason>(7),
                               static_cast<EndReason>(255)}) {
@@ -1716,9 +1717,66 @@ void policy_idle_expiry_cancels_grace() {
         policy.on_session_start(a.tag, t0);
         policy.on_session_end(reason, t0 + 1s);
         RWN_CHECK(!policy.active());
-        RWN_CHECK(policy.decide(a, false, t0 + 2s) == Admission::reject_no_tray);
-        RWN_CHECK(policy.decide(a, true, t0 + 2s) == Admission::ask);
+        const auto after = reason == EndReason::host_disconnect ? t0 + 11s : t0 + 2s;
+        RWN_CHECK(policy.decide(a, false, after) == Admission::reject_no_tray);
+        RWN_CHECK(policy.decide(a, true, after) == Admission::ask);
     }
+}
+
+// Final review C1: the person at the host pressed Disconnect (or turned
+// hosting off). The device is refused for 10 s, before always-accept and
+// before any grace, so a Viewer that reconnects at once is not admitted
+// again; then it is asked (or admitted by always-accept) as usual. Other end
+// reasons start no cooldown.
+void policy_host_disconnect_cools_down_10s() {
+    using rwn::host::Admission;
+    using rwn::host::EndReason;
+    using namespace std::chrono_literals;
+    const auto t0 = policy_t0();
+    const auto always = policy_device(1, true);
+    const auto asked = policy_device(2);
+    {
+        rwn::host::SessionPolicy policy;
+        RWN_CHECK(policy.decide(always, false, t0) == Admission::admit);
+        policy.on_session_start(always.tag, t0);
+        policy.on_session_end(EndReason::host_disconnect, t0 + 5s);
+        RWN_CHECK(policy.decide(always, true, t0 + 5s) == Admission::reject_cooldown);
+        RWN_CHECK(policy.decide(always, false, t0 + 14s) == Admission::reject_cooldown);
+        bool refused = false;
+        try { policy.on_session_start(always.tag, t0 + 14s); } catch (const std::logic_error&) { refused = true; }
+        RWN_CHECK(refused && !policy.active());
+        RWN_CHECK(policy.decide(always, false, t0 + 15s) == Admission::admit);
+    }
+    {
+        // A session admitted through a grace: the Disconnect ends the grace
+        // as well, and the cooldown comes first.
+        rwn::host::SessionPolicy policy;
+        policy.on_consent(asked.tag, true, t0);
+        policy.on_session_start(asked.tag, t0);
+        policy.on_session_lost(t0 + 1s);
+        RWN_CHECK(policy.decide(asked, false, t0 + 2s) == Admission::admit);
+        policy.on_session_start(asked.tag, t0 + 2s);
+        policy.on_session_end(EndReason::host_disconnect, t0 + 3s);
+        RWN_CHECK(policy.decide(asked, true, t0 + 12s) == Admission::reject_cooldown);
+        RWN_CHECK(policy.decide(asked, true, t0 + 13s) == Admission::ask);
+        RWN_CHECK(policy.decide(asked, false, t0 + 13s) == Admission::reject_no_tray);
+        // An accepted prompt clears it, as for any cooldown.
+        policy.on_session_start(asked.tag, t0 + 20s);
+        policy.on_session_end(EndReason::host_disconnect, t0 + 21s);
+        policy.on_consent(asked.tag, true, t0 + 22s);
+        RWN_CHECK(policy.decide(asked, true, t0 + 22s) == Admission::ask);
+    }
+    for (const auto reason : {EndReason::idle, EndReason::revoked, EndReason::busy, EndReason::rejected,
+                              EndReason::viewer_closed}) {
+        rwn::host::SessionPolicy policy;
+        policy.on_session_start(always.tag, t0);
+        policy.on_session_end(reason, t0 + 1s);
+        RWN_CHECK(policy.decide(always, true, t0 + 2s) == Admission::admit);
+    }
+    // Ending a session that is not active cools nothing down.
+    rwn::host::SessionPolicy idle_policy;
+    idle_policy.on_session_end(EndReason::host_disconnect, t0);
+    RWN_CHECK(idle_policy.decide(always, true, t0 + 1s) == Admission::admit);
 }
 
 void policy_activity_extends_15min() {
@@ -7265,6 +7323,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("policy grace admits reconnect within 2min without tray",
                policy_grace_admits_reconnect_within_2min_without_tray);
     runner.run("policy idle expiry cancels grace", policy_idle_expiry_cancels_grace);
+    runner.run("policy host disconnect cools down 10s", policy_host_disconnect_cools_down_10s);
     runner.run("policy activity extends 15min", policy_activity_extends_15min);
     runner.run("keyboard state and acks are not activity", keyboard_state_and_acks_are_not_activity);
     runner.run("reverse control session_close round-trips", reverse_control_session_close_round_trips);

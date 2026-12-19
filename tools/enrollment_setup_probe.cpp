@@ -229,6 +229,8 @@ struct SessionEndProbe {
     std::atomic_bool expire{};
     // The device was removed from the trust list while connected.
     std::atomic_bool revoke{};
+    // The person at the host pressed the tray's Disconnect.
+    std::atomic_bool disconnect{};
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<std::string> ended;
@@ -406,6 +408,7 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                             }, sharing_stop, 5s,
                             [&] { ++probe.activity; probe.expire = true; },
                             [&]() -> std::optional<EndReason> {
+                                if (probe.disconnect) return EndReason::host_disconnect;
                                 if (probe.revoke) return EndReason::revoked;
                                 if (probe.expire) return EndReason::idle;
                                 return std::nullopt;
@@ -477,6 +480,21 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                 }
                 check(probe.take() == "reason=2");
                 probe.revoke = false;
+                // Cycle 4 (final review C1): the tray's Disconnect. The Viewer
+                // reads session_end(host_disconnect), which never reconnects.
+                probe.cycle = 4;
+                {
+                    auto viewer = connect(status_port, false);
+                    ProbeStream wire;
+                    check(!pump_windows_stream(*viewer, wire, true));
+                    probe.disconnect = true;
+                    const auto reason = pump_windows_stream(*viewer, wire, false);
+                    check(reason == visual_session_end_host_disconnect);
+                    check(!visual_session_end_allows_reconnect(*reason));
+                    reject([&] { static_cast<void>(pump_windows_stream(*viewer, wire, false)); });
+                }
+                check(probe.take() == "reason=5");
+                probe.disconnect = false;
             });
             // Grace through the owner's SessionPolicy, with no tray: outside a
             // grace every device that is not always-accept is rejected. The
@@ -574,7 +592,8 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                  <<" snapshot_acks_sent="<<(stream?2:0)<<" repaired_legacy_bindings="<<(stream?2:0)<<" input_injected=0";
         if (stream)
             std::cout<<" session_end_idle=1 keyboard_state_activity=0 session_end_busy=1 view_only_input_rejected=1"
-                     <<" session_end_revoked=1 drop_keeps_grace=1 session_close_cancels_grace=1";
+                     <<" session_end_revoked=1 session_end_host_disconnect=1 drop_keeps_grace=1"
+                     <<" session_close_cancels_grace=1";
         std::cout<<'\n';
         return 0;
     }catch(...){stop=true;throw;}
@@ -596,6 +615,8 @@ struct ScriptedTray {
     // The helper is expected to close the pipe (ruling 4): not a failure.
     std::atomic_bool drop_expected{};
     std::atomic_bool dropped{};
+    // Set to press the bar's Disconnect once.
+    std::atomic_bool press_disconnect{};
     // Runs in the tray just before it answers a desktop prompt.
     std::function<void()> before_reply;
     std::mutex mutex;
@@ -634,6 +655,10 @@ struct ScriptedTray {
                         for (const auto& request : held) reply(request, mode);
                         held.clear();
                     }
+                    // The bar's Disconnect button.
+                    if (press_disconnect.exchange(false))
+                        pipe->write(rwn::host::encode_consent_message(
+                            rwn::host::ConsentReply{.id = 0, .accept = false, .always_accept = false}));
                     std::optional<std::vector<std::byte>> frame;
                     try {
                         frame = pipe->read(100ms);
@@ -693,6 +718,22 @@ struct ScriptedTray {
     void wait_count(const std::size_t before) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
         while (count() <= before) {
+            check(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+    }
+    std::vector<rwn::host::SessionNotice> notices_seen() {
+        std::lock_guard lock(mutex);
+        return notices;
+    }
+    // Waits until the helper has sent more than `before` notices; the last.
+    rwn::host::SessionNotice wait_notice(const std::size_t before) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        for (;;) {
+            {
+                std::lock_guard lock(mutex);
+                if (notices.size() > before) return notices.back();
+            }
             check(std::chrono::steady_clock::now() < deadline);
             std::this_thread::sleep_for(std::chrono::milliseconds{20});
         }
@@ -882,7 +923,7 @@ int host_session_loopback(const bool capture) {
     std::optional<HostSessionController> a, b, c, retry, d, g;
     std::atomic_bool stop{};
     std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
-    std::size_t forgotten{};
+    std::size_t forgotten{}, tray_disconnect_final{};
     try {
         check(ports_ready.wait_for(15s) == std::future_status::ready);
         const auto [desktop_port, pairing_port] = ports_ready.get();
@@ -1058,6 +1099,37 @@ int host_session_loopback(const bool capture) {
                 check(scripted.count() == before + (controller == &*b ? 1 : 0));
                 send_windows_control(*viewer, wire, ReverseControlType::session_close);
                 reject([&] { static_cast<void>(pump_windows_stream(*viewer, wire, false)); });
+            }
+            // Final review C1: the tray's Disconnect ends the session for
+            // good. The Viewer reads session_end(host_disconnect), which does
+            // not reconnect, and an immediate reconnect of the same device
+            // (always-accept here) is refused without a prompt; after the
+            // 10 s cooldown it is admitted again.
+            {
+                const auto before = scripted.count();
+                auto viewer = connect(*a, true);
+                ProbeStream wire;
+                check(!pump_windows_stream(*viewer, wire, true));
+                ++snapshots;
+                const auto notices = scripted.notices_seen().size();
+                scripted.press_disconnect = true;
+                const auto reason = pump_windows_stream(*viewer, wire, false);
+                check(reason == visual_session_end_host_disconnect);
+                check(!visual_session_end_allows_reconnect(*reason));
+                viewer.reset();
+                const auto hidden = scripted.wait_notice(notices);
+                check(!hidden.started);
+                expect_end(*a, visual_session_end_rejected);
+                check(scripted.count() == before);
+                std::this_thread::sleep_for(rwn::host::consent_reject_cooldown);
+                auto again = connect(*a, true);
+                ProbeStream again_wire;
+                check(!pump_windows_stream(*again, again_wire, true));
+                ++snapshots;
+                check(scripted.count() == before);
+                send_windows_control(*again, again_wire, ReverseControlType::session_close);
+                reject([&] { static_cast<void>(pump_windows_stream(*again, again_wire, false)); });
+                ++tray_disconnect_final;
             }
             // Fix M4, end to end: the device is removed while its prompt is
             // open and the user then ticks Always accept. The removal wins:
@@ -1426,6 +1498,7 @@ int host_session_loopback(const bool capture) {
                   << " connect_by_device_label=" << connected_by_device
                   << " removed_pairing_forgotten=" << forgotten
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
+                  << " tray_disconnect_final=" << tray_disconnect_final
                   << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1 integrity_failure_not_served=1" << '\n';
     } catch (...) {
         stop = true;

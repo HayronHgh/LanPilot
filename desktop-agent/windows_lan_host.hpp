@@ -139,20 +139,24 @@ private:
 // else, so keyboard_state reports, frame ACKs and snapshot requests never
 // extend the session, and input refused for a view-only device is not
 // activity. should_end is polled by the visual loop, at least every 4 s. The
-// owner returns idle once the activity deadline passed, or revoked once the
-// device left the trust list; the host then sends session_end(reason) and
+// owner returns idle once the activity deadline passed, revoked once the
+// device left the trust list, or host_disconnect once the person at this
+// computer pressed Disconnect; the host then sends session_end(reason) and
 // closes. Any other returned reason is std::invalid_argument and ends the
-// session as an error. This call runs the two under one mutex, so they never
-// overlap each other; they must not block.
+// session as an error, as does a throw from should_end (an unexpected drop).
+// This call runs the two under one mutex, so they never overlap each other;
+// they must not block.
 //
 // Result, and how a drop is reported:
-//  - idle, busy, rejected, revoked: session_end(reason) was sent, then closed.
+//  - idle, busy, rejected, revoked, and host_disconnect from should_end:
+//    session_end(reason) was sent, then closed.
 //  - viewer_closed: the Viewer sent session_close (its user closed the window
 //    or ended the session). Only that message; a plain close of a channel,
 //    an orderly TLS close included, is a drop and throws.
-//  - host_disconnect: host_stop was requested after decide(). The caller knows
-//    why it stopped: a user Disconnect is on_session_end(host_disconnect), a
-//    helper restart is on_session_lost.
+//  - host_disconnect without session_end: host_stop was requested after
+//    decide() (the helper stopping: logon, logoff, service stop). Nothing is
+//    sent, so the Viewer sees a drop and reconnects; the caller records
+//    on_session_lost.
 //  - Anything else throws, as before: transport timeout or error, a protocol
 //    violation, an ACK timeout, input that was not granted, or a close
 //    without session_close. A throw after decide() returned
@@ -316,8 +320,9 @@ inline host::EndReason serve_windows_lan_connection(
     const auto owner_ends = [&]() -> std::optional<host::EndReason> {
         std::lock_guard lock(hooks_mutex);
         const auto reason = should_end();
-        if (reason && *reason != host::EndReason::idle && *reason != host::EndReason::revoked)
-            throw std::invalid_argument("Windows desktop session can only end as idle or revoked");
+        if (reason && *reason != host::EndReason::idle && *reason != host::EndReason::revoked &&
+            *reason != host::EndReason::host_disconnect)
+            throw std::invalid_argument("Windows desktop session can only end as idle, revoked or host_disconnect");
         return reason;
     };
     std::jthread reader([&](const std::stop_token stop) {
@@ -548,8 +553,9 @@ inline host::EndReason serve_windows_lan_connection(
         }
     } catch (...) {
         stop_reader();
-        // The host had already ended the session (idle or revoked); only delivering
-        // the session_end failed, and the session is over either way.
+        // The host had already ended the session (idle, revoked or the host
+        // user's Disconnect); only delivering the session_end failed, and the
+        // session is over either way.
         if (ended) return *ended;
         if (host_stop.stop_requested()) return host::EndReason::host_disconnect;
         // The reader read session_close and cancelled this side.
@@ -563,8 +569,9 @@ inline host::EndReason serve_windows_lan_connection(
     std::cerr << "Windows desktop session snapshots=" << snapshots << " rects=" << rectangles
               << " cursor_messages=" << cursor_messages << " acknowledged_frames=" << acknowledged_frames << '\n';
     if (ended) {
-        std::cerr << (*ended == host::EndReason::revoked
-                          ? "Windows desktop session ended: device no longer trusted\n"
+        std::cerr << (*ended == host::EndReason::revoked ? "Windows desktop session ended: device no longer trusted\n"
+                      : *ended == host::EndReason::host_disconnect
+                          ? "Windows desktop session ended: disconnected on this computer\n"
                           : "Windows desktop session ended without activity\n");
         return *ended;
     }

@@ -58,6 +58,11 @@ enum class EndReason : std::uint8_t {
 // viewer_closed and revoked end it with no grace and cancel any grace the
 // device still had, as does a rejected consent. Grace is consumed by the
 // next session start of that device.
+//
+// host_disconnect (the person at this computer pressed Disconnect, or turned
+// hosting off) also starts the device's 10 s cooldown, so its Viewer is not
+// admitted again at once, not even an always-accept device (step 2 comes
+// before step 3).
 class SessionPolicy {
 public:
     using time_point = std::chrono::steady_clock::time_point;
@@ -82,7 +87,8 @@ public:
     [[nodiscard]] bool expired(time_point now) const;
     // The active session ended with a known reason. idle, host_disconnect,
     // viewer_closed and revoked cancel grace; busy and rejected keep it.
-    // Values outside the enum cancel it. No-op when no session is active.
+    // Values outside the enum cancel it. host_disconnect also starts the
+    // device's 10 s cooldown. No-op when no session is active.
     void on_session_end(EndReason reason, time_point now);
     // The active session ended without an EndReason: transport error,
     // helper exit or restart. This is the unexpected drop that keeps grace.
@@ -102,6 +108,8 @@ private:
 
     [[nodiscard]] bool cooling_down(const transport::PairingTag& tag, time_point now) const;
     [[nodiscard]] bool in_grace(const transport::PairingTag& tag, time_point now) const;
+    // Starts the device's 10 s cooldown and cancels its grace.
+    void reject(const transport::PairingTag& tag, time_point now);
     void finish(bool keep_grace, time_point now);
     void prune(time_point now);
     [[nodiscard]] DeviceRecord* record_for(const transport::PairingTag& tag, time_point now);

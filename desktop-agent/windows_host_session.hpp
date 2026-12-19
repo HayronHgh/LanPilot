@@ -1001,7 +1001,9 @@ private:
     };
     struct ActiveSession {
         transport::PairingTag tag{};
-        core::CancellationSource* stop{};
+        // The tray's Disconnect was pressed: should_end ends the session as
+        // host_disconnect, so the Viewer reads it and does not reconnect.
+        bool disconnect{};
     };
     struct Connection {
         std::jthread thread;
@@ -1276,6 +1278,8 @@ private:
                     [&](const transport::PairingTag& selected) { return admit(selected, session_stop, admitted); },
                     session_stop.token(), std::chrono::seconds{1}, [this] { policy_->on_activity(); },
                     [this, tag]() -> std::optional<host::EndReason> {
+                        // The person at this computer pressed Disconnect.
+                        if (disconnect_requested()) return host::EndReason::host_disconnect;
                         // Removed from the trust list while connected.
                         if (!served_device(tag)) return host::EndReason::revoked;
                         if (policy_->expired()) return host::EndReason::idle;
@@ -1291,10 +1295,12 @@ private:
                 throw;
             }
             if (admitted) {
+                const bool by_user = disconnect_requested();
                 end_active(*admitted);
                 // Stopping the helper (logoff, restart) is not the user's
-                // Disconnect: the device keeps its grace.
-                if (reason == host::EndReason::host_disconnect && stopping())
+                // Disconnect (which ends the session through should_end, with
+                // session_end sent): the device keeps its grace.
+                if (reason == host::EndReason::host_disconnect && stopping() && !by_user)
                     policy_->on_session_lost();
                 else
                     policy_->on_session_end(reason);
@@ -1369,7 +1375,7 @@ private:
             }
             admitted = *device;
             std::lock_guard lock(state_mutex_);
-            active_ = ActiveSession{tag, &session_stop};
+            active_ = ActiveSession{tag, false};
         }
         if (broker_) broker_->notice({.device_name = device->name, .started = true});
         std::cerr << "LanPilot host: session started for " << device->name << '\n';
@@ -1414,10 +1420,18 @@ private:
         return active_.has_value();
     }
 
-    // The tray's Disconnect.
+    // The tray's Disconnect: the session ends at the next should_end poll
+    // as host_disconnect, so the Viewer reads session_end and does not
+    // reconnect, and the device cools down 10 s (SessionPolicy). A helper
+    // that stops sends nothing, so its Viewer reconnects.
     void disconnect_active() {
         std::lock_guard lock(state_mutex_);
-        if (active_) active_->stop->request_stop();
+        if (active_) active_->disconnect = true;
+    }
+
+    [[nodiscard]] bool disconnect_requested() {
+        std::lock_guard lock(state_mutex_);
+        return active_ && active_->disconnect;
     }
 
     // ---- pairing and status (45444) ----

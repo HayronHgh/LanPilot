@@ -54,6 +54,10 @@ void SessionPolicy::on_consent(const transport::PairingTag& tag, const bool acce
         }
         return;
     }
+    reject(tag, now);
+}
+
+void SessionPolicy::reject(const transport::PairingTag& tag, const time_point now) {
     if (auto* record = record_for(tag, now)) {
         record->rejected_at = now;
         record->dropped_at.reset();
@@ -91,7 +95,15 @@ bool SessionPolicy::expired(const time_point now) const {
 }
 
 void SessionPolicy::on_session_end(const EndReason reason, const time_point now) {
+    if (!active_)
+        return;
+    const auto tag = active_->tag;
     finish(reason_keeps_grace(reason), now);
+    // The person at this computer ended the session: a Viewer that
+    // reconnects at once, an always-accept device included, is refused for
+    // the cooldown, as after a declined prompt.
+    if (reason == EndReason::host_disconnect)
+        reject(tag, now);
 }
 
 void SessionPolicy::on_session_lost(const time_point now) {
