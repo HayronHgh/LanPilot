@@ -367,6 +367,151 @@ int run_windows_h264_case(const bool offered) {
     }
 }
 
+// `windows-restore-resize`: video changes the surface size A -> B -> A with
+// no exact commit between, then a RAW_RECT restore against the exact frame
+// kept from before the video. The surface change dropped that frame, so the
+// restore must be refused gracefully (a recovery request), never fail the
+// session in the compositor.
+int run_restore_after_resize_case() {
+    using namespace rwn::desktop;
+    using namespace std::chrono_literals;
+    HWND window{};
+    HANDLE write_pipe{};
+    HANDLE unused_control_read{};
+    try {
+        ViewerState state;
+        window = CreateWindowExW(0, L"STATIC", L"RWN receiver probe", WS_POPUP,
+            0, 0, 320, 180, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!window) throw std::runtime_error("hidden window failed");
+        state.window = window;
+        state.interactive = true;
+        state.visual_protocol = true;
+        state.windows_host = true;
+        state.windows_visual_offer = VisualCapabilityOffer{visual_capabilities_known};
+        state.renderer = std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
+        state.renderer->initialize(window);
+        if (!CreatePipe(&state.output_read, &write_pipe, nullptr, 0) ||
+            !CreatePipe(&unused_control_read, &state.input_write, nullptr, 0))
+            throw std::runtime_error("probe pipe creation failed");
+        std::uint64_t sequence{};
+        const auto send = [&](VisualMessageType type, std::uint8_t flags, std::uint64_t epoch, std::uint64_t frame_id,
+                              std::span<const std::byte> payload) {
+            const auto header = encode_visual_message_header({
+                .type = type, .flags = flags, .payload_size = static_cast<std::uint32_t>(payload.size()),
+                .session_generation = 77, .representation_epoch = epoch, .visual_sequence = ++sequence,
+                .frame_id = frame_id, .captured_at_us = steady_timestamp_us()});
+            write_exact(write_pipe, std::span<const std::byte>(header));
+            if (!payload.empty()) write_exact(write_pipe, payload);
+        };
+        const auto reset = [&](std::uint64_t epoch, std::uint64_t frame_id, VisualStateResetReason reason) {
+            send(VisualMessageType::state_reset, 0, epoch, frame_id, encode_visual_state_reset({.reason = reason}));
+        };
+        const auto idr = [&](std::uint32_t width, std::uint32_t height, std::uint64_t epoch, std::uint64_t frame_id) {
+            const VideoSettings settings{.width = width, .height = height, .frames_per_second = 30,
+                                         .bitrate_kbps = 2000, .keyframe_interval = 600};
+            rwn::platform::windows::WindowsMediaFoundationH264Encoder encoder(
+                settings, {.allow_hardware = false, .allow_software = true});
+            auto picture = probe_desktop(width, height, 10, 10, 3);
+            picture.frame_id = frame_id;
+            const auto frame = encoder.encode(picture, settings, true);
+            if (!frame.keyframe) throw std::runtime_error("the encoder gave no IDR");
+            send(VisualMessageType::h264_access_unit,
+                 static_cast<std::uint8_t>(visual_flag_frame_final | visual_flag_keyframe), epoch, frame_id,
+                 encode_visual_h264_access_unit({.width = width, .height = height, .encoded = frame.encoded}));
+        };
+        const auto acks_from_viewer = [&] {
+            std::vector<FrameCommitAck> acks;
+            std::lock_guard lock(state.control_mutex);
+            for (const auto& control : state.reliable_control)
+                if (control.type == ReverseControlType::frame_commit_ack)
+                    acks.push_back(decode_frame_commit_ack(control.payload));
+            return acks;
+        };
+        const auto wait_for = [&](const auto& done, const char* what) {
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            while (!done()) {
+                if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error(what);
+                std::this_thread::sleep_for(1ms);
+            }
+        };
+        state.compositor = std::jthread([&](std::stop_token stop) { compositor_loop(state, stop); });
+        std::exception_ptr writer_error;
+        std::jthread writer([&] {
+            try {
+                // The Viewer takes the offer (exact_restore included).
+                wait_for([&] {
+                    std::lock_guard lock(state.control_mutex);
+                    return std::ranges::any_of(state.reliable_control, [](const auto& control) {
+                        return control.type == ReverseControlType::visual_capabilities;
+                    });
+                }, "the Viewer did not answer the offer");
+                constexpr std::uint32_t width = 640, height = 360;
+                const auto exact = probe_desktop(width, height, 40, 40, 0);
+                reset(1, 1, VisualStateResetReason::snapshot_required);
+                for (std::size_t offset = 0; offset < exact.bgra.size(); offset += 65536U) {
+                    const auto count = std::min<std::size_t>(65536U, exact.bgra.size() - offset);
+                    send(VisualMessageType::full_snapshot,
+                         offset + count == exact.bgra.size() ? visual_flag_frame_final : 0, 1, 1,
+                         encode_visual_full_snapshot_chunk({.surface_width = width, .surface_height = height,
+                             .row_stride = width * 4U, .total_bytes = static_cast<std::uint32_t>(exact.bgra.size()),
+                             .chunk_offset = static_cast<std::uint32_t>(offset),
+                             .chunk = {exact.bgra.begin() + static_cast<std::ptrdiff_t>(offset),
+                                       exact.bgra.begin() + static_cast<std::ptrdiff_t>(offset + count)}}));
+                }
+                send(VisualMessageType::frame_commit, visual_flag_frame_final, 1, 1,
+                     encode_visual_frame_commit({.base_frame_id = 0}));
+                wait_for([&] { return acks_from_viewer().size() == 1U; }, "the snapshot was not acknowledged");
+                reset(2, 2, VisualStateResetReason::representation_transition);
+                idr(320, 240, 2, 2);
+                wait_for([&] { return state.rendered_frames.load() >= 1U; }, "the first IDR was not shown");
+                reset(3, 3, VisualStateResetReason::representation_transition);
+                idr(width, height, 3, 3);
+                wait_for([&] { return state.rendered_frames.load() >= 2U; }, "the second IDR was not shown");
+                // The restore: RAW_RECT against exact frame 1, kept from
+                // before the video at another size.
+                reset(4, 4, VisualStateResetReason::representation_transition);
+                const VisualRawRect rectangle{
+                    .base_frame_id = 1, .surface_width = width, .surface_height = height,
+                    .x = 0, .y = 0, .width = 1, .height = 1, .row_stride = 4,
+                    .bgra = {exact.bgra.begin(), exact.bgra.begin() + 4}};
+                send(VisualMessageType::raw_rect, 0, 4, 4, encode_visual_raw_rect(rectangle));
+                send(VisualMessageType::frame_commit, visual_flag_frame_final, 4, 4,
+                     encode_visual_frame_commit({.base_frame_id = 1}));
+                std::this_thread::sleep_for(500ms);
+            } catch (...) { writer_error = std::current_exception(); }
+            CloseHandle(write_pipe);
+            write_pipe = nullptr;
+        });
+        frame_reader_loop(state, true, true, true);
+        writer.join();
+        if (writer_error) std::rethrow_exception(writer_error);
+        // Without TLS the compositor's failure shows only as a cancelled
+        // rect transaction; in a TLS session it ends the session.
+        const bool failed = state.tls_runtime_failed.load() || state.rect_cancels.load() != 0;
+        state.compositor.request_stop();
+        state.compositor_ready.notify_all();
+        state.compositor.join();
+        std::size_t recovery_requests{};
+        for (const auto& control : state.reliable_control)
+            if (control.type == ReverseControlType::request_full_snapshot) ++recovery_requests;
+        const auto acks = acks_from_viewer();
+        if (failed) throw std::runtime_error("the restore after a size change failed the session");
+        if (acks.size() != 1U) throw std::runtime_error("the restore against a dropped frame was acknowledged");
+        if (recovery_requests == 0) throw std::runtime_error("the refused restore did not ask for recovery");
+        std::cout << "receiver_restore_resize=PASS recovery_requests=" << recovery_requests << '\n';
+        state.stop();
+        CloseHandle(unused_control_read);
+        DestroyWindow(window);
+        return 0;
+    } catch (const std::exception& error) {
+        if (write_pipe) CloseHandle(write_pipe);
+        if (unused_control_read) CloseHandle(unused_control_read);
+        if (window) DestroyWindow(window);
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -375,6 +520,7 @@ int main(int argc, char** argv) {
         return run_link_case(std::string_view(argv[1]) == "resume");
     if (argc == 2 && std::string_view(argv[1]) == "windows-h264") return run_windows_h264_case(true);
     if (argc == 2 && std::string_view(argv[1]) == "windows-old-host") return run_windows_h264_case(false);
+    if (argc == 2 && std::string_view(argv[1]) == "windows-restore-resize") return run_restore_after_resize_case();
     const bool timeout_case = argc == 2 && std::string_view(argv[1]) == "timeout";
     const bool malformed = argc == 2 && std::string_view(argv[1]) == "malformed";
     const bool uhd = argc == 2 && std::string_view(argv[1]) == "uhd";

@@ -64,6 +64,10 @@ public:
     // commit) rather than from what is shown; throws when none is kept.
     void begin_framebuffer_restore();
     [[nodiscard]] bool has_retained_exact() const noexcept;
+    // Whether committed exact frames are kept for a restore at all: only
+    // when the host negotiated exact_restore, since keeping one costs a
+    // full-surface GPU copy per commit. Off by default; any thread.
+    void set_retain_exact(bool enabled) noexcept;
     void patch_bgra(
         std::uint32_t x, std::uint32_t y,
         std::uint32_t width, std::uint32_t height,

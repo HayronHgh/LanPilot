@@ -1678,6 +1678,11 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                 }
                 receipt = state.renderer->render_persistent(
                     state.window, frame->nv12);
+                // A new surface size dropped the exact frame kept for a
+                // restore; the canonical state must not offer it any more.
+                if (!state.renderer->has_retained_exact()) {
+                    state.canonical_framebuffer.forget_retained_exact();
+                }
                 if (!state.canonical_framebuffer.commit_video(
                         frame->representation_epoch, frame->nv12.frame_id)) {
                     throw std::runtime_error(
@@ -1861,6 +1866,8 @@ void frame_reader_loop(
             if ((answer & rwn::desktop::visual_capability_h264) == 0) decoder.reset();
             exact_only = decoder == nullptr;
             exact_restore = (answer & rwn::desktop::visual_capability_exact_restore) != 0;
+            // The GPU copy per exact commit only when a restore can use it.
+            if (state.renderer) state.renderer->set_retain_exact(exact_restore);
             state.enqueue_control({
                 .type = rwn::desktop::ReverseControlType::visual_capabilities,
                 .payload = rwn::desktop::encode_visual_capabilities(answer),
@@ -1918,6 +1925,10 @@ void frame_reader_loop(
         // The last exact frame (snapshot or RAW_RECT commit): what RAW_RECT
         // builds on, also after video when exact_restore keeps it.
         std::uint64_t exact_frame_id{};
+        // Its surface size: video of another size replaces the surface, and
+        // the exact frame kept with it (no restore from it then).
+        std::uint32_t exact_width{};
+        std::uint32_t exact_height{};
         rwn::core::Sha256Digest pixel_canonical_digest{};
         bool pixel_canonical_digest_valid{};
         std::optional<rwn::desktop::VisualRepresentation>
@@ -2300,6 +2311,8 @@ void frame_reader_loop(
                     exact_frame_id = header.frame_id;
                     pixel_canonical_digest = digest;
                     pixel_canonical_digest_valid = true;
+                    exact_width = incoming_snapshot->width;
+                    exact_height = incoming_snapshot->height;
                     state.video_liveness_enabled.store(
                         false, std::memory_order_release);
                     reset_epoch.reset();
@@ -2365,6 +2378,10 @@ void frame_reader_loop(
                 }
                 auto access_unit =
                     rwn::desktop::decode_visual_h264_access_unit(payload);
+                if (access_unit.width != exact_width ||
+                    access_unit.height != exact_height) {
+                    pixel_canonical_digest_valid = false;
+                }
                 frame_session_generation = header.session_generation;
                 encoded = {
                     .frame_id = header.frame_id,
