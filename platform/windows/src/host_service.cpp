@@ -651,6 +651,11 @@ private:
             const auto sids = detail::management_pipe_sids();
             std::vector<PSID> allowed;
             for (const auto& sid : sids) allowed.push_back(sid.get());
+            // The 這台電腦 tab verifies this server (image, folder, LocalSystem
+            // token) before it sends anything, but a SYSTEM process grants a
+            // standard user neither query right by default: let the same
+            // interactive users this pipe admits run that check, nothing more.
+            allow_process_verification(OwnedSid::well_known(WinInteractiveSid));
             SecurePipeServer server(names_.management_pipe, allowed, host_management_message_bytes);
             while (!stopping_) {
                 const auto pipe = server.accept(std::chrono::milliseconds{500});
