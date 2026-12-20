@@ -957,7 +957,7 @@ void HostTab::paint(const HDC dc, const Scale scale, const ui::Theme& theme, con
                            : v == View::checking   ? theme.muted
                                                    : theme.offline_text;
     ui::draw_status_dot(dc, at(l.status_dot), color);
-    ui::draw_text(dc, at(l.status_label), ui::text(State::state_label(v)), ui::font(scale, ui::FontRole::small), color);
+    ui::draw_text(dc, at(l.status_label), ui::text(State::state_label(v)), ui::font(scale, ui::FontRole::caption), color);
     ui::draw_text(dc, at(l.trusted_heading), ui::text(Str::trusted_devices), heading_font, theme.text);
     ui::draw_card(dc, at(l.trusted_card), theme, scale);
     if (l.devices.empty()) {
@@ -985,7 +985,7 @@ void HostTab::paint(const HDC dc, const Scale scale, const ui::Theme& theme, con
         ui::draw_text(dc, at(l.audio_title), ui::text(Str::share_system_audio), name_font, theme.text);
         if (s.state->audio_supported)  // M6: else the 請更新主機服務 text control
             draw_wrapped(dc, at(l.audio_detail), ui::text(s.state->audio ? Str::audio_on_detail : Str::audio_off_detail),
-                         ui::font(scale, ui::FontRole::small), theme.muted);
+                         ui::font(scale, ui::FontRole::caption), theme.muted);
     }
 }
 
@@ -1003,7 +1003,7 @@ bool HostTab::draw_item(const DRAWITEMSTRUCT& item, const Scale scale, const ui:
         const auto shown_text = window_text(item.hwndItem);
         const int width = item.rcItem.right - item.rcItem.left;
         if (id == audio_update_id) {
-            draw_wrapped(item.hDC, item.rcItem, shown_text, ui::font(scale, ui::FontRole::small), theme.text);
+            draw_wrapped(item.hDC, item.rcItem, shown_text, ui::font(scale, ui::FontRole::caption), theme.text);
         } else if (id == panel_heading_id) {
             const auto font = ui::font(scale, 16, FW_SEMIBOLD);
             ui::draw_text(item.hDC, item.rcItem, ellipsize(item.hDC, font, shown_text, width), font, theme.text);

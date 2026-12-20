@@ -874,7 +874,7 @@ bool ConnectTab::draw_item(const DRAWITEMSTRUCT& item, const Scale scale, const 
             draw_wrapped(item.hDC, item.rcItem, shown, pairing_message_font(scale),
                          s.message_error ? theme.error_text : theme.text);
         } else if (id == countdown_id) {
-            ui::draw_text(item.hDC, item.rcItem, shown, ui::font(scale, ui::FontRole::small), theme.muted);
+            ui::draw_text(item.hDC, item.rcItem, shown, ui::font(scale, ui::FontRole::caption), theme.muted);
         } else {
             ui::draw_text(item.hDC, item.rcItem, shown, pairing_code_font(scale), theme.text);
         }

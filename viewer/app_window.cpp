@@ -360,7 +360,7 @@ std::wstring ellipsize(const HDC dc, const HFONT font, const std::wstring_view t
 }
 
 HFONT row_name_font(const Scale scale) { return ui::font(scale, 14, FW_SEMIBOLD); }
-HFONT row_small_font(const Scale scale) { return ui::font(scale, ui::FontRole::small); }
+HFONT row_small_font(const Scale scale) { return ui::font(scale, ui::FontRole::caption); }
 
 std::wstring_view status_label(const DeviceRow::State state, const ui::Language language) {
     return ui::text(status_key(state), language);
@@ -459,9 +459,9 @@ struct AppWindow::State {
         for (auto* icon : {&icon_normal, &icon_controlled, &icon_large})
             if (*icon) DestroyIcon(std::exchange(*icon, nullptr));
         const UINT dpi = scale().dpi;
-        const int small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
-        icon_normal = make_tray_icon(false, theme, small);
-        icon_controlled = make_tray_icon(true, theme, small);
+        const int icon_px = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        icon_normal = make_tray_icon(false, theme, icon_px);
+        icon_controlled = make_tray_icon(true, theme, icon_px);
         icon_large = make_tray_icon(false, theme, GetSystemMetricsForDpi(SM_CXICON, dpi));
         if (window) {
             SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_normal));
@@ -617,7 +617,7 @@ struct AppWindow::State {
         const auto id = static_cast<int>(item.CtlID);
         if (id == version_id) {  // I3: the 版本 line (its window text)
             fill(item.hDC, item.rcItem, theme.background);
-            ui::draw_text(item.hDC, item.rcItem, window_text_of(item.hwndItem), ui::font(s, ui::FontRole::small), theme.muted);
+            ui::draw_text(item.hDC, item.rcItem, window_text_of(item.hwndItem), ui::font(s, ui::FontRole::caption), theme.muted);
             return;
         }
         if (id == header_more_id) {  // I3: the window's ⋯
@@ -2700,7 +2700,7 @@ void check_host_layout(const HDC dc, const Scale scale, const Language language,
     };
     const HFONT heading_font = rwn::ui::font(scale, 16, FW_SEMIBOLD);
     const HFONT body_font = rwn::ui::font(scale, 14, FW_NORMAL);
-    const HFONT small_font = rwn::ui::font(scale, rwn::ui::FontRole::small);
+    const HFONT small_font = rwn::ui::font(scale, rwn::ui::FontRole::caption);
     const HFONT button_font = rwn::ui::font(scale, 14, FW_SEMIBOLD);
     const int bar = GetSystemMetricsForDpi(SM_CXVSCROLL, scale.dpi);
     for (const int width : {scale.px(rwn::ui::min_window_width_dip) - bar, scale.px(900)}) {

@@ -129,7 +129,7 @@ namespace rwn::ui {
 HFONT font(Scale scale, FontRole role) {
     switch (role) {
         case FontRole::heading: return font(scale, 28, FW_SEMIBOLD);
-        case FontRole::small: return font(scale, 13, FW_NORMAL);
+        case FontRole::caption: return font(scale, 13, FW_NORMAL);
         case FontRole::body: break;
     }
     return font(scale, 16, FW_NORMAL);

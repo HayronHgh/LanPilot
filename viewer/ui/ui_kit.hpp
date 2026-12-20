@@ -52,7 +52,7 @@ double contrast_ratio(COLORREF a, COLORREF b); // WCAG 2.x relative-luminance ra
 // Kit rule (status colours): online/offline/error dots and fills use the spec colours
 // as given, which do not reach 3:1 everywhere. A status dot must therefore ALWAYS be
 // paired with a text label, drawn in the matching *_text role, never colour alone.
-enum class FontRole { heading, body, small };   // setup.cpp's 28 / 16 / 13 px Segoe UI
+enum class FontRole { heading, body, caption };   // setup.cpp's 28 / 16 / 13 px Segoe UI
 HFONT font(Scale scale, FontRole role);
 
 enum class ButtonKind { primary, secondary, danger };

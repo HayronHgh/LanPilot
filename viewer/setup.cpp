@@ -54,7 +54,7 @@ constexpr int client_width = 600;   // >= the kit's 560 DIP minimum
 constexpr int client_height = 640;  // >= the kit's 640 DIP minimum
 constexpr int ring = 4;             // room for the kit's focus ring around a control
 
-enum class Type { heading, body, strong, small };
+enum class Type { heading, body, strong, caption };
 struct TypeSpec {
     int size;
     int weight;
@@ -63,7 +63,7 @@ constexpr TypeSpec type_spec(const Type type) {
     switch (type) {
     case Type::heading: return {28, FW_SEMIBOLD};
     case Type::strong: return {16, FW_SEMIBOLD};
-    case Type::small: return {13, FW_NORMAL};
+    case Type::caption: return {13, FW_NORMAL};
     case Type::body: break;
     }
     return {16, FW_NORMAL};
@@ -90,7 +90,7 @@ constexpr int option_line_dip = 24, detail_line_dip = 20;
     const int label_lines = std::clamp(
         ui::wrapped_lines(type_font(s, Type::body), ui::text(Str::setup_host_option), s.px(472)), 1, 2);
     const int detail_lines = std::clamp(
-        ui::wrapped_lines(type_font(s, Type::small), ui::text(Str::setup_host_detail), s.px(472)), 1, 3);
+        ui::wrapped_lines(type_font(s, Type::caption), ui::text(Str::setup_host_detail), s.px(472)), 1, 3);
     const int label_bottom = 276 + option_line_dip * label_lines;
     const int detail_bottom = label_bottom + 8 + detail_line_dip * detail_lines;
     const int card_bottom = detail_bottom + 20;
@@ -124,10 +124,10 @@ struct TextBox {
     Type type;
     int lines;
 };
-constexpr TextBox edition_box{316, Type::strong, 1}, version_box{160, Type::small, 1},
-    heading_box{536, Type::heading, 1}, intro_box{536, Type::body, 2}, location_box{536, Type::small, 1},
-    host_label_box{472, Type::body, 2}, host_detail_box{472, Type::small, 3}, license_box{536, Type::small, 1},
-    status_title_box{536, Type::strong, 1}, status_detail_box{536, Type::small, 3},
+constexpr TextBox edition_box{316, Type::strong, 1}, version_box{160, Type::caption, 1},
+    heading_box{536, Type::heading, 1}, intro_box{536, Type::body, 2}, location_box{536, Type::caption, 1},
+    host_label_box{472, Type::body, 2}, host_detail_box{472, Type::caption, 3}, license_box{536, Type::caption, 1},
+    status_title_box{536, Type::strong, 1}, status_detail_box{536, Type::caption, 3},
     button_box{180 - 32, Type::body, 1};
 
 // ---- state ---------------------------------------------------------------------
@@ -483,16 +483,16 @@ struct TextItem {
     // The status texts stay last (set_status announces the last one).
     return {
         {std::wstring(ui::text(edition)), l.edition, Type::strong, t.text, t.background, 0},
-        {ui::format(Str::setup_version, LANPILOT_SETUP_VERSION), l.version, Type::small, t.muted, t.background, 0},
+        {ui::format(Str::setup_version, LANPILOT_SETUP_VERSION), l.version, Type::caption, t.muted, t.background, 0},
         {std::wstring(ui::text(state.installed_before ? Str::setup_update_title : Str::setup_install_title)),
          l.heading, Type::heading, t.text, t.background, 0},
         {std::wstring(ui::text(Str::setup_intro)), l.intro, Type::body, t.muted, t.background, 0},
-        {std::wstring(ui::text(Str::setup_location)), l.location_label, Type::small, t.muted, t.background, 0},
-        {display_location(), l.location, Type::small, t.text, t.background, DT_PATH_ELLIPSIS | DT_SINGLELINE},
-        {std::wstring(ui::text(Str::setup_host_detail)), l.host_detail, Type::small, t.muted, t.surface, 0},
-        {std::wstring(ui::text(license)), l.license, Type::small, t.muted, t.background, 0},
+        {std::wstring(ui::text(Str::setup_location)), l.location_label, Type::caption, t.muted, t.background, 0},
+        {display_location(), l.location, Type::caption, t.text, t.background, DT_PATH_ELLIPSIS | DT_SINGLELINE},
+        {std::wstring(ui::text(Str::setup_host_detail)), l.host_detail, Type::caption, t.muted, t.surface, 0},
+        {std::wstring(ui::text(license)), l.license, Type::caption, t.muted, t.background, 0},
         {std::wstring(ui::text(state.status_title)), l.status_title, Type::strong, status, t.background, 0},
-        {std::wstring(ui::text(state.status_detail)), l.status_detail, Type::small, t.muted, t.background, 0},
+        {std::wstring(ui::text(state.status_detail)), l.status_detail, Type::caption, t.muted, t.background, 0},
     };
 }
 
@@ -1129,19 +1129,19 @@ int check_setup_layout(const HINSTANCE instance) {
                 return static_cast<int>(r.bottom);
             };
             const int option_h = calc(Type::body, ui::text(Str::setup_host_option), l.host_label);
-            const int detail_h = calc(Type::small, ui::text(Str::setup_host_detail), l.host_detail);
+            const int detail_h = calc(Type::caption, ui::text(Str::setup_host_detail), l.host_detail);
             expect(l.host_label.bottom - l.host_label.top >= option_h &&
                        l.host_label.bottom - l.host_label.top - option_h < line_height(Type::body),
                    "option height fits its lines, no empty one (M1)" + at);
             expect(l.host_detail.bottom - l.host_detail.top >= detail_h &&
-                       l.host_detail.bottom - l.host_detail.top - detail_h < line_height(Type::small),
+                       l.host_detail.bottom - l.host_detail.top - detail_h < line_height(Type::caption),
                    "detail height fits its lines, no empty one (M1)" + at);
             expect(l.card.bottom - l.host_detail.bottom == s.px(20) && l.card.bottom < l.license.top &&
                        l.license.bottom < l.status_title.top && l.status_title.bottom <= l.status_detail.top &&
-                       l.status_detail.bottom - l.status_detail.top >= 3 * line_height(Type::small) &&
+                       l.status_detail.bottom - l.status_detail.top >= 3 * line_height(Type::caption) &&
                        l.status_detail.bottom <= l.progress.top,
                    "the card ends at its text; the rest follows it (M1)" + at);
-            expect(l.status_detail.bottom - l.status_detail.top >= 3 * line_height(Type::small), "status height" + at);
+            expect(l.status_detail.bottom - l.status_detail.top >= 3 * line_height(Type::caption), "status height" + at);
             expect(l.status_title.bottom - l.status_title.top >= line_height(Type::strong), "title height" + at);
             // The footer's buttons keep room for their focus rings (G5).
             expect(l.action.left - l.open.right >= s.px(2 * ring), "button ring room" + at);

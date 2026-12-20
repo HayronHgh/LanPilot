@@ -39,6 +39,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <imm.h>
+#include <ole2.h>  // before oleacc.h: WIN32_LEAN_AND_MEAN leaves out the OLE types it needs
 #include <oleacc.h>
 #include <shellapi.h>
 

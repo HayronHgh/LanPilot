@@ -3572,7 +3572,7 @@ int check_ui_kit() {
     for (const UINT dpi : {96u, 144u, 192u}) {
         const Scale scale{dpi};
         LOGFONTW lf{};
-        const std::pair<FontRole, int> roles[] = {{FontRole::heading, 28}, {FontRole::body, 16}, {FontRole::small, 13}};
+        const std::pair<FontRole, int> roles[] = {{FontRole::heading, 28}, {FontRole::body, 16}, {FontRole::caption, 13}};
         for (const auto& [role, size] : roles) {
             GetObjectW(font(scale, role), sizeof(lf), &lf);
             expect(lf.lfHeight == -scale.px(size), "font role size matches setup.cpp");

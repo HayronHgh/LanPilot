@@ -32,6 +32,7 @@
 #include "rwn/platform/windows/secure_pipe.hpp"
 #include "ui/ui_kit.hpp"
 
+#include <ole2.h>  // before oleacc.h: WIN32_LEAN_AND_MEAN leaves out the OLE types it needs
 #include <oleacc.h>
 #include <shlobj.h>
 

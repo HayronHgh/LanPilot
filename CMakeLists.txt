@@ -13,6 +13,12 @@ option(RWN_BUILD_PACKAGING "Enable install rules and CPack release archives" ON)
 # LanPilot.exe, cmd.exe). Off for release and packaging builds.
 option(RWN_VIEWER_PROCESS_PROBES "Also build rwn-viewer-probes, a test-only viewer with the probes that start other programs (never installed or packaged)" OFF)
 
+# Sources are UTF-8 (the UI's Chinese text). MSVC otherwise reads them in the
+# runner's ANSI code page and turns those narrow literals into '?' (C4566).
+if(MSVC)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif()
+
 add_library(rwn_project_options INTERFACE)
 if(WIN32)
   # Also cover standalone helpers that do not link rwn_platform_windows.
