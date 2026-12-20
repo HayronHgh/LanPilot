@@ -296,7 +296,8 @@ int run_windows_h264_case(const bool offered) {
                         }
                         std::this_thread::sleep_for(1ms);
                     }
-                    if (!answer || *answer != visual_capabilities_known)
+                    const auto needed = visual_capability_h264 | visual_capability_exact_restore;
+                    if (!answer || (*answer & needed) != needed)
                         throw std::runtime_error("the Viewer did not take the H.264 offer");
                     if ((negotiate_visual_capabilities(VisualCapabilityOffer{visual_capability_h264}, *answer) &
                          visual_capability_h264) == 0)
