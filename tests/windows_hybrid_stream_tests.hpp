@@ -265,13 +265,18 @@ inline void windows_policy_is_the_shared_policy() {
     const auto windows = rwn::preview::windows_hybrid_policy(true);
     rwn::test::require(windows.quiet_interval_us == mac.quiet_interval_us &&
                            windows.reentry_cooldown_us == mac.reentry_cooldown_us &&
-                           windows.snapshot_ack_timeout_us == mac.snapshot_ack_timeout_us &&
                            windows.rect_ratio_ppm == mac.rect_ratio_ppm && windows.rect_count == mac.rect_count &&
                            windows.rect_bytes == mac.rect_bytes && windows.raw_rect && !windows.exact_only,
                        "the Mac's thresholds");
     rwn::test::require(windows.rect_ack_timeout_us == 1'000'000U, "a VPN-sized RAW_RECT ACK timeout");
+    // A snapshot's ACK: at least 4 s, longer when its bytes need more at
+    // 1 MiB/s (a 1080p snapshot 7.9 s, 1440p 14 s).
+    rwn::test::require(windows.snapshot_ack_timeout_us == 4'000'000U &&
+                           windows.snapshot_ack_bytes_per_second == 1024U * 1024U &&
+                           mac.snapshot_ack_bytes_per_second == 0U,
+                       "a snapshot ACK timeout that scales with the snapshot");
     const auto exact = rwn::preview::windows_hybrid_policy(false);
-    rwn::test::require(exact.exact_only && exact.raw_rect &&
+    rwn::test::require(exact.exact_only && exact.raw_rect && exact.snapshot_ack_bytes_per_second != 0U &&
                            exact.rect_bytes == rwn::desktop::HybridVisualPolicy::defaults(true, true).rect_bytes,
                        "exact-only is the Mac's exact-only");
 }
@@ -357,6 +362,24 @@ inline void viewer_without_h264_gets_exact_pixels() {
                        "one snapshot, then RAW_RECT for every change, even large ones");
 }
 
+// A long session keeps its samples bounded: the per-interval samples are
+// cleared every second, as the Mac's metrics line does.
+inline void interval_metrics_stay_bounded() {
+    Session session(false);
+    auto frame = desktop_frame(320, 240, 10, 10, 0);
+    for (std::uint32_t i = 0; i < 40; ++i) {
+        frame = desktop_frame(320, 240, 10, 10, i % 12U + 1U);
+        session.at(std::chrono::milliseconds{i * 100U}, frame);
+        session.idle_until(std::chrono::milliseconds{i * 100U + 95U});
+    }
+    session.viewer.require_exact(opaque(frame));
+    const auto& metrics = session.stream.controller().metrics();
+    rwn::test::require(metrics.rect_transactions >= 35U, "the counters keep counting");
+    rwn::test::require(metrics.rect_compare_ms.size() <= 11U && metrics.rect_ack_ms.size() <= 11U &&
+                           metrics.rect_wire_ms.size() <= 11U,
+                       "the samples of at most one second are kept");
+}
+
 // A snapshot on the wire gives way when the screen changes again: no commit,
 // video resumes at once (STATE_RESET, IDR), and the next quiet finishes
 // exact.
@@ -417,46 +440,75 @@ inline void a_new_desktop_size_restarts_video() {
                        "STATE_RESET and an IDR at the new size");
     session.idle_until(1200ms);
     session.viewer.require_exact(opaque(resized));
+    // From exact: one STATE_RESET (the controller's resync), then the IDR
+    // of the new size from a new encoder.
+    const auto exact_resets = session.viewer.resets;
+    const auto back = desktop_frame(640, 360, 40, 40, 0);
+    const auto first = session.viewer.messages.size();
+    session.at(1200ms, back);
+    session.idle_until(1240ms);
+    rwn::test::require(session.viewer.resets == exact_resets + 1U, "one STATE_RESET for the new size");
+    rwn::test::require(session.viewer.messages[first] == VisualMessageType::state_reset &&
+                           session.viewer.messages[first + 1U] == VisualMessageType::h264_access_unit,
+                       "STATE_RESET, then the IDR");
+    session.idle_until(2400ms);
+    session.viewer.require_exact(opaque(back));
 }
 
-// An encoder that still hands out P-frames after an IDR request (an
-// asynchronous hardware MFT's pipeline): they are dropped, and the
-// transition still begins with the IDR (the model checks it).
-inline void frames_before_the_idr_are_dropped() {
-    class LaggingEncoder final : public rwn::desktop::VideoEncoder {
+// An asynchronous hardware MFT's pipeline: the IDR asked for comes out two
+// inputs later. Meanwhile it hands out either the P-frames still in flight
+// (dropped: they predate the transition) or nothing at all. Either way the
+// IDR is asked for once per transition, not again at every input, and the
+// transition still begins with it (the model checks).
+inline void an_idr_is_requested_once_per_transition() {
+    class PipelinedEncoder final : public rwn::desktop::VideoEncoder {
     public:
-        explicit LaggingEncoder(const rwn::desktop::VideoSettings& settings)
-            : inner_(settings, win::WindowsH264EncoderOptions{.allow_hardware = false, .allow_software = true}) {}
+        PipelinedEncoder(const rwn::desktop::VideoSettings& settings, const bool stale_frames, unsigned& forced)
+            : inner_(settings, win::WindowsH264EncoderOptions{.allow_hardware = false, .allow_software = true}),
+              stale_frames_(stale_frames), forced_(forced) {}
         rwn::desktop::VideoFrame encode(const RawFrame& frame, const rwn::desktop::VideoSettings& settings,
                                         const bool force_keyframe) override {
-            // The second IDR request (the recovery) is answered twice with
-            // the P-frame still in the pipeline before the IDR comes out.
-            if (force_keyframe && ++forced_ >= 2U && forced_ <= 3U && !last_.encoded.empty()) {
+            if (force_keyframe) {
+                ++forced_;
+                in_flight_ = 2U;
+            }
+            if (in_flight_ != 0U) {
+                // The IDR comes out at the second input after the request.
+                if (--in_flight_ == 0U) return last_ = inner_.encode(frame, settings, true);
+                if (!stale_frames_ || last_.encoded.empty()) return {};
                 auto stale = last_;
                 stale.keyframe = false;
                 return stale;
             }
-            auto out = inner_.encode(frame, settings, force_keyframe);
-            last_ = out;
-            return out;
+            return last_ = inner_.encode(frame, settings, false);
         }
 
     private:
         win::WindowsMediaFoundationH264Encoder inner_;
+        bool stale_frames_;
+        unsigned& forced_;
+        unsigned in_flight_{};
         rwn::desktop::VideoFrame last_;
-        unsigned forced_{};
     };
-    Session session(true);
-    session.stream.use_h264([](const rwn::desktop::VideoSettings& settings) -> std::unique_ptr<rwn::desktop::VideoEncoder> {
-        return std::make_unique<LaggingEncoder>(settings);
-    });
-    for (std::uint32_t i = 0; i < 10; ++i) {
-        session.at(std::chrono::milliseconds{i * 34U}, desktop_frame(640, 360, 20U + i * 30U, 30, 0), i == 4);
-        session.idle_until(std::chrono::milliseconds{i * 34U + 30U});
+    for (const bool stale_frames : {true, false}) {
+        unsigned forced{};
+        Session session(true);
+        session.stream.use_h264([&](const rwn::desktop::VideoSettings& settings)
+                                    -> std::unique_ptr<rwn::desktop::VideoEncoder> {
+            return std::make_unique<PipelinedEncoder>(settings, stale_frames, forced);
+        });
+        // The start, then a recovery request while it moves: two transitions.
+        for (std::uint32_t i = 0; i < 12; ++i) {
+            session.at(std::chrono::milliseconds{i * 34U}, desktop_frame(640, 360, 20U + i * 30U, 30, 0), i == 5);
+            session.idle_until(std::chrono::milliseconds{i * 34U + 30U});
+        }
+        rwn::test::require(forced == 2U, "one IDR request per transition");
+        rwn::test::require(session.viewer.keyframes == 2U, "each transition begins with its IDR");
+        rwn::test::require(session.stream.counters().dropped_before_idr == (stale_frames ? 1U : 0U),
+                           "frames in flight before the IDR were dropped");
+        rwn::test::require(session.viewer.video_frames >= 6U && !session.stream.counters().encoder_failed,
+                           "video continues after the IDR");
     }
-    rwn::test::require(session.stream.counters().dropped_before_idr == 2U, "frames before the IDR were dropped");
-    rwn::test::require(session.viewer.video_frames >= 4U && !session.stream.counters().encoder_failed,
-                       "video continues after the IDR");
 }
 
 inline void rate_controller_follows_the_link() {

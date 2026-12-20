@@ -26,8 +26,10 @@
 #include "rwn/desktop/hybrid_visual.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -48,14 +50,21 @@ using VisualClock = std::chrono::steady_clock;
 using WindowsVideoEncoderFactory =
     std::function<std::unique_ptr<desktop::VideoEncoder>(const desktop::VideoSettings&)>;
 
-// The shared policy with the Windows host's values. The only difference
-// from the Mac: the Windows host serves any IP link, VPNs (Radmin VPN and
-// the like) included, where a round trip can exceed the Mac's 100 ms LAN
-// RAW_RECT ACK timeout; a timeout there costs a full snapshot, so a RAW_RECT
-// ACK gets the snapshot's 1 s.
+// The shared policy with the Windows host's values. The Windows host serves
+// any IP link, VPNs (Radmin VPN and the like) and relays included, where the
+// Mac's LAN timeouts are too short, and every ACK timeout costs a full
+// snapshot:
+//  - a RAW_RECT ACK gets 1 s (Mac: 100 ms);
+//  - a snapshot ACK gets at least 4 s, and as long as its bytes need at
+//    1 MiB/s (a 1080p snapshot 7.9 s, 1440p 14 s; Mac: a fixed 1 s). The
+//    buffered tail of an 8-15 MB snapshot plus the Viewer's digest can
+//    outlast a fixed second on such a link, and the snapshot would then
+//    repeat forever.
 [[nodiscard]] inline desktop::HybridVisualPolicy windows_hybrid_policy(const bool h264) noexcept {
     auto policy = desktop::HybridVisualPolicy::defaults(!h264, true);
-    policy.rect_ack_timeout_us = policy.snapshot_ack_timeout_us;
+    policy.rect_ack_timeout_us = 1'000'000U;
+    policy.snapshot_ack_timeout_us = 4'000'000U;
+    policy.snapshot_ack_bytes_per_second = 1024U * 1024U;
     return policy;
 }
 
@@ -143,7 +152,10 @@ public:
     void unlock() override {}
     void set_submissions_enabled(const bool enabled) override { submissions_ = enabled; }
     void set_liveness_enabled(bool) override {}
-    void force_next_idr() override { idr_ = true; }
+    void force_next_idr() override {
+        idr_ = true;
+        idr_requested_ = false;
+    }
     void publish_epoch(const std::uint64_t epoch) override { epoch_ = epoch; }
     [[nodiscard]] desktop::HybridEncoderQueue queue() const override { return {}; }
 
@@ -156,7 +168,11 @@ public:
     [[nodiscard]] bool size_changed(const std::uint32_t width, const std::uint32_t height) const noexcept {
         return encoder_ && (width != width_ || height != height_);
     }
-    void reset_encoder() noexcept { encoder_.reset(); }
+    // A new encoder starts with an IDR of its own; the next input asks again.
+    void reset_encoder() noexcept {
+        encoder_.reset();
+        idr_requested_ = false;
+    }
     [[nodiscard]] std::chrono::microseconds frame_interval() const noexcept {
         return std::chrono::microseconds{1'000'000 / tuning_.frames_per_second};
     }
@@ -176,8 +192,12 @@ public:
                 width_ = source.width;
                 height_ = source.height;
             }
-            const bool force = idr_ || sequence_ % tuning_.keyframe_interval == 0;
+            // The IDR is asked for once per transition: an asynchronous MFT
+            // returns it some inputs later, and asking again at each input
+            // would force several IDRs in a row.
+            const bool force = (idr_ && !idr_requested_) || sequence_ % tuning_.keyframe_interval == 0;
             frame = encoder_->encode(source, settings(source.width, source.height, now), force);
+            if (force) idr_requested_ = true;
             ++sequence_;
         } catch (const std::exception& error) {
             fail(error.what());
@@ -247,7 +267,10 @@ private:
     std::uint32_t rate_width_{};
     std::uint32_t rate_height_{};
     bool submissions_{};
+    // Waiting for an IDR: frames before it are dropped.
     bool idr_{};
+    // That IDR was already asked of the encoder.
+    bool idr_requested_{};
     std::uint64_t epoch_{1};
     std::uint64_t sequence_{};
     unsigned empty_outputs_{};
@@ -297,6 +320,12 @@ public:
         if (capture) {
             normalize(*capture);
             if (source_.update(std::move(*capture))) fresh_ = true;
+        }
+        // The per-interval samples (latencies) are kept for one second, as
+        // the Mac clears them at each metrics line; the counters keep counting.
+        if (const auto now = now_us_(); now - metrics_interval_started_us_ >= 1'000'000U) {
+            controller_.reset_interval_metrics();
+            metrics_interval_started_us_ = now;
         }
         if (!controller_.step(recovery, ack)) return;
         if (!produce_video()) controller_.video_idle();
@@ -360,8 +389,20 @@ private:
     static void normalize(desktop::RawFrame& frame) {
         if (frame.bgra.size() > desktop::maximum_snapshot_total_bytes)
             throw std::runtime_error("Windows capture exceeds snapshot size limit");
-        // DXGI leaves alpha undefined; the canonical surface is opaque.
-        for (std::size_t i = 3; i < frame.bgra.size(); i += 4) frame.bgra[i] = std::byte{255};
+        // DXGI leaves alpha undefined; the canonical surface is opaque. Eight
+        // bytes (two pixels) at a time.
+        static_assert(std::endian::native == std::endian::little, "BGRA alpha is the high byte of each pixel");
+        constexpr std::uint64_t alpha = 0xff000000ff000000ULL;
+        auto* bytes = frame.bgra.data();
+        const auto size = frame.bgra.size();
+        std::size_t i = 0;
+        for (; i + 8U <= size; i += 8U) {
+            std::uint64_t pair{};
+            std::memcpy(&pair, bytes + i, 8U);
+            pair |= alpha;
+            std::memcpy(bytes + i, &pair, 8U);
+        }
+        for (i += 3U; i < size; i += 4U) bytes[i] = std::byte{255};
     }
 
     // Session-long: from here on exact-only, as if the Viewer had no H.264.
@@ -389,12 +430,15 @@ private:
             fall_back("odd desktop size " + std::to_string(latest->width) + "x" + std::to_string(latest->height));
             return false;
         }
-        // A new surface size: a new encoder, after a STATE_RESET (the
-        // resync also asks for the IDR the new encoder starts with).
+        // A new surface size: a new encoder, after a STATE_RESET. When a
+        // transition is already waiting for its IDR (the controller just
+        // resynced, say from exact), nothing of the old size went out in this
+        // epoch and its STATE_RESET serves; otherwise resync for it.
         if (video_.size_changed(latest->width, latest->height)) {
             video_.reset_encoder();
-            controller_.resync(desktop::VisualStateResetReason::representation_transition,
-                               desktop::VisualFallbackReason::newer_incompatible_source);
+            if (!video_.idr_pending())
+                controller_.resync(desktop::VisualStateResetReason::representation_transition,
+                                   desktop::VisualFallbackReason::newer_incompatible_source);
         }
         const auto frame_id = source_.latest_frame_id();
         const auto clock = VisualClock::time_point(std::chrono::microseconds{now});
@@ -434,6 +478,7 @@ private:
     desktop::VisualTailRefreshBudget tail_;
     std::uint64_t tail_frame_id_{};
     std::uint64_t next_video_at_us_{};
+    std::uint64_t metrics_interval_started_us_{};
     bool fresh_{};
 };
 

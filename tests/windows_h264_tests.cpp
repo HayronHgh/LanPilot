@@ -257,7 +257,7 @@ int main() {
         runner.run("host: a snapshot gives way to new changes", stream::snapshot_gives_way_to_new_changes);
         runner.run("host: a recovery request resends exactly", stream::recovery_request_resends_exactly);
         runner.run("host: a new desktop size restarts video", stream::a_new_desktop_size_restarts_video);
-        runner.run("host: frames before the IDR are dropped", stream::frames_before_the_idr_are_dropped);
+        runner.run("host: an IDR is requested once per transition", stream::an_idr_is_requested_once_per_transition);
         runner.run("host: typical activity bandwidth at 1080p", stream::typical_activity_bandwidth);
     }
     namespace session_io = windows_session_io_tests;
@@ -269,6 +269,7 @@ int main() {
     runner.run("host: the Windows policy is the shared policy", exact::windows_policy_is_the_shared_policy);
     runner.run("host: no encoder falls back to exact pixels", exact::no_encoder_falls_back_to_exact_pixels);
     runner.run("host: a Viewer without H.264 gets exact pixels", exact::viewer_without_h264_gets_exact_pixels);
+    runner.run("host: interval metrics stay bounded", exact::interval_metrics_stay_bounded);
     runner.run("host: the bitrate follows the link", exact::rate_controller_follows_the_link);
     return runner.exit_code();
 }
