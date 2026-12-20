@@ -126,6 +126,36 @@ Changes that exceed the rectangle budget use a fresh snapshot. Interactive
 control requires the host's explicit `interactive` setting and respects Windows
 session and input privileges.
 
+A Windows host also offers H.264 with exact refresh. The 16-byte offer
+(`RWVO`, `VisualCapabilityOffer`) follows the 32-byte channel admission in the
+same TLS record; an older Viewer reads only the admission and keeps the exact
+stream above. A Viewer that reads the offer answers once with the
+`visual_capabilities` reverse-control message (an older Windows host never
+receives it, because it never offered): H.264 and exact restore when its Media
+Foundation decoder starts, zero otherwise. Until an answer arrives the host
+sends exact pixels. With H.264 negotiated, on the same RWV2 messages the Mac
+host uses (`desktop-agent/windows_lan_visual.hpp`):
+
+- while the picture is exact, a change within the rectangle budget stays an
+  exact RAW_RECT transaction;
+- a larger change starts video (STATE_RESET, IDR, then P-frames) at up to
+  30 fps and the capture size (RWV2 video goes up to 3840x2160). The bitrate
+  starts at half of 8 Mbps per 1080p of pixels, drops when writing a frame
+  blocks the socket for more than half a frame interval, and climbs back
+  after a calm second;
+- 400 ms after the last change, one exact refresh makes the picture
+  byte-exact again: RAW_RECT against the exact frame the Viewer kept from
+  before the video (exact restore), or a full snapshot when there is none.
+  The refresh goes out in pieces of at most 128 KiB and gives way to video
+  (a new STATE_RESET and IDR, never a commit) when the screen changes again;
+- an encoder that cannot start or fails (the GPU's Media Foundation encoder
+  first, then Microsoft's software encoder) leaves the session on exact
+  pixels; it never ends the session.
+
+Visual writes go out in 64 KiB pieces, each with its own 2 s deadline, so a
+large exact frame over a slow link is limited by progress, not by one total
+deadline.
+
 In a Windows control session, the Viewer shows a local hardware arrow when
 DXGI reports a separate visible pointer on the host display. When the pointer
 is captured in the desktop image or hidden, the Viewer suppresses that arrow.
@@ -443,6 +473,10 @@ achieve this cleanup.
   Stale callbacks and ACKs cannot restore a cancelled epoch.
 - Returning from exact to video cancels incompatible work and requires a fresh
   video epoch/IDR. A previous P-frame must not become an accidental recovery base.
+- With exact restore negotiated (Windows hosts), the Viewer keeps the last
+  exact frame's id, digest and texture while video is shown. A RAW_RECT
+  transaction after video, in a new epoch, may name that frame as its base;
+  its pixels are patched onto the kept texture, never onto video pixels.
 - Latest wins during motion; the final valid state must drain without another
   input or capture event. Compressed reference-dependent frames cannot be dropped
   as if they were independent cursor positions.
