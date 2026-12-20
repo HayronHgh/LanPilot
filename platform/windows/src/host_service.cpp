@@ -655,7 +655,12 @@ private:
             // token) before it sends anything, but a SYSTEM process grants a
             // standard user neither query right by default: let the same
             // interactive users this pipe admits run that check, nothing more.
-            allow_process_verification(OwnedSid::well_known(WinInteractiveSid));
+            // Best effort: administrators verify without it, so a failure
+            // here must not keep the pipe down for them.
+            try {
+                allow_process_verification(OwnedSid::well_known(WinInteractiveSid));
+            } catch (const std::exception&) {
+            }
             SecurePipeServer server(names_.management_pipe, allowed, host_management_message_bytes);
             while (!stopping_) {
                 const auto pipe = server.accept(std::chrono::milliseconds{500});

@@ -1220,10 +1220,15 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
         }
         // A snapshot expires only when its bytes stop arriving, never for
         // taking long: 8 MB of 1080p BGRA needs seconds over a relay.
-        if (state.snapshot_started_at_us != 0 &&
-            steady_timestamp_us() - std::max(state.snapshot_started_at_us,
-                                             state.snapshot_progress_at_us.load(std::memory_order_acquire)) >
-                snapshot_stall_budget_us) {
+        // Read the last progress before now: the reader may stamp a later
+        // microsecond in between, and an unsigned "now - last" would wrap.
+        const auto last_progress =
+            state.snapshot_started_at_us == 0
+                ? 0U
+                : std::max(state.snapshot_started_at_us, state.snapshot_progress_at_us.load(std::memory_order_acquire));
+        const auto checked_at = steady_timestamp_us();
+        if (state.snapshot_started_at_us != 0 && checked_at > last_progress &&
+            checked_at - last_progress > snapshot_stall_budget_us) {
             state.renderer->cancel_full_snapshot();
             state.snapshot_started_at_us = 0;
             expired_snapshot = active_snapshot;

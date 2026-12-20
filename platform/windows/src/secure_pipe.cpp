@@ -136,7 +136,7 @@ void grant(const HANDLE object, const OwnedSid& user, const ACCESS_MASK access) 
     entry.grfAccessMode = GRANT_ACCESS;
     entry.grfInheritance = NO_INHERITANCE;
     entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    entry.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;  // a user or a group: ignored with TRUSTEE_IS_SID
     entry.Trustee.ptstrName = static_cast<LPWSTR>(user.get());
     PACL updated{};
     if (const auto error = SetEntriesInAclW(1, &entry, dacl, &updated); error != ERROR_SUCCESS)
