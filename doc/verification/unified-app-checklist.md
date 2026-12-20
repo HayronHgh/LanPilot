@@ -2,7 +2,9 @@
 
 This run checks the single entry point end to end on fresh Windows user
 accounts: install with and without the host option, pair, connect,
-always-accept, a reboot to the lock screen, and uninstall. The
+always-accept, a reboot to the lock screen, the ⋯ menus and device rows, a
+second launch and quitting while controlled, an update over the running app,
+a dark-mode, 200 % and Narrator pass, and uninstall with the app running. The
 [unattended host checklist](unattended-host-checklist.md) goes deeper into the
 host service (firewall, ACLs, management, desktop following, idle expiry,
 networks, event log). This checklist does not repeat those checks. It points
@@ -138,11 +140,67 @@ The deeper lock-screen checks (Win+L without always-accept: refused without a
 prompt) are section 13 of the
 [unattended host checklist](unattended-host-checklist.md).
 
-## 8. Uninstall
+## 8. The ⋯ menus, the device rows and 這台電腦 (C and H)
+
+Do this after section 7, with C and H paired. Open each menu with the mouse
+and again with the keyboard (Tab to the ⋯, Space or Enter, then the arrow
+keys). No menu item is bold: Enter alone never picks one.
 
 | Step | Action | Pass when | Result | Time |
 | --- | --- | --- | --- | --- |
-| 1 | On H: Settings → Apps → Installed apps → LanPilot → Uninstall | **one** administrator prompt (removing the host service); approve it; the uninstall ends without an error | | |
+| 1 | On C, look at H's row under 我的裝置 (My devices) | its second line is the coloured dot and status, then Windows · LAN (Windows · Tailscale if H was added by its Tailscale address), not the address; the row has ⋯ before 連線 (Connect) | | |
+| 2 | On C, the window's ⋯ (right of the tabs, named 更多選項 (More options)) → 版本 (Version) | a line LanPilot 版本 (LanPilot version) with the setup file's version appears under the content | | |
+| 3 | On C, the window's ⋯ → 開啟記錄 (Open logs) | File Explorer opens `%LOCALAPPDATA%\LanPilot\logs`; the LanPilot window shows no path | | |
+| 4 | On C, H's row ⋯ | the menu has exactly 重新配對 (Pair again) and 移除 (Remove) | | |
+| 5 | Choose 重新配對 (Pair again) | the pairing panel opens with H's address in the field and says the old pairing is replaced only after the new one succeeds | | |
+| 6 | Choose 取消 (Cancel) | the panel closes; H is still listed and 連線 (Connect) still works | | |
+| 7 | 重新配對 (Pair again) once more, choose 配對 (Pair), compare the codes and choose 相符，配對 (Match, pair) on H, then on C | C lists H once under 我的裝置 (My devices); 連線 (Connect) works without another pairing | | |
+| 8 | On C, H's row ⋯ → 移除 (Remove) | a question naming H, with 取消 (Cancel) and a red 移除 (Remove); the focus ring is on 取消 (Cancel) | | |
+| 9 | Press Enter | the question closes and H is still listed (Enter on 取消 (Cancel) only cancels) | | |
+| 10 | ⋯ → 移除 (Remove) again, click 移除 (Remove) | H leaves 我的裝置 (My devices) (it may come back under 附近的裝置 (Nearby devices)); 連線 (Connect) needs a new pairing. Pair C with H again (section 4 steps 2–4) before going on | | |
+| 11 | On H, 這台電腦 (This computer) tab: C's ⋯ → type a new name → 儲存 (Save) | the list shows the new name; it stays after closing and opening the window | | |
+| 12 | On H, turn on 分享系統聲音 (Share system sound) and C's 聲音 (Sound); connect from C and play a sound on H | C hears it; with 分享系統聲音 (Share system sound) off, from the next connection C hears nothing | | |
+| 13 | On H, C's ⋯ → 移除這台裝置 (Remove this device) | 移除後對方需要重新配對 (After removal, that device needs to pair again) with 取消 (Cancel) and 移除 (Remove); 取消 (Cancel) keeps C; record it and do not remove (or pair again afterwards) | | |
+| 14 | Optional, with a Mac set up in C's account: the Mac row's ⋯ | the menu has 診斷 (Diagnostics); choosing it opens the Mac connection window with its Diagnostics and does **not** connect | | |
+
+## 9. A second launch and quitting while controlled (H)
+
+| Step | Action | Pass when | Result | Time |
+| --- | --- | --- | --- | --- |
+| 1 | Turn 一律接受 (Always accept) off for C. Choose 連線 (Connect) on C so H shows the prompt; while it is open, open LanPilot from H's Start menu | the existing window comes to the front (no second window or icon); the prompt stays open and keeps its countdown; 拒絕 (Deny) it | | |
+| 2 | Connect again from C and choose 接受 (Accept) on H | H shows the bar 正在被 `<C's name>` 控制 (Being controlled by `<C's name>`) | | |
+| 3 | On H, the notification-area menu → 結束 LanPilot (Quit LanPilot) | within about 1 s C's Viewer ends with the same message as section 5 step 6 (the session ended at H) and the bar closes; then the icon leaves the notification area and `Get-Process rwn-viewer` lists nothing in H's account | | |
+| 4 | Open LanPilot from the Start menu again | the window and icon come back | | |
+
+## 10. Update over a running app (H)
+
+Use a newer `LanPilot-Setup.exe` (or the same one again) while LanPilot runs
+in the notification area. If this account once ran a preview build, record
+whether `%LOCALAPPDATA%\LanPilot\windows-lan-host` exists first.
+
+| Step | Action | Pass when | Result | Time |
+| --- | --- | --- | --- | --- |
+| 1 | Open the window, then open `LanPilot-Setup.exe` and choose 更新 (Update) | setup shows 正在結束 LanPilot (Closing LanPilot) briefly; the LanPilot window and icon go away without a question | | |
+| 2 | Let the update finish | 可以開始連線了 (You're ready to connect); within a few seconds the LanPilot icon is back in the notification area **without** its window opening | | |
+| 3 | `Test-Path "$env:LOCALAPPDATA\LanPilot\windows-lan-host"` | `False` (`skipped: no preview build` if it did not exist before) | | |
+| 4 | Choose 開啟 LanPilot (Open LanPilot); C's row and H's 這台電腦 (This computer) tab | the paired devices and settings are unchanged | | |
+
+## 11. Real-window pass: dark mode, 200 % and Narrator (C and H)
+
+| Step | Action | Pass when | Result | Time |
+| --- | --- | --- | --- | --- |
+| 1 | Settings → Personalization → Colors → Dark, with LanPilot open | the window, its title bar, both tabs, the cards and the scroll bar turn dark without restarting; no white flash or white scroll bar | | |
+| 2 | Settings → Display → Scale 200 % (or move the window to a 200 % monitor) | text and buttons are sharp and none is cut off; the window keeps at least 560 x 640 | | |
+| 3 | On Windows 11, look at the window's edges in light and dark | one border only (no double border inside the frame) | | |
+| 4 | Resize the window so the list fits, then so it does not | the scroll bar shows only when the list is taller than the window; ＋ 用位址新增 (+ Add by address) keeps the cards' width | | |
+| 5 | Start Narrator (Ctrl+Win+Enter) and Tab through both tabs | every control is read with a name: the tabs (the selected one says so), 更多選項 (More options), each row's ⋯ and 連線 (Connect) with the device, its status and its address, the switches with their state; the pairing code and countdown are read | | |
+| 6 | With Narrator, open the consent prompt (section 5 steps 1–3) | the prompt's text and both buttons are read; the focus starts on 拒絕 (Deny) | | |
+
+## 12. Uninstall
+
+| Step | Action | Pass when | Result | Time |
+| --- | --- | --- | --- | --- |
+| 1 | On H, with LanPilot running in the notification area: Settings → Apps → Installed apps → LanPilot → Uninstall | LanPilot quits by itself first (its icon goes away); then **one** administrator prompt (removing the host service); approve it; the uninstall ends without an error | | |
 | 2 | On H, in PowerShell: `Get-Service LanPilotHost; Test-Path "$env:ProgramFiles\LanPilot\host"; Test-Path "$env:LOCALAPPDATA\Programs\LanPilot"; Test-Path "$env:USERPROFILE\Desktop\LanPilot.lnk"; Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name LanPilot -ErrorAction SilentlyContinue; Test-Path "$env:LOCALAPPDATA\LanPilot"` | no service; `False`, `False`, `False`; no Run value; the last `Test-Path` prints `True` (settings and keys are kept) | | |
 | 3 | On H: `netsh advfirewall firewall show rule name=all \| Select-String "LanPilot Host"` | no LanPilot Host rule is left | | |
 | 4 | On H: the Start menu, type `LanPilot`; the notification area | no LanPilot entry; no LanPilot icon | | |
@@ -151,9 +209,14 @@ prompt) are section 13 of the
 If step 1 refuses with a message, record it exactly. A refusal that names
 files LanPilot did not install, or a changed host agent, ends with "Run
 LanPilot setup again (it replaces the programs and keeps your settings and
-keys), then uninstall". Do that, record it, and repeat step 1.
+keys), then uninstall". Do that, record it, and repeat step 1. If LanPilot
+does not quit within 10 s (for example a consent prompt or an administrator
+prompt it started is still open), the uninstall removes nothing and says
+LanPilot 仍在執行，所以沒有解除安裝。… (LanPilot is still running, so it was
+not uninstalled. …) in a message box: quit it from its icon, record it, and
+repeat step 1.
 
-## 9. Sign-off
+## 13. Sign-off
 
 | Check | Pass when | Result | Time |
 | --- | --- | --- | --- |
