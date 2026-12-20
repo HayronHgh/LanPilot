@@ -12,6 +12,7 @@
 // update, a running LanPilot app is asked to quit (request_app_quit) so the
 // runtime it holds can be replaced.
 #include "installed_runtime.hpp"
+#include "ui/render.hpp"
 #include "ui/ui_kit.hpp"
 
 #include <windows.h>
@@ -828,7 +829,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_CREATE:
         state.window = window;
-        state.dpi = GetDpiForWindow(window);
+        state.dpi = ui::Scale::for_window(window).dpi;  // --render-screens forces it
         create_controls(window);
         return 0;
     case WM_ERASEBKGND: return 1;
@@ -1214,6 +1215,79 @@ int check_host_option(const fs::path& root, const std::wstring& choice, const st
     return 0;
 }
 
+// --render-screens <dir> (Task 7, R7.1): setup's screens for the
+// documentation, drawn off screen into PNG files in an existing absolute
+// folder: the first screen (the host option at its default), installing,
+// done (with the host option set up) and an integrity failure, in zh-TW
+// (light and dark, 96 and 192 DPI) and en (96 DPI, light). Hidden windows;
+// nothing is extracted, installed, elevated or asked of the SCM.
+int render_setup_screens(const HINSTANCE instance, const fs::path& folder) {
+    if (!folder.is_absolute() || !fs::is_directory(folder) || !unlinked(folder)) return 64;
+    struct Variant {
+        std::uint16_t langid;
+        const wchar_t* language;
+        bool dark;
+        UINT dpi;
+    };
+    constexpr Variant variants[]{{0x0404, L"zh-TW", false, 96},
+                                 {0x0404, L"zh-TW", true, 96},
+                                 {0x0404, L"zh-TW", false, 192},
+                                 {0x0404, L"zh-TW", true, 192},
+                                 {0x0409, L"en", false, 96}};
+    int written = 0, failed = 0;
+    for (const auto& variant : variants) {
+        ui::force_language(variant.langid);
+        ui::force_theme(variant.dark);
+        ui::force_dpi(variant.dpi);
+        const std::wstring suffix = L"_" + std::wstring(variant.language) + (variant.dark ? L"_dark_" : L"_light_") +
+                                    std::to_wstring(variant.dpi) + L"dpi.png";
+        const auto screen = [&](const wchar_t* name, const std::function<void()>& prepare) {
+            state = Setup{};
+            state.dpi = variant.dpi;
+            state.theme = ui::Theme::current();
+            const auto window = create_window(instance);
+            // The client area setup opens with, at this DPI; the frame is the
+            // real monitor's.
+            RECT frame{0, 0, scale().px(client_width), scale().px(client_height)};
+            AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE)), FALSE,
+                                     static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE)),
+                                     GetDpiForWindow(window));
+            SetWindowPos(window, nullptr, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            place_controls();
+            prepare();
+            const auto file = folder / (std::wstring(name) + suffix);
+            if (ui::write_png(file, ui::render_client(window))) {
+                ++written;
+                print("render_screens file=" + fs::path(file.filename()).string());
+            } else {
+                ++failed;
+                print("render_screens=FAIL file=" + fs::path(file.filename()).string());
+            }
+            KillTimer(window, tick);
+            state.phase = Phase::ready;  // nothing runs: the window may go
+            DestroyWindow(window);
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        };
+        screen(L"setup-initial", [] {});
+        screen(L"setup-installing", [] {
+            state.phase = Phase::installing;
+            set_status(Str::setup_installing, Str::setup_installing_detail);
+        });
+        screen(L"setup-done", [] {
+            state.host_option = true;
+            state.host_outcome = HostOutcome::installed;
+            state.phase = Phase::done;
+            set_status(Str::setup_done, outcome_text(state.host_outcome), false, true);
+        });
+        screen(L"setup-integrity-failure", [] { show_failure(Failure::integrity); });
+    }
+    ui::clear_forced_display();
+    ui::clear_forced_language();
+    print(failed == 0 ? "render_screens=PASS files=" + std::to_string(written) : "render_screens=FAIL");
+    return failed == 0 ? 0 : 1;
+}
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
@@ -1228,17 +1302,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const bool check_host = argc == 5 && first == L"--check-host-option";
     const bool check_failures = argc == 2 && first == L"--check-failure-reasons";
     const bool check_default = argc == 3 && first == L"--check-host-default";
+    const bool render = argc == 3 && first == L"--render-screens";
+    const auto render_path = render ? fs::path(argv[2]) : fs::path{};
     const std::wstring default_service = check_default ? argv[2] : L"";
     const auto layout_path = check_layout ? fs::path(argv[2]) : fs::path{};
     const std::vector<std::wstring> host_args =
         check_host ? std::vector<std::wstring>{argv[2], argv[3], argv[4]} : std::vector<std::wstring>{};
     pair_probe = argc == 2 && first == L"--check-existing-pair";
     const bool valid = argc == 1 || verify || check_ui || check_layout || check_setup || check_host || pair_probe ||
-                       check_failures || check_default;
+                       check_failures || check_default || render;
     LocalFree(argv);
     if (!valid) return ERROR_INVALID_PARAMETER;
     hidden = verify || check_ui || check_layout || check_setup || check_host || pair_probe || check_failures ||
-             check_default;
+             check_default || render;
     ui_probe = check_ui;
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     int result = 1;
@@ -1251,7 +1327,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         state.status_title = state.installed_before ? Str::setup_ready_update : Str::setup_ready_install;
         // M7: a hidden probe never asks the SCM (the option stays unticked).
         state.host_option = initial_host_option(hidden ? std::function<bool()>{} : host_service_installed);
-        if (check_failures) {
+        if (render) {
+            result = render_setup_screens(instance, render_path);
+        } else if (check_failures) {
             result = check_failure_reasons(instance);
         } else if (check_default) {
             result = check_host_default(instance, default_service);

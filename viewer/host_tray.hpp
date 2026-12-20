@@ -13,11 +13,13 @@
 #include <windows.h>
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // False for SYSTEM, LocalService, NetworkService and session 0: no UI there.
 [[nodiscard]] bool host_tray_session_allowed();
@@ -75,6 +77,16 @@ inline constexpr unsigned long host_tray_prompt_arm_ms = 750;
 // request) and the bar, laid out and drawn into an off-screen bitmap at 96,
 // 144 and 192 DPI, light and dark, zh-TW and en. No window is created.
 void check_host_tray_layout(const std::function<void(bool, const char*)>& expect);
+
+// `rwn-viewer.exe --render-screens` (Task 7): the prompt (a desktop request,
+// a pairing request) and the bar as they appear, drawn into off-screen
+// bitmaps at `dpi` in the current language. No window is created.
+struct HostTrayPicture {
+    std::wstring name;  // consent-desktop-request, consent-pairing-request, controlled-bar
+    int width{}, height{};
+    std::vector<std::uint32_t> pixels;  // 32-bit top-down, 0x00RRGGBB
+};
+[[nodiscard]] std::vector<HostTrayPicture> render_host_tray_screens(UINT dpi, bool dark);
 
 #if defined(LANPILOT_TEST_FIXTURES)
 // Fixture builds only (the secure pipe probe). Never compiled into

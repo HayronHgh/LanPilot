@@ -251,6 +251,24 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-app-layout)
   set_tests_properties(lanpilot-app-layout PROPERTIES
     LABELS "workflow;security" TIMEOUT 20 PASS_REGULAR_EXPRESSION "app_layout=PASS")
+  # Task 7 (R7.1): the documentation screenshots still draw (the files in
+  # doc/assets/app-2026-12 come from this flag), into a fresh build folder.
+  file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}/render-screens" _render_screens_dir)
+  add_test(NAME lanpilot-render-screens-folder
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/render-screens")
+  set_tests_properties(lanpilot-render-screens-folder PROPERTIES FIXTURES_SETUP lanpilot_render_screens)
+  add_test(NAME lanpilot-render-screens
+    COMMAND "$<TARGET_FILE:rwn-viewer>" --render-screens "${_render_screens_dir}")
+  set_tests_properties(lanpilot-render-screens PROPERTIES
+    LABELS "workflow" TIMEOUT 60 FIXTURES_REQUIRED lanpilot_render_screens
+    PASS_REGULAR_EXPRESSION "render_screens=PASS files=55")
+  if(RWN_BUILD_PACKAGING)
+    add_test(NAME lanpilot-setup-render-screens
+      COMMAND "$<TARGET_FILE:LanPilot-Setup>" --render-screens "${_render_screens_dir}")
+    set_tests_properties(lanpilot-setup-render-screens PROPERTIES
+      LABELS "workflow" TIMEOUT 60 FIXTURES_REQUIRED lanpilot_render_screens
+      PASS_REGULAR_EXPRESSION "render_screens=PASS files=20")
+  endif()
   # Task 6: the verified elevation of the installed runtime's agent, the
   # runtime lease, the quit request an update sends to the running app and
   # the preview windows_host slot cleanup (fixtures in temporary folders).

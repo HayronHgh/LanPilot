@@ -31,6 +31,13 @@ struct Scale {
     static Scale for_window(HWND window);
 };
 
+// Test hooks (Task 7, `--render-screens`), like force_language: until
+// cleared, Theme::current() is light or dark and Scale::for_window() is
+// `dpi` (0: the window's own), whatever the registry and monitor say.
+void force_theme(bool dark);
+void force_dpi(UINT dpi);
+void clear_forced_display();
+
 inline constexpr int grid_dip = 8;
 inline constexpr int corner_radius_dip = 8;
 inline constexpr int min_window_width_dip = 560;

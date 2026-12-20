@@ -33,7 +33,21 @@ Theme Theme::legacy_setup() {
             RGB(21, 47, 83), RGB(220, 226, 235), RGB(91, 105, 126), false};
 }
 
+namespace {
+// Task 7 (--render-screens): like force_language, test hooks only.
+int forced_theme = 0;  // 0: the registry, 1: light, 2: dark
+UINT forced_dpi = 0;   // 0: the window's own
+}  // namespace
+
+void force_theme(const bool dark) { forced_theme = dark ? 2 : 1; }
+void force_dpi(const UINT dpi) { forced_dpi = dpi; }
+void clear_forced_display() {
+    forced_theme = 0;
+    forced_dpi = 0;
+}
+
 Theme Theme::current() {
+    if (forced_theme != 0) return forced_theme == 2 ? dark_theme() : light();
     DWORD value = 1, size = sizeof(value);
     const auto status = RegGetValueW(HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
@@ -47,6 +61,7 @@ bool is_theme_change(UINT message, LPARAM lparam) {
 }
 
 Scale Scale::for_window(HWND window) {
+    if (forced_dpi != 0) return Scale{forced_dpi};
     const UINT dpi = window ? GetDpiForWindow(window) : 0;
     return Scale{dpi ? dpi : 96};
 }

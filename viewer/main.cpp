@@ -3828,6 +3828,11 @@ int WINAPI wWinMain(
         if(argc==2 && std::wstring_view(argv[1])==L"--check-app-layout"){
             hidden_probe=true;LocalFree(argv);return rwn::app::check_app_layout();
         }
+        // Task 7 (R7.1): the documentation screenshots, drawn off screen.
+        if(argc==3 && std::wstring_view(argv[1])==L"--render-screens"){
+            hidden_probe=true;const std::wstring directory(argv[2]);LocalFree(argv);
+            return rwn::app::render_screens(directory);
+        }
         // Task 6: the installed-runtime helpers (temporary fixtures only).
         if(argc==2 && std::wstring_view(argv[1])==L"--check-installed-runtime"){
             hidden_probe=true;LocalFree(argv);return rwn::app::check_installed_runtime();

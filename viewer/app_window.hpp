@@ -202,5 +202,12 @@ int check_app_layout();
 // Mac row of a hidden probe window connects through that launcher (and opens
 // its diagnostics); prints the row state the exit codes gave it.
 int check_app_mac_connect(const std::wstring& launcher, const std::wstring& data_root);
+// `rwn-viewer.exe --render-screens <dir>` (Task 7, R7.1): every app screen
+// and state, the consent prompt and the controlled bar drawn off screen into
+// PNG files in an existing absolute folder, in zh-TW (light and dark, 96 and
+// 192 DPI) and en (96 DPI, light). Hidden windows with the probes' fakes:
+// nothing is shown, and nothing but those files is written (the fake host
+// service keeps its trust file in a temporary folder it deletes).
+int render_screens(const std::wstring& directory);
 
 }  // namespace rwn::app

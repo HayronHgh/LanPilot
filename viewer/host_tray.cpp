@@ -1692,6 +1692,11 @@ public:
     Canvas(const Canvas&) = delete;
     Canvas& operator=(const Canvas&) = delete;
     [[nodiscard]] bool ready() const { return bitmap_ && bits_; }
+    // A copy of the pixels drawn so far (--render-screens).
+    [[nodiscard]] std::vector<std::uint32_t> pixels() const {
+        GdiFlush();
+        return {bits_, bits_ + static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_)};
+    }
     [[nodiscard]] COLORREF at(const LONG x, const LONG y) const {
         if (x < 0 || y < 0 || x >= width_ || y >= height_) return CLR_INVALID;
         const auto pixel = bits_[static_cast<std::size_t>(y) * static_cast<std::size_t>(width_) + static_cast<std::size_t>(x)];
@@ -1989,6 +1994,47 @@ void check_host_tray_layout(const std::function<void(bool, const char*)>& expect
     const auto objects_after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
     expect(held == 3U && code_font_count() == 0U && objects_before - objects_after == held,
            "the comparison fonts are freed (GDI objects returned)");
+}
+
+std::vector<HostTrayPicture> render_host_tray_screens(const UINT dpi, const bool dark) {
+    const Scale s{dpi};
+    const auto theme = dark ? Theme::dark_theme() : Theme::light();
+    const auto language = ui::current_language();
+    const auto screen = GetDC(nullptr);
+    const auto dc = CreateCompatibleDC(screen);
+    ReleaseDC(nullptr, screen);
+    std::vector<HostTrayPicture> out;
+    const auto picture = [&](std::wstring name, const int width_dip, const int height_dip, auto&& paint) {
+        const RECT client{0, 0, s.px(width_dip), s.px(height_dip)};
+        const Canvas canvas(dc, client.right, client.bottom);
+        if (!canvas.ready()) return;
+        paint(client);
+        out.push_back({std::move(name), client.right, client.bottom, canvas.pixels()});
+    };
+    // As each appears: no focus ring (the prompt has not been given the
+    // keyboard), the countdown running.
+    picture(L"consent-desktop-request", prompt_width, prompt_height, [&](const RECT client) {
+        paint_prompt(dc, client,
+                     {.name = L"Office-Laptop", .pairing = false, .wants_input = true, .code = {}, .seconds = 27,
+                      .always = false, .pressed = Hit::none, .focus = Hit::decline, .keyboard = false},
+                     s, theme, language);
+    });
+    host::PairingBinding binding{};
+    for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(0x5aU + 7U * i);
+    picture(L"consent-pairing-request", prompt_width, pairing_prompt_height, [&](const RECT client) {
+        paint_prompt(dc, client,
+                     {.name = L"New-Laptop", .pairing = true, .wants_input = false,
+                      .code = host_tray_comparison_lines(host::format_pairing_comparison(binding)), .seconds = 118,
+                      .always = false, .pressed = Hit::none, .focus = Hit::decline, .keyboard = false},
+                     s, theme, language);
+    });
+    picture(L"controlled-bar", bar_width, bar_height, [&](const RECT client) {
+        paint_bar(dc, client, {.name = L"Office-Laptop", .seconds = 12 * 60 + 34, .pressed = false, .keyboard = false},
+                  s, theme, language);
+    });
+    DeleteDC(dc);
+    release_code_fonts();
+    return out;
 }
 
 struct EmbeddedHostTray::Impl {

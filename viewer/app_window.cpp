@@ -13,7 +13,9 @@
 #include "rwn/host/host_service_core.hpp"
 #include "host_tray.hpp"
 #include "rwn/host/consent_wire.hpp"
+#include "ui/render.hpp"
 
+#include <objbase.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -604,6 +606,12 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             EndPaint(window, &paint);
             return 0;
         }
+        case WM_PRINTCLIENT: {  // --render-screens (Task 7)
+            RECT client{};
+            GetClientRect(window, &client);
+            fill(reinterpret_cast<HDC>(wparam), client, state.theme.background);
+            return 0;
+        }
         case WM_DRAWITEM:
             state.draw_tab(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam));
             return TRUE;
@@ -747,6 +755,12 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             DeleteObject(bitmap);
             DeleteDC(buffer_dc);
             EndPaint(pane, &paint);
+            return 0;
+        }
+        case WM_PRINTCLIENT: {  // --render-screens (Task 7)
+            RECT client{};
+            GetClientRect(pane, &client);
+            view.paint_viewport(reinterpret_cast<HDC>(wparam), client);
             return 0;
         }
         case WM_DRAWITEM: {
@@ -2727,5 +2741,186 @@ int check_app_mac_connect(const std::wstring& launcher, const std::wstring& data
     rwn::ui::release_fonts();
     release_connect_fonts();
     return result;
+}
+
+// ---- --render-screens <dir> (Task 7, R7.1) ------------------------------------
+
+namespace {
+
+// An absolute local directory that exists, with no link or junction on the way.
+[[nodiscard]] bool plain_directory(const std::filesystem::path& directory) {
+    if (!directory.is_absolute() || !local_path(directory.native())) return false;
+    for (auto path = directory; !path.empty(); path = path.parent_path()) {
+        const auto attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            return false;
+        if (path.parent_path() == path) break;
+    }
+    return true;
+}
+
+// The connect tab's sample devices: two paired Windows computers (one on the
+// LAN, online; one over Tailscale, offline), the Mac and one nearby computer.
+[[nodiscard]] std::vector<DeviceEntry> sample_devices() {
+    using Kind = DeviceEntry::Kind;
+    return {{Kind::windows, std::string(office_id), L"Office-PC", true, true, std::string("192.168.0.15")},
+            {Kind::windows, "89abcdef0123456789abcdef", L"Studio-PC", true, false, std::string("100.96.8.10")},
+            {Kind::mac, std::string(mac_device_key), L"", true, false, std::nullopt},
+            {Kind::windows, "00112233445566778899aabbccddeeff", L"Living-Room-PC", false, true,
+             std::string("192.168.0.77")}};
+}
+
+}  // namespace
+
+int render_screens(const std::wstring& directory) {
+    namespace fs = std::filesystem;
+    const fs::path folder(directory);
+    if (!plain_directory(folder)) {
+        std::printf("render_screens=FAIL reason=directory\n");
+        return 64;
+    }
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const auto window_class = L"LanPilot.AppRender." + std::to_wstring(GetCurrentProcessId());
+    struct Variant {
+        std::uint16_t langid;
+        const wchar_t* language;
+        bool dark;
+        UINT dpi;
+    };
+    // zh-TW in light and dark at 100% and 200%; en at 100% light.
+    constexpr Variant variants[]{{0x0404, L"zh-TW", false, 96},
+                                 {0x0404, L"zh-TW", true, 96},
+                                 {0x0404, L"zh-TW", false, 192},
+                                 {0x0404, L"zh-TW", true, 192},
+                                 {0x0409, L"en", false, 96}};
+    int written = 0, failed = 0;
+    for (const auto& variant : variants) {
+        rwn::ui::force_language(variant.langid);
+        rwn::ui::force_theme(variant.dark);
+        rwn::ui::force_dpi(variant.dpi);
+        const std::wstring suffix = L"_" + std::wstring(variant.language) + (variant.dark ? L"_dark_" : L"_light_") +
+                                    std::to_wstring(variant.dpi) + L"dpi.png";
+        const auto save = [&](const std::wstring& name, const rwn::ui::Bitmap& image) {
+            const auto file = folder / (name + suffix);
+            if (rwn::ui::write_png(file, image)) {
+                ++written;
+                std::printf("render_screens file=%ls %dx%d\n", file.filename().c_str(), image.width, image.height);
+            } else {
+                ++failed;
+                std::printf("render_screens=FAIL file=%ls\n", file.filename().c_str());
+            }
+        };
+        // Each screen in a fresh hidden window (never shown, never focused by
+        // the user) with the probes' fakes: no discovery, hosts.json, pipe,
+        // program start, elevation, Run value or data root.
+        const auto with_app = [&](const std::function<void(AppWindow&, FakeEnrollment&, FakeHost&)>& prepare,
+                                  const std::wstring& name) {
+            auto fake = std::make_shared<FakeEnrollment>();
+            auto host = std::make_shared<FakeHost>(L"Office-Laptop");
+            {
+                AppWindow app({.window_class = window_class,
+                               .probe = true,
+                               .data_root = {},
+                               .launcher = std::nullopt,
+                               .pairing_engine = fake_engine(fake),
+                               .resolver = fake_resolver(fake),
+                               .host_transport = fake_host_transport(host),
+                               .host_install = fake_host_installer(host),
+                               .host_addresses =
+                                   [] {
+                                       return std::vector<LocalAddress>{{L"192.168.0.15", L"Wi-Fi"},
+                                                                        {L"100.96.8.10", L"Tailscale"}};
+                                   },
+                               .computer_name = [] { return std::wstring(L"DESKTOP-HOME"); }});
+                if (!app.window()) {
+                    ++failed;
+                    return;
+                }
+                // The client area the app opens with (600 x 720 DIP) at this
+                // DPI; the frame around it is the real monitor's.
+                const HWND window = app.window();
+                RECT frame{0, 0, MulDiv(initial_width_dip, static_cast<int>(variant.dpi), 96),
+                           MulDiv(initial_height_dip, static_cast<int>(variant.dpi), 96)};
+                AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE)), FALSE,
+                                         static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE)),
+                                         GetDpiForWindow(window));
+                SetWindowPos(window, nullptr, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                prepare(app, *fake, *host);
+                save(name, rwn::ui::render_client(app.window()));
+                // A pairing still waiting ends before the window goes.
+                if (fake->running) {
+                    app.connect_tab().cancel_pairing();
+                    fake->release = true;
+                    pump_until([&] { return !fake->running; });
+                }
+            }
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        };
+        const auto settle = [](AppWindow& app) { pump_until([&] { return !app.host_tab().busy(); }); };
+        // 連到其他電腦.
+        with_app([](AppWindow& app, FakeEnrollment&, FakeHost&) { app.set_devices({}); }, L"app-connect-empty");
+        with_app([](AppWindow& app, FakeEnrollment&, FakeHost&) { app.set_devices(sample_devices()); },
+                 L"app-connect-devices");
+        with_app(
+            [](AppWindow& app, FakeEnrollment&, FakeHost&) {
+                app.set_devices(sample_devices());
+                auto& tab = app.connect_tab();
+                tab.open_address_entry();
+                SetWindowTextW(tab.control(ConnectTab::edit_id), L"192.168.0.23");
+                tab.submit_address();
+                pump_until([&] { return tab.panel() == ConnectTab::Panel::compare; });
+            },
+            L"app-connect-pairing-compare");
+        with_app(
+            [](AppWindow& app, FakeEnrollment&, FakeHost&) {
+                app.set_devices(sample_devices());
+                app.connect_tab().activate_row(2);  // the Mac: no LanPilot.exe here, so its connect fails
+            },
+            L"app-connect-error");
+        // 這台電腦.
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.status = ServiceStatus::missing;
+                app.show_tab(Tab::this_pc);
+                settle(app);
+            },
+            L"app-this-pc-service-missing");
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.status = ServiceStatus::running;
+                app.show_tab(Tab::this_pc);
+                settle(app);
+            },
+            L"app-this-pc-hosting-on");
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.status = ServiceStatus::running;
+                static_cast<void>(host.core->manage("hosting 0"));
+                app.show_tab(Tab::this_pc);
+                settle(app);
+            },
+            L"app-this-pc-hosting-off");
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.status = ServiceStatus::running;
+                host.not_console = true;
+                app.show_tab(Tab::this_pc);
+                settle(app);
+            },
+            L"app-this-pc-refused");
+        // The consent prompt and the controlled bar.
+        for (auto& picture : render_host_tray_screens(variant.dpi, variant.dark))
+            save(picture.name, {.width = picture.width, .height = picture.height, .pixels = std::move(picture.pixels)});
+    }
+    rwn::ui::clear_forced_display();
+    rwn::ui::clear_forced_language();
+    rwn::ui::release_fonts();
+    release_connect_fonts();
+    if (SUCCEEDED(com)) CoUninitialize();
+    std::printf("render_screens=%s files=%d\n", failed == 0 ? "PASS" : "FAIL", written);
+    return failed == 0 ? 0 : 1;
 }
 }  // namespace rwn::app
