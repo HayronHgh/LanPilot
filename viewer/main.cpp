@@ -1894,6 +1894,10 @@ void frame_reader_loop(
         std::vector<double> decode_ms;
         std::vector<double> receive_to_submit_ms;
         std::vector<double> dynamic_frame_age_ms;
+        // Only the first frame of each capture: tail repeats re-encode a capture
+        // with its own capture time, so their age includes the repeat delay.
+        std::vector<double> fresh_frame_age_ms;
+        std::uint64_t last_aged_frame_id{};
         std::size_t maximum_mf_lineage{};
         std::size_t maximum_mf_ready{};
         bool mf_low_latency{};
@@ -2459,6 +2463,10 @@ void frame_reader_loop(
                 0, (clock_delta - minimum_clock_delta) / 1000);
             dynamic_frame_age_ms.push_back(
                 static_cast<double>(frame_age_ms));
+            if (next->nv12.frame_id != last_aged_frame_id) {
+                last_aged_frame_id = next->nv12.frame_id;
+                fresh_frame_age_ms.push_back(static_cast<double>(frame_age_ms));
+            }
             const auto report_elapsed = now - report_started;
             const auto report_due = report_elapsed >= std::chrono::seconds{1};
             {
@@ -2499,6 +2507,10 @@ void frame_reader_loop(
                           << L"/"
                           << percentile_ms(dynamic_frame_age_ms, 0.95)
                           << L"/" << maximum_ms(dynamic_frame_age_ms)
+                          << L" ms | fresh p50/p95/max "
+                          << percentile_ms(fresh_frame_age_ms, 0.50) << L"/"
+                          << percentile_ms(fresh_frame_age_ms, 0.95) << L"/"
+                          << maximum_ms(fresh_frame_age_ms)
                           << L" ms | decode p50/p95 "
                           << percentile_ms(decode_ms, 0.50) << L"/"
                           << percentile_ms(decode_ms, 0.95)
@@ -2593,6 +2605,7 @@ void frame_reader_loop(
                 decode_ms.clear();
                 receive_to_submit_ms.clear();
                 dynamic_frame_age_ms.clear();
+                fresh_frame_age_ms.clear();
                 maximum_mf_lineage = 0;
                 maximum_mf_ready = 0;
                 PostMessageW(state.window, status_changed_message, 0, 0);
