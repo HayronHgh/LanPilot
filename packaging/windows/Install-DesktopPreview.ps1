@@ -16,7 +16,7 @@ param(
     [string]$ConfigRoot = (Join-Path $env:LOCALAPPDATA 'LanPilot'),
     [switch]$ForceConfig,
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')]
-    [string]$ProductVersion = '0.3.2'
+    [string]$ProductVersion = '0.3.3'
 )
 
 Set-StrictMode -Version Latest
