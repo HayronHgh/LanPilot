@@ -233,7 +233,7 @@ int run_windows_h264_case(const bool offered) {
         state.interactive = true; // ACK queue only; never install input hooks.
         state.visual_protocol = true;
         state.windows_host = true;
-        if (offered) state.windows_visual_offer = VisualCapabilityOffer{visual_capabilities_known};
+        if (offered) state.windows_visual_offer = VisualCapabilityOffer{visual_capability_h264 | visual_capability_exact_restore};
         state.renderer = std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
         state.renderer->initialize(window);
         if (!CreatePipe(&state.output_read, &write_pipe, nullptr, 0) ||
@@ -420,7 +420,7 @@ int run_restore_after_resize_case() {
         state.interactive = true;
         state.visual_protocol = true;
         state.windows_host = true;
-        state.windows_visual_offer = VisualCapabilityOffer{visual_capabilities_known};
+        state.windows_visual_offer = VisualCapabilityOffer{visual_capability_h264 | visual_capability_exact_restore};
         state.renderer = std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
         state.renderer->initialize(window);
         if (!CreatePipe(&state.output_read, &write_pipe, nullptr, 0) ||

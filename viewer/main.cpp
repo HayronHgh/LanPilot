@@ -1840,6 +1840,9 @@ void frame_reader_loop(
         std::unique_ptr<
             rwn::platform::windows::WindowsMediaFoundationH264Decoder> decoder;
         bool exact_only = exact_only_requested;
+        // The codec of the RWV2 video the host sends (H.264 unless H.265 was
+        // negotiated with a Windows host).
+        auto video_codec = rwn::desktop::VideoCodec::h264;
         // After video, RAW_RECT may restore the exact frame kept from before
         // it (a Windows host that negotiated exact_restore).
         bool exact_restore = false;
@@ -1849,25 +1852,39 @@ void frame_reader_loop(
                     state.renderer->native_device());
         } else if (const auto offer = state.windows_host
                        ? state.windows_visual_offer : std::nullopt) {
-            // A Windows host offered H.264 with exact refresh: take it when
-            // the decoder starts, and answer either way so that the host
-            // knows. Without an answer it keeps sending exact pixels.
-            std::uint32_t wanted{};
+            // A Windows host offered video with exact refresh: H.265 when it
+            // offered it and its decoder starts here, else H.264 when that
+            // decoder starts. Answer either way so that the host knows;
+            // without an answer it keeps sending exact pixels.
+            using rwn::platform::windows::WindowsMediaFoundationH264Decoder;
+            using rwn::desktop::VideoCodec;
+            std::unique_ptr<WindowsMediaFoundationH264Decoder> hevc_decoder;
+            std::unique_ptr<WindowsMediaFoundationH264Decoder> h264_decoder;
             if (raw_rect_experimental && !state.verify_exact_pixels) {
-                try {
-                    decoder = std::make_unique<
-                        rwn::platform::windows::WindowsMediaFoundationH264Decoder>(
-                            state.renderer->native_device());
-                    wanted = rwn::desktop::visual_capability_h264 |
-                             rwn::desktop::visual_capability_exact_restore;
-                } catch (const std::exception& error) {
-                    std::cerr << "LanPilot: H.264 decoder unavailable, exact pixels only: "
-                              << error.what() << '\n';
+                if ((offer->capabilities & rwn::desktop::visual_capability_h265) != 0) {
+                    try {
+                        hevc_decoder = std::make_unique<WindowsMediaFoundationH264Decoder>(
+                            state.renderer->native_device(), VideoCodec::hevc);
+                    } catch (const std::exception& error) {
+                        std::cerr << "LanPilot: H.265 decoder unavailable, trying H.264: " << error.what() << '\n';
+                    }
+                }
+                if (!hevc_decoder) {
+                    try {
+                        h264_decoder = std::make_unique<WindowsMediaFoundationH264Decoder>(
+                            state.renderer->native_device(), VideoCodec::h264);
+                    } catch (const std::exception& error) {
+                        std::cerr << "LanPilot: H.264 decoder unavailable, exact pixels only: "
+                                  << error.what() << '\n';
+                    }
                 }
             }
-            const auto answer =
-                rwn::desktop::negotiate_visual_capabilities(offer, wanted);
-            if ((answer & rwn::desktop::visual_capability_h264) == 0) decoder.reset();
+            const auto answer = rwn::desktop::negotiate_visual_capabilities(
+                offer, rwn::desktop::visual_answer_for(hevc_decoder != nullptr, h264_decoder != nullptr));
+            const auto codec = rwn::desktop::negotiated_video_codec(answer);
+            if (codec == VideoCodec::hevc) decoder = std::move(hevc_decoder);
+            else if (codec == VideoCodec::h264) decoder = std::move(h264_decoder);
+            if (codec) video_codec = *codec;
             exact_only = decoder == nullptr;
             exact_restore = (answer & rwn::desktop::visual_capability_exact_restore) != 0;
             // The GPU copy per exact commit only when a restore can use it.
@@ -1878,7 +1895,10 @@ void frame_reader_loop(
                 .occurred_at_us = steady_timestamp_us(),
             }, false);
             std::cerr << "LanPilot Windows picture: "
-                      << (exact_only ? "exact pixels" : "H.264 with exact refresh") << '\n';
+                      << (exact_only                                     ? "exact pixels"
+                          : video_codec == rwn::desktop::VideoCodec::hevc ? "H.265 with exact refresh"
+                                                                          : "H.264 with exact refresh")
+                      << '\n';
         }
         if (exact_only) {
             state.set_status(
@@ -2328,14 +2348,17 @@ void frame_reader_loop(
                     incoming_snapshot.reset();
                     continue;
                 }
-                if (header.type !=
-                    rwn::desktop::VisualMessageType::h264_access_unit) {
+                if (header.type != rwn::desktop::VisualMessageType::h264_access_unit &&
+                    header.type != rwn::desktop::VisualMessageType::h265_access_unit) {
                     state.set_status(L"RWV2 message remains frozen in this milestone");
                     continue;
                 }
                 if (!decoder) {
                     throw std::runtime_error(
-                        "exact visual mode received an H.264 access unit");
+                        "exact visual mode received a video access unit");
+                }
+                if (header.type != rwn::desktop::visual_video_message_type(video_codec)) {
+                    throw std::runtime_error("video access unit in a codec that was not negotiated");
                 }
                 if (incoming_snapshot) {
                     incoming_snapshot.reset();
@@ -2398,7 +2421,7 @@ void frame_reader_loop(
                     .captured_at_us = header.captured_at_us,
                     .width = access_unit.width,
                     .height = access_unit.height,
-                    .codec = rwn::desktop::VideoCodec::h264,
+                    .codec = video_codec,
                     .keyframe =
                         (header.flags & rwn::desktop::visual_flag_keyframe) != 0,
                     .encoded = std::move(access_unit.encoded),
@@ -2507,6 +2530,7 @@ void frame_reader_loop(
                           << L"] - "
                           << state.frame->nv12.width << L"x"
                           << state.frame->nv12.height
+                          << (video_codec == rwn::desktop::VideoCodec::hevc ? L" H.265" : L" H.264")
                           << L" RX " << static_cast<double>(report_received) /
                                                 elapsed_seconds
                           << L" Decode " << static_cast<double>(report_decoded) /
