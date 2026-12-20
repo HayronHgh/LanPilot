@@ -3639,7 +3639,8 @@ int check_ui_kit() {
                     case Str::add_by_address: case Str::allow_remote: case Str::trusted_devices:
                     case Str::always_accept: case Str::keyboard_mouse: case Str::sound:
                     case Str::share_system_audio: case Str::consent_always: spec = {360, 14, FW_NORMAL, 1}; break;
-                    case Str::tray_quit: case Str::tray_open: case Str::app_title: spec = {240, 14, FW_NORMAL, 1}; break;
+                    case Str::tray_quit: case Str::tray_open: case Str::tray_respond: case Str::app_title:
+                        spec = {240, 14, FW_NORMAL, 1}; break;
                     // Row status labels: app_window.cpp's 64 DIP status box, small (13 px) font.
                     case Str::status_online: case Str::status_offline: case Str::status_error:
                     case Str::status_nearby: spec = {64, 13, FW_NORMAL, 1}; break;

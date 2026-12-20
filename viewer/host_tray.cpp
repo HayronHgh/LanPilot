@@ -18,7 +18,9 @@
 //
 // Keyboard (Task 5, G5): a window takes the keyboard only when the user
 // clicks it on purpose (an armed click on the prompt off its controls, a
-// click on the bar's label that does not drag it). Its focus then starts on
+// click on the bar's label that does not drag it), or, for the prompt, when
+// the user chooses 回應連線要求 in the app's tray menu (Task 7: the
+// keyboard-only route, respond_to_prompt). Its focus then starts on
 // 拒絕 / 取消 (never on 接受 / 相符，配對) or on the bar's 中斷; Tab and the
 // arrow keys move in visual order and Space presses the focused control.
 // Enter, IDOK and any other WM_COMMAND never answer, keys reaching a window
@@ -69,7 +71,7 @@ using namespace std::chrono_literals;
 constexpr wchar_t tray_mutex_name[] = L"Local\\LanPilot.Tray";
 constexpr wchar_t run_key_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t run_value_name[] = L"LanPilot";
-constexpr wchar_t message_class[] = L"LanPilot.TrayMessages.v1";
+constexpr const wchar_t* message_class = host_tray_message_class;
 constexpr UINT frame_message = WM_APP + 41;
 constexpr UINT disconnected_message = WM_APP + 42;
 constexpr UINT_PTR countdown_timer = 1;
@@ -813,6 +815,27 @@ public:
         release_code_fonts();  // M7
     }
 
+    // Task 7: a prompt waits for an answer.
+    [[nodiscard]] bool prompt_open() const { return prompt_ && !prompt_->answered && prompt_->window; }
+
+    // Task 7: the keyboard route to an open prompt (the app's tray menu item
+    // 回應連線要求). The prompt never takes the keyboard by itself (R5.1); this
+    // is the user's explicit choice, like a click on it, and the keyboard
+    // arrives on 拒絕 / 取消 (WM_SETFOCUS), never on 接受 / 相符，配對. A
+    // prompt that already holds the keyboard moves its focus back there too.
+    // True when the prompt now holds the keyboard.
+    bool respond_to_prompt() {
+        if (!prompt_open()) return false;
+        const auto window = prompt_->window;
+        if (GetFocus() == window) {
+            prompt_->focus = Hit::decline;
+            move_focus(0);
+        } else {
+            take_keyboard(window);
+        }
+        return GetFocus() == window;
+    }
+
 private:
     struct Posted {
         std::uint64_t generation{};
@@ -963,6 +986,11 @@ private:
             tray->on_disconnected(static_cast<std::uint64_t>(wparam));
             return 0;
         }
+#if defined(LANPILOT_TEST_FIXTURES)
+        // The probe stands in for the app's tray menu item (Task 7).
+        static const UINT respond_message = RegisterWindowMessageW(host_tray_fixture_respond_message);
+        if (tray && respond_message != 0 && message == respond_message) return tray->respond_to_prompt() ? 1 : 0;
+#endif
         return DefWindowProcW(window, message, wparam, lparam);
     }
 
@@ -2010,6 +2038,8 @@ EmbeddedHostTray::~EmbeddedHostTray() {
 }
 
 bool EmbeddedHostTray::running() const { return impl_->tray != nullptr; }
+bool EmbeddedHostTray::prompt_open() const { return impl_->tray && impl_->tray->prompt_open(); }
+bool EmbeddedHostTray::respond_to_prompt() { return impl_->tray && impl_->tray->respond_to_prompt(); }
 
 #if defined(LANPILOT_TEST_FIXTURES)
 int run_host_tray_fixture(const HostTrayFixture& fixture) {

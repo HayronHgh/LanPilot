@@ -66,8 +66,6 @@ constexpr int tab_connect_id = 100;
 constexpr int tab_this_id = 101;
 constexpr UINT tray_callback = WM_APP + 61;
 constexpr UINT tray_icon_id = 1;
-constexpr UINT menu_open = 1;
-constexpr UINT menu_quit = 2;
 
 [[nodiscard]] std::wstring own_image() {
     std::wstring path(32768, L'\0');
@@ -162,6 +160,17 @@ void fill(const HDC dc, const RECT& rect, const COLORREF color) {
 }
 
 }  // namespace
+
+std::vector<TrayMenuItem> tray_menu_items(const bool prompt_open) {
+    std::vector<TrayMenuItem> items;
+    // Task 7: the keyboard route to an open consent prompt, first and default
+    // while one waits.
+    if (prompt_open) items.push_back({.command = TrayCommand::respond, .label = Str::tray_respond, .is_default = true});
+    items.push_back({.command = TrayCommand::open, .label = Str::tray_open, .is_default = !prompt_open});
+    items.push_back({.command = TrayCommand::separator, .label = {}, .is_default = false});
+    items.push_back({.command = TrayCommand::quit, .label = Str::tray_quit, .is_default = false});
+    return items;
+}
 
 // The tray icon, drawn at run time (no resource): an accent tile with a
 // white screen, or a theme.error tile with a white dot while controlled.
@@ -387,6 +396,7 @@ struct AppWindow::State {
     bool tray_added{};
     bool quiet_destroy{};
     UINT taskbar_created{RegisterWindowMessageW(L"TaskbarCreated")};
+    ConsentRoute consent;  // Task 7: the tray menu's view of the consent prompt
 
     [[nodiscard]] Scale scale() const { return Scale::for_window(window); }
 
@@ -642,19 +652,27 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             case WM_CONTEXTMENU: {
                 const auto menu = CreatePopupMenu();
                 if (!menu) break;
-                AppendMenuW(menu, MF_STRING, menu_open, std::wstring(ui::text(Str::tray_open)).c_str());
-                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, menu_quit, std::wstring(ui::text(Str::tray_quit)).c_str());
-                SetMenuDefaultItem(menu, menu_open, FALSE);
-                // The menu must own the foreground so it closes on an outside click.
+                // Task 7: 回應連線要求 heads the menu while a consent prompt
+                // is open (a keyboard user's way to it: Win+B, the icon,
+                // Shift+F10 or the menu key, Enter).
+                for (const auto& item : self->tray_menu()) {
+                    const auto id = static_cast<UINT>(item.command);
+                    if (item.command == TrayCommand::separator) {
+                        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                        continue;
+                    }
+                    AppendMenuW(menu, MF_STRING, id, std::wstring(ui::text(item.label)).c_str());
+                    if (item.is_default) SetMenuDefaultItem(menu, id, FALSE);
+                }
+                // The menu must own the foreground so it closes on an outside
+                // click; it also lets 回應連線要求 hand the foreground on.
                 SetForegroundWindow(window);
                 const auto choice = TrackPopupMenuEx(
                     menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN,
                     static_cast<short>(LOWORD(wparam)), static_cast<short>(HIWORD(wparam)), window, nullptr);
                 PostMessageW(window, WM_NULL, 0, 0);
                 DestroyMenu(menu);
-                if (choice == static_cast<BOOL>(menu_open)) self->activate();
-                if (choice == static_cast<BOOL>(menu_quit)) DestroyWindow(window);  // quit only from here
+                if (choice > 0) self->tray_command(static_cast<TrayCommand>(choice));  // may destroy the window
                 break;
             }
             default:
@@ -922,6 +940,34 @@ void AppWindow::set_controlled(const bool controlled, const std::wstring_view de
 
 bool AppWindow::controlled() const { return state_->controlled; }
 
+void AppWindow::set_consent_route(ConsentRoute route) { state_->consent = std::move(route); }
+
+std::vector<TrayMenuItem> AppWindow::tray_menu() const {
+    const auto& consent = state_->consent;
+    return tray_menu_items(consent.prompt_open && consent.prompt_open());
+}
+
+void AppWindow::tray_command(const TrayCommand command) {
+    auto& state = *state_;
+    switch (command) {
+    case TrayCommand::open:
+        activate();
+        break;
+    case TrayCommand::quit:
+        if (state.window) DestroyWindow(state.window);  // quit only from here
+        break;
+    case TrayCommand::respond:
+        // Only while a prompt is open (the menu lists it only then; a prompt
+        // answered while the menu was up leaves nothing to do). The app
+        // window stays as it is: the prompt is what needs the keyboard.
+        if (state.consent.prompt_open && state.consent.respond && state.consent.prompt_open())
+            static_cast<void>(state.consent.respond());
+        break;
+    case TrayCommand::separator:
+        break;
+    }
+}
+
 // ---- the process --------------------------------------------------------------
 
 int run_app_instance(const AppNames& names, const AppLaunch& launch) {
@@ -956,6 +1002,10 @@ int run_app_instance(const AppNames& names, const AppLaunch& launch) {
                 consent.emplace(
                     [&app](const bool controlled, const std::wstring_view name) { app.set_controlled(controlled, name); },
                     std::filesystem::path(launch.data_root));
+            // Task 7: the tray menu's 回應連線要求 reaches an open prompt.
+            if (consent && consent->running())
+                app.set_consent_route({.prompt_open = [&consent] { return consent->prompt_open(); },
+                                       .respond = [&consent] { return consent->respond_to_prompt(); }});
             if (!start_hidden) app.activate();
             MSG message{};
             while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -965,6 +1015,7 @@ int run_app_instance(const AppNames& names, const AppLaunch& launch) {
                 DispatchMessageW(&message);
             }
             result = static_cast<int>(message.wParam);
+            app.set_consent_route({});  // before the consent client goes
         }
     } catch (const std::exception&) {
         result = 1;
@@ -1140,6 +1191,61 @@ std::vector<DeviceEntry> probe_entries(const std::wstring& long_name, const int 
     std::wstring out(static_cast<std::size_t>(GetWindowTextLengthW(control)) + 1U, L'\0');
     out.resize(static_cast<std::size_t>(GetWindowTextW(control, out.data(), static_cast<int>(out.size()))));
     return out;
+}
+
+// Task 7: the tray menu is the keyboard route to an open consent prompt
+// (which never takes the keyboard by itself, R5.1). 回應連線要求 is listed,
+// first and default, only while a prompt is open; choosing it asks the
+// consent client once to give the prompt the keyboard (EmbeddedHostTray::
+// respond_to_prompt: focus on 拒絕 / 取消, proved by lanpilot-consent-tray)
+// and does not bring the app window over the prompt.
+void probe_tray_menu(AppWindow& app, const Expect& expect) {
+    const std::vector<TrayMenuItem> closed{
+        {.command = TrayCommand::open, .label = Str::tray_open, .is_default = true},
+        {.command = TrayCommand::separator, .label = {}, .is_default = false},
+        {.command = TrayCommand::quit, .label = Str::tray_quit, .is_default = false}};
+    expect(tray_menu_items(false) == closed, "the tray menu without a prompt: 開啟, separator, 結束");
+    const auto open = tray_menu_items(true);
+    expect(open.size() == 4U && open[0] == TrayMenuItem{.command = TrayCommand::respond, .label = Str::tray_respond,
+                                                        .is_default = true},
+           "with a prompt open, 回應連線要求 heads the menu as its default");
+    expect(open.size() == 4U && std::ranges::count_if(open, [](const auto& item) { return item.is_default; }) == 1 &&
+               open[1].command == TrayCommand::open && open[3].command == TrayCommand::quit,
+           "the rest of the menu stays, one default item");
+    for (const std::uint16_t language : {std::uint16_t{0x0404}, std::uint16_t{0x0409}}) {
+        rwn::ui::force_language(language);
+        expect(rwn::ui::text(Str::tray_respond) ==
+                   (language == 0x0404 ? std::wstring_view(L"回應連線要求") : L"Respond to connection request"),
+               "the item's words in zh-TW and en");
+    }
+    rwn::ui::clear_forced_language();
+
+    // No consent client (a probe, or a session without one): no item, and
+    // the command does nothing.
+    expect(app.tray_menu() == closed, "no consent client: no 回應連線要求");
+    bool prompt = false;
+    int responds = 0;
+    app.set_consent_route({.prompt_open = [&] { return prompt; },
+                           .respond = [&] {
+                               ++responds;
+                               return prompt;
+                           }});
+    expect(app.tray_menu() == closed, "no prompt open: no 回應連線要求");
+    const auto activations = app.activation_count();
+    app.tray_command(TrayCommand::respond);
+    expect(responds == 0, "with no prompt open the item does nothing");
+    prompt = true;
+    expect(app.tray_menu() == tray_menu_items(true), "a prompt opens: the menu offers 回應連線要求");
+    app.tray_command(TrayCommand::respond);
+    expect(responds == 1, "choosing it asks the consent client once");
+    expect(app.activation_count() == activations && IsWindow(app.window()) && !IsWindowVisible(app.window()),
+           "choosing it neither opens the app window nor quits");
+    prompt = false;
+    expect(app.tray_menu() == closed, "the prompt is answered: the item goes");
+    app.tray_command(TrayCommand::open);
+    expect(app.activation_count() == activations + 1, "開啟 LanPilot still opens the window");
+    app.set_consent_route({});
+    expect(app.tray_menu() == closed, "the route can be cleared");
 }
 
 // M3: the timer reads hosts.json only while the window shows, and never
@@ -2473,6 +2579,7 @@ int check_app_layout() {
             expect(app.controlled(), "controlled icon during a session");
             app.set_controlled(false, {});
             expect(!app.controlled(), "normal icon after the session");
+            probe_tray_menu(app, expect);
             SendMessageW(window, WM_CLOSE, 0, 0);
             expect(IsWindow(window) && !IsWindowVisible(window), "close hides, never quits");
 
@@ -2480,6 +2587,8 @@ int check_app_layout() {
             // M4: run_app_instance is only reached while this probe provably
             // holds the probe mutex, so a broken acquire can never start a
             // real app (window, consent client, Run value) from the probe.
+            // (The tray menu probe above activated it once already.)
+            const int launches_before = app.activation_count();
             const AppNames names{.mutex = L"Local\\LanPilot.AppProbe." + std::to_wstring(GetCurrentProcessId()),
                                  .window_class = probe_class};
             HANDLE mutex{};
@@ -2499,11 +2608,11 @@ int check_app_layout() {
                        "second hidden instance exits with 0");
                 MSG message{};
                 const auto deadline = GetTickCount64() + 2000;
-                while (app.activation_count() < 2 && GetTickCount64() < deadline) {
+                while (app.activation_count() < launches_before + 2 && GetTickCount64() < deadline) {
                     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
                     Sleep(10);
                 }
-                expect(app.activation_count() == 2, "first instance activated once per visible second launch");
+                expect(app.activation_count() == launches_before + 2, "first instance activated once per visible second launch");
             }
             expect(!IsWindowVisible(window), "probe activation never shows UI");
             if (mutex) CloseHandle(mutex);

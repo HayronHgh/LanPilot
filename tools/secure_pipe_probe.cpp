@@ -645,6 +645,17 @@ bool has_label(const std::vector<std::wstring>& texts, const std::wstring_view t
     return std::ranges::find(texts, text) != texts.end();
 }
 
+// The tray's message-only window (owned by `pid`), on this thread's desktop.
+HWND tray_message_window(const DWORD pid) {
+    for (HWND window = FindWindowExW(HWND_MESSAGE, nullptr, host_tray_message_class, nullptr); window;
+         window = FindWindowExW(HWND_MESSAGE, window, host_tray_message_class, nullptr)) {
+        DWORD owner{};
+        GetWindowThreadProcessId(window, &owner);
+        if (owner == pid) return window;
+    }
+    return nullptr;
+}
+
 // The child labels, in creation (reading) order.
 std::vector<HWND> label_windows(const HWND window) {
     std::vector<HWND> found;
@@ -986,6 +997,75 @@ int tray_prompt_probe(const bool visible) {
             check(reply && reply->id == 17 && !reply->accept, "prompt declines");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
+        // Task 7: the keyboard route. The prompt never takes the keyboard by
+        // itself (R5.1), so a keyboard-only user cannot click it; the app's
+        // tray menu item 回應連線要求 (only while a prompt is open) calls
+        // EmbeddedHostTray::respond_to_prompt, which the fixture runs when the
+        // probe sends it host_tray_fixture_respond_message. The keyboard
+        // then arrives on 拒絕 / 取消, never on 接受 / 相符，配對, every time.
+        {
+            const auto messages = tray_message_window(tray.pid());
+            check(messages != nullptr, "the tray's message window");
+            const auto respond = [&] {
+                DWORD_PTR result{};
+                check(SendMessageTimeoutW(messages, RegisterWindowMessageW(host_tray_fixture_respond_message), 0, 0,
+                                          SMTO_ABORTIFHUNG, 3000, &result) != 0,
+                      "the tray answers the route");
+                return result;
+            };
+            const auto focused = [](const LONG state) { return (state & STATE_SYSTEM_FOCUSED) != 0; };
+            const auto unfocused = [](const LONG state) { return (state & STATE_SYSTEM_FOCUSED) == 0; };
+            const auto holds_keyboard = [&](const HWND window) {
+                GUITHREADINFO thread{};
+                thread.cbSize = sizeof(thread);
+                return GetGUIThreadInfo(GetWindowThreadProcessId(window, nullptr), &thread) != 0 &&
+                       thread.hwndFocus == window;
+            };
+            check(respond() == 0U, "with no prompt open the route does nothing");
+            const auto shown =
+                ask({.id = 18, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
+            const auto controls = label_windows(shown.window);
+            check(controls.size() == 6U, "six labels");
+            check(respond() == 1U, "the route reaches the open prompt");
+            check(holds_keyboard(shown.window), "the prompt holds the keyboard after the route");
+            check(wait_state(controls[4], focused) && wait_state(controls[5], unfocused),
+                  "MSAA: the route puts the focus on 拒絕, not 接受");
+            wait_armed(shown);
+            key(shown.window, VK_RIGHT);  // -> 接受
+            check(wait_state(controls[5], focused), "MSAA: the focus moves to 接受");
+            check(respond() == 1U && wait_state(controls[4], focused) && wait_state(controls[5], unfocused),
+                  "choosing the route again puts the focus back on 拒絕");
+            key(shown.window, VK_SPACE);
+            const auto reply = next_reply(*pipe, 3s);
+            check(reply && *reply == host::ConsentReply{.id = 18, .accept = false, .always_accept = false} &&
+                      std::chrono::steady_clock::now() - shown.seen < 2500ms,
+                  "Space after the route declines (not the timeout)");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+            check(respond() == 0U, "after the answer the route does nothing");
+        }
+        {
+            const auto messages = tray_message_window(tray.pid());
+            host::PairingBinding binding{};
+            for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(0x40U + i);
+            const auto shown = ask({.id = 19, .device_name = "New Laptop", .wants_input = false, .pairing = true,
+                                    .comparison = host::format_pairing_comparison(binding)});
+            const auto controls = label_windows(shown.window);
+            check(controls.size() >= 2U, "pairing prompt labels");
+            DWORD_PTR result{};
+            check(SendMessageTimeoutW(messages, RegisterWindowMessageW(host_tray_fixture_respond_message), 0, 0,
+                                      SMTO_ABORTIFHUNG, 3000, &result) != 0 &&
+                      result == 1U,
+                  "the route reaches the pairing prompt");
+            check(wait_state(controls[controls.size() - 2U], [](const LONG state) { return (state & STATE_SYSTEM_FOCUSED) != 0; }) &&
+                      wait_state(controls.back(), [](const LONG state) { return (state & STATE_SYSTEM_FOCUSED) == 0; }),
+                  "MSAA: the route puts a pairing's focus on 取消, not 相符，配對");
+            wait_armed(shown);
+            key(shown.window, VK_SPACE);
+            const auto reply = next_reply(*pipe, 3s);
+            check(reply && *reply == host::ConsentReply{.id = 19, .accept = false, .always_accept = false},
+                  "Space after the route cancels the pairing");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+        }
         // A pairing is approved only by a click: Space and Enter on the
         // focused 相符，配對 do nothing; the focus starts on 取消.
         {
@@ -1226,7 +1306,7 @@ int tray_prompt_probe(const bool visible) {
                      "keyboard_after_click=1 default_focus=decline enter_accept=0 pairing_keys_approve=0 "
                      "bar_drag=1 bar_disconnect_under_1s=1 second_tray_during_prompt=0 msaa_roles=1 "
                      "msaa_checked=1 escape_declines=1 focus_reset_on_entry=1 idle_repaint_per_second=1 "
-                     "bar_enter_ignored=1\n";
+                     "bar_enter_ignored=1 menu_route_focus=decline\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "consent_tray=FAIL " << error.what() << '\n';

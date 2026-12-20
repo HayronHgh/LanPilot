@@ -2,7 +2,8 @@
 
 // The one LanPilot window (`rwn-viewer.exe --app` / `--tray`): two tabs
 // ("連到其他電腦", "這台電腦"), a notification-area icon with 開啟 LanPilot /
-// 結束 LanPilot, one process per user session (Local\LanPilot.App), and the
+// 結束 LanPilot (and 回應連線要求 while a consent prompt is open, Task 7),
+// one process per user session (Local\LanPilot.App), and the
 // Plan 1 consent client (prompt and "being controlled" bar) in the same
 // process. Closing the window hides it; only the tray menu quits.
 #include "device_list_model.hpp"
@@ -78,6 +79,27 @@ class HostTab;
 // One pairing on a worker thread (the enrollment; a fake in probes).
 using PairingEngine = std::function<int(Ipv4, const PairingEvents&, const std::atomic_bool&)>;
 
+// The tray icon's menu (Task 7: 回應連線要求 is the keyboard route to an open
+// consent prompt, which never takes the keyboard by itself).
+enum class TrayCommand : UINT { separator = 0, open = 1, quit = 2, respond = 3 };
+struct TrayMenuItem {
+    TrayCommand command{};
+    rwn::ui::Str label{};  // unused for a separator
+    bool is_default{};
+
+    friend bool operator==(const TrayMenuItem&, const TrayMenuItem&) = default;
+};
+// Top to bottom. 回應連線要求 comes first, and is the default, only while a
+// consent prompt is open; otherwise 開啟 LanPilot is the default.
+std::vector<TrayMenuItem> tray_menu_items(bool prompt_open);
+
+// The consent client's open prompt, as the tray menu sees it (the app sets
+// it from EmbeddedHostTray; probes set fakes). Empty = no consent client.
+struct ConsentRoute {
+    std::function<bool()> prompt_open;
+    std::function<bool()> respond;  // EmbeddedHostTray::respond_to_prompt
+};
+
 struct AppNames {
     std::wstring mutex;         // Local\LanPilot.App
     std::wstring window_class;  // LanPilot.App.v1
@@ -129,6 +151,13 @@ public:
     // Session state from the consent client: the tray icon and its tip.
     void set_controlled(bool controlled, std::wstring_view device_name);
     [[nodiscard]] bool controlled() const;
+    // Task 7: the tray menu's view of the consent prompt, and its items now.
+    void set_consent_route(ConsentRoute route);
+    [[nodiscard]] std::vector<TrayMenuItem> tray_menu() const;
+    // Runs a tray menu choice as the menu does (probes call it directly):
+    // open activates the window, quit destroys it, respond gives an open
+    // prompt the keyboard (and nothing when none is open).
+    void tray_command(TrayCommand command);
     // The settings root this app was started with (Task 3 passes it on to
     // LanPilot.exe --connection tls); empty = %LOCALAPPDATA%\LanPilot.
     [[nodiscard]] const std::wstring& data_root() const;

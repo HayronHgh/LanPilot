@@ -39,6 +39,12 @@ public:
     // False when this session is not allowed, another tray already holds
     // Local\LanPilot.Tray, or the client could not start.
     [[nodiscard]] bool running() const;
+    // Task 7, the keyboard route (the app's tray menu item 回應連線要求,
+    // shown while prompt_open()): the no-activate prompt never takes the
+    // keyboard by itself, so this gives it the keyboard on 拒絕 / 取消,
+    // never on 接受. False when no prompt is open (or it could not take it).
+    [[nodiscard]] bool prompt_open() const;
+    bool respond_to_prompt();
 
 private:
     struct Impl;
@@ -51,9 +57,11 @@ private:
 [[nodiscard]] std::wstring host_tray_startup_command(std::wstring_view executable,
                                                     const std::filesystem::path& data_root);
 
-// Window classes of the consent prompt and the "being controlled" bar.
+// Window classes of the consent prompt, the "being controlled" bar and the
+// tray's message-only window.
 inline constexpr wchar_t host_tray_prompt_class[] = L"LanPilot.ConsentPrompt.v1";
 inline constexpr wchar_t host_tray_bar_class[] = L"LanPilot.ControlledBar.v1";
+inline constexpr wchar_t host_tray_message_class[] = L"LanPilot.TrayMessages.v1";
 // A press on the prompt counts only if it starts at least this long after
 // the prompt appeared (stray-click guard).
 inline constexpr unsigned long host_tray_prompt_arm_ms = 750;
@@ -96,4 +104,8 @@ POINT host_tray_fixture_point(HWND window, HostTrayTarget target);
 // Fixture builds only: the prompt window's WM_PAINT count, as a window
 // property the probe reads (an idle prompt repaints once per second).
 inline constexpr wchar_t host_tray_paint_count_property[] = L"LanPilot.Probe.PromptPaints";
+// Fixture builds only: a message (RegisterWindowMessageW) to the tray's
+// message window that runs respond_to_prompt, as the app's tray menu item
+// does; the result is 1 when a prompt took the keyboard, else 0.
+inline constexpr wchar_t host_tray_fixture_respond_message[] = L"LanPilot.Probe.RespondToPrompt";
 #endif
