@@ -331,12 +331,56 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     [IO.File]::AppendAllText($oldBootstrap,'# tampered')
     Reject {Invoke-LanPilotProgramUpdate $source $legacyInstall $legacyData}
     Copy-Item -LiteralPath (Join-Path $source 'Start-LanPilotBootstrap.ps1') -Destination $oldBootstrap -Force
+    # Task 6 fix I1: a bootstrap upgrade interrupted after its marker was
+    # rewritten (the journal and the previous file still there, a staged
+    # file left over) recovers at the next install: the previous files and
+    # their marker come back, the stale staging goes, and the upgrade runs again.
+    $bootstrapDir=Join-Path $legacyInstall 'bootstrap'
+    $interrupted=[Guid]::NewGuid().ToString('N')
+    $previousBootstrap=$oldBootstrap+'.old-'+$interrupted
+    [IO.File]::WriteAllText($previousBootstrap,([IO.File]::ReadAllText($oldBootstrap)+"`r`n# the bootstrap before the interrupted upgrade"))
+    $current=(Get-Content -Raw -LiteralPath $marker|ConvertFrom-Json).files
+    $from=[ordered]@{}
+    foreach($name in @('LanPilot.exe','Start-LanPilotBootstrap.ps1','ProductInstall.psm1','TrustMaintenance.psm1','Uninstall-DesktopPreview.ps1')){$from[$name]=[string]$current.$name}
+    $from['Start-LanPilotBootstrap.ps1']=Get-LanPilotInstallFileHash $previousBootstrap
+    [IO.File]::WriteAllText((Join-Path $bootstrapDir 'bootstrap-upgrade.json'),([ordered]@{schema=1;id=$interrupted;from=$from}|ConvertTo-Json -Depth 4))
+    $staleStaging=$oldBootstrap+'.'+$interrupted+'.new'
+    [IO.File]::WriteAllText($staleStaging,'staged by the interrupted upgrade')
+    $recovered=Invoke-LanPilotProgramUpdate $source $legacyInstall $legacyData
+    Check ($recovered.Status -cin @('updated','unchanged')) ('Interrupted bootstrap upgrade did not recover: '+$recovered.Status)
+    Same-Hash $oldBootstrap (Get-LanPilotInstallFileHash (Join-Path $source 'Start-LanPilotBootstrap.ps1'))
+    Check (-not (Test-Path -LiteralPath (Join-Path $bootstrapDir 'bootstrap-upgrade.json'))) 'The bootstrap upgrade journal was left'
+    Check (-not (Test-Path -LiteralPath $staleStaging) -and -not (Test-Path -LiteralPath $previousBootstrap)) 'Interrupted bootstrap upgrade files were left'
+    $check=Invoke-LanPilotBoundedProcess (Join-Path $legacyInstall 'LanPilot.exe') @('--check-startup','--data-root',$legacyData) 30
+    Check ($check.ExitCode -eq 0) ('Recovered installation does not start: '+$check.ExitCode)
 
     # R6.5 and the Run key: temporary folders and a temporary HKCU key, never
     # the real desktop, Start menu or Run key.
     $desk=Join-Path $root 'desktop';$menu=Join-Path $root 'start menu programs'
     $null=New-Item -ItemType Directory -Path $desk,$menu
     $runKey=$testKey+'\Run'
+    # Task 6 fix M6: only shortcuts this installation owns (the uninstall's
+    # rule) are replaced or removed: an earlier preview entry of this install
+    # goes; another installation's LanPilot.lnk and a user's own link to a
+    # file inside this install stay untouched.
+    $systemPowerShell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $previewLink=$shell.CreateShortcut((Join-Path $menu 'LanPilot (TLS).lnk'))
+    $previewLink.TargetPath=$systemPowerShell
+    $previewLink.Arguments='-NoProfile -File "'+(Join-Path $legacyInstall 'Start-LanPilotTls.ps1')+'"'
+    $previewLink.Save()
+    $userLink=$shell.CreateShortcut((Join-Path $menu 'Viewer helper.lnk'))
+    $userLink.TargetPath=Join-Path $legacyInstall 'runtime\rwn-viewer.exe'
+    $userLink.Save()
+    $otherInstall=Join-Path $root 'other install\LanPilot'
+    $foreign=$shell.CreateShortcut((Join-Path $desk 'LanPilot.lnk'))
+    $foreign.TargetPath=Join-Path $otherInstall 'LanPilot.exe'
+    $foreign.Save()
+    $foreignBytes=[Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $desk 'LanPilot.lnk')))
+    Set-LanPilotEntryPoints -InstallRoot $legacyInstall -DataRoot $legacyData -DesktopDirectory $desk -StartMenuDirectory $menu -RunKey $runKey -WarningAction SilentlyContinue
+    Check (-not (Test-Path -LiteralPath (Join-Path $menu 'LanPilot (TLS).lnk'))) 'An earlier entry of this installation was kept'
+    Check (Test-Path -LiteralPath (Join-Path $menu 'Viewer helper.lnk')) 'A shortcut this installation does not own was removed'
+    Check ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $desk 'LanPilot.lnk'))) -ceq $foreignBytes) 'Another installation''s shortcut was overwritten'
+    Remove-Item -LiteralPath (Join-Path $menu 'Viewer helper.lnk'),(Join-Path $desk 'LanPilot.lnk')
     foreach($pass in 1,2){
         Set-LanPilotEntryPoints -InstallRoot $legacyInstall -DataRoot $legacyData -DesktopDirectory $desk -StartMenuDirectory $menu -RunKey $runKey
     }
@@ -345,8 +389,10 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     Check ((Lnk-Count $desk $legacyInstall) -eq 1 -and (Test-Path -LiteralPath (Join-Path $desk 'LanPilot.lnk'))) 'Desktop shortcut missing'
     $link=$shell.CreateShortcut((Join-Path $menu 'LanPilot.lnk'))
     Check ($link.Arguments -ceq ('--data-root "'+$legacyData+'"') -and $link.WorkingDirectory -ieq $legacyInstall) ('Start menu entry arguments: '+$link.Arguments)
+    # The fixture data root is not the default one, so sign-in starts the tray
+    # with it (as the app's own Run value does).
     $run=(Get-ItemProperty -LiteralPath $runKey -Name 'LanPilot').LanPilot
-    Check ($run -ceq ('"'+(Join-Path $legacyInstall 'LanPilot.exe')+'" --tray')) ('Run value: '+$run)
+    Check ($run -ceq ('"'+(Join-Path $legacyInstall 'LanPilot.exe')+'" --tray --data-root "'+$legacyData+'"')) ('Run value: '+$run)
 
     # R6.3: the upgrade cleanup removes only the preview windows_host slot,
     # through the real native command and the slot's own records.
@@ -414,6 +460,29 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     Reject {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept}
     Check ($elevations.Count -eq 1) 'A changed agent was elevated'
     [IO.File]::WriteAllBytes($agent,$agentBytes)
+    # Task 6 fix I2(c): nor is one whose runtime folder holds a file the
+    # inventory does not list (a DLL it would load beside itself).
+    $planted=Join-Path $legacyInstall 'runtime\version.dll'
+    [IO.File]::WriteAllText($planted,'planted')
+    Reject {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept}
+    Check ($elevations.Count -eq 1 -and (Test-Path -LiteralPath $legacyInstall)) 'A runtime with an unlisted file was elevated'
+    Remove-Item -LiteralPath $planted
+    # Task 6 fix M4: the pinned file is the one asked for: a handle whose final
+    # path is another (here through a junction) is refused.
+    $pinReal=Join-Path $root 'pin target';$null=New-Item -ItemType Directory -Path $pinReal
+    [IO.File]::WriteAllText((Join-Path $pinReal 'agent.bin'),'pinned')
+    $pinLinked=Join-Path $root 'pin linked'
+    $null=New-Item -ItemType Junction -Path $pinLinked -Target $pinReal
+    $productModule=Get-Module ProductInstall
+    try {
+        $opened=& $productModule {param($Path) Open-LanPilotPinnedFile $Path} (Join-Path $pinReal 'agent.bin')
+        try {
+            $denied=$false
+            try {[IO.File]::Open((Join-Path $pinReal 'agent.bin'),'Open','ReadWrite','ReadWrite').Dispose()} catch {$denied=$true}
+            Check $denied 'The pinned file can still be written'
+        } finally {$opened.Dispose()}
+        Reject {(& $productModule {param($Path) Open-LanPilotPinnedFile $Path} (Join-Path $pinLinked 'agent.bin')).Dispose()}
+    } finally {[IO.Directory]::Delete($pinLinked)}
     $elevations.Clear()
     $result=Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept
     Check ($elevations.Count -eq 1 -and $elevations[0] -ceq '--uninstall-service') ('Service removal elevations: '+($elevations -join ','))

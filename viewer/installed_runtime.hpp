@@ -10,9 +10,11 @@
 // the unelevated caller has (a) opened it share-read only, so neither the
 // file nor any directory above it can be replaced or renamed while it is
 // open, (b) checked its SHA-256 against the runtime hash inventory
-// ProductInstall recorded (<data>\maintenance\program-transaction.json), then
-// (c) started it with ShellExecuteExW "runas", and (d) kept the handle open
-// until the elevated process ended. Plan 1's --install-service then copies
+// ProductInstall recorded (<data>\maintenance\program-transaction.json) and
+// found nothing in the runtime folder that inventory does not list (fix
+// I2(c): no DLL it would load from beside itself), then (c) started it
+// with ShellExecuteExW "runas", and (d) kept the handle open until the
+// elevated process ended. Plan 1's --install-service then copies
 // its own image into the protected %ProgramFiles%\LanPilot\host. A
 // development build outside an installed runtime elevates nothing.
 #include <windows.h>

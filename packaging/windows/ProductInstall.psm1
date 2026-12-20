@@ -193,17 +193,7 @@ public sealed class LanPilotInstallOperationLease : IDisposable {
     try {
         # An unpackaged child may still inherit development-host MSIX storage
         # redirection. Validate the actual open handle before program mutation.
-        if(-not ('LanPilotProgramInstallContext' -as [type])){
-            Add-Type -TypeDefinition @'
-using System.Text;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class LanPilotProgramInstallContext {
- [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
- public static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, uint count, uint flags);
-}
-'@
-        }
+        Initialize-LanPilotFinalPath
         $physical=[Text.StringBuilder]::new(32768)
         $length=[LanPilotProgramInstallContext]::GetFinalPathNameByHandle($lock.SafeFileHandle,$physical,32768,0)
         if(-not $length -or $length -ge 32768 -or
@@ -214,6 +204,39 @@ public static class LanPilotProgramInstallContext {
         return $operation
     } catch {$lock.Dispose();throw}
     } catch {if($lock){$lock.Dispose()};$operation.Dispose();throw}
+}
+
+function Initialize-LanPilotFinalPath {
+    if(-not ('LanPilotProgramInstallContext' -as [type])){
+        Add-Type -TypeDefinition @'
+using System.Text;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class LanPilotProgramInstallContext {
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+ public static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, uint count, uint flags);
+}
+'@
+    }
+}
+
+function Open-LanPilotPinnedFile([string]$Path) {
+    # Task 6 fix M4: $Path opened for reading, sharing read only (nobody can
+    # write, delete or rename it, or a folder above it, while it is open),
+    # and only when the handle's final path is $Path itself: a link or a
+    # redirection swapped in after the caller's checks is refused.
+    Initialize-LanPilotFinalPath
+    $full=[IO.Path]::GetFullPath($Path)
+    $pin=[IO.File]::Open($full,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try {
+        $physical=[Text.StringBuilder]::new(32768)
+        $length=[LanPilotProgramInstallContext]::GetFinalPathNameByHandle($pin.SafeFileHandle,$physical,32768,0)
+        if(-not $length -or $length -ge 32768 -or
+           -not $physical.ToString().Equals(('\\?\'+$full),[StringComparison]::OrdinalIgnoreCase)){
+            throw 'The file is not the one LanPilot installed.'
+        }
+        return $pin
+    } catch {$pin.Dispose();throw}
 }
 
 function Get-LanPilotBootstrapFiles {
@@ -241,9 +264,22 @@ function Get-LanPilotBootstrapTarget([string]$Name,$Paths) {
 }
 
 function Repair-LanPilotBootstrapUpgrade($Paths) {
-    # An upgrade interrupted between its renames: put the verified previous
-    # files back (each was kept as <name>.old-<id>), then forget the upgrade.
+    # An upgrade interrupted between its renames, or after it rewrote the
+    # marker (Task 6 fix I1): put the verified previous files back (each was
+    # kept as <name>.old-<id>), then the marker that names them (the journal's
+    # `from` hashes), then forget the upgrade. Rolling back, never forward:
+    # the next install upgrades again from a known state. Staged copies an
+    # interrupted upgrade (or first install) left behind go too.
     $directory=Assert-LanPilotMaintenancePath (Join-Path $Paths.Install 'bootstrap')
+    foreach($name in Get-LanPilotBootstrapFiles){
+        $target=Get-LanPilotBootstrapTarget $name $Paths
+        $folder=[IO.Path]::GetDirectoryName($target)
+        if(-not (Test-Path -LiteralPath $folder -PathType Container)){continue}
+        $pattern='^'+[regex]::Escape([IO.Path]::GetFileName($target))+'\.[0-9a-f]{32}\.new$'
+        foreach($stale in @(Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction Stop|Where-Object {$_.Name -cmatch $pattern})){
+            Remove-Item -LiteralPath (Assert-LanPilotMaintenancePath $stale.FullName) -Force
+        }
+    }
     $journal=Join-Path $directory 'bootstrap-upgrade.json'
     if(-not (Test-Path -LiteralPath $journal -PathType Leaf)){return}
     if((Get-Item -LiteralPath $journal).Length -gt 8192){throw 'Bootstrap upgrade journal exceeds bound.'}
@@ -253,11 +289,16 @@ function Repair-LanPilotBootstrapUpgrade($Paths) {
        @(Compare-Object @(Get-LanPilotBootstrapFiles) @($state.from.PSObject.Properties.Name)).Count){
         throw 'Untrusted bootstrap upgrade journal.'
     }
+    $from=[ordered]@{}
+    foreach($name in Get-LanPilotBootstrapFiles){
+        $hash=[string]$state.from.$name
+        if($hash -cnotmatch '^[0-9a-f]{64}$'){throw 'Untrusted bootstrap upgrade journal.'}
+        $from[$name]=$hash
+    }
     foreach($name in Get-LanPilotBootstrapFiles){
         $file=Assert-LanPilotMaintenancePath (Get-LanPilotBootstrapTarget $name $Paths)
         $old=$file+'.old-'+$state.id
-        $hash=[string]$state.from.$name
-        if($hash -cnotmatch '^[0-9a-f]{64}$'){throw 'Untrusted bootstrap upgrade journal.'}
+        $hash=$from[$name]
         if(Test-Path -LiteralPath $old -PathType Leaf){
             if((Get-LanPilotInstallFileHash $old) -cne $hash){throw 'Stable bootstrap integrity check failed.'}
             if(Test-Path -LiteralPath $file){
@@ -267,6 +308,11 @@ function Repair-LanPilotBootstrapUpgrade($Paths) {
             }
             [IO.File]::Move($old,$file)
         }
+    }
+    # The marker may already name the new files; it names the restored ones.
+    $marker=Join-Path $directory 'bootstrap-state.json'
+    if(Test-Path -LiteralPath $marker -PathType Leaf){
+        Save-LanPilotMaintenanceState $marker ([ordered]@{schema=1;runtimeSchema=2;files=$from})
     }
     Remove-Item -LiteralPath $journal -Force
 }
@@ -622,12 +668,31 @@ function Get-LanPilotEntryArguments([string]$InstallRoot,[string]$DataRoot,[stri
     return $arguments
 }
 
+function Test-LanPilotOwnedShortcut([string]$Path,[string]$Install) {
+    # A shortcut this installation made: it starts <install>\LanPilot.exe, or
+    # (an earlier preview) the system PowerShell with one of its start scripts.
+    # The uninstall and Set-LanPilotEntryPoints remove or replace only these.
+    if((Get-Item -LiteralPath $Path -Force).Length -gt 65536){return $false}
+    $link=(New-Object -ComObject WScript.Shell).CreateShortcut($Path)
+    if($link.TargetPath -ieq (Join-Path $Install 'LanPilot.exe')){return $true}
+    $systemHost=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if($link.TargetPath -ieq $systemHost){
+        foreach($name in @('Start-LanPilot.ps1','Start-LanPilotTls.ps1','Start-DesktopPreview.ps1')){
+            if($link.Arguments.Contains(('"'+(Join-Path $Install $name)+'"'))){return $true}
+        }
+    }
+    return $false
+}
+
 function Set-LanPilotEntryPoints {
     # One entry point (Plan 2 Global Constraint): the desktop shortcut and the
     # single Start menu entry open <install>\LanPilot.exe; sign-in starts it
-    # in the tray (Run value exactly "<install>\LanPilot.exe" --tray, as the
-    # app itself writes it). The callers pass the real folders and key; the
-    # workflow test passes temporary ones.
+    # in the tray (Run value "<install>\LanPilot.exe" --tray, plus
+    # --data-root "<root>" for a data root other than the default, as the app
+    # itself writes it). Only shortcuts this installation owns are replaced
+    # or removed (Task 6 fix M6): another installation's LanPilot.lnk stays,
+    # with a warning. The callers pass the real folders and key; the workflow
+    # test passes temporary ones.
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$InstallRoot,
           [Parameter(Mandatory)][string]$DataRoot,
@@ -643,15 +708,17 @@ function Set-LanPilotEntryPoints {
     foreach($folder in @($DesktopDirectory,$StartMenuDirectory)){
         $directory=Assert-LanPilotMaintenancePath $folder
         $null=New-Item -ItemType Directory -Path $directory -Force
-        # Exactly one entry: earlier LanPilot links to this installation go.
+        # Exactly one entry: earlier entries of this installation go.
         foreach($link in @(Get-ChildItem -LiteralPath $directory -Filter '*.lnk' -File -Force -ErrorAction SilentlyContinue)){
             if($link.Name -ieq 'LanPilot.lnk'){continue}
-            $target=[string]$shell.CreateShortcut($link.FullName).TargetPath
-            if($target -and $target.StartsWith($install+'\',[StringComparison]::OrdinalIgnoreCase)){
-                Remove-Item -LiteralPath $link.FullName -Force
-            }
+            if(Test-LanPilotOwnedShortcut $link.FullName $install){Remove-Item -LiteralPath $link.FullName -Force}
         }
-        $shortcut=$shell.CreateShortcut((Join-Path $directory 'LanPilot.lnk'))
+        $path=Join-Path $directory 'LanPilot.lnk'
+        if((Test-Path -LiteralPath $path) -and -not (Test-LanPilotOwnedShortcut $path $install)){
+            Write-Warning 'A LanPilot shortcut of another installation was left in place.'
+            continue
+        }
+        $shortcut=$shell.CreateShortcut($path)
         $shortcut.TargetPath=$launcher
         $shortcut.Arguments=$arguments
         $shortcut.WorkingDirectory=$install
@@ -659,8 +726,9 @@ function Set-LanPilotEntryPoints {
         $shortcut.IconLocation=$launcher
         $shortcut.Save()
     }
+    $tray=('"'+$launcher+'" --tray '+(Get-LanPilotEntryArguments $install $DataRoot '')).TrimEnd()
     $null=New-Item -Path $RunKey -Force
-    $null=New-ItemProperty -Path $RunKey -Name 'LanPilot' -Value ('"'+$launcher+'" --tray') -PropertyType String -Force
+    $null=New-ItemProperty -Path $RunKey -Name 'LanPilot' -Value $tray -PropertyType String -Force
 }
 
 function Remove-LanPilotPreviewHost {
@@ -681,7 +749,7 @@ function Remove-LanPilotPreviewHost {
     if($result.ExitCode -eq 0 -and $status.Success -and $status.Groups[1].Value -cin @('absent','removed')){
         return $status.Groups[1].Value
     }
-    throw 'The preview host settings could not be removed. They were left in place.'
+    throw 'The preview host settings could not be fully removed. Their records were kept, so a later update can try again.'
 }
 
 function Test-LanPilotHostService {
@@ -726,15 +794,7 @@ function Invoke-LanPilotUninstall {
             if(-not (Test-Path -LiteralPath $shortcutPath)){continue}
             $null=Assert-LanPilotMaintenancePath $shortcutPath
             if((Get-Item -LiteralPath $shortcutPath).Length -gt 65536){throw 'Shortcut exceeds removal bound.'}
-            $link=(New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
-            $owned=$link.TargetPath -ieq $launcher
-            $systemHost=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            if($link.TargetPath -ieq $systemHost){
-                foreach($name in @('Start-LanPilot.ps1','Start-LanPilotTls.ps1','Start-DesktopPreview.ps1')){
-                    if($link.Arguments.Contains(('"'+(Join-Path $install $name)+'"'))){$owned=$true}
-                }
-            }
-            if(-not $owned){throw 'LanPilot shortcut points to another installation; no bindings were removed.'}
+            if(-not (Test-LanPilotOwnedShortcut $shortcutPath $install)){throw 'LanPilot shortcut points to another installation; no bindings were removed.'}
             $bindings.Shortcuts[$shortcutPath]=[IO.File]::ReadAllBytes($shortcutPath)
         }
         $bindings.Task=Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
@@ -806,9 +866,19 @@ function Invoke-LanPilotUninstall {
         $expected=if($null -ne $inventory){[string]$inventory.'rwn-desktop-agent.exe'}else{''}
         if($expected -cnotmatch '^[0-9a-f]{64}$'){throw 'The installed host agent cannot be verified. The host service and LanPilot were not removed.'}
         $agent=Assert-LanPilotMaintenancePath (Join-Path $paths.Runtime 'rwn-desktop-agent.exe')
-        # Share-read only: the verified bytes are the ones that run elevated.
-        $pin=[IO.File]::Open($agent,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        # Share-read only, and the file asked for (fix M4): the verified bytes
+        # are the ones that run elevated.
+        try {$pin=Open-LanPilotPinnedFile $agent}
+        catch {throw 'The installed host agent cannot be verified. The host service and LanPilot were not removed.'}
         try {
+            # Fix I2(c): the runtime folder holds only what the inventory lists,
+            # so nothing else (a DLL it would load beside itself) runs elevated.
+            $listed=@($inventory.PSObject.Properties.Name)
+            foreach($entry in @(Get-ChildItem -LiteralPath $paths.Runtime -Force -ErrorAction Stop)){
+                if($entry.PSIsContainer -or $listed -notcontains $entry.Name){
+                    throw 'The installed runtime holds files LanPilot did not install. The host service and LanPilot were not removed.'
+                }
+            }
             $sha=[Security.Cryptography.SHA256]::Create()
             try {$actual=([BitConverter]::ToString($sha.ComputeHash($pin))).Replace('-','').ToLowerInvariant()}
             finally {$sha.Dispose()}

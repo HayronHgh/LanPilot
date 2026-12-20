@@ -59,7 +59,13 @@ try {
     Write-Output 'setup_install=PASS'
     exit 0
 }catch {
-    Write-Output ('Setup could not finish: '+$_.Exception.Message)
+    $message=[string]$_.Exception.Message
+    Write-Output ('Setup could not finish: '+$message)
+    # Task 6 fix M3: a path-free reason code setup reads to choose its words.
+    $reason=if($message -match 'Close LanPilot before'){'app_running'}
+        elseif($message -match 'integrity check failed|hash mismatch|Unexpected setup package member|Incomplete setup'){'integrity'}
+        else{'other'}
+    Write-Output ('setup_reason='+$reason)
     Write-Output 'Close an active LanPilot connection before retrying. Existing trust checks remain enabled.'
     exit 1
 }finally{foreach($lock in $locks){$lock.Dispose()}}

@@ -953,9 +953,9 @@ int run_app_instance(const AppNames& names, const AppLaunch& launch) {
             const auto production = production_app_names();
             std::optional<EmbeddedHostTray> consent;
             if (names.mutex == production.mutex && names.window_class == production.window_class)
-                consent.emplace([&app](const bool controlled, const std::wstring_view name) {
-                    app.set_controlled(controlled, name);
-                });
+                consent.emplace(
+                    [&app](const bool controlled, const std::wstring_view name) { app.set_controlled(controlled, name); },
+                    std::filesystem::path(launch.data_root));
             if (!start_hidden) app.activate();
             MSG message{};
             while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -1222,15 +1222,21 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
 
     // R3.5 / Review Focus 4: the Mac row, its error state and its ⋯.
     expect(tab.rows().mine.size() == 3 && tab.rows().mine[2].state == DeviceRow::State::paired &&
-               tab.rows().mine[2].more && tab.rows().mine[2].name == text(Str::device_mac),
-           "the Mac row is paired, named and has its more button");
+               !tab.rows().mine[2].more && !tab.more_buttons()[2] &&
+               tab.rows().mine[2].name == text(Str::device_mac),
+           "the Mac row is paired and named; its ⋯ 診斷 waits for an error (fix M1)");
     auto buttons = tab.row_buttons();
     expect(buttons.size() == 5, "one action button per row");
     if (buttons.size() != 5) return;
     click(buttons[2]);  // no LanPilot.exe next to a development build
     expect(tab.failed(std::string(mac_device_key)) && tab.rows().mine[2].state == DeviceRow::State::error,
            "a Mac connect that fails shows the error state on its row");
-    expect(shows(tab.more_buttons()[2]), "the failed Mac row keeps its more button (diagnostics)");
+    expect(tab.rows().mine[2].more && tab.more_buttons()[2] && shows(tab.more_buttons()[2]),
+           "the failed Mac row shows its more button (diagnostics)");
+    // Its ⋯ joining the row rebuilt the row buttons (same order, focus kept).
+    buttons = tab.row_buttons();
+    expect(buttons.size() == 5, "still one action button per row");
+    if (buttons.size() != 5) return;
     // I1: a row button's accessible name is its action, device and status.
     const auto status_of = [](const DeviceRow::State state) {
         return std::wstring(rwn::ui::text(Str::status_separator)) +
@@ -2438,20 +2444,19 @@ int check_app_layout() {
                 item = GetNextDlgTabItem(window, item, FALSE);
                 if (item == first || stops > 32) break;
             }
-            // 2 tabs; 連線 ×2; the Mac's ⋯ and 連線; 配對 ×2; ＋ 用位址新增.
-            expect(stops == 9, "tabs, row buttons and the add button are tab stops");
+            // 2 tabs; 連線 ×2; the Mac's 連線 (its ⋯ only in an error, fix M1); 配對 ×2;
+            // ＋ 用位址新增.
+            expect(stops == 8, "tabs, row buttons and the add button are tab stops");
             const auto connect_name = std::wstring(rwn::ui::text(Str::tab_connect));
-            expect(stop_names.size() == 9 && stop_names[0] == rwn::ui::format(Str::tab_selected, connect_name) &&
+            expect(stop_names.size() == 8 && stop_names[0] == rwn::ui::format(Str::tab_selected, connect_name) &&
                        stop_names[1] == rwn::ui::text(Str::tab_this),
                    "the selected tab says so in its accessible name");
             const auto mac_status = std::wstring(rwn::ui::text(Str::status_separator)) +
                                     std::wstring(rwn::ui::text(Str::status_paired));
-            expect(stop_names.size() == 9 &&
-                       stop_names[4] == std::wstring(rwn::ui::text(Str::row_more_name)) + L" " +
+            expect(stop_names.size() == 8 &&
+                       stop_names[4] == std::wstring(rwn::ui::text(Str::connect)) + L" " +
                                        std::wstring(rwn::ui::text(Str::device_mac)) + mac_status &&
-                       stop_names[5] == std::wstring(rwn::ui::text(Str::connect)) + L" " +
-                                       std::wstring(rwn::ui::text(Str::device_mac)) + mac_status &&
-                       stop_names[8] == rwn::ui::text(Str::add_by_address),
+                       stop_names[7] == rwn::ui::text(Str::add_by_address),
                    "row buttons are named after their action, device and status");
             app.show_tab(Tab::this_pc);
             expect(app.tab() == Tab::this_pc, "show_tab switches tabs");
@@ -2579,7 +2584,7 @@ int check_app_mac_connect(const std::wstring& launcher, const std::wstring& data
         auto& tab = app.connect_tab();
         app.set_devices(merge_device_lists({}, mac_profile_present(data_root), {}));
         const auto& mine = tab.rows().mine;
-        if (mine.size() != 1 || !mine[0].more || tab.row_buttons().size() != 1) {
+        if (mine.size() != 1 || mine[0].more || tab.row_buttons().size() != 1) {
             std::printf("app_mac_connect=FAIL reason=no_mac_row\n");
         } else {
             const auto wait = [&tab] {

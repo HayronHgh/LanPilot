@@ -336,8 +336,11 @@ std::optional<std::string> runtime_inventory_hash(const std::string_view journal
     return std::nullopt;
 }
 
-std::optional<std::string> installed_runtime_hash(const fs::path& data_root, const fs::path& install_root,
-                                                  const std::wstring_view file) {
+namespace {
+
+// <data_root>\maintenance\program-transaction.json, at most 8 KiB, with no
+// link on the way; nullopt when it cannot be read.
+std::optional<std::string> read_runtime_journal(const fs::path& data_root) {
     const auto path = data_root / L"maintenance" / L"program-transaction.json";
     if (!unlinked_path(path)) return std::nullopt;
     const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -353,7 +356,40 @@ std::optional<std::string> installed_runtime_hash(const fs::path& data_root, con
     }
     CloseHandle(handle);
     if (bytes.empty()) return std::nullopt;
-    return runtime_inventory_hash(bytes, install_root, file);
+    return bytes;
+}
+
+// Task 6 fix I2(c): the runtime folder holds only files its inventory
+// lists: no folder, link or other file (a DLL the agent would load from
+// beside itself) that ProductInstall did not put there.
+bool runtime_holds_only_inventory(const fs::path& runtime, const std::string_view journal,
+                                  const fs::path& install_root) {
+    WIN32_FIND_DATAW found{};
+    const HANDLE search = FindFirstFileExW((runtime / L"*").c_str(), FindExInfoBasic, &found, FindExSearchNameMatch,
+                                          nullptr, 0);
+    if (search == INVALID_HANDLE_VALUE) return false;
+    bool only = true;
+    std::size_t seen = 0;
+    do {
+        const std::wstring_view name(found.cFileName);
+        if (name == L"." || name == L"..") continue;
+        if (++seen > program_files.size() ||
+            (found.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+            !runtime_inventory_hash(journal, install_root, name))
+            only = false;
+    } while (only && FindNextFileW(search, &found));
+    const bool complete = !only || GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(search);
+    return only && complete;
+}
+
+}  // namespace
+
+std::optional<std::string> installed_runtime_hash(const fs::path& data_root, const fs::path& install_root,
+                                                  const std::wstring_view file) {
+    const auto bytes = read_runtime_journal(data_root);
+    if (!bytes) return std::nullopt;
+    return runtime_inventory_hash(*bytes, install_root, file);
 }
 
 std::optional<std::string> sha256_of(const HANDLE file) {
@@ -461,7 +497,9 @@ InstallResult run_verified_agent(const fs::path& install_root, const fs::path& d
     if (!launch || install_root.empty() || data_root.empty()) return InstallResult::unavailable;
     const auto agent = install_root / L"runtime" / host_agent_file;
     if (!unlinked_path(agent)) return InstallResult::unavailable;
-    const auto expected = installed_runtime_hash(data_root, install_root, host_agent_file);
+    const auto journal = read_runtime_journal(data_root);
+    if (!journal) return InstallResult::unavailable;
+    const auto expected = runtime_inventory_hash(*journal, install_root, host_agent_file);
     if (!expected) return InstallResult::unavailable;
     // (a) Share-read only: nobody can write, delete or rename it, or rename
     // a directory above it, while this handle is open.
@@ -477,7 +515,10 @@ InstallResult run_verified_agent(const fs::path& install_root, const fs::path& d
                            same_text(std::wstring_view(final_path.data(), length), LR"(\\?\)" + agent.wstring());
     if (same_file && GetFileInformationByHandle(pinned, &info) &&
         (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
-        unlinked_path(agent)) {
+        unlinked_path(agent) &&
+        // Fix I2(c), checked while pinned (the runtime folder cannot be
+        // renamed now): it holds only what the inventory lists.
+        runtime_holds_only_inventory(agent.parent_path(), *journal, install_root)) {
         // (b) The bytes that will run are the ones the inventory recorded.
         if (const auto actual = sha256_of(pinned); actual && *actual == *expected) {
             // (c) One elevation; (d) the pin lasts until it has ended.

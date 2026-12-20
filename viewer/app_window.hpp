@@ -32,7 +32,7 @@ struct DeviceRow {
     // paired: a paired device whose presence is not discovered (the Mac).
     enum class State { online, offline, error, nearby, paired } state{State::offline};
     std::wstring action;
-    bool more{};  // a "⋯" button before the action (the Mac row's 診斷)
+    bool more{};  // a "⋯" button before the action (the failed Mac row's 診斷)
 
     friend bool operator==(const DeviceRow&, const DeviceRow&) = default;
 };

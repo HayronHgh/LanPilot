@@ -78,6 +78,22 @@ try {
     $changed=Host-Option 'on' 'installed'
     Check ($changed -ceq 'setup_host_option=unverified installed=1 elevations=0') ('A changed agent was elevated: '+$changed)
     [IO.File]::WriteAllText($agentFile,'fixture:rwn-desktop-agent.exe')
+    # Task 6 fix I2(c): a runtime folder holding anything the inventory does not
+    # list (a DLL the agent would load, a folder) is never elevated.
+    foreach($plant in @('version.dll','nested')){
+        $planted=Join-Path $hostInstall ('runtime\'+$plant)
+        if($plant -eq 'nested'){$null=New-Item -ItemType Directory -Path $planted}else{[IO.File]::WriteAllText($planted,'planted')}
+        $extra=Host-Option 'on' 'installed'
+        Check ($extra -ceq 'setup_host_option=unverified installed=1 elevations=0') ('A runtime with an unlisted '+$plant+' was elevated: '+$extra)
+        Remove-Item -LiteralPath $planted -Recurse -Force
+    }
+    $clean=Host-Option 'on' 'installed'
+    Check ($clean -ceq 'setup_host_option=installed installed=1 elevations=1 file=runtime-agent parameters=--install-service pinned=1') ('Clean runtime: '+$clean)
+    # Task 6 fix M7: an installed LanPilotHost (faked here) pre-ticks the option.
+    foreach($case in @(@('present','setup_host_default=1'),@('absent','setup_host_default=0'))){
+        $default=Invoke-LanPilotBoundedProcess $Setup @('--check-host-default',$case[0]) 30
+        Check ($default.ExitCode -eq 0 -and $default.Output.Trim() -ceq $case[1]) ('Host option default ('+$case[0]+'): '+$default.Output)
+    }
     Write-HostJournal 'prepared'
     $pending=Host-Option 'on' 'installed'
     Check ($pending -ceq 'setup_host_option=unverified installed=1 elevations=0') ('An uncommitted runtime was elevated: '+$pending)
@@ -123,6 +139,8 @@ try {
         $result=Invoke-LanPilotBoundedProcess $hostExe @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $dir 'driver.ps1'),'verify') 20
         Check (($result.ExitCode -eq 0) -eq ($scenario -eq 'valid')) ('Wrong package validation: '+$scenario)
         Check (-not (Test-Path -LiteralPath (Join-Path $dir 'escape.txt'))) 'Archive path escaped payload'
+        # Task 6 fix M3: a damaged package is reported as an integrity failure.
+        if($scenario -eq 'tamper'){Check ($result.Output -match '(?m)^setup_reason=integrity\r?$') ('Tampered package reason: '+$result.Output)}
     }
     # Exercise the real fixed driver's invocation with an inert installer fixture.
     # This does not run the production installer or touch Apps/tasks/desktop/state.
@@ -138,6 +156,27 @@ try {
     $result=Invoke-LanPilotBoundedProcess $hostExe @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $dir 'driver.ps1'),'install') 20
     Check ($result.ExitCode -eq 0) ('Fixed installer dispatch failed: '+$result.Error)
     Check ([IO.File]::ReadAllText((Join-Path $dir 'payload\called.txt')) -ceq '0.1.0') 'Package version not passed to installer'
+    # Task 6 fix M3: the driver names why an install failed with a path-free
+    # reason code setup reads (app still running, integrity, other).
+    foreach($case in @(@('running','Close LanPilot before updating. Its running connection was not stopped.','app_running'),
+                       @('integrity','Stable bootstrap integrity check failed.','integrity'),
+                       @('other','Some other failure.','other'))){
+        $failDir=Join-Path $root ('install-fails-'+$case[0]);$null=New-Item -ItemType Directory -Path $failDir
+        $failing=[Text.Encoding]::UTF8.GetBytes(('param([string]$ProductVersion) throw '''+$case[1]+''''))
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try{$failHash=([BitConverter]::ToString($sha.ComputeHash($failing))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
+        [IO.File]::WriteAllText((Join-Path $failDir 'driver.ps1'),("`$expected=@{'Install-DesktopPreview.ps1'='$failHash'}`r`n`$productVersion='0.1.0'`r`n"+$body),[Text.UTF8Encoding]::new($true))
+        $file=[IO.File]::Create((Join-Path $failDir 'payload.zip'))
+        $zip=[IO.Compression.ZipArchive]::new($file,[IO.Compression.ZipArchiveMode]::Create,$true)
+        try{$stream=$zip.CreateEntry('Install-DesktopPreview.ps1').Open();try{$stream.Write($failing,0,$failing.Length)}finally{$stream.Dispose()}}
+        finally{$zip.Dispose();$file.Dispose()}
+        $result=Invoke-LanPilotBoundedProcess $hostExe @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $failDir 'driver.ps1'),'install') 20
+        Check ($result.ExitCode -ne 0 -and $result.Output -match ('(?m)^setup_reason='+$case[2]+'\r?$')) ('Failure reason '+$case[0]+': '+$result.Output)
+    }
+    # ... and setup shows each with its own words; an integrity failure never
+    # offers to try again.
+    $result=Invoke-LanPilotBoundedProcess $Setup @('--check-failure-reasons') 30
+    Check ($result.ExitCode -eq 0 -and $result.Output.Contains('setup_failure=PASS reasons=3')) ('Setup failure texts: '+$result.Output)
     # Run the actual installer script across its transaction callback boundary.
     # The inert module performs no activation, file install, key access or UI.
     # Under StrictMode the receipt must not depend on callback-local variables.

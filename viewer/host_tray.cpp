@@ -31,6 +31,7 @@
 #include "ui/ui_kit.hpp"
 
 #include <oleacc.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <array>
@@ -684,13 +685,13 @@ void take_keyboard(const HWND window) {
     return launcher.wstring();
 }
 
-// R7.7: HKCU only, value exactly "<executable>" --tray: "<install>\LanPilot.exe"
-// when installed (Global Constraint "Startup"), else this executable. Failure
-// only means no start at sign-in, so it is not fatal.
-void register_startup() {
-    const auto executable = startup_executable();
-    if (executable.empty() || executable.find(L'"') != std::wstring::npos) return;
-    const auto value = L"\"" + executable + L"\" --tray";
+// R7.7: HKCU only, value host_tray_startup_command: "<install>\LanPilot.exe"
+// when installed (Global Constraint "Startup"), else this executable, with
+// --tray and a non-default data root (fix M6, as the installer writes it).
+// Failure only means no start at sign-in, so it is not fatal.
+void register_startup(const std::filesystem::path& data_root) {
+    const auto value = host_tray_startup_command(startup_executable(), data_root);
+    if (value.empty()) return;
     HKEY key{};
     if (RegCreateKeyExW(HKEY_CURRENT_USER, run_key_path, 0, nullptr, REG_OPTION_NON_VOLATILE,
                         KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
@@ -706,6 +707,11 @@ void register_startup() {
         static_cast<void>(RegSetValueExW(key, run_value_name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
                                          static_cast<DWORD>((value.size() + 1U) * sizeof(wchar_t))));
     RegCloseKey(key);
+}
+
+std::wstring_view trimmed_root(std::wstring_view root) {
+    while (root.size() > 3 && (root.back() == L'\\' || root.back() == L'/')) root.remove_suffix(1);
+    return root;
 }
 
 // No UI for SYSTEM, service accounts or session 0.
@@ -1604,7 +1610,7 @@ int run_tray(TrayOptions options) {
         CloseHandle(mutex);
         return 0;
     }
-    if (options.register_startup) register_startup();
+    if (options.register_startup) register_startup({});
     int result = 1;
     try {
         Tray tray(std::move(options));
@@ -1962,7 +1968,7 @@ struct EmbeddedHostTray::Impl {
     std::unique_ptr<Tray> tray;
 };
 
-EmbeddedHostTray::EmbeddedHostTray(SessionObserver observer) : impl_(std::make_unique<Impl>()) {
+EmbeddedHostTray::EmbeddedHostTray(SessionObserver observer, const std::filesystem::path& data_root) : impl_(std::make_unique<Impl>()) {
     if (!interactive_user()) return;
     DWORD session{};
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return;
@@ -1976,7 +1982,7 @@ EmbeddedHostTray::EmbeddedHostTray(SessionObserver observer) : impl_(std::make_u
         return;
     }
     impl_->mutex = mutex;
-    register_startup();
+    register_startup(data_root);
     try {
         auto tray = std::make_unique<Tray>(TrayOptions{.pipe_name = win::consent_pipe_name(session),
                                                        .mutex_name = tray_mutex_name,
@@ -2044,3 +2050,23 @@ POINT host_tray_fixture_point(const HWND window, const HostTrayTarget target) {
     return {};
 }
 #endif
+
+std::wstring host_tray_startup_command(const std::wstring_view executable, const std::filesystem::path& data_root) {
+    if (executable.empty() || executable.find(L'"') != std::wstring_view::npos) return {};
+    std::wstring value = L"\"" + std::wstring(executable) + L"\" --tray";
+    if (data_root.empty()) return value;
+    const auto root = std::wstring(trimmed_root(data_root.native()));
+    if (root.find(L'"') != std::wstring::npos) return {};
+    // The default %LOCALAPPDATA%\LanPilot needs no argument.
+    PWSTR known{};
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &known)) && known) {
+        const auto standard = (std::filesystem::path(known) / L"LanPilot").native();
+        CoTaskMemFree(known);
+        if (CompareStringOrdinal(root.c_str(), static_cast<int>(root.size()), standard.c_str(),
+                                 static_cast<int>(standard.size()), TRUE) == CSTR_EQUAL)
+            return value;
+    } else if (known) {
+        CoTaskMemFree(known);
+    }
+    return value + L" --data-root \"" + root + L"\"";
+}

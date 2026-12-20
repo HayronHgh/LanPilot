@@ -6,12 +6,14 @@
 // in session 0), once per session (Local\LanPilot.Tray), registers
 // HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LanPilot =
 // "<install>\LanPilot.exe" --tray (or "<this executable>" --tray outside an
-// installation), and connects to \\.\pipe\LanPilot.Consent.<own session id>.
+// installation; plus --data-root "<root>" for a non-default data root), and
+// connects to \\.\pipe\LanPilot.Consent.<own session id>.
 // It shows prompts only for a pipe served by rwn-desktop-agent.exe from its
 // own directory running as SYSTEM.
 #include <windows.h>
 
 #include <array>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -28,7 +30,9 @@
 class EmbeddedHostTray {
 public:
     using SessionObserver = std::function<void(bool controlled, std::wstring_view device_name)>;
-    explicit EmbeddedHostTray(SessionObserver observer);
+    // `data_root` is the app's (empty for the default); the Run value it
+    // writes carries it (host_tray_startup_command).
+    explicit EmbeddedHostTray(SessionObserver observer, const std::filesystem::path& data_root = {});
     ~EmbeddedHostTray();
     EmbeddedHostTray(const EmbeddedHostTray&) = delete;
     EmbeddedHostTray& operator=(const EmbeddedHostTray&) = delete;
@@ -40,6 +44,12 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// The HKCU Run value: "<executable>" --tray, and --data-root "<root>" when
+// `data_root` is given and is not the default %LOCALAPPDATA%\LanPilot (the
+// installer writes the same, fix M6). Empty when either path holds a quote.
+[[nodiscard]] std::wstring host_tray_startup_command(std::wstring_view executable,
+                                                    const std::filesystem::path& data_root);
 
 // Window classes of the consent prompt and the "being controlled" bar.
 inline constexpr wchar_t host_tray_prompt_class[] = L"LanPilot.ConsentPrompt.v1";

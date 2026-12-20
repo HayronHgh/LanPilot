@@ -2,7 +2,10 @@
 
 #include "installed_runtime.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
-#include "rwn/platform/windows/host_service.hpp"
+#include "rwn/core/enrollment_credentials.hpp"
+#include "rwn/core/enrollment_journal.hpp"
+#include "rwn/platform/windows/enrollment_identity.hpp"
+#include "rwn/platform/windows/enrollment_key.hpp"
 
 #include <windows.h>
 
@@ -27,6 +30,16 @@ namespace win = rwn::platform::windows;
 }  // namespace
 
 PreviewHostCleanup retire_preview_host(const fs::path& data_root) {
+    return retire_preview_host(data_root, [](core::enrollment::FileEnrollmentJournal& journal) {
+        const auto keys = win::enrollment_key_store(win::EnrollmentScope::user);
+        const auto identities = win::enrollment_identity_store(win::EnrollmentScope::user);
+        const auto verifier = win::enrollment_pairing_verifier();
+        return core::enrollment::CredentialInstaller::forget(journal, *keys, *identities, *verifier);
+    });
+}
+
+PreviewHostCleanup retire_preview_host(const fs::path& data_root, const ForgetPreviewRecords& forget) {
+    if (!forget) throw std::invalid_argument("forget");
     if (!data_root.is_absolute() || !unlinked_path(data_root))
         throw std::invalid_argument("data root");
     const auto slot = data_root / L"windows-lan-host";
@@ -53,10 +66,20 @@ PreviewHostCleanup retire_preview_host(const fs::path& data_root) {
     auto journal = !production.empty() && same_directory(data_root, production)
                        ? win::enrollment_journal(win::EnrollmentSlot::windows_host)
                        : win::enrollment_journal_fixture(slot, win::EnrollmentSlot::windows_host);
-    const bool all = win::detail::forget_host_pairing(std::move(journal), slot, win::EnrollmentScope::user);
+    // Fix M2: the certificates and keys first. Only when every one is gone do
+    // the records (the slot) go; otherwise they stay for a later attempt.
+    bool all = false;
+    try {
+        all = forget(*journal);
+    } catch (const std::exception&) {
+        all = false;
+    }
+    journal.reset();  // its lease ends before its directory goes
+    if (!all) return PreviewHostCleanup::incomplete;
     std::error_code error;
+    fs::remove_all(slot, error);
     const bool left = fs::exists(slot, error) || error;
-    return all && !left ? PreviewHostCleanup::removed : PreviewHostCleanup::incomplete;
+    return left ? PreviewHostCleanup::incomplete : PreviewHostCleanup::removed;
 }
 
 int run_retire_preview_host(const std::wstring& data_root) {

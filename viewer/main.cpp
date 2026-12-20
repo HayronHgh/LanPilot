@@ -3700,15 +3700,15 @@ int check_ui_kit() {
                     case Str::setup_host_detail: spec = {472, 13, FW_NORMAL, 3}; break;
                     case Str::setup_ready_install: case Str::setup_ready_update: case Str::setup_closing_app:
                     case Str::setup_app_running: case Str::setup_installing: case Str::setup_host_installing:
-                    case Str::setup_done: case Str::setup_failed: case Str::setup_start_failed:
+                    case Str::setup_done: case Str::setup_failed: case Str::setup_start_failed: case Str::setup_integrity_failed:
                         spec = {536, 16, FW_SEMIBOLD, 1}; break;
                     case Str::setup_ready_detail: case Str::setup_closing_app_detail: case Str::setup_app_running_detail:
                     case Str::setup_installing_detail: case Str::setup_host_installing_detail: case Str::setup_done_detail:
                     case Str::setup_host_done: case Str::setup_host_declined: case Str::setup_host_failed:
                     case Str::setup_host_unverified: case Str::setup_failed_detail: case Str::setup_start_failed_detail:
-                    case Str::setup_close_blocked: spec = {536, 13, FW_NORMAL, 3}; break;
+                    case Str::setup_close_blocked: case Str::setup_integrity_failed_detail: spec = {536, 13, FW_NORMAL, 3}; break;
                     case Str::setup_install_button: case Str::setup_update_button: case Str::setup_retry:
-                    case Str::setup_finish: case Str::setup_open: spec = {148, 16, FW_NORMAL, 1}; break;
+                    case Str::setup_finish: case Str::setup_close: case Str::setup_open: spec = {148, 16, FW_NORMAL, 1}; break;
                     case Str::setup_error_box: spec = {400, 14, FW_NORMAL, 4}; break;  // a MessageBox
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }

@@ -4,7 +4,9 @@
 // fixture lives in a new temporary folder; the elevation is a fake that only
 // records, so nothing is elevated, installed or registered.
 #include "installed_runtime.hpp"
+#include "host_tray.hpp"
 #include "preview_host_cleanup.hpp"
+#include "rwn/core/enrollment_journal.hpp"
 
 #include <windows.h>
 #include <aclapi.h>
@@ -239,6 +241,28 @@ void check_elevation(const fs::path& root) {
         write_file(runtime / host_agent_file, "fixture:rwn-desktop-agent.exe");
     }
     {
+        // Task 6 fix I2(c): anything in the runtime folder the inventory does not
+        // list (a DLL the agent would load beside itself, a folder) elevates
+        // nothing; the inventory's own files alone are fine.
+        write_file(runtime / L"version.dll", "planted");
+        Recorded record;
+        expect(run_verified_agent(install, data, L"--install-service", nullptr, cancelled,
+                                  recording(record, InstallResult::installed)) == InstallResult::unavailable &&
+                   record.calls == 0,
+               "an unlisted DLL in the runtime folder: nothing elevated");
+        fs::remove(runtime / L"version.dll");
+        fs::create_directories(runtime / L"nested");
+        expect(run_verified_agent(install, data, L"--install-service", nullptr, cancelled,
+                                  recording(record, InstallResult::installed)) == InstallResult::unavailable &&
+                   record.calls == 0,
+               "a folder in the runtime folder: nothing elevated");
+        fs::remove(runtime / L"nested");
+        expect(run_verified_agent(install, data, L"--install-service", nullptr, cancelled,
+                                  recording(record, InstallResult::installed)) == InstallResult::installed &&
+                   record.calls == 1,
+               "only the inventory's files: elevated once");
+    }
+    {
         const auto journal_file = data / L"maintenance" / L"program-transaction.json";
         write_file(journal_file, journal(install, data, "prepared", "null", inventory(runtime, true)));
         Recorded record;
@@ -386,6 +410,21 @@ void check_preview_cleanup(const fs::path& root) {
     const auto slot = data / L"windows-lan-host";
     expect(make_protected_directory(slot), "the fixture slot is created protected");
     write_file(slot / L"host.json", "{\"preview\":true}");
+    // Task 6 fix M2: the certificates and keys go first; the slot (its records)
+    // goes only when they all did. Otherwise it stays, for a later retry.
+    int asked = 0;
+    expect(retire_preview_host(data, [&](core::enrollment::FileEnrollmentJournal&) {
+               ++asked;
+               return false;
+           }) == PreviewHostCleanup::incomplete &&
+               asked == 1 && fs::exists(slot / L"host.json"),
+           "a certificate or key that stays keeps the slot's records (incomplete)");
+    expect(retire_preview_host(data, [&](core::enrollment::FileEnrollmentJournal&) -> bool {
+               ++asked;
+               throw std::runtime_error("store unavailable");
+           }) == PreviewHostCleanup::incomplete &&
+               asked == 2 && fs::exists(slot / L"host.json"),
+           "a store that fails keeps the slot's records (incomplete)");
     expect(retire_preview_host(data) == PreviewHostCleanup::removed && !fs::exists(slot),
            "the preview windows_host slot is removed");
     bool same = true;
@@ -402,6 +441,26 @@ void check_preview_cleanup(const fs::path& root) {
     }
     expect(refused && fs::exists(slot / L"host.json"), "a slot without the slot's protection is refused");
     fs::remove_all(slot);
+}
+
+// Task 6 fix M6: the Run value the app writes is the installer's: the
+// launcher with --tray, plus --data-root for a data root other than the
+// default.
+void check_startup_command() {
+    const std::wstring launcher = LR"(C:\Users\someone\AppData\Local\Programs\LanPilot\LanPilot.exe)";
+    const auto standard = default_data_root();
+    expect(!standard.empty() && host_tray_startup_command(launcher, standard) == L"\"" + launcher + L"\" --tray",
+           "the default data root: \"<launcher>\" --tray");
+    expect(host_tray_startup_command(launcher, {}) == L"\"" + launcher + L"\" --tray",
+           "no data root given: \"<launcher>\" --tray");
+    expect(host_tray_startup_command(launcher, LR"(D:\LanPilot state)") ==
+               L"\"" + launcher + LR"(" --tray --data-root "D:\LanPilot state")",
+           "another data root: --tray --data-root \"<root>\"");
+    expect(host_tray_startup_command(launcher, standard.wstring() + L"\\") == L"\"" + launcher + L"\" --tray",
+           "the default data root with a trailing separator is still the default");
+    expect(host_tray_startup_command(launcher, LR"(D:\bad"root)").empty() &&
+               host_tray_startup_command(LR"(C:\bad"launcher.exe)", standard).empty(),
+           "a quote in either path writes no Run value");
 }
 
 }  // namespace
@@ -421,6 +480,7 @@ int check_installed_runtime() {
         check_lease(root);
         check_quit();
         check_preview_cleanup(root);
+        check_startup_command();
     } catch (const std::exception& error) {
         std::cout << "[FAIL] unexpected exception: " << error.what() << '\n';
         ++failures;

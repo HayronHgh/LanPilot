@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -118,6 +119,8 @@ constexpr TextBox edition_box{316, Type::strong, 1}, version_box{160, Type::smal
 
 enum class Phase { ready, closing_app, installing, host, done, failed };
 enum class HostOutcome { off, installed, declined, failed, unverified };
+// Why an install failed (fix M3): the driver's path-free reason code.
+enum class Failure { other, app_running, integrity };
 
 struct Setup {
     HWND window{}, action{}, open{}, host{};
@@ -126,8 +129,9 @@ struct Setup {
     ui::Theme theme = ui::Theme::current();
     Phase phase = Phase::ready;
     bool installed_before{};
-    bool host_option{};  // default off (R6.1)
+    bool host_option{};  // off (R6.1), unless LanPilotHost is installed (fix M7)
     HostOutcome host_outcome = HostOutcome::off;
+    Failure failure = Failure::other;
     Str status_title = Str::setup_ready_install, status_detail = Str::setup_ready_detail;
     bool status_error{}, status_success{};
     IAccPropServices* accessibility{};
@@ -304,6 +308,63 @@ void start(bool verify) {
     child = process.hProcess;
     CloseHandle(process.hThread);
     running = true;
+}
+
+// ---- why an install failed (fix M3) ---------------------------------------------
+
+// The last "setup_reason=<code>" line the driver wrote (Setup-Driver.ps1):
+// app_running, integrity or anything else (other). The log holds no path
+// setup shows; only this code is read from it.
+[[nodiscard]] Failure failure_from_log(const std::string_view log) {
+    constexpr std::string_view key = "setup_reason=";
+    const auto at = log.rfind(key);
+    if (at == std::string_view::npos || (at > 0 && log[at - 1] != '\n')) return Failure::other;
+    auto code = log.substr(at + key.size());
+    code = code.substr(0, code.find_first_of("\r\n"));
+    if (code == "app_running") return Failure::app_running;
+    if (code == "integrity") return Failure::integrity;
+    return Failure::other;
+}
+
+// The reason in this install's result.log (at most its last 64 KiB).
+[[nodiscard]] Failure read_failure() {
+    if (workspace.empty()) return Failure::other;
+    const HANDLE file = CreateFileW((workspace / L"result.log").c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return Failure::other;
+    std::string bytes;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0) {
+        constexpr LONGLONG tail = 64 * 1024;
+        LARGE_INTEGER from{};
+        from.QuadPart = size.QuadPart > tail ? size.QuadPart - tail : 0;
+        bytes.resize(static_cast<std::size_t>(size.QuadPart - from.QuadPart));
+        DWORD read{};
+        if (!SetFilePointerEx(file, from, nullptr, FILE_BEGIN) ||
+            !ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr))
+            read = 0;
+        bytes.resize(read);
+    }
+    CloseHandle(file);
+    return failure_from_log(bytes);
+}
+
+// M7: the option starts ticked when LanPilotHost is already installed, so
+// an update also updates the service. `installed` is the SCM query in
+// production and a fake in the probes.
+[[nodiscard]] bool initial_host_option(const std::function<bool()>& installed) {
+    return installed && installed();
+}
+
+// Whether the LanPilotHost service exists (a read-only query).
+[[nodiscard]] bool host_service_installed() {
+    const SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!manager) return false;
+    const SC_HANDLE service = OpenServiceW(manager, L"LanPilotHost", SERVICE_QUERY_STATUS);
+    if (service) CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+    return service != nullptr;
 }
 
 // ---- the host option (R6.1, R6.2) ------------------------------------------------
@@ -525,7 +586,8 @@ void annotate(const HWND window, const MSAAPROPID& property, const LONG value) {
 [[nodiscard]] Str action_label() {
     switch (state.phase) {
     case Phase::done: return Str::setup_finish;
-    case Phase::failed: return Str::setup_retry;
+    // An integrity failure is not retried (fix M3): 關閉.
+    case Phase::failed: return state.failure == Failure::integrity ? Str::setup_close : Str::setup_retry;
     default: break;
     }
     return state.installed_before ? Str::setup_update_button : Str::setup_install_button;
@@ -694,7 +756,7 @@ void begin_install(const HWND window) {
 
 void on_action(const HWND window) {
     if (busy()) return;
-    if (state.phase == Phase::done) {
+    if (state.phase == Phase::done || (state.phase == Phase::failed && state.failure == Failure::integrity)) {
         DestroyWindow(window);
         return;
     }
@@ -715,10 +777,23 @@ void on_action(const HWND window) {
     }).detach();
 }
 
-void finish_install(const HWND window, const bool succeeded) {
+// The failed state for `failure`, each with its own words (fix M3).
+void show_failure(const Failure failure) {
+    state.phase = Phase::failed;
+    state.failure = failure;
+    switch (failure) {
+    case Failure::app_running: set_status(Str::setup_app_running, Str::setup_app_running_detail, true); return;
+    case Failure::integrity:
+        set_status(Str::setup_integrity_failed, Str::setup_integrity_failed_detail, true);
+        return;
+    case Failure::other: break;
+    }
+    set_status(Str::setup_failed, Str::setup_failed_detail, true);
+}
+
+void finish_install(const HWND window, const bool succeeded, const Failure failure) {
     if (!succeeded) {
-        state.phase = Phase::failed;
-        set_status(Str::setup_failed, Str::setup_failed_detail, true);
+        show_failure(failure);
         return;
     }
     if (!state.host_option || ui_probe) {
@@ -826,8 +901,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             DWORD code{};
             GetExitCodeProcess(child, &code);
             running = false;
+            const auto failure = code == 0 ? Failure::other : read_failure();
             cleanup();
-            finish_install(window, code == 0);
+            finish_install(window, code == 0, failure);
             if (ui_probe) {
                 const bool passed = state.phase == Phase::done && IsWindowEnabled(state.action) &&
                                     (GetWindowLongW(state.open, GWL_STYLE) & WS_VISIBLE) != 0 && !state.host_option &&
@@ -849,8 +925,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     default:
         if (message == msg_app_quit) {
             if (static_cast<AppQuit>(wp) == AppQuit::still_running) {
-                state.phase = Phase::failed;
-                set_status(Str::setup_app_running, Str::setup_app_running_detail, true);
+                show_failure(Failure::app_running);
             } else {
                 begin_install(window);
             }
@@ -925,14 +1000,15 @@ int check_setup_layout(const HINSTANCE instance) {
     };
     const Str titles[]{Str::setup_ready_install, Str::setup_ready_update, Str::setup_closing_app,
                        Str::setup_app_running,   Str::setup_installing,   Str::setup_host_installing,
-                       Str::setup_done,          Str::setup_failed,       Str::setup_start_failed};
+                       Str::setup_done,          Str::setup_failed,       Str::setup_start_failed,
+                       Str::setup_integrity_failed};
     const Str details[]{Str::setup_ready_detail,          Str::setup_closing_app_detail, Str::setup_app_running_detail,
                         Str::setup_installing_detail,     Str::setup_host_installing_detail,
                         Str::setup_done_detail,           Str::setup_host_done,          Str::setup_host_declined,
                         Str::setup_host_failed,           Str::setup_host_unverified,    Str::setup_failed_detail,
-                        Str::setup_start_failed_detail,   Str::setup_close_blocked};
+                        Str::setup_start_failed_detail,   Str::setup_close_blocked,      Str::setup_integrity_failed_detail};
     const Str buttons[]{Str::setup_install_button, Str::setup_update_button, Str::setup_retry, Str::setup_finish,
-                        Str::setup_open};
+                        Str::setup_close, Str::setup_open};
     for (const std::uint16_t language : {std::uint16_t{0x0404}, std::uint16_t{0x0409}}) {
         ui::force_language(language);
         const std::string tag = language == 0x0404 ? "zh-TW" : "en";
@@ -1010,6 +1086,78 @@ int check_setup_layout(const HINSTANCE instance) {
     return failures == 0 ? 0 : 1;
 }
 
+// --check-failure-reasons (fix M3): each driver reason code shows its own
+// words and button in both languages; an integrity failure never offers to
+// try again, and its button closes setup. A hidden window; nothing runs.
+int check_failure_reasons(const HINSTANCE instance) {
+    int failures = 0;
+    const auto expect = [&](const bool ok, const std::string& what) {
+        if (!ok) {
+            ++failures;
+            print("[FAIL] " + what);
+        }
+    };
+    struct Case {
+        const char* log;
+        Failure failure;
+        Str title, detail, button;
+    };
+    const Case cases[]{
+        {"Setup could not finish: x\r\nsetup_reason=app_running\r\n", Failure::app_running, Str::setup_app_running,
+         Str::setup_app_running_detail, Str::setup_retry},
+        {"Setup could not finish: x\r\nsetup_reason=integrity\r\n", Failure::integrity, Str::setup_integrity_failed,
+         Str::setup_integrity_failed_detail, Str::setup_close},
+        {"Setup could not finish: x\r\nsetup_reason=other\r\n", Failure::other, Str::setup_failed,
+         Str::setup_failed_detail, Str::setup_retry},
+    };
+    expect(failure_from_log("") == Failure::other && failure_from_log("no reason here\n") == Failure::other &&
+               failure_from_log("xsetup_reason=integrity\n") == Failure::other,
+           "a log without a reason line is another failure");
+    const auto window = create_window(instance);
+    for (const auto& c : cases) {
+        expect(failure_from_log(c.log) == c.failure, std::string("reason code read: ") + c.log);
+        show_failure(failure_from_log(c.log));
+        wchar_t action[128]{};
+        GetWindowTextW(state.action, action, 128);
+        expect(state.phase == Phase::failed && state.status_title == c.title && state.status_detail == c.detail &&
+                   std::wstring_view(action) == ui::text(c.button) && IsWindowEnabled(state.action),
+               std::string("failure texts and button: ") + c.log);
+    }
+    for (const std::uint16_t language : {std::uint16_t{0x0404}, std::uint16_t{0x0409}}) {
+        ui::force_language(language);
+        for (const auto key : {Str::setup_integrity_failed, Str::setup_integrity_failed_detail, Str::setup_close}) {
+            const std::wstring text(ui::text(key));
+            expect(text.find(L"再試") == std::wstring::npos && text.find(L"重試") == std::wstring::npos &&
+                       text.find(L"try again") == std::wstring::npos && text.find(L"Retry") == std::wstring::npos,
+                   "an integrity failure never says try again");
+        }
+    }
+    ui::clear_forced_language();
+    // Its button closes setup (no new install).
+    show_failure(Failure::integrity);
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(id_action, BN_CLICKED), reinterpret_cast<LPARAM>(state.action));
+    expect(!IsWindow(window) && !running, "an integrity failure's button closes setup");
+    if (IsWindow(window)) DestroyWindow(window);
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+    if (failures == 0) print("setup_failure=PASS reasons=3");
+    return failures == 0 ? 0 : 1;
+}
+
+// --check-host-default <present|absent> (fix M7): the option's state when
+// setup opens, with the service query faked; nothing is asked of the SCM.
+int check_host_default(const HINSTANCE instance, const std::wstring& service) {
+    if (service != L"present" && service != L"absent") return 2;
+    state.host_option = initial_host_option([&] { return service == L"present"; });
+    const auto window = create_window(instance);
+    const bool ticked = state.host_option;
+    DestroyWindow(window);
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+    print(std::string("setup_host_default=") + (ticked ? "1" : "0"));
+    return 0;
+}
+
 // --check-host-option <root> <on|off> <installed|declined|failed>: the step
 // after a (fixture) install at <root>\Programs\LanPilot with its state at
 // <root>\state, with a launcher that only records (no elevation, no service).
@@ -1053,14 +1201,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const bool check_layout = argc == 3 && first == L"--check-layout";
     const bool check_setup = argc == 2 && first == L"--check-setup-layout";
     const bool check_host = argc == 5 && first == L"--check-host-option";
+    const bool check_failures = argc == 2 && first == L"--check-failure-reasons";
+    const bool check_default = argc == 3 && first == L"--check-host-default";
+    const std::wstring default_service = check_default ? argv[2] : L"";
     const auto layout_path = check_layout ? fs::path(argv[2]) : fs::path{};
     const std::vector<std::wstring> host_args =
         check_host ? std::vector<std::wstring>{argv[2], argv[3], argv[4]} : std::vector<std::wstring>{};
     pair_probe = argc == 2 && first == L"--check-existing-pair";
-    const bool valid = argc == 1 || verify || check_ui || check_layout || check_setup || check_host || pair_probe;
+    const bool valid = argc == 1 || verify || check_ui || check_layout || check_setup || check_host || pair_probe ||
+                       check_failures || check_default;
     LocalFree(argv);
     if (!valid) return ERROR_INVALID_PARAMETER;
-    hidden = verify || check_ui || check_layout || check_setup || check_host || pair_probe;
+    hidden = verify || check_ui || check_layout || check_setup || check_host || pair_probe || check_failures ||
+             check_default;
     ui_probe = check_ui;
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     int result = 1;
@@ -1071,7 +1224,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         data_root = local_data() / L"LanPilot";
         state.installed_before = fs::exists(install_root / L"LanPilot.exe");
         state.status_title = state.installed_before ? Str::setup_ready_update : Str::setup_ready_install;
-        if (check_host) {
+        // M7: a hidden probe never asks the SCM (the option stays unticked).
+        state.host_option = initial_host_option(hidden ? std::function<bool()>{} : host_service_installed);
+        if (check_failures) {
+            result = check_failure_reasons(instance);
+        } else if (check_default) {
+            result = check_host_default(instance, default_service);
+        } else if (check_host) {
             result = check_host_option(fs::path(host_args[0]), host_args[1], host_args[2]);
         } else if (verify || pair_probe) {
             start(true);

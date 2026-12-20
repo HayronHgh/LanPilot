@@ -302,7 +302,8 @@ ConnectRows connect_rows(const std::vector<DeviceEntry>& entries, const std::set
                         : entry.online              ? DeviceRow::State::online
                                                     : DeviceRow::State::offline;
             row.action = std::wstring(ui::text(Str::connect));
-            row.more = mac;
+            // Fix M1: ⋯ 診斷 only for a Mac row in its error state.
+            row.more = mac && row.state == DeviceRow::State::error;
             out.mine.push_back(std::move(row));
             out.mine_entry.push_back(i);
         } else {

@@ -96,12 +96,12 @@ $update=Invoke-LanPilotProgramUpdate -SourceDirectory $PSScriptRoot -InstallRoot
 
 # R6.3: an upgrade from a preview build retires that build's windows_host
 # settings slot (only what its own records name). Mac pairings, connections
-# and trust renewal stay. Not fatal: on failure the slot is left in place.
+# and trust renewal stay. Not fatal: on failure the slot (its records) stays.
 try {
     $retired = Remove-LanPilotPreviewHost -DataRoot $ConfigRoot -Viewer (Join-Path $InstallRoot 'runtime\rwn-viewer.exe')
     if ($retired -ceq 'removed') { Write-Host 'Preview host settings of this computer were removed.' }
 } catch {
-    Write-Warning 'Preview host settings could not be removed; they were left in place.'
+    Write-Warning 'Preview host settings could not be fully removed; their records were kept, so the next update tries again.'
 }
 
 Write-Host "Installed: $InstallRoot"
