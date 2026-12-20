@@ -252,7 +252,9 @@ and a desktop session needs mTLS with the pinned certificates, the policy
 decision and the single session slot. The Tailscale-interface rule of older
 versions ("LanPilot Host 45443/45444 (Tailscale)") is removed at install,
 service start and uninstall. An installed service keeps its old Private-only
-rule until the service is installed again.
+rule until the service is installed again. An install that fails puts both
+rules back exactly as they were (every property, read and rebuilt through the
+rule's automation interface), or removes the rule it added.
 
 **DNS-SD.** While hosting is on, the service registers
 `<computer name>._lanpilot._tcp.local` on each connected Private interface

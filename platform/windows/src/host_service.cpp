@@ -21,6 +21,10 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -170,6 +174,230 @@ void send_secure_attention_sequence() {
 
 // ---- Firewall -----------------------------------------------------------------
 
+// ---- Firewall rule snapshots ------------------------------------------------------
+// A failed install puts the rules it changed back exactly as they were. A
+// rule is read and rebuilt through its automation interface, by property
+// name, so every property the system has (INetFwRule, INetFwRule2 and
+// INetFwRule3: edge traversal options, package and user lists, ...) is kept
+// whatever the SDK headers call it.
+
+class Variant {
+public:
+    Variant() noexcept { VariantInit(&value_); }
+    ~Variant() { VariantClear(&value_); }
+    Variant(const Variant& other) : Variant() {
+        require(VariantCopy(&value_, const_cast<VARIANT*>(&other.value_)), "firewall rule copy");
+    }
+    Variant& operator=(const Variant& other) {
+        if (this != &other) {
+            VariantClear(&value_);
+            require(VariantCopy(&value_, const_cast<VARIANT*>(&other.value_)), "firewall rule copy");
+        }
+        return *this;
+    }
+    [[nodiscard]] VARIANT* get() noexcept { return &value_; }
+    [[nodiscard]] const VARIANT& value() const noexcept { return value_; }
+
+private:
+    VARIANT value_;
+};
+
+[[nodiscard]] bool same_variant(const VARIANT& a, const VARIANT& b);
+
+[[nodiscard]] bool same_array(SAFEARRAY* const a, SAFEARRAY* const b) {
+    if (!a || !b) return a == b;
+    if (SafeArrayGetDim(a) != 1 || SafeArrayGetDim(b) != 1) return false;
+    LONG a_low{}, a_high{}, b_low{}, b_high{};
+    require(SafeArrayGetLBound(a, 1, &a_low), "firewall rule array");
+    require(SafeArrayGetUBound(a, 1, &a_high), "firewall rule array");
+    require(SafeArrayGetLBound(b, 1, &b_low), "firewall rule array");
+    require(SafeArrayGetUBound(b, 1, &b_high), "firewall rule array");
+    if (a_high - a_low != b_high - b_low) return false;
+    for (LONG at = 0; at <= a_high - a_low; ++at) {
+        Variant left, right;
+        LONG left_index = a_low + at, right_index = b_low + at;
+        require(SafeArrayGetElement(a, &left_index, left.get()), "firewall rule array element");
+        require(SafeArrayGetElement(b, &right_index, right.get()), "firewall rule array element");
+        if (!same_variant(left.value(), right.value())) return false;
+    }
+    return true;
+}
+
+bool same_variant(const VARIANT& a, const VARIANT& b) {
+    if (a.vt != b.vt) return false;
+    switch (a.vt) {
+    case VT_EMPTY:
+    case VT_NULL:
+        return true;
+    case VT_BSTR: {
+        const auto size = SysStringLen(a.bstrVal);
+        return size == SysStringLen(b.bstrVal) &&
+               (size == 0 || std::wstring_view(a.bstrVal, size) == std::wstring_view(b.bstrVal, size));
+    }
+    case VT_BOOL:
+        return a.boolVal == b.boolVal;
+    case VT_I4:
+        return a.lVal == b.lVal;
+    case VT_ARRAY | VT_VARIANT:
+        return same_array(a.parray, b.parray);
+    default:
+        return VarCmp(const_cast<VARIANT*>(&a), const_cast<VARIANT*>(&b), LOCALE_USER_DEFAULT, 0) == VARCMP_EQ;
+    }
+}
+
+// In the order a new rule takes them: the protocol before its ports and
+// ICMP types, Enabled last.
+constexpr std::array<const wchar_t*, 25> firewall_rule_properties{
+    L"Name", L"Description", L"ApplicationName", L"ServiceName", L"Protocol", L"LocalPorts", L"RemotePorts",
+    L"IcmpTypesAndCodes", L"LocalAddresses", L"RemoteAddresses", L"Direction", L"Interfaces", L"InterfaceTypes",
+    L"Grouping", L"Profiles", L"Action", L"EdgeTraversal", L"EdgeTraversalOptions", L"LocalAppPackageId",
+    L"LocalUserOwner", L"LocalUserAuthorizedList", L"RemoteUserAuthorizedList", L"RemoteMachineAuthorizedList",
+    L"SecureFlags", L"Enabled"};
+
+// The ports as a rule takes them. The firewall reads the IP-HTTPS keyword
+// back as "IPHTTPS," but takes it only as IPHTTPSIn (local ports) or
+// IPHTTPSOut (remote ports); every other list is written as it was read.
+[[nodiscard]] std::wstring writable_ports(const std::wstring_view read, const bool local) {
+    std::wstring out;
+    std::size_t begin = 0;
+    while (begin <= read.size()) {
+        const auto end = std::min(read.find(L',', begin), read.size());
+        auto token = std::wstring(read.substr(begin, end - begin));
+        if (token == L"IPHTTPS") token = local ? L"IPHTTPSIn" : L"IPHTTPSOut";
+        if (!token.empty()) out += (out.empty() ? L"" : L",") + token;
+        begin = end + 1;
+    }
+    return out;
+}
+
+[[nodiscard]] ComPtr<IDispatch> automation(INetFwRule* const rule) {
+    ComPtr<IDispatch> dispatch;
+    require(rule->QueryInterface(__uuidof(IDispatch), reinterpret_cast<void**>(dispatch.GetAddressOf())),
+            "firewall rule automation");
+    return dispatch;
+}
+
+[[nodiscard]] std::optional<DISPID> property_id(IDispatch* const dispatch, const wchar_t* const name) {
+    DISPID id{};
+    auto* text = const_cast<LPOLESTR>(name);
+    if (FAILED(dispatch->GetIDsOfNames(IID_NULL, &text, 1, LOCALE_USER_DEFAULT, &id))) return std::nullopt;
+    return id;
+}
+
+// Every property the rule has, read by name; one this system lacks is absent.
+class SavedFirewallRule {
+public:
+    explicit SavedFirewallRule(INetFwRule* const rule) {
+        const auto dispatch = automation(rule);
+        for (std::size_t at = 0; at < firewall_rule_properties.size(); ++at)
+            values_[at] = read(dispatch.Get(), firewall_rule_properties[at]);
+    }
+
+    // A new rule object with the same properties, not yet added. A property
+    // that already has the saved value (a default) is not written. One the
+    // rule refuses at its turn (a keyword port such as IPHTTPSIn needs a later
+    // property first) is written again after all the others.
+    [[nodiscard]] ComPtr<INetFwRule> build() const {
+        ComPtr<INetFwRule> rule;
+        require(CoCreateInstance(firewall_rule_clsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwRule),
+                                 reinterpret_cast<void**>(rule.GetAddressOf())),
+                "firewall rule unavailable");
+        const auto dispatch = automation(rule.Get());
+        std::vector<std::size_t> pending;
+        for (std::size_t at = 0; at < firewall_rule_properties.size(); ++at)
+            if (values_[at] && put(dispatch.Get(), at) != S_OK) pending.push_back(at);
+        for (const auto at : pending)
+            if (const auto status = put(dispatch.Get(), at); status != S_OK)
+                throw std::runtime_error("firewall rule " + narrow(firewall_rule_properties[at]) + " not restored (" +
+                                         std::to_string(status) + ")");
+        return rule;
+    }
+
+    // The first property that differs ("" when none).
+    [[nodiscard]] std::string difference(const SavedFirewallRule& other) const {
+        for (std::size_t at = 0; at < firewall_rule_properties.size(); ++at) {
+            const auto& mine = values_[at];
+            const auto& theirs = other.values_[at];
+            if (mine.has_value() != theirs.has_value() ||
+                (mine && !same_variant(mine->value(), theirs->value())))
+                return narrow(firewall_rule_properties[at]);
+        }
+        return {};
+    }
+
+private:
+    // Writes property `at` unless it already has the saved value; the result
+    // of the write (S_OK when nothing was needed).
+    [[nodiscard]] HRESULT put(IDispatch* const dispatch, const std::size_t at) const {
+        const auto current = read(dispatch, firewall_rule_properties[at]);
+        if (current && same_variant(current->value(), values_[at]->value())) return S_OK;
+        const auto id = property_id(dispatch, firewall_rule_properties[at]);
+        if (!id) return DISP_E_UNKNOWNNAME;
+        Variant value(*values_[at]);
+        const std::wstring_view property = firewall_rule_properties[at];
+        if ((property == L"LocalPorts" || property == L"RemotePorts") && value.value().vt == VT_BSTR &&
+            value.value().bstrVal) {
+            const auto ports = writable_ports(
+                std::wstring_view(value.value().bstrVal, SysStringLen(value.value().bstrVal)), property == L"LocalPorts");
+            BSTR replaced = SysAllocStringLen(ports.data(), static_cast<UINT>(ports.size()));
+            if (!replaced) throw std::bad_alloc();
+            SysFreeString(value.get()->bstrVal);
+            value.get()->bstrVal = replaced;
+        }
+        DISPID named = DISPID_PROPERTYPUT;
+        DISPPARAMS parameters{value.get(), &named, 1, 1};
+        EXCEPINFO exception{};
+        const auto status = dispatch->Invoke(*id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYPUT, &parameters,
+                                             nullptr, &exception, nullptr);
+        SysFreeString(exception.bstrSource);
+        SysFreeString(exception.bstrDescription);
+        SysFreeString(exception.bstrHelpFile);
+        if (status == DISP_E_EXCEPTION && FAILED(exception.scode)) return exception.scode;
+        return FAILED(status) ? status : S_OK;
+    }
+
+    [[nodiscard]] static std::optional<Variant> read(IDispatch* const dispatch, const wchar_t* const name) {
+        const auto id = property_id(dispatch, name);
+        if (!id) return std::nullopt;
+        Variant value;
+        DISPPARAMS none{};
+        if (FAILED(dispatch->Invoke(*id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET, &none, value.get(),
+                                    nullptr, nullptr)))
+            return std::nullopt;
+        return value;
+    }
+
+    [[nodiscard]] static std::string narrow(const std::wstring_view text) {
+        std::string out;
+        for (const auto c : text) out += c < 0x80 ? static_cast<char>(c) : '?';
+        return out;
+    }
+
+    std::array<std::optional<Variant>, firewall_rule_properties.size()> values_;
+};
+
+// Every rule of the firewall, in its order (it may hold several of one name).
+template <class Visit>
+void for_each_firewall_rule(INetFwRules* const rules, Visit&& visit) {
+    ComPtr<IUnknown> unknown;
+    require(rules->get__NewEnum(&unknown), "firewall rule enumeration");
+    ComPtr<IEnumVARIANT> enumerator;
+    require(unknown.As(&enumerator), "firewall rule enumeration");
+    for (;;) {
+        Variant item;
+        ULONG fetched{};
+        const auto status = enumerator->Next(1, item.get(), &fetched);
+        require(status, "firewall rule enumeration");
+        if (status != S_OK || fetched == 0) return;
+        if (item.value().vt != VT_DISPATCH || !item.value().pdispVal) continue;
+        ComPtr<INetFwRule> rule;
+        if (FAILED(item.value().pdispVal->QueryInterface(__uuidof(INetFwRule),
+                                                         reinterpret_cast<void**>(rule.GetAddressOf()))))
+            continue;
+        if (!visit(rule.Get())) return;
+    }
+}
+
 class Firewall {
 public:
     Firewall() {
@@ -219,6 +447,29 @@ public:
         require(rules_->Add(rule.Get()), "firewall rule add");
     }
 
+    // Every rule named `name`, as it is now (none when there is none).
+    [[nodiscard]] std::vector<SavedFirewallRule> saved(const std::wstring& name) const {
+        std::vector<SavedFirewallRule> found;
+        if (!exists(name)) return found;
+        for_each_firewall_rule(rules_.Get(), [&](INetFwRule* const rule) {
+            BSTR raw{};
+            require(rule->get_Name(&raw), "firewall rule name");
+            const bool match = raw && std::wstring_view(raw, SysStringLen(raw)) == name;
+            SysFreeString(raw);
+            if (match) found.emplace_back(rule);
+            return true;
+        });
+        return found;
+    }
+
+    // Puts the rules named `name` back to `before` (removed when it is empty).
+    void restore(const std::wstring& name, const std::vector<SavedFirewallRule>& before) const {
+        remove(name);
+        for (const auto& rule : before) require(rules_->Add(rule.build().Get()), "firewall rule restore");
+    }
+
+    [[nodiscard]] INetFwRules* rules() const noexcept { return rules_.Get(); }
+
 private:
     ComPtr<INetFwPolicy2> policy_;
     ComPtr<INetFwRules> rules_;
@@ -262,6 +513,31 @@ void register_event_source(const detail::HostServiceNames& names, const std::fun
 }  // namespace
 
 namespace detail {
+
+std::pair<std::size_t, std::string> firewall_rule_round_trip(const std::size_t limit) {
+    const ComScope com;
+    const Firewall firewall;
+    std::size_t checked = 0;
+    std::string failure;
+    for_each_firewall_rule(firewall.rules(), [&](INetFwRule* const rule) {
+        std::string property;
+        try {
+            const SavedFirewallRule before(rule);
+            property = before.difference(SavedFirewallRule(before.build().Get()));
+        } catch (const std::exception& error) {
+            property = error.what();
+        }
+        ++checked;
+        if (property.empty()) return checked < limit;
+        BSTR raw{};
+        const std::wstring name = SUCCEEDED(rule->get_Name(&raw)) && raw ? std::wstring(raw, SysStringLen(raw)) : L"?";
+        SysFreeString(raw);
+        for (const auto c : name) failure += c < 0x80 ? static_cast<char>(c) : '?';
+        failure += ": " + property;
+        return false;
+    });
+    return {checked, failure};
+}
 
 void register_event_source_key(const HKEY root, const std::wstring& path, const std::function<void()>& created) {
     RegistryKey key;
@@ -1157,11 +1433,19 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
         {
             ComScope com;
             const Firewall firewall;
-            const bool had_rule = firewall.exists(names.firewall_rule);
-            rollback.add([names, had_rule] {
+            // A failed install puts both rules back exactly as they were (an
+            // upgrade's previous rule keeps its profiles, interfaces and the
+            // rest; a rule that was not there is removed).
+            struct Before {
+                std::vector<SavedFirewallRule> rule, legacy;
+            };
+            const auto before = std::make_shared<const Before>(
+                Before{firewall.saved(names.firewall_rule), firewall.saved(names.firewall_legacy_tailscale_rule)});
+            rollback.add([names, before] {
                 ComScope undo_com;
                 const Firewall undo;
-                if (!had_rule) undo.remove(names.firewall_rule);
+                undo.restore(names.firewall_rule, before->rule);
+                undo.restore(names.firewall_legacy_tailscale_rule, before->legacy);
             });
             firewall.add(names.firewall_rule);
             // The Tailscale-only rule of older versions is redundant now.

@@ -187,6 +187,12 @@ void set_host_event_source(std::wstring_view source);
 // that throws, it deletes the key and rethrows.
 void register_event_source_key(HKEY root, const std::wstring& path, const std::function<void()>& created);
 inline constexpr std::wstring_view firewall_local_ports = L"45443,45444";
+// Test hook for the install rollback's firewall snapshot: reads up to `limit`
+// existing firewall rules, rebuilds each as a new rule object (never added,
+// so the firewall is not changed) and reads that back. Returns how many were
+// checked and, for the first that differs, "<rule name>: <property>" (empty
+// when every one matched).
+[[nodiscard]] std::pair<std::size_t, std::string> firewall_rule_round_trip(std::size_t limit);
 
 // SYSTEM, Administrators and INTERACTIVE: who may open the management pipe.
 // The service then checks the caller itself (management_caller_allowed).

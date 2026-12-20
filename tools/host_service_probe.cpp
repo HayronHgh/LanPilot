@@ -619,6 +619,10 @@ struct RuleView {
     long action{};
     bool enabled{};
     std::wstring remote_ports;
+    std::wstring description;
+    std::wstring interface_types;
+
+    friend bool operator==(const RuleView&, const RuleView&) = default;
 };
 
 RuleView read_rule(const std::wstring& name) {
@@ -652,6 +656,14 @@ RuleView read_rule(const std::wstring& name) {
             check(SUCCEEDED(rule->get_Enabled(&enabled)));
             view.ports = ports ? ports : L"";
             view.remote_ports = remote ? remote : L"";
+            BSTR description{};
+            BSTR types{};
+            check(SUCCEEDED(rule->get_Description(&description)));
+            check(SUCCEEDED(rule->get_InterfaceTypes(&types)));
+            view.description = description ? description : L"";
+            view.interface_types = types ? types : L"";
+            SysFreeString(description);
+            SysFreeString(types);
             SysFreeString(ports);
             SysFreeString(remote);
             view.direction = direction;
@@ -878,6 +890,45 @@ void program_folder() {
                .empty());
 }
 
+// Elevated only: adds (replacing any of that name) an inbound TCP 45443,45444
+// rule as an older version left it.
+void plant_rule(const std::wstring& name, const long profiles, const wchar_t* const description,
+                const wchar_t* const interface_types) {
+    using Microsoft::WRL::ComPtr;
+    constexpr CLSID policy_clsid{0xe2b3c97f, 0x6ae1, 0x41ac, {0x81, 0x7a, 0xf6, 0xf9, 0x21, 0x66, 0xd7, 0xdd}};
+    constexpr CLSID rule_clsid{0x2c5bc43e, 0x3369, 0x4c33, {0xab, 0x0c, 0xbe, 0x94, 0x69, 0x67, 0x7a, 0xf4}};
+    const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    {
+        ComPtr<INetFwPolicy2> policy;
+        check(SUCCEEDED(CoCreateInstance(policy_clsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2),
+                                         reinterpret_cast<void**>(policy.GetAddressOf()))));
+        ComPtr<INetFwRules> rules;
+        check(SUCCEEDED(policy->get_Rules(&rules)));
+        BSTR bname = SysAllocString(name.c_str());
+        for (int count = 0; count < 16; ++count) {
+            ComPtr<INetFwRule> existing;
+            if (FAILED(rules->Item(bname, &existing)) || !existing) break;
+            check(SUCCEEDED(rules->Remove(bname)));
+        }
+        ComPtr<INetFwRule> rule;
+        check(SUCCEEDED(CoCreateInstance(rule_clsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwRule),
+                                         reinterpret_cast<void**>(rule.GetAddressOf()))));
+        BSTR text = SysAllocString(description);
+        BSTR ports = SysAllocString(L"45443,45444");
+        BSTR types = SysAllocString(interface_types);
+        check(SUCCEEDED(rule->put_Name(bname)) && SUCCEEDED(rule->put_Description(text)) &&
+              SUCCEEDED(rule->put_Protocol(NET_FW_IP_PROTOCOL_TCP)) && SUCCEEDED(rule->put_LocalPorts(ports)) &&
+              SUCCEEDED(rule->put_InterfaceTypes(types)) && SUCCEEDED(rule->put_Profiles(profiles)) &&
+              SUCCEEDED(rule->put_Action(NET_FW_ACTION_ALLOW)) && SUCCEEDED(rule->put_Enabled(VARIANT_TRUE)) &&
+              SUCCEEDED(rules->Add(rule.Get())));
+        SysFreeString(types);
+        SysFreeString(ports);
+        SysFreeString(text);
+        SysFreeString(bname);
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+}
+
 int elevated_checks(const std::filesystem::path& agent) {
     if (!elevated()) {
         std::cout << "[SKIP] host service install: requires an elevated (administrator) process\n";
@@ -944,6 +995,28 @@ int elevated_checks(const std::filesystem::path& agent) {
     // versions is never created (and is removed when found).
     check(!read_rule(names.firewall_legacy_tailscale_rule).present);
 
+    // Review: a failed upgrade puts the previous rules back exactly, not the
+    // new every-profile rule: here an older version's Private-only rule and
+    // its interface-limited rule. A good install then replaces both again.
+    plant_rule(names.firewall_rule, NET_FW_PROFILE2_PRIVATE, L"LanPilot older rule", L"LAN");
+    plant_rule(names.firewall_legacy_tailscale_rule, NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC,
+               L"LanPilot older Tailscale rule", L"RemoteAccess");
+    const auto planted_rule = read_rule(names.firewall_rule);
+    const auto planted_legacy = read_rule(names.firewall_legacy_tailscale_rule);
+    check(!error_of([&] {
+              win::detail::install_host_service(agent, names, [&](const std::string_view step) {
+                  if (step == "firewall") throw std::runtime_error("injected failure");
+              });
+          }).empty());
+    check(wait_running(names.service, std::chrono::seconds{30}));
+    check(read_rule(names.firewall_rule) == planted_rule && planted_rule.profiles == NET_FW_PROFILE2_PRIVATE &&
+          planted_rule.description == L"LanPilot older rule" && planted_rule.interface_types == L"LAN");
+    check(read_rule(names.firewall_legacy_tailscale_rule) == planted_legacy && planted_legacy.present &&
+          planted_legacy.interface_types == L"RemoteAccess");
+    check(run(agent, L"--install-service --test-instance").exit_code == 0);
+    check(read_rule(names.firewall_rule).profiles == NET_FW_PROFILE2_ALL);
+    check(!read_rule(names.firewall_legacy_tailscale_rule).present);
+
     // The interactive administrator at the console may manage it.
     const auto listed = run(agent, L"--host-admin --test-instance list");
     std::cout << "host-admin list: " << listed.output << '\n';
@@ -960,11 +1033,23 @@ int elevated_checks(const std::filesystem::path& agent) {
     check(!read_rule(names.firewall_legacy_tailscale_rule).present);
     check(sas_policy() == sas_before);
     std::cout << "host_service_elevated=PASS rollback=5 install_idempotent=1 running_within_10s=1 "
-                 "protected_program_folder=1 admin_list_empty=1 uninstall_idempotent=1 failed_upgrade_restarts=1\n";
+                 "protected_program_folder=1 admin_list_empty=1 uninstall_idempotent=1 failed_upgrade_restarts=1 "
+                 "failed_upgrade_restores_rules=1\n";
     return 0;
 }
 
 }  // namespace
+
+// Review: a failed install puts the firewall rules back exactly as they
+// were. Without changing the firewall, every existing rule is read, rebuilt
+// as a new (never added) rule object from what was read, and read again:
+// each property must come back the same.
+void firewall_rules_round_trip() {
+    const auto [checked, failure] = win::detail::firewall_rule_round_trip(4096);
+    if (!failure.empty()) throw ProbeFailure("firewall rule did not round-trip: " + failure);
+    check(checked > 0);
+    std::cout << "firewall rules round-tripped: " << checked << '\n';
+}
 
 int main(const int argc, char** argv) {
     try {
@@ -988,9 +1073,10 @@ int main(const int argc, char** argv) {
         stage("event source undo", event_source_undo_registered_at_create);
         stage("DNS-SD registration lifetime", dns_sd_registration_lifetime);
         stage("pipe retry", pipe_retry_backs_off_and_reports_once);
+        stage("firewall rule round trip", firewall_rules_round_trip);
         std::cout << "host_service_probe=PASS fixed_strings=1 management_console_only=1 "
                      "helper_policy_over_pipe=1 desktop_following=1 program_folder=1 "
-                     "event_source_undo_at_create=1 dns_sd_lifetime=1 pipe_retry=1\n";
+                     "event_source_undo_at_create=1 dns_sd_lifetime=1 pipe_retry=1 firewall_round_trip=1\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "host service probe: " << error.what() << '\n';
