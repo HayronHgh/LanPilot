@@ -576,7 +576,7 @@ function Invoke-LanPilotProgramRemoval {
         Save-LanPilotMaintenanceState $marker $state
         $bindingsStarted=$false
         try {
-            if(Test-Path -LiteralPath $paths.Install){[IO.Directory]::Move($paths.Install,$retired)}
+            if(Test-Path -LiteralPath $paths.Install){Move-LanPilotDirectory $paths.Install $retired}
             $bindingsStarted=$true
             & $Deactivate
             $journal=Assert-LanPilotMaintenancePath (Join-Path $paths.Maintenance 'program-transaction.json')
@@ -883,6 +883,20 @@ public static class LanPilotAppQuit {
 '@
     }
     return [LanPilotAppQuit]::Request([IO.Path]::GetFullPath($Image),[Math]::Max(0,$Seconds)*1000)
+}
+
+function Move-LanPilotDirectory([string]$From,[string]$To,[int]$Attempts=5,[int]$DelayMilliseconds=200) {
+    # Follow-up: antivirus and the indexer briefly hold freshly written files,
+    # so moving the program folder is retried a bounded number of times
+    # (5 x 200 ms) on access denied or a sharing violation; then it fails as
+    # before (and the caller rolls back).
+    for($attempt=1;;$attempt++){
+        try {[IO.Directory]::Move($From,$To);return}
+        catch [UnauthorizedAccessException],[IO.IOException] {
+            if($_.Exception -is [IO.DirectoryNotFoundException] -or $attempt -ge $Attempts){throw}
+            Start-Sleep -Milliseconds $DelayMilliseconds
+        }
+    }
 }
 
 function Invoke-LanPilotUninstall {

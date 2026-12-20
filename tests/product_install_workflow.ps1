@@ -521,6 +521,28 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
         } finally {$opened.Dispose()}
         Reject {(& $productModule {param($Path) Open-LanPilotPinnedFile $Path} (Join-Path $pinLinked 'agent.bin')).Dispose()}
     } finally {[IO.Directory]::Delete($pinLinked)}
+    # Follow-up: antivirus or the indexer briefly holds a freshly written
+    # file; the program-folder move retries a bounded number of times.
+    Add-Type -TypeDefinition @'
+public static class LanPilotTestHolder {
+    public static void HoldFor(string path, int milliseconds) {
+        var file = System.IO.File.Open(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.None);
+        new System.Threading.Thread(() => { System.Threading.Thread.Sleep(milliseconds); file.Dispose(); }).Start();
+    }
+}
+'@
+    $moveFrom=Join-Path $root 'move source';$null=New-Item -ItemType Directory -Path $moveFrom
+    [IO.File]::WriteAllText((Join-Path $moveFrom 'held.bin'),'held')
+    $moveTo=Join-Path $root 'move target'
+    [LanPilotTestHolder]::HoldFor((Join-Path $moveFrom 'held.bin'),450)
+    & $productModule {param($From,$To) Move-LanPilotDirectory $From $To} $moveFrom $moveTo
+    Check ((Test-Path -LiteralPath (Join-Path $moveTo 'held.bin')) -and -not (Test-Path -LiteralPath $moveFrom)) 'A briefly held folder was not moved'
+    [LanPilotTestHolder]::HoldFor((Join-Path $moveTo 'held.bin'),4000)
+    $started=[DateTime]::UtcNow
+    Reject {& $productModule {param($From,$To) Move-LanPilotDirectory $From $To} $moveTo $moveFrom}
+    $waited=([DateTime]::UtcNow-$started).TotalMilliseconds
+    Check ($waited -ge 600 -and $waited -lt 3000 -and (Test-Path -LiteralPath (Join-Path $moveTo 'held.bin'))) ('A held folder''s move is not bounded: '+$waited+' ms')
+    Start-Sleep -Milliseconds 3500
     $elevations.Clear()
     $result=Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept
     Check ($elevations.Count -eq 1 -and $elevations[0] -ceq '--uninstall-service') ('Service removal elevations: '+($elevations -join ','))
