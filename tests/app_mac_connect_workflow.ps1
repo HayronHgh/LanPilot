@@ -4,8 +4,9 @@ param([Parameter(Mandatory)][string]$Launcher,
 # The app's Mac row (Plan 2 Task 3, R3.5 and Review Focus 4): 連線 runs
 # today's Mac connect, LanPilot.exe --connection tls (bootstrap, then
 # Start-LanPilot.ps1 -Connection tls), with the app's data root; a failure of
-# that script shows the error state on the row; ⋯ 診斷 opens the existing
-# form (--connection tls, Task 6). Start-LanPilot.ps1 is a fake that records
+# that script shows the error state on the row; ⋯ 診斷 (always on the Mac row)
+# opens the existing form with its Diagnostics WITHOUT connecting
+# (--connection tls --diagnostics, final fix wave M9). Start-LanPilot.ps1 is a fake that records
 # how it was started and exits with a chosen code.
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -37,9 +38,11 @@ try {
     }
     Copy-Item -LiteralPath $Launcher -Destination (Join-Path $source 'LanPilot.exe')
     [IO.File]::WriteAllText((Join-Path $source 'Start-LanPilot.ps1'),@'
-param([string]$DataRoot,[string]$Connection)
+param([string]$DataRoot,[string]$Connection,[switch]$Diagnostics)
 $ErrorActionPreference='Stop'
-[IO.File]::AppendAllText((Join-Path $DataRoot 'maintenance\mac-launches.txt'),('connection='+$Connection+' root='+$DataRoot+[Environment]::NewLine))
+$line='connection='+$Connection+' root='+$DataRoot
+if($Diagnostics){$line+=' diagnostics'}
+[IO.File]::AppendAllText((Join-Path $DataRoot 'maintenance\mac-launches.txt'),($line+[Environment]::NewLine))
 exit ([int][IO.File]::ReadAllText((Join-Path $DataRoot 'maintenance\fake-exit.txt')))
 '@)
     Check ((Invoke-LanPilotProgramUpdate $source $install $data).Status -eq 'updated') 'Fixture install failed'
@@ -54,8 +57,8 @@ exit ([int][IO.File]::ReadAllText((Join-Path $DataRoot 'maintenance\fake-exit.tx
     Check ($failed.Launches[0] -ceq ('connection=tls root='+$data)) ('Mac connect did not run Start-LanPilot.ps1 -Connection tls with the data root: '+$failed.Launches[0])
     # ⋯ 診斷: the existing form with its Diagnostics.
     Check ($failed.Text -match 'app_mac_connect diagnostics=1 more_button=1') ('Diagnostics not reachable: '+$failed.Text)
-    # Task 6: the WinForms window is reachable only through -Connection tls.
-    Check ($failed.Launches[1] -ceq ('connection=tls root='+$data)) ('Diagnostics did not open the existing form through tls: '+$failed.Launches[1])
+    # M9: through -Connection tls, with -Diagnostics (the form opens without connecting).
+    Check ($failed.Launches[1] -ceq ('connection=tls root='+$data+' diagnostics')) ('Diagnostics did not open the form without connecting: '+$failed.Launches[1])
 
     # The connect succeeds: the row stays paired.
     $ok=Probe 0
@@ -65,6 +68,20 @@ exit ([int][IO.File]::ReadAllText((Join-Path $DataRoot 'maintenance\fake-exit.tx
     # The launcher still refuses anything but configure, ssh and tls.
     $bad=Invoke-LanPilotBoundedProcess (Join-Path $install 'LanPilot.exe') @('--connection','tls2','--data-root',$data) 30
     Check ($bad.ExitCode -eq 87) ('Launcher accepted an unknown connection: '+$bad.ExitCode)
+    # M9: --diagnostics only with --connection tls, once; nothing starts otherwise.
+    foreach($arguments in @(@('--diagnostics','--data-root',$data),@('--connection','ssh','--diagnostics','--data-root',$data),
+                            @('--connection','configure','--diagnostics','--data-root',$data),
+                            @('--connection','tls','--diagnostics','--diagnostics','--data-root',$data),
+                            @('--tray','--diagnostics','--data-root',$data))){
+        if(Test-Path -LiteralPath $launches){Remove-Item -LiteralPath $launches}
+        $refused=Invoke-LanPilotBoundedProcess (Join-Path $install 'LanPilot.exe') $arguments 30
+        Check ($refused.ExitCode -eq 87 -and -not (Test-Path -LiteralPath $launches)) ('Launcher accepted '+($arguments -join ' ')+': '+$refused.ExitCode)
+    }
+    # The real Start-LanPilot.ps1 refuses -Diagnostics without tls before anything opens.
+    $real=Join-Path $PackagingDirectory 'Start-LanPilot.ps1'
+    $powershell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $wrong=Invoke-LanPilotBoundedProcess $powershell @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$real,'-Connection','ssh','-Diagnostics','-DataRoot',$data) 60
+    Check ($wrong.ExitCode -ne 0 -and ($wrong.Output+$wrong.Error) -match 'Diagnostics need -Connection tls') ('Start-LanPilot accepted -Diagnostics without tls: '+$wrong.ExitCode+' '+$wrong.Error)
     Write-Output 'app_mac_connect=PASS'
 } finally {
     if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue}

@@ -2,9 +2,13 @@
 param([ValidateSet('tls','ssh','configure')][string]$Connection='configure',
       [switch]$CheckLayout,
       [string]$DataRoot='',
-      [switch]$MigrateOnly)
+      [switch]$MigrateOnly,
+      # Final fix wave M9: the app's Mac row 診斷: the TLS form with its
+      # Diagnostics, without connecting (nothing is renewed or trusted).
+      [switch]$Diagnostics)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+if($Diagnostics -and ($Connection -ne 'tls' -or $CheckLayout -or $MigrateOnly)){throw 'Diagnostics need -Connection tls.'}
 
 function Assert-LocalDataRoot([string]$Path) {
     if($Path -notmatch '^[A-Za-z]:[\\/]' -or $Path.Substring(2).Contains(':')){
@@ -84,7 +88,7 @@ try {
     if($Connection -eq 'ssh' -and -not $CheckLayout) {
         & (Join-Path $PSScriptRoot 'Start-DesktopPreview.ps1') -ConfigPath (Join-Path $DataRoot 'desktop.json')
     } else {
-        $immediate=$Connection -eq 'tls' -and -not $CheckLayout
+        $immediate=$Connection -eq 'tls' -and -not $CheckLayout -and -not $Diagnostics
         $tlsProfilePath=$layout.Profile
         if(-not (Test-Path -LiteralPath $tlsProfilePath -PathType Leaf)){$immediate=$false}
         $renewalProfile=Join-Path $DataRoot 'maintenance\trust-renewal.json'

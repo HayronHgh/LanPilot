@@ -2,11 +2,15 @@
 [CmdletBinding()]
 param([string]$DataRoot='',
       [ValidateSet('configure','ssh','tls')][string]$Connection='configure',
-      [switch]$CheckOnly,[switch]$Maintenance)
+      [switch]$CheckOnly,[switch]$Maintenance,
+      # The app's Mac row 診斷 (LanPilot.exe --connection tls --diagnostics):
+      # the form with its Diagnostics, without connecting. tls only.
+      [switch]$Diagnostics)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $runtime=$null
 try {
+    if($Diagnostics -and ($Connection -ne 'tls' -or $CheckOnly -or $Maintenance)){throw 'Diagnostics need -Connection tls.'}
     if(-not $DataRoot){$DataRoot=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'LanPilot'}
     $root=Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $PSScriptRoot 'ProductInstall.psm1') -Force
@@ -18,7 +22,9 @@ try {
         & (Join-Path $runtime.Directory 'Invoke-LanPilotTrustMaintenance.ps1') -DataRoot $DataRoot
     } else {
         $global:LASTEXITCODE=0
-        & (Join-Path $runtime.Directory 'Start-LanPilot.ps1') -DataRoot $DataRoot -Connection $Connection
+        $start=@{DataRoot=$DataRoot;Connection=$Connection}
+        if($Diagnostics){$start.Diagnostics=$true}  # passed only when asked
+        & (Join-Path $runtime.Directory 'Start-LanPilot.ps1') @start
         # The app's Mac row (LanPilot.exe --connection tls) shows a failed
         # connect (e.g. trust renewal) as its error state: pass the code on.
         if($Connection -eq 'tls' -and $LASTEXITCODE){exit $LASTEXITCODE}

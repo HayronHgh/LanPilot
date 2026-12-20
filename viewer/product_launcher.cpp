@@ -74,7 +74,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
     try {
         int argc{};auto** argv=CommandLineToArgvW(GetCommandLineW(),&argc);
         if(!argv)return ERROR_INVALID_PARAMETER;
-        bool check{},maintenance{},tray{},data_seen{},connection_seen{};
+        bool check{},maintenance{},tray{},data_seen{},connection_seen{},diagnostics{};
         std::wstring data,connection=L"configure";
         bool valid=true;
         for(int i=1;i<argc;++i){
@@ -84,11 +84,15 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
             else if(flag==L"--tray" && !tray){tray=true;quiet=true;}
             else if(flag==L"--data-root" && !data_seen && i+1<argc){data=argv[++i];data_seen=true;}
             else if(flag==L"--connection" && !connection_seen && i+1<argc){connection=argv[++i];connection_seen=true;}
+            // Final fix wave M9: the Mac row's 診斷 opens the TLS form with its
+            // Diagnostics without connecting (only with --connection tls).
+            else if(flag==L"--diagnostics" && !diagnostics)diagnostics=true;
             else valid=false;
         }
         LocalFree(argv);
         if(!valid || (check&&maintenance) || (tray&&(check||maintenance||connection_seen)) ||
-           (connection!=L"configure"&&connection!=L"ssh"&&connection!=L"tls"))return ERROR_INVALID_PARAMETER;
+           (connection!=L"configure"&&connection!=L"ssh"&&connection!=L"tls") ||
+           (diagnostics&&(!connection_seen||connection!=L"tls")))return ERROR_INVALID_PARAMETER;
         if(data.empty()){
             PWSTR known{};
             if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DEFAULT,nullptr,&known)))return ERROR_PATH_NOT_FOUND;
@@ -111,6 +115,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         const bool app=!check && !maintenance && !connection_seen;
         if(check || app)command+=L" -CheckOnly";
         if(maintenance)command+=L" -Maintenance";
+        if(diagnostics)command+=L" -Diagnostics";
         STARTUPINFOW startup{};startup.cb=sizeof(startup);
         // CREATE_NO_WINDOW hides the console. SW_HIDE also suppresses the first
         // WinForms dialog, so reserve that flag for noninteractive operations.
