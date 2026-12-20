@@ -30,6 +30,80 @@ SSH login works independently; a fully integrated, workspace-scoped Agent
 product must not be inferred from that capability. See the
 [engineering study guide](engineering-study-guide.zh-TW.md).
 
+## The LanPilot app (Windows entry point)
+
+Windows has one entry point, `<install>\LanPilot.exe`
+(`%LOCALAPPDATA%\Programs\LanPilot`), the target of the desktop shortcut,
+the single Start menu entry and the sign-in Run value. Screens:
+[screenshot index](assets/app-2026-12/README.md).
+
+**Launcher routes** (`viewer/product_launcher.cpp`). With no arguments, or
+with `--tray` (the Run value `"<install>\LanPilot.exe" --tray`, plus
+`--data-root "<root>"` for a non-default data root), the launcher first runs
+the unchanged startup check (bootstrap `-CheckOnly`: recovery and integrity).
+Only when it passes does it start `<install>\runtime\rwn-viewer.exe` with the
+fixed argument `--app` or `--tray`. A failed check shows its reason, except
+for a quiet `--tray` launch, which returns an exit code instead.
+`--maintenance`, `--check-startup` and an explicit `--connection` still go to
+the PowerShell bootstrap; `--connection tls` is the Mac connect.
+
+**App shell** (`viewer/app_window.cpp`). `rwn-viewer.exe --app` / `--tray`
+opens one owner-drawn window (the UI kit in `viewer/ui`: theme, DPI scale and
+`strings.hpp`, zh-TW and en) per user session (`Local\LanPilot.App`). A
+second launch activates the first window; `--tray` starts it hidden. Closing
+the window hides it; only the tray menu quits. While it runs, the app holds
+the runtime lease (`<data>\maintenance\runtime-in-use.lock`), so an update or
+uninstall cannot replace the runtime under it. An update asks it to quit
+through a registered message instead.
+
+- **連到其他電腦** (`app_connect_tab.cpp`, `device_list_model.cpp`) merges the
+  paired Windows hosts (`hosts.json`), the Mac profile and DNS-SD discovery
+  into 我的裝置 and 附近的裝置. Pairing by address or MagicDNS name runs the
+  existing enrollment in an in-window panel; only the local 相符，配對 click
+  approves it. A connect starts fixed commands:
+  `rwn-viewer.exe --connect-host <pairing-id> interactive` for a Windows host
+  (any route, see [Connecting to an unattended host](#connecting-to-an-unattended-host)),
+  and `LanPilot.exe --connection tls` for the Mac.
+- **這台電腦** (`app_host_tab.cpp`) shows the hosting switch, this computer's
+  name, 8-digit device code and addresses, and the trusted devices with
+  一律接受 / 鍵鼠 / 聲音, rename and remove. Its only path to the host's
+  trust is the **management-pipe client** (`host_admin_client.cpp`):
+  `\\.\pipe\LanPilot.Host`, served by the LanPilotHost service, with the
+  server verified (`connect_secure_pipe`, `pipe_server_matches`). Replies are
+  untrusted input (at most 64 KiB, parsed strictly). The tab shows only what a
+  fresh `list` returns after each change. It never reads
+  `trusted-devices.json` or `%ProgramData%`, never creates trust and never
+  shows keys. The service refuses changes from anyone but the user signed in
+  at the console.
+- **Notification-area icon.** The menu has 開啟 LanPilot and 結束 LanPilot, and
+  回應連線要求 (the default item) while a consent prompt is open.
+- **Consent client.** Plan 1's consent client (`host_tray.cpp`,
+  `EmbeddedHostTray`) runs on the app's UI thread. It connects to
+  `\\.\pipe\LanPilot.Consent.<session>`, shows prompts only for a pipe served
+  by the SYSTEM agent from its own directory, and writes the Run value. The
+  prompt and the "being controlled" bar are `WS_EX_NOACTIVATE` windows that
+  never take focus by themselves. 回應連線要求 gives the prompt the keyboard
+  with the focus on 拒絕 (or 取消 for pairing), never on accept.
+
+**Verified elevation** (`viewer/installed_runtime.cpp`). Installing or
+removing the LanPilotHost service is the one elevated step. Setup's optional
+host checkbox and the 允許遠端控制 switch use the same helper. It elevates only
+the installed runtime's own `rwn-desktop-agent.exe`, and only after the
+unelevated caller has:
+
+1. opened the agent share-read only, so neither the file nor any folder above
+   it can be replaced while it is open;
+2. matched its SHA-256 against the runtime hash inventory the install
+   recorded (`<data>\maintenance\program-transaction.json`);
+3. found nothing in `runtime\` that the inventory does not list.
+
+The caller then starts it with `runas` (`--install-service` /
+`--uninstall-service`) and keeps the handle open until the elevated process
+ends. That agent copies itself into `%ProgramFiles%\LanPilot\host`. A
+development build outside an installed runtime elevates nothing, so never run
+the agent elevated from a build folder. `rwn-desktop-agent.exe`, `rwn-viewer.exe` and
+`LanPilot-Setup.exe` load their DLL imports from System32 only (PE DependentLoadFlags).
+
 ## Windows LAN host preview
 
 The Windows agent can share the logged-in user's unrotated primary display
@@ -194,8 +268,9 @@ less than 10 seconds ago". They hold no keys, certificates or other secrets.
 
 ### Interactive preview host
 
-1. Open **LanPilot → Windows to Windows** on both computers. With the portable build,
-   open `rwn-viewer.exe`.
+1. Open the Windows LAN panel on both computers: `rwn-viewer.exe --windows-lan`
+   (or `rwn-viewer.exe` alone), from the install's `runtime\` folder or a
+   portable build. `LanPilot.exe` opens the LanPilot app instead.
 2. On the host, choose its detected Wi-Fi or Ethernet IPv4 address and click
    **Pair this computer as host**. Enter the address shown in the host's
    pairing window on the Viewer, then click **Pair with a Windows host**.

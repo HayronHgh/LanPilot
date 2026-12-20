@@ -8,6 +8,51 @@
 framebuffer 與自研 snapshot／RECT 交易，並保留硬體 H.264。其他主機／用戶端
 方向尚未實作；封面是產品概念圖，不代表額外平台支援。
 
+## 一個入口：LanPilot
+
+Windows 上只有一個入口。開啟 **LanPilot**（桌面捷徑、開始功能表，或
+`LanPilot.exe`）會先做啟動檢查，通過後開啟唯一的 LanPilot 視窗；登入時則以
+`--tray` 啟動並停在通知區域。每個使用者工作階段只有一個視窗，關閉視窗只是隱藏。
+
+<p>
+<img src="doc/assets/app-2026-12/app-connect-devices_zh-TW_light_96dpi.png" width="300" alt="連到其他電腦：我的裝置與附近的裝置">
+<img src="doc/assets/app-2026-12/app-this-pc-hosting-on_zh-TW_light_96dpi.png" width="300" alt="這台電腦：允許遠端控制與信任的裝置">
+</p>
+
+- **連到其他電腦：**「我的裝置」列出配對過的 Windows 電腦與 Mac，「附近的裝置」
+  列出區網上找到的電腦。用「＋ 用位址新增（LAN 或 Tailscale）」輸入 IPv4 位址
+  或 MagicDNS 名稱，並在兩台電腦上比對配對碼，都相符才按「相符，配對」。
+  「連線」以配對的裝置為單位：同一組配對可經由區網或 Tailscale 連到同一台電腦。
+- **這台電腦：**「允許遠端控制」決定 LanPilotHost 主機服務是否接受連線；未安裝時開啟它會
+  安裝服務（Windows 會詢問一次系統管理員同意）。「信任的裝置」可逐台設定
+  「一律接受」「鍵鼠」「聲音」，或重新命名、移除。所有讀取與變更都經過主機服務的
+  管理管道；這個分頁不建立信任，也不顯示金鑰。
+- **連線要求：**信任的裝置要求控制時，畫面上會出現提示（拒絕／接受，以及
+  「以後這台一律接受」），逾時自動拒絕；被控制期間顯示「正在被 … 控制」列，
+  可隨時「中斷」。提示不搶走鍵盤焦點；只用鍵盤時，從通知區域選單選
+  「回應連線要求」，焦點會落在「拒絕」。
+- **通知區域選單：**「開啟 LanPilot」「結束 LanPilot」，有連線要求時多一項
+  「回應連線要求」。
+
+<img src="doc/assets/app-2026-12/consent-desktop-request_zh-TW_light_96dpi.png" width="432" alt="連線要求提示">
+
+**安裝時選用無人值守主機。**安裝程式安裝到 `%LOCALAPPDATA%\Programs\LanPilot`
+（不需系統管理員）。勾選「允許這台電腦被遠端控制（需要系統管理員）」後，
+安裝完成時 Windows 會詢問一次系統管理員同意，安裝 LanPilotHost 服務；沒有
+勾選也可以之後在「這台電腦」分頁開啟。服務只由已安裝的程式提升權限安裝：
+提升前先核對 `runtime\rwn-desktop-agent.exe` 與安裝紀錄的雜湊，資料夾裡也不能
+有清單以外的檔案。不要從建置資料夾以系統管理員身分執行 agent。
+
+**Tailscale。**可以直接用主機的 Tailscale 位址（`tailscale ip -4`）或 MagicDNS
+名稱配對。在區網配對、之後想經由 Tailscale 連線時，不需要重新配對：用
+`rwn-viewer.exe --list-hosts` 找到 pairing id，再執行一次
+`rwn-viewer.exe --add-host-route <pairing-id> <Tailscale IPv4>`（兩者都在安裝資料夾的
+`runtime\`）。之後「連線」會依序嘗試區網探索到的位址與記錄的位址，區網優先於
+Tailscale，每條路線都用同一組配對驗證。
+
+所有畫面見 [截圖索引](doc/assets/app-2026-12/README.md)；手動驗收見
+[LanPilot 應用程式檢查清單](doc/verification/unified-app-checklist.md)。
+
 ## 最新主線
 
 **一個桌面連線、兩條 TLS 通道，SSH 工作連線按需使用。**
@@ -35,7 +80,8 @@ ACK 代表 canonical framebuffer 已提交，不代表實體螢幕已完成顯�
 下載版**。不要把某台電腦的憑證、設定或私鑰當成一般使用者的安裝素材。
 
 - **已配對的兩台電腦：**使用該組電腦的 [個人安裝器](doc/personal-installers.md)，
-  安裝後從 Windows 的唯一 **LanPilot** 捷徑開啟，確認記憶的電腦後 Connect。
+  安裝後從 Windows 的唯一 **LanPilot** 捷徑開啟，在「連到其他電腦」選記憶的
+  電腦後按「連線」。
   不需要再貼憑證資料；OS 仍可能要求本機權限確認。
 - **新電腦／新帳號：**不要套用別人的個人安裝包。首次配對、原生安裝與更新
   程式已存在，但完整乾淨環境驗收、正式簽章與公證仍是獨立缺口。

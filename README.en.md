@@ -10,6 +10,64 @@ transactions, while retaining hardware H.264. Other host/client combinations
 are not implemented. The cover is a conceptual illustration, not a claim of
 additional platform support.
 
+## One entry point: LanPilot
+
+Windows has one entry point. Opening **LanPilot** (the desktop shortcut, the
+Start menu entry or `LanPilot.exe`) runs the startup check and then opens the
+one LanPilot window; at sign-in it starts with `--tray` in the notification
+area. There is one window per user session; closing it only hides it.
+
+<p>
+<img src="doc/assets/app-2026-12/app-connect-devices_en_light_96dpi.png" width="300" alt="Connect to other computers: my devices and nearby devices">
+<img src="doc/assets/app-2026-12/app-this-pc-hosting-on_en_light_96dpi.png" width="300" alt="This computer: allow remote control and trusted devices">
+</p>
+
+- **Connect to other computers:** *My devices* lists the paired Windows
+  computers and the Mac; *Nearby devices* lists computers found on the LAN.
+  *+ Add by address (LAN or Tailscale)* takes an IPv4 address or a MagicDNS
+  name; compare the pairing code on both computers and choose *Match, pair*
+  only when every group matches. *Connect* works per paired device: one
+  pairing reaches the same computer over the LAN or Tailscale.
+- **This computer:** *Allow remote control* decides whether the LanPilotHost
+  service accepts connections; when the service is missing, turning it on
+  installs it (Windows asks once for administrator approval). *Trusted
+  devices* sets *Always accept*, *Keyboard and mouse* and *Sound* per device,
+  or renames and removes one. Every read and change goes through the host
+  service's management pipe; this tab never creates trust or shows keys.
+- **Connection requests:** when a trusted device asks for control, a prompt
+  appears (Deny / Accept, and *Always accept this device*) and declines by
+  itself when its countdown ends. While this computer is controlled, a
+  *Being controlled by …* bar offers *Disconnect*. The prompt never takes the
+  keyboard focus; keyboard users choose *Respond to connection request* in the
+  tray menu, which puts the focus on *Deny*.
+- **Tray menu:** *Open LanPilot*, *Quit LanPilot*, and *Respond to connection
+  request* while a request is open.
+
+<img src="doc/assets/app-2026-12/consent-desktop-request_en_light_96dpi.png" width="432" alt="Connection request prompt">
+
+**Optional unattended host in setup.** Setup installs into
+`%LOCALAPPDATA%\Programs\LanPilot` without administrator rights. With *Allow
+this computer to be controlled remotely (needs administrator)* checked,
+Windows asks once for administrator approval after the install, and the
+LanPilotHost service is installed; unchecked, it can be turned on later in the
+*This computer* tab. Only the installed programs elevate for it: before
+elevating, `runtime\rwn-desktop-agent.exe` is checked against the hashes the
+install recorded, and the folder may hold nothing that list does not name.
+Never run the agent elevated from a build folder.
+
+**Tailscale.** Pair directly with the host's Tailscale address
+(`tailscale ip -4`) or MagicDNS name. To reach a computer paired on the LAN
+over Tailscale later, no new pairing is needed: find its pairing id with
+`rwn-viewer.exe --list-hosts`, then run
+`rwn-viewer.exe --add-host-route <pairing-id> <Tailscale IPv4>` once (both in
+the install folder's `runtime\`). *Connect* then tries the address LAN
+discovery reports and the recorded addresses, LAN before Tailscale, each
+verified with the same pairing.
+
+See every screen in the [screenshot index](doc/assets/app-2026-12/README.md)
+and the manual run in the
+[LanPilot app checklist](doc/verification/unified-app-checklist.md).
+
 ## Current architecture
 
 **One desktop connection, two TLS channels, optional SSH workspace access.**
@@ -44,7 +102,7 @@ as another user's setup material.
 
 - **An existing paired Windows/Mac installation:** use its
   [personal installers](doc/personal-installers.md), then open the single Windows
-  **LanPilot** shortcut and connect to the remembered computer. No certificate
+  **LanPilot** shortcut and choose *Connect* on the remembered computer. No certificate
   entry is needed; native OS consent may still be required.
 - **A new computer/account:** do not use someone else's personal package.
   Native pairing, installation and update code exists, but complete clean-account
