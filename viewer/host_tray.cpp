@@ -836,6 +836,15 @@ public:
         return GetFocus() == window;
     }
 
+    // Final fix wave I2: 結束 LanPilot (or an update's quit request) during a
+    // session first ends it exactly as the bar's 中斷 does (the helper's
+    // disconnect_active: final, with its 10 s cooldown). True when the
+    // disconnect was sent; session_ending() then stays true until the
+    // helper's end notice (SessionNotice started=false) for that session
+    // arrives or the pipe drops.
+    bool end_session() { return disconnect(); }
+    [[nodiscard]] bool session_ending() const { return ending_.has_value(); }
+
 private:
     struct Posted {
         std::uint64_t generation{};
@@ -990,6 +999,10 @@ private:
         // The probe stands in for the app's tray menu item (Task 7).
         static const UINT respond_message = RegisterWindowMessageW(host_tray_fixture_respond_message);
         if (tray && respond_message != 0 && message == respond_message) return tray->respond_to_prompt() ? 1 : 0;
+        static const UINT end_message = RegisterWindowMessageW(host_tray_fixture_end_session_message);
+        static const UINT ending_message = RegisterWindowMessageW(host_tray_fixture_session_ending_message);
+        if (tray && end_message != 0 && message == end_message) return tray->end_session() ? 1 : 0;
+        if (tray && ending_message != 0 && message == ending_message) return tray->session_ending() ? 1 : 0;
 #endif
         return DefWindowProcW(window, message, wparam, lparam);
     }
@@ -1005,6 +1018,7 @@ private:
                 prompt_->answered = true;
                 DestroyWindow(prompt_->window);
             }
+            if (!notice->started && ending_ == generation) ending_.reset();
             if (notice->started)
                 show_bar(notice->device_name, generation);
             else if (bar_ && bar_->generation == generation)
@@ -1013,6 +1027,7 @@ private:
     }
 
     void on_disconnected(const std::uint64_t generation) {
+        if (ending_ == generation) ending_.reset();  // I2: no end notice will come
         // The helper is gone: it counts an unanswered prompt as a reject.
         if (prompt_ && prompt_->generation == generation) {
             prompt_->answered = true;
@@ -1425,10 +1440,13 @@ private:
 
     // 中斷: ConsentReply{id=0, accept=false} ends the session at once (the
     // helper's disconnect_active); the bar goes with it.
-    void disconnect() {
-        if (!bar_) return;
-        static_cast<void>(send({.id = 0, .accept = false, .always_accept = false}, bar_->generation));
+    bool disconnect() {
+        if (!bar_) return false;
+        const auto generation = bar_->generation;
+        const bool sent = send({.id = 0, .accept = false, .always_accept = false}, generation);
         DestroyWindow(bar_->window);
+        if (sent) ending_ = generation;  // I2: until the helper's end notice
+        return sent;
     }
 
     [[nodiscard]] Hit bar_hit(const POINT point) const {
@@ -1617,6 +1635,7 @@ private:
     std::thread worker_;
     std::optional<Prompt> prompt_;
     std::optional<Bar> bar_;
+    std::optional<std::uint64_t> ending_;  // I2: a 中斷 sent, its end notice awaited
     std::mutex mutex_;
     std::shared_ptr<win::SecurePipe> pipe_;
     std::uint64_t generation_{};
@@ -2086,6 +2105,8 @@ EmbeddedHostTray::~EmbeddedHostTray() {
 bool EmbeddedHostTray::running() const { return impl_->tray != nullptr; }
 bool EmbeddedHostTray::prompt_open() const { return impl_->tray && impl_->tray->prompt_open(); }
 bool EmbeddedHostTray::respond_to_prompt() { return impl_->tray && impl_->tray->respond_to_prompt(); }
+bool EmbeddedHostTray::end_session() { return impl_->tray && impl_->tray->end_session(); }
+bool EmbeddedHostTray::session_ending() const { return impl_->tray && impl_->tray->session_ending(); }
 
 #if defined(LANPILOT_TEST_FIXTURES)
 int run_host_tray_fixture(const HostTrayFixture& fixture) {

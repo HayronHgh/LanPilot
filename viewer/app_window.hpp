@@ -98,6 +98,9 @@ std::vector<TrayMenuItem> tray_menu_items(bool prompt_open);
 struct ConsentRoute {
     std::function<bool()> prompt_open;
     std::function<bool()> respond;  // EmbeddedHostTray::respond_to_prompt
+    // Final fix wave I2: EmbeddedHostTray::end_session / session_ending.
+    std::function<bool()> end_session;
+    std::function<bool()> session_ending;
 };
 
 struct AppNames {
@@ -155,9 +158,15 @@ public:
     void set_consent_route(ConsentRoute route);
     [[nodiscard]] std::vector<TrayMenuItem> tray_menu() const;
     // Runs a tray menu choice as the menu does (probes call it directly):
-    // open activates the window, quit destroys it, respond gives an open
+    // open activates the window, quit runs quit(), respond gives an open
     // prompt the keyboard (and nothing when none is open).
     void tray_command(TrayCommand command);
+    // 結束 LanPilot and the quit request (app_quit_message). Final fix wave:
+    // while controlled it first ends the session as the bar's 中斷 does and
+    // waits up to 1 s for its end notice (I2); while an install this app
+    // started is in flight it waits for that (M7). Then the window goes.
+    void quit();
+    [[nodiscard]] bool quitting() const;
     // The settings root this app was started with (Task 3 passes it on to
     // LanPilot.exe --connection tls); empty = %LOCALAPPDATA%\LanPilot.
     [[nodiscard]] const std::wstring& data_root() const;

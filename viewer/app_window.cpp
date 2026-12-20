@@ -68,6 +68,11 @@ constexpr int tab_connect_id = 100;
 constexpr int tab_this_id = 101;
 constexpr UINT tray_callback = WM_APP + 61;
 constexpr UINT tray_icon_id = 1;
+// Final fix wave I2, M7: a quit waiting for a session's end notice (at most
+// quit_end_wait) or for an install in flight polls on this timer.
+constexpr UINT_PTR quit_timer_id = 91;
+constexpr UINT quit_poll_ms = 50;
+constexpr auto quit_end_wait = std::chrono::seconds(1);
 
 [[nodiscard]] std::wstring own_image() {
     std::wstring path(32768, L'\0');
@@ -399,6 +404,10 @@ struct AppWindow::State {
     bool quiet_destroy{};
     UINT taskbar_created{RegisterWindowMessageW(L"TaskbarCreated")};
     ConsentRoute consent;  // Task 7: the tray menu's view of the consent prompt
+    // Final fix wave I2, M7: a quit under way (see AppWindow::quit).
+    bool quitting{};
+    bool ending{};  // the session's 中斷 was sent; its end notice is awaited
+    std::chrono::steady_clock::time_point end_sent{};
 
     [[nodiscard]] Scale scale() const { return Scale::for_window(window); }
 
@@ -576,10 +585,11 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             return 0;
         }
         if (message == app_quit_message()) {
-            // Task 6: an update asks the running app to quit (setup.cpp,
-            // request_app_quit), as 結束 LanPilot does, so it can replace
-            // the runtime instead of failing on files in use.
-            DestroyWindow(window);
+            // Task 6: an update (setup.cpp) or the uninstaller asks the
+            // running app to quit (request_app_quit), as 結束 LanPilot does,
+            // so it can replace the runtime instead of failing on files in
+            // use. I2: through the same quit (a session ends first).
+            self->quit();
             return 0;
         }
         if (message == state.taskbar_created && state.taskbar_created != 0) {
@@ -693,6 +703,12 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             return 0;
         case WM_QUERYENDSESSION:
             return TRUE;
+        case WM_TIMER:
+            if (wparam == quit_timer_id) {
+                self->quit();
+                return 0;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
         case WM_DESTROY:
             state.tray_icon(NIM_DELETE);
             if (!state.options.probe && !state.quiet_destroy) PostQuitMessage(0);
@@ -961,6 +977,36 @@ std::vector<TrayMenuItem> AppWindow::tray_menu() const {
     return tray_menu_items(consent.prompt_open && consent.prompt_open());
 }
 
+void AppWindow::quit() {
+    auto& state = *state_;
+    if (!state.window) return;
+    state.quitting = true;
+    // M7: an elevated install this app started is in flight: the quit waits
+    // for it (its administrator prompt is the user's to answer), so the
+    // install's result is never lost with the window.
+    if (state.host && state.host->installing()) {
+        SetTimer(state.window, quit_timer_id, quit_poll_ms, nullptr);
+        return;
+    }
+    // I2: a controlled session ends first, exactly as the bar's 中斷 ends it
+    // (final, with the helper's 10 s cooldown), and the quit waits up to
+    // 1 s for the helper's end notice. Never a quit that leaves the
+    // session running without its bar.
+    if (state.controlled && !state.ending) {
+        state.ending = state.consent.end_session && state.consent.end_session();
+        state.end_sent = std::chrono::steady_clock::now();
+    }
+    if (state.ending && state.consent.session_ending && state.consent.session_ending() &&
+        std::chrono::steady_clock::now() - state.end_sent < quit_end_wait) {
+        SetTimer(state.window, quit_timer_id, quit_poll_ms, nullptr);
+        return;
+    }
+    KillTimer(state.window, quit_timer_id);
+    DestroyWindow(state.window);
+}
+
+bool AppWindow::quitting() const { return state_->quitting; }
+
 void AppWindow::tray_command(const TrayCommand command) {
     auto& state = *state_;
     switch (command) {
@@ -968,7 +1014,7 @@ void AppWindow::tray_command(const TrayCommand command) {
         activate();
         break;
     case TrayCommand::quit:
-        if (state.window) DestroyWindow(state.window);  // quit only from here
+        quit();  // quit only from here (and the quit request)
         break;
     case TrayCommand::respond:
         // Only while a prompt is open (the menu lists it only then; a prompt
@@ -1019,7 +1065,10 @@ int run_app_instance(const AppNames& names, const AppLaunch& launch) {
             // Task 7: the tray menu's 回應連線要求 reaches an open prompt.
             if (consent && consent->running())
                 app.set_consent_route({.prompt_open = [&consent] { return consent->prompt_open(); },
-                                       .respond = [&consent] { return consent->respond_to_prompt(); }});
+                                       .respond = [&consent] { return consent->respond_to_prompt(); },
+                                       // I2: the quit ends a session first.
+                                       .end_session = [&consent] { return consent->end_session(); },
+                                       .session_ending = [&consent] { return consent->session_ending(); }});
             if (!start_hidden) app.activate();
             MSG message{};
             while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -1260,6 +1309,125 @@ void probe_tray_menu(AppWindow& app, const Expect& expect) {
     expect(app.activation_count() == activations + 1, "開啟 LanPilot still opens the window");
     app.set_consent_route({});
     expect(app.tray_menu() == closed, "the route can be cleared");
+}
+
+// Final fix wave I2, M7: 結束 LanPilot and the quit request (an update's or
+// the uninstaller's app_quit_message) end a controlled session first, as the
+// bar's 中斷 does, wait up to 1 s for the helper's end notice, then quit;
+// while an elevated install started here is in flight the quit waits for it.
+void probe_quit(const Expect& expect) {
+    const auto window_class = L"LanPilot.AppQuitProbe." + std::to_wstring(GetCurrentProcessId());
+    using Clock = std::chrono::steady_clock;
+    // Serves the window's messages (its quit timer) until `done` or 5 s.
+    const auto pump_until = [](const std::function<bool()>& done) {
+        const auto deadline = Clock::now() + std::chrono::seconds(5);
+        MSG message{};
+        while (!done() && Clock::now() < deadline) {
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+            Sleep(10);
+        }
+    };
+    struct Session {
+        int ends = 0;
+        bool ending = false;
+    };
+    const auto route = [](Session& session, const bool sent) {
+        return ConsentRoute{.prompt_open = [] { return false; },
+                            .respond = [] { return false; },
+                            .end_session =
+                                [&session, sent] {
+                                    ++session.ends;
+                                    session.ending = sent;
+                                    return sent;
+                                },
+                            .session_ending = [&session] { return session.ending; }};
+    };
+    for (const bool by_request : {false, true}) {
+        const auto ask_quit = [by_request](AppWindow& app) {
+            if (by_request)
+                SendMessageW(app.window(), app_quit_message(), 0, 0);
+            else
+                app.tray_command(TrayCommand::quit);
+        };
+        const std::string how = by_request ? " (quit request)" : " (結束 LanPilot)";
+        {   // Not controlled: the window goes at once, no 中斷.
+            AppWindow app({.window_class = window_class, .probe = true});
+            Session session;
+            app.set_consent_route(route(session, true));
+            const HWND window = app.window();
+            ask_quit(app);
+            expect(!IsWindow(window) && session.ends == 0, (std::string("not controlled: quit at once, nothing ended") + how).c_str());
+        }
+        {   // Controlled: 中斷 first; the quit waits for the end notice.
+            AppWindow app({.window_class = window_class, .probe = true});
+            Session session;
+            app.set_consent_route(route(session, true));
+            app.set_controlled(true, L"Office-PC");
+            const HWND window = app.window();
+            ask_quit(app);
+            expect(session.ends == 1 && IsWindow(window), (std::string("controlled: the session's 中斷 is sent first") + how).c_str());
+            ask_quit(app);  // asked again while waiting: still one 中斷
+            expect(session.ends == 1, (std::string("a second quit sends no second 中斷") + how).c_str());
+            const auto notice = Clock::now();
+            session.ending = false;  // the helper's end notice
+            app.set_controlled(false, {});
+            pump_until([&] { return !IsWindow(window); });
+            expect(!IsWindow(window) && Clock::now() - notice < std::chrono::milliseconds(800),
+                   (std::string("the end notice lets the quit finish") + how).c_str());
+        }
+        {   // No end notice: the quit goes on after 1 s, the 中斷 sent.
+            AppWindow app({.window_class = window_class, .probe = true});
+            Session session;
+            app.set_consent_route(route(session, true));
+            app.set_controlled(true, L"Office-PC");
+            const HWND window = app.window();
+            const auto asked = Clock::now();
+            ask_quit(app);
+            pump_until([&] { return !IsWindow(window); });
+            const auto waited = Clock::now() - asked;
+            expect(session.ends == 1 && !IsWindow(window) && waited >= std::chrono::milliseconds(950) &&
+                       waited < std::chrono::seconds(3),
+                   (std::string("without an end notice the quit waits 1 s, then goes") + how).c_str());
+        }
+        {   // A 中斷 that could not be sent (the pipe is gone): nothing to wait for.
+            AppWindow app({.window_class = window_class, .probe = true});
+            Session session;
+            app.set_consent_route(route(session, false));
+            app.set_controlled(true, L"Office-PC");
+            const HWND window = app.window();
+            ask_quit(app);
+            expect(session.ends == 1 && !IsWindow(window), (std::string("an unsent 中斷 does not hold the quit") + how).c_str());
+        }
+    }
+    {   // M7: an install in flight holds the quit until it ends.
+        auto hold = std::make_shared<std::atomic_bool>(true);
+        auto started = std::make_shared<std::atomic_bool>(false);
+        AppWindow app({.window_class = window_class,
+                       .probe = true,
+                       .host_transport = HostAdminTransport{.status = [] { return ServiceStatus::missing; },
+                                                            .send = [](std::string_view) -> std::string {
+                                                                throw std::runtime_error("probe");
+                                                            }},
+                       .host_install =
+                           [hold, started](HWND, const std::atomic_bool& cancelled) {
+                               *started = true;
+                               while (*hold && !cancelled) Sleep(10);
+                               return InstallResult::declined;
+                           }});
+        const HWND window = app.window();
+        app.host_tab().refresh();
+        pump_until([&] { return app.host_tab().view() == HostTab::View::missing; });
+        app.host_tab().toggle_hosting();
+        pump_until([&] { return started->load(); });
+        expect(app.host_tab().installing(), "the install is in flight");
+        app.tray_command(TrayCommand::quit);
+        const auto held_until = Clock::now() + std::chrono::milliseconds(300);
+        pump_until([&] { return Clock::now() >= held_until || !IsWindow(window); });
+        expect(IsWindow(window) && app.quitting(), "the quit waits for the install in flight");
+        *hold = false;
+        pump_until([&] { return !IsWindow(window); });
+        expect(!IsWindow(window), "the install ended: the quit goes on");
+    }
 }
 
 // M3: the timer reads hosts.json only while the window shows, and never
@@ -2594,6 +2762,7 @@ int check_app_layout() {
             app.set_controlled(false, {});
             expect(!app.controlled(), "normal icon after the session");
             probe_tray_menu(app, expect);
+            probe_quit(expect);
             SendMessageW(window, WM_CLOSE, 0, 0);
             expect(IsWindow(window) && !IsWindowVisible(window), "close hides, never quits");
 

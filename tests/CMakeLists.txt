@@ -223,7 +223,7 @@ if(WIN32)
     LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "secure_pipe=PASS")
   add_test(NAME lanpilot-consent-tray COMMAND "$<TARGET_FILE:rwn-secure-pipe-probe>" --tray-prompt)
   set_tests_properties(lanpilot-consent-tray PROPERTIES
-    LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "consent_tray=PASS.* menu_route_focus=decline")
+    LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "consent_tray=PASS.* menu_route_focus=decline quit_ends_session=1")
   add_test(NAME lanpilot-host-service COMMAND "$<TARGET_FILE:rwn-host-service-probe>")
   set_tests_properties(lanpilot-host-service PROPERTIES
     LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "host_service_probe=PASS")

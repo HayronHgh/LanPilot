@@ -1263,6 +1263,37 @@ int tray_prompt_probe(const bool visible) {
             pipe->write(
                 host::encode_consent_message(host::SessionNotice{.device_name = "Probe Laptop", .started = false}));
             check(wait_gone(host_tray_bar_class, tray.pid(), 3s), "session end notice hides the bar");
+            // Final fix wave I2: the app's quit during a session ends it
+            // exactly as 中斷 does, then waits for the helper's end notice.
+            {
+                const auto messages = tray_message_window(tray.pid());
+                check(messages != nullptr, "the tray's message window");
+                const auto ask = [&](const wchar_t* name) {
+                    DWORD_PTR result{};
+                    check(SendMessageTimeoutW(messages, RegisterWindowMessageW(name), 0, 0, SMTO_ABORTIFHUNG, 3000,
+                                              &result) != 0,
+                          "the tray answers");
+                    return result;
+                };
+                check(ask(host_tray_fixture_end_session_message) == 0 &&
+                          ask(host_tray_fixture_session_ending_message) == 0,
+                      "no session: the quit ends nothing");
+                pipe->write(
+                    host::encode_consent_message(host::SessionNotice{.device_name = "Probe Laptop", .started = true}));
+                check(wait_window(host_tray_bar_class, tray.pid(), 5s).window != nullptr, "bar shows for the quit");
+                check(ask(host_tray_fixture_end_session_message) == 1, "the quit sends the session's 中斷");
+                const auto ended = next_reply(*pipe, 3s);
+                check(ended && *ended == host::ConsentReply{.id = 0, .accept = false, .always_accept = false},
+                      "the quit's 中斷 is Disconnect's ConsentReply{id=0, accept=false}");
+                check(wait_gone(host_tray_bar_class, tray.pid(), 3s), "the bar goes with it");
+                check(ask(host_tray_fixture_session_ending_message) == 1, "the end notice is awaited");
+                pipe->write(
+                    host::encode_consent_message(host::SessionNotice{.device_name = "Probe Laptop", .started = false}));
+                const auto deadline = std::chrono::steady_clock::now() + 3s;
+                while (ask(host_tray_fixture_session_ending_message) != 0 && std::chrono::steady_clock::now() < deadline)
+                    Sleep(20);
+                check(ask(host_tray_fixture_session_ending_message) == 0, "the end notice ends the wait");
+            }
         }
         // A malformed frame makes the tray drop the connection (fail closed);
         // it then reconnects and verifies the server again.
@@ -1306,7 +1337,7 @@ int tray_prompt_probe(const bool visible) {
                      "keyboard_after_click=1 default_focus=decline enter_accept=0 pairing_keys_approve=0 "
                      "bar_drag=1 bar_disconnect_under_1s=1 second_tray_during_prompt=0 msaa_roles=1 "
                      "msaa_checked=1 escape_declines=1 focus_reset_on_entry=1 idle_repaint_per_second=1 "
-                     "bar_enter_ignored=1 menu_route_focus=decline\n";
+                     "bar_enter_ignored=1 menu_route_focus=decline quit_ends_session=1\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "consent_tray=FAIL " << error.what() << '\n';

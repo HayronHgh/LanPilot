@@ -47,6 +47,12 @@ public:
     // never on 接受. False when no prompt is open (or it could not take it).
     [[nodiscard]] bool prompt_open() const;
     bool respond_to_prompt();
+    // Final fix wave I2: the app's quit during a session first ends it as
+    // the bar's 中斷 does (final, with the helper's 10 s cooldown). True when
+    // the disconnect was sent; session_ending() is then true until the
+    // helper's end notice arrives (or its pipe drops).
+    bool end_session();
+    [[nodiscard]] bool session_ending() const;
 
 private:
     struct Impl;
@@ -120,4 +126,8 @@ inline constexpr wchar_t host_tray_paint_count_property[] = L"LanPilot.Probe.Pro
 // message window that runs respond_to_prompt, as the app's tray menu item
 // does; the result is 1 when a prompt took the keyboard, else 0.
 inline constexpr wchar_t host_tray_fixture_respond_message[] = L"LanPilot.Probe.RespondToPrompt";
+// Final fix wave I2: end_session (the app's quit during a session; 1 when the
+// 中斷 was sent) and session_ending (1 until the helper's end notice).
+inline constexpr wchar_t host_tray_fixture_end_session_message[] = L"LanPilot.Probe.EndSession";
+inline constexpr wchar_t host_tray_fixture_session_ending_message[] = L"LanPilot.Probe.SessionEnding";
 #endif

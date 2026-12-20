@@ -433,6 +433,7 @@ struct HostTab::State {
     std::thread thread;
     int pending{};          // requests whose answers are not handled yet
     int changes_pending{};  // of them, changes and installs
+    int installs_pending{};  // of them, elevated installs (final fix wave M7)
 
     bool answered{};    // a first answer arrived
     bool unreadable{};  // the last answer could not be used
@@ -691,6 +692,7 @@ struct HostTab::State {
         if (!worker) return;
         ++pending;
         if (job.kind != Job::Kind::refresh) ++changes_pending;
+        if (job.kind == Job::Kind::install) ++installs_pending;
         {
             const std::lock_guard lock(worker->mutex);
             worker->jobs.push_back(std::move(job));
@@ -708,6 +710,7 @@ struct HostTab::State {
     void take(Result result) {
         --pending;
         if (result.kind != Job::Kind::refresh) --changes_pending;
+        if (result.kind == Job::Kind::install) --installs_pending;
         answered = true;
         unreadable = !result.state;
         state = std::move(result.state);  // nothing of an unusable answer is kept
@@ -848,6 +851,7 @@ void HostTab::refresh() {
 }
 
 bool HostTab::busy() const { return state_->pending > 0; }
+bool HostTab::installing() const { return state_->installs_pending > 0; }
 HostTab::View HostTab::view() const { return state_->view(); }
 const std::optional<HostState>& HostTab::state() const { return state_->state; }
 

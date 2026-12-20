@@ -121,6 +121,9 @@ public:
     // Reads the state again (a list() on the worker; at most one queued).
     void refresh();
     [[nodiscard]] bool busy() const;  // a request is queued or running
+    // Final fix wave M7: an elevated install started here is in flight (the
+    // app's quit waits for it).
+    [[nodiscard]] bool installing() const;
     [[nodiscard]] View view() const;
     [[nodiscard]] const std::optional<HostState>& state() const;
 
