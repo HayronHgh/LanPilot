@@ -150,9 +150,16 @@ Each host supplies only small parts through interfaces:
 - the wire, the clock and the diagnostics sink.
 
 Platform differences are `HybridVisualPolicy` values, never a second code
-path. Today there is one: the Windows host's RAW_RECT ACK timeout is 1 s
-(the Mac's is 100 ms). A Windows host serves VPN links whose round trip can
-exceed 100 ms, and a timeout costs a full snapshot. The video producers keep
+path. Today the Windows host differs in its ACK timeouts only. A Windows
+host serves VPN and relay links where the Mac's LAN values are too short,
+and every timeout costs a full snapshot:
+
+- RAW_RECT ACK: 1 s (Mac: 100 ms);
+- snapshot ACK: at least 4 s, and as long as the snapshot's bytes need at
+  1 MiB/s (`snapshot_ack_bytes_per_second`; a 1080p snapshot 7.9 s). The
+  Mac keeps a fixed 1 s.
+
+The video producers keep
 their own encoder settings: the Mac uses a keyframe every second, Windows
 every 600 frames, plus the IDR at every transition. Both producers repeat
 the last frame up to 5 times after the last change (the tail refresh).
