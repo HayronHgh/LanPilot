@@ -241,6 +241,11 @@ if(WIN32)
   add_test(NAME lanpilot-viewer-windows-h264 COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-h264)
   set_tests_properties(lanpilot-viewer-windows-h264 PROPERTIES
     LABELS "workflow" TIMEOUT 120 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_h264=PASS")
+  # The same with H.265: the hardware H.265 encoder to the Viewer's GPU decoder
+  # (skips without one, as on CI).
+  add_test(NAME lanpilot-viewer-windows-h265 COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-h265)
+  set_tests_properties(lanpilot-viewer-windows-h265 PROPERTIES
+    LABELS "workflow" TIMEOUT 120 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_h265=PASS")
   add_test(NAME lanpilot-viewer-windows-old-host COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-old-host)
   set_tests_properties(lanpilot-viewer-windows-old-host PROPERTIES
     LABELS "workflow" TIMEOUT 120 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_old_host=PASS")

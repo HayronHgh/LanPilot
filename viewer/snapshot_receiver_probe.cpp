@@ -218,7 +218,9 @@ RawFrameForProbe probe_desktop(const std::uint32_t width, const std::uint32_t he
 
 // `windows-old-host`: the same session with no offer: the Viewer sends no
 // answer and the stream stays exact-only (a snapshot, then RAW_RECT).
-int run_windows_h264_case(const bool offered) {
+// `windows-h265`: the same session with H.265 offered and taken: the host's
+// hardware H.265 encoder feeds the Viewer's H.265 decoder on the GPU.
+int run_windows_h264_case(const bool offered, const bool hevc = false) {
     using namespace rwn::desktop;
     using namespace std::chrono_literals;
     HWND window{};
@@ -233,7 +235,8 @@ int run_windows_h264_case(const bool offered) {
         state.interactive = true; // ACK queue only; never install input hooks.
         state.visual_protocol = true;
         state.windows_host = true;
-        if (offered) state.windows_visual_offer = VisualCapabilityOffer{visual_capability_h264 | visual_capability_exact_restore};
+        const auto offer = visual_capability_h264 | visual_capability_exact_restore | (hevc ? visual_capability_h265 : 0U);
+        if (offered) state.windows_visual_offer = VisualCapabilityOffer{offer};
         state.renderer = std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
         state.renderer->initialize(window);
         if (!CreatePipe(&state.output_read, &write_pipe, nullptr, 0) ||
@@ -296,17 +299,21 @@ int run_windows_h264_case(const bool offered) {
                         }
                         std::this_thread::sleep_for(1ms);
                     }
-                    const auto needed = visual_capability_h264 | visual_capability_exact_restore;
+                    const auto needed = (hevc ? visual_capability_h265 : visual_capability_h264) |
+                                        visual_capability_exact_restore;
                     if (!answer || (*answer & needed) != needed)
-                        throw std::runtime_error("the Viewer did not take the H.264 offer");
-                    if ((negotiate_visual_capabilities(VisualCapabilityOffer{visual_capability_h264}, *answer) &
-                         visual_capability_h264) == 0)
-                        throw std::runtime_error("H.264 was not negotiated");
-                    stream.use_h264([](const VideoSettings& settings) -> std::unique_ptr<VideoEncoder> {
+                        throw std::runtime_error(hevc ? "the Viewer did not take the H.265 offer"
+                                                      : "the Viewer did not take the H.264 offer");
+                    const auto codec = negotiated_video_codec(
+                        negotiate_visual_capabilities(VisualCapabilityOffer{offer}, *answer));
+                    if (codec != (hevc ? VideoCodec::hevc : VideoCodec::h264))
+                        throw std::runtime_error("the offered codec was not negotiated");
+                    stream.use_video([hevc](const VideoSettings& settings) -> std::unique_ptr<VideoEncoder> {
                         return std::make_unique<rwn::platform::windows::WindowsMediaFoundationH264Encoder>(
                             settings, rwn::platform::windows::WindowsH264EncoderOptions{
-                                .allow_hardware = false, .allow_software = true});
-                    });
+                                .allow_hardware = hevc, .allow_software = !hevc,
+                                .codec = hevc ? VideoCodec::hevc : VideoCodec::h264});
+                    }, *codec);
                 }
                 // The host loop: a pass per capture or per 5 ms without one.
                 const auto pass = [&](std::optional<RawFrameForProbe> frame) {
@@ -382,7 +389,7 @@ int run_windows_h264_case(const bool offered) {
         if (offered && state.rendered_frames.load() == 0) throw std::runtime_error("no video frame was shown");
         if (state.renderer->committed_framebuffer_bgra() != last.bgra)
             throw std::runtime_error("the final picture is not the host's last capture");
-        std::cout << (offered ? "receiver_h264=PASS" : "receiver_old_host=PASS") << " video_frames=" << counted.video_frames
+        std::cout << (!offered ? "receiver_old_host=PASS" : hevc ? "receiver_h265=PASS" : "receiver_h264=PASS") << " video_frames=" << counted.video_frames
                   << " shown=" << state.rendered_frames.load() << " snapshot_attempts=" << hybrid.snapshot_attempts
                   << " snapshot_cancels=" << hybrid.snapshot_cancels
                   << " rect_transactions=" << hybrid.rect_transactions << " acks=" << acks_taken
@@ -557,6 +564,18 @@ int main(int argc, char** argv) {
             std::cout << "[SKIP] " << argv[1] << ": " << *reason << "\n";
             return 77;
         }
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "windows-h265") {
+        if (auto reason = windows_case_skip_reason(false)) {
+            std::cout << "[SKIP] windows-h265: " << *reason << "\n";
+            return 77;
+        }
+        if (!rwn::platform::windows::windows_hardware_video_encoder_available(VideoCodec::hevc) ||
+            !rwn::platform::windows::windows_video_decoder_available(VideoCodec::hevc)) {
+            std::cout << "[SKIP] windows-h265: no hardware H.265 encoder or no H.265 decoder\n";
+            return 77;
+        }
+        return run_windows_h264_case(true, true);
     }
     if (argc == 2 && std::string_view(argv[1]) == "windows-h264") return run_windows_h264_case(true);
     if (argc == 2 && std::string_view(argv[1]) == "windows-old-host") return run_windows_h264_case(false);
