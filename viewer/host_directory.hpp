@@ -199,6 +199,32 @@ void remember_host_route(const std::string& pairing_id, const std::string& addre
 // caller that must not wait (the app's periodic refresh) uses try_lock and
 // skips its turn while a pairing is being promoted.
 [[nodiscard]] std::recursive_mutex& hosts_file_mutex();
+// Final fix wave M4: hosts.json is also changed by other processes (a
+// connect's remember_host_route, --add-host-route, a second app build), so
+// every load-change-save holds this named mutex too, after
+// hosts_file_mutex(). Readers need neither: save() replaces the file
+// atomically.
+inline constexpr wchar_t hosts_file_mutex_name[] = L"Local\\LanPilot.Hosts";
+// Both locks, in that order, until destroyed. `wait` waits (a bounded time,
+// then throws std::runtime_error: nothing is changed); `try_only` takes them
+// only when both are free at once (the app's refresh skips its turn
+// otherwise). A named mutex that cannot be created fails closed (throws, or
+// for try_only is not owned). An abandoned mutex is taken over: save() is
+// atomic, so the file is a whole one.
+class HostsFileLock {
+public:
+    enum class Mode { wait, try_only };
+    explicit HostsFileLock(Mode mode = Mode::wait);
+    ~HostsFileLock();
+    HostsFileLock(const HostsFileLock&) = delete;
+    HostsFileLock& operator=(const HostsFileLock&) = delete;
+    [[nodiscard]] bool owns_lock() const noexcept { return owned_; }
+
+private:
+    std::unique_lock<std::recursive_mutex> local_;
+    void* named_{};  // HANDLE
+    bool owned_{};
+};
 // Moves a completed pairing from `staging` to hosts_root()/<id> and adds its
 // record; returns the id, or nullopt when `staging` holds no completed
 // pairing. Throws when a completed pairing cannot be moved into place.

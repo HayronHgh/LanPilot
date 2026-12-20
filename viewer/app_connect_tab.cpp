@@ -695,8 +695,9 @@ void ConnectTab::refresh() {
     auto& s = *state_;
     if (s.options.probe && !s.options.hosts) return;
     // M3: a pairing being promoted holds hosts.json; this turn is skipped
-    // (the UI never waits on it, nor saves over it).
-    const std::unique_lock busy(rwn::viewer::hosts_file_mutex(), std::try_to_lock);
+    // (the UI never waits on it, nor saves over it). M4: so is one another
+    // process is changing (the named mutex).
+    const rwn::viewer::HostsFileLock busy(rwn::viewer::HostsFileLock::Mode::try_only);
     if (!busy.owns_lock()) return;
     std::vector<rwn::viewer::PairedHost> paired;
     try {

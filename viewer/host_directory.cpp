@@ -322,6 +322,8 @@ std::vector<std::string> paired_host_routes(const std::filesystem::path& hosts_f
 
 AddRouteResult add_host_route(const std::filesystem::path& hosts_file, const std::string& pairing_id,
                               const std::string& address) {
+    // M4: the same lock as every other load-change-save, across processes.
+    const HostsFileLock lock;
     auto directory = HostDirectory::load(hosts_file);
     if (!directory.add_route(pairing_id, address)) return AddRouteResult::already_present;
     directory.save(hosts_file);
@@ -482,8 +484,41 @@ std::recursive_mutex& hosts_file_mutex() {
     return mutex;
 }
 
+HostsFileLock::HostsFileLock(const Mode mode)
+    : local_(hosts_file_mutex(), std::defer_lock) {
+    if (mode == Mode::try_only) {
+        if (!local_.try_lock()) return;
+    } else {
+        local_.lock();
+    }
+    const HANDLE named = CreateMutexW(nullptr, FALSE, hosts_file_mutex_name);
+    if (!named) {
+        local_.unlock();
+        if (mode == Mode::try_only) return;
+        throw std::runtime_error("the paired hosts file is not available");
+    }
+    // Another process's load-change-save takes well under a second; a wait
+    // past this is a stuck holder, and nothing is changed.
+    const DWORD waited = WaitForSingleObject(named, mode == Mode::try_only ? 0 : 30000);
+    if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) {
+        CloseHandle(named);
+        local_.unlock();
+        if (mode == Mode::try_only) return;
+        throw std::runtime_error("the paired hosts file is busy");
+    }
+    named_ = named;
+    owned_ = true;
+}
+
+HostsFileLock::~HostsFileLock() {
+    if (named_) {
+        ReleaseMutex(static_cast<HANDLE>(named_));
+        CloseHandle(static_cast<HANDLE>(named_));
+    }
+}
+
 HostDirectory open_host_directory() {
-    const std::lock_guard lock(hosts_file_mutex());
+    const HostsFileLock lock;
     const auto path = hosts_file();
     auto directory = HostDirectory::load(path);
     bool changed = settle_legacy(directory);
@@ -511,7 +546,7 @@ std::filesystem::path host_journal_directory(const HostDirectory& directory, con
 }
 
 void remember_host_route(const std::string& pairing_id, const std::string& address) {
-    const std::lock_guard lock(hosts_file_mutex());
+    const HostsFileLock lock;
     const auto path = hosts_file();
     auto directory = HostDirectory::load(path);
     if (!directory.find(pairing_id)) return;
@@ -541,7 +576,7 @@ void remember_host_route(const std::string& pairing_id, const std::string& addre
 
 std::optional<std::string> promote_paired_host(const std::filesystem::path& staging, const std::vector<DiscoveredHost>& discovered) {
     // Held until the record is saved and the pairing moved into place.
-    const std::lock_guard lock(hosts_file_mutex());
+    const HostsFileLock lock;
     std::optional<std::pair<std::string, std::string>> pairing;
     {
         auto file = win::enrollment_journal_at(staging, win::EnrollmentScope::user);

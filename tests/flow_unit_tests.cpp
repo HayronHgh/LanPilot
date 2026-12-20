@@ -3051,6 +3051,83 @@ void add_host_route_adds_only_an_admissible_address() {
     RWN_CHECK(rwn::viewer::HostDirectory::load(path).find(id)->label_ipv4 == "192.168.0.15");
 }
 
+// Final fix wave M4: hosts.json is changed by more than one process (the
+// app, a connect, --add-host-route). Every load-change-save holds the named
+// mutex Local\LanPilot.Hosts, so another process's change is never lost.
+// A thread holding that mutex stands in for the other process (a Win32
+// mutex is owned by a thread, never shared with another one).
+void hosts_file_changes_wait_for_the_named_mutex() {
+    using rwn::viewer::AddRouteResult;
+    const TrustRegistryDirectory files("hosts-named-mutex");
+    const auto path = files.root() / "hosts.json";
+    const std::string id(paired_host_id);
+    {
+        rwn::viewer::HostDirectory hosts;
+        hosts.add(paired_host({"192.168.0.15"}));
+        hosts.save(path);
+    }
+    std::atomic_bool holding{false}, release{false}, finished{false};
+    std::thread other([&] {
+        const HANDLE mutex = CreateMutexW(nullptr, FALSE, rwn::viewer::hosts_file_mutex_name);
+        if (!mutex) return;
+        WaitForSingleObject(mutex, INFINITE);
+        // The other process's load-change-save, started before ours.
+        auto directory = rwn::viewer::HostDirectory::load(path);
+        holding = true;
+        while (!release) Sleep(1);
+        static_cast<void>(directory.add_route(id, "10.0.0.8"));
+        directory.save(path);
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+    });
+    while (!holding) Sleep(1);
+    std::thread ours([&] {
+        try {
+            static_cast<void>(rwn::viewer::add_host_route(path, id, "10.0.0.9"));
+        } catch (const std::exception&) {
+        }
+        finished = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds{300});
+    const bool waited = !finished;
+    release = true;
+    other.join();
+    ours.join();
+    RWN_CHECK(waited);
+    const auto after = rwn::viewer::HostDirectory::load(path);
+    const auto* record = after.find(id);
+    RWN_CHECK(record != nullptr);
+    if (record) {
+        RWN_CHECK(std::ranges::count(record->addresses, std::string("10.0.0.8")) == 1);
+        RWN_CHECK(std::ranges::count(record->addresses, std::string("10.0.0.9")) == 1);
+    }
+    // A caller that must not wait (the app's refresh) skips its turn while
+    // another process holds the file.
+    {
+        std::atomic_bool held{false}, done{false};
+        std::thread holder([&] {
+            const HANDLE mutex = CreateMutexW(nullptr, FALSE, rwn::viewer::hosts_file_mutex_name);
+            if (!mutex) return;
+            WaitForSingleObject(mutex, INFINITE);
+            held = true;
+            while (!done) Sleep(1);
+            ReleaseMutex(mutex);
+            CloseHandle(mutex);
+        });
+        while (!held) Sleep(1);
+        bool skipped = false;
+        {
+            const rwn::viewer::HostsFileLock attempt(rwn::viewer::HostsFileLock::Mode::try_only);
+            skipped = !attempt.owns_lock();
+        }
+        done = true;
+        holder.join();
+        RWN_CHECK(skipped);
+        const rwn::viewer::HostsFileLock again(rwn::viewer::HostsFileLock::Mode::try_only);
+        RWN_CHECK(again.owns_lock());
+    }
+}
+
 void dns_sd_discovery_accepts_only_the_host_shape() {
     using rwn::platform::windows::detail::discovered_host;
     constexpr std::wstring_view service = L"_lanpilot._tcp.local";
@@ -7856,6 +7933,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("paired host routes reread the directory", paired_host_routes_reread_the_directory);
     runner.run("host directory save errors name the hosts file", host_directory_save_errors_name_the_hosts_file);
     runner.run("add host route adds only an admissible address", add_host_route_adds_only_an_admissible_address);
+    runner.run("hosts.json changes wait for the named mutex", hosts_file_changes_wait_for_the_named_mutex);
     runner.run("host storage rejects wider access, foreign owner and reparse points",
                host_storage_rejects_wider_access_foreign_owner_and_reparse_points);
     runner.run("trust registry save survives a briefly open target",
