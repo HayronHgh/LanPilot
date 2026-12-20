@@ -33,10 +33,17 @@ inline void offer_round_trips_and_is_strict() {
             [&] { static_cast<void>(decode_visual_capability_offer(forged)); },
             "forged offer byte");
     }
+    // A later host may offer more than this Viewer knows: the unknown bits
+    // are kept in the offer and never enter the answer.
     auto unknown = wire;
     unknown.at(8) = std::byte{0x80};
+    const auto future = decode_visual_capability_offer(unknown);
+    RWN_CHECK((future.capabilities & ~visual_capabilities_known) != 0U);
+    RWN_CHECK(negotiate_visual_capabilities(future, visual_capabilities_known) == visual_capabilities_known);
+    auto nothing = wire;
+    nothing.at(8) = nothing.at(9) = nothing.at(10) = nothing.at(11) = std::byte{0};
     rwn::test::require_throws<std::invalid_argument>(
-        [&] { static_cast<void>(decode_visual_capability_offer(unknown)); }, "unknown capability");
+        [&] { static_cast<void>(decode_visual_capability_offer(nothing)); }, "offer of nothing");
     rwn::test::require_throws<std::invalid_argument>(
         [&] { static_cast<void>(decode_visual_capability_offer(std::span(wire).first(15))); },
         "truncated offer");

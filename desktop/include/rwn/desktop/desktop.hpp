@@ -448,6 +448,8 @@ struct VisualCapabilityOffer {
 [[nodiscard]] std::array<std::byte, visual_capability_offer_bytes>
 encode_visual_capability_offer(const VisualCapabilityOffer& offer);
 // Throws std::invalid_argument unless `bytes` is exactly one valid offer.
+// Unknown capability bits are kept (a later host may offer more);
+// negotiate_visual_capabilities never answers with them.
 [[nodiscard]] VisualCapabilityOffer decode_visual_capability_offer(
     std::span<const std::byte> bytes);
 // The answer's payload. Zero is a valid answer (exact pixels only).

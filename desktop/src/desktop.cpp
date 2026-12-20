@@ -590,7 +590,11 @@ VisualCapabilityOffer decode_visual_capability_offer(
     if (reader.u32() != 0 || !reader.empty()) {
         throw std::invalid_argument("unsupported visual capability offer layout");
     }
-    static_cast<void>(encode_visual_capability_offer(offer));
+    // Capabilities this side does not know are kept: a later host may offer
+    // more, and negotiation only ever answers with known ones.
+    if (offer.capabilities == 0) {
+        throw std::invalid_argument("empty visual capability offer");
+    }
     return offer;
 }
 
