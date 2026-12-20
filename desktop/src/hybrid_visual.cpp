@@ -309,7 +309,7 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
         ports_.report(HybridReportKind::status, line.str());
         snapshot_status_report_at_us_ = now_us + policy_.status_interval_us;
     }
-    if (mode_ == HybridVisualMode::awaiting_ack && now_us - snapshot_sent_at_us_ >= policy_.snapshot_ack_timeout_us) {
+    if (mode_ == HybridVisualMode::awaiting_ack && now_us - snapshot_sent_at_us_ >= snapshot_ack_timeout_effective_us_) {
         ++metrics_.snapshot_cancels;
         resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::ack_timeout);
     } else if (mode_ == HybridVisualMode::sending) {
@@ -360,6 +360,12 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
             write(VisualMessageType::frame_commit, visual_flag_frame_final, snapshot_epoch_, snapshot_frame_id_,
                   pending_snapshot_->captured_at_us, commit);
             snapshot_sent_at_us_ = now();
+            snapshot_ack_timeout_effective_us_ = policy_.snapshot_ack_timeout_us;
+            if (policy_.snapshot_ack_bytes_per_second != 0) {
+                const auto bytes = static_cast<std::uint64_t>(pending_snapshot_->bgra.size());
+                snapshot_ack_timeout_effective_us_ = std::max(
+                    snapshot_ack_timeout_effective_us_, bytes * 1'000'000U / policy_.snapshot_ack_bytes_per_second);
+            }
             metrics_.snapshot_wire_ms.push_back(
                 static_cast<double>(snapshot_sent_at_us_ - snapshot_wire_started_at_us_) / 1000.0);
             if (lifecycle) {

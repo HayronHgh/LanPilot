@@ -146,6 +146,11 @@ struct HybridVisualPolicy {
     std::uint64_t quiet_interval_us{150'000U};
     std::uint64_t reentry_cooldown_us{500'000U};
     std::uint64_t snapshot_ack_timeout_us{1'000'000U};
+    // When nonzero, a snapshot's ACK may also take as long as its bytes need
+    // at this rate (the buffered tail on a slow link, then the Viewer's
+    // digest and upload): the timeout is the larger of the two. Zero keeps
+    // the fixed timeout (the Mac's LAN behaviour).
+    std::uint64_t snapshot_ack_bytes_per_second{0U};
     std::uint64_t rect_ack_timeout_us{100'000U};
     std::uint64_t status_interval_us{1'000'000U};
     // No video at all: every resync goes to a new snapshot.
@@ -265,6 +270,7 @@ private:
     std::uint64_t snapshot_content_frame_id_{};
     std::uint64_t snapshot_epoch_{};
     std::uint64_t snapshot_sent_at_us_{};
+    std::uint64_t snapshot_ack_timeout_effective_us_{};
     std::uint64_t snapshot_source_updated_at_us_{};
     std::uint64_t snapshot_wire_started_at_us_{};
     std::optional<HybridExactSnapshot> pending_snapshot_;

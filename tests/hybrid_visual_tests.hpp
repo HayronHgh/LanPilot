@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hybrid_visual_tests {
@@ -43,18 +44,46 @@ struct RecordingWire final : HybridVisualWire {
 
 struct FakeVideo final : HybridVideoControl {
     int locks{};
+    bool held{};
     bool submissions{true};
     bool liveness{true};
     int idrs{};
     std::uint64_t epoch{1};
     HybridEncoderQueue stats{};
-    void lock() override { ++locks; }
-    void unlock() override {}
-    void set_submissions_enabled(const bool enabled) override { submissions = enabled; }
-    void set_liveness_enabled(const bool enabled) override { liveness = enabled; }
-    void force_next_idr() override { ++idrs; }
-    void publish_epoch(const std::uint64_t value) override { epoch = value; }
+    // Every call in order, to pin what happens under the submission gate.
+    std::vector<std::string> events;
+    void lock() override {
+        RWN_CHECK(!held);
+        held = true;
+        ++locks;
+        events.emplace_back("lock");
+    }
+    void unlock() override {
+        RWN_CHECK(held);
+        held = false;
+        events.emplace_back("unlock");
+    }
+    void set_submissions_enabled(const bool enabled) override {
+        submissions = enabled;
+        events.emplace_back(enabled ? "submissions on" : "submissions off");
+    }
+    void set_liveness_enabled(const bool enabled) override {
+        liveness = enabled;
+        events.emplace_back(enabled ? "liveness on" : "liveness off");
+    }
+    void force_next_idr() override {
+        ++idrs;
+        events.emplace_back("idr");
+    }
+    // Outside the gate only while submissions are off (the RAW_RECT epoch
+    // after a snapshot ACK); the event order pins the other cases.
+    void publish_epoch(const std::uint64_t value) override {
+        RWN_CHECK(held || !submissions);
+        epoch = value;
+        events.emplace_back("epoch " + std::to_string(value));
+    }
     [[nodiscard]] HybridEncoderQueue queue() const override { return stats; }
+    [[nodiscard]] std::vector<std::string> take_events() { return std::exchange(events, {}); }
 };
 
 constexpr std::uint64_t generation = 41;
@@ -123,9 +152,14 @@ inline void moves_through_snapshot_exact_and_back_to_video() {
     rig.clock = 100'000;
     RWN_CHECK(rig.step());
     RWN_CHECK(rig->mode() == HybridVisualMode::video && rig.wire.messages.empty());
+    static_cast<void>(rig.video.take_events());
     // Quiet for 150 ms: STATE_RESET into a reserved snapshot epoch, video off.
     rig.clock = 150'000;
     RWN_CHECK(rig.step());
+    // Submissions stop before the gate is taken, so the producer cannot
+    // re-enter; the epoch changes under the gate.
+    RWN_CHECK(rig.video.take_events() ==
+              (std::vector<std::string>{"submissions off", "lock", "liveness off", "epoch 2", "unlock"}));
     RWN_CHECK(rig->mode() == HybridVisualMode::quiescing && rig->epoch() == 2U && rig.video.epoch == 2U);
     RWN_CHECK(!rig.video.submissions && !rig.video.liveness && rig->metrics().snapshot_attempts == 1U);
     RWN_CHECK(rig.wire.types_since(0) == std::vector{VisualMessageType::state_reset});
@@ -175,7 +209,12 @@ inline void moves_through_snapshot_exact_and_back_to_video() {
     rig.source.update(picture(320, 240, 90));
     rig.clock += 10'000;
     const auto video_start = rig.wire.messages.size();
+    static_cast<void>(rig.video.take_events());
     RWN_CHECK(rig.step());
+    // The whole resync under the gate: video resumes in the new epoch with an IDR.
+    RWN_CHECK(rig.video.take_events() == (std::vector<std::string>{"lock", "submissions off", "epoch 4", "idr",
+                                                                   "submissions on", "liveness on", "unlock"}));
+    RWN_CHECK(!rig.video.held);
     RWN_CHECK(rig->mode() == HybridVisualMode::video && rig->epoch() == 4U && rig.video.epoch == 4U);
     RWN_CHECK(rig.video.idrs == 1 && rig.video.submissions && rig.video.liveness);
     RWN_CHECK(rig.wire.types_since(video_start) == std::vector{VisualMessageType::state_reset});
@@ -281,6 +320,85 @@ inline void recovery_and_timeouts_return_to_video() {
         RWN_CHECK(decode_visual_state_reset(rig.wire.messages.back().payload).reason ==
                   VisualStateResetReason::base_mismatch);
     }
+}
+
+// A RAW_RECT ACK for the transaction in flight with another digest: the
+// Viewer's canonical picture differs, so back to video (base_mismatch).
+inline void a_rect_ack_with_another_digest_resyncs() {
+    Rig rig;
+    const auto base = picture(320, 240, 0);
+    reach_exact(rig, base);
+    rig.source.update(with_patch(base, 1, 1, 2, 2));
+    rig.clock += 1'000;
+    RWN_CHECK(rig.step());
+    RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_rect_ack);
+    const auto epoch = rig->epoch();
+    rig.clock += 1'000;
+    static_cast<void>(rig.step(false, rig.ack_for({})));
+    RWN_CHECK(rig->mode() == HybridVisualMode::video && rig->epoch() == epoch + 1U);
+    RWN_CHECK(rig->metrics().rect_cancels == 1U && rig->metrics().stale_snapshot_acks == 1U);
+    RWN_CHECK(decode_visual_state_reset(rig.wire.messages.back().payload).reason ==
+              VisualStateResetReason::base_mismatch);
+    RWN_CHECK(rig.video.idrs == 1 && rig.video.submissions);
+}
+
+// With snapshot_ack_bytes_per_second, a large snapshot's ACK may take as
+// long as its bytes need at that rate (never less than the fixed timeout):
+// a slow link's late ACK is accepted, with no new snapshot.
+inline void a_slow_snapshot_ack_is_accepted() {
+    auto policy = HybridVisualPolicy::defaults(false, true);
+    policy.snapshot_ack_timeout_us = 4'000'000U;
+    policy.snapshot_ack_bytes_per_second = 1024U * 1024U;
+    // 1920x1080 BGRA: 8 294 400 bytes, 7.91 s at 1 MiB/s.
+    const auto sent_snapshot = [&](Rig& rig) {
+        rig.source.update(picture(1920, 1080, 0));
+        rig.clock = 200'000;
+        RWN_CHECK(rig.step());
+        rig->video_idle();
+        const auto start = rig.wire.messages.size();
+        while (rig->mode() == HybridVisualMode::sending) RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_ack);
+        return start;
+    };
+    {
+        Rig rig(policy);
+        const auto start = sent_snapshot(rig);
+        const auto ack = rig.ack_for(snapshot_digest(rig, start));
+        rig.clock += 7'000'000;
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_ack);
+        RWN_CHECK(rig.step(false, ack));
+        RWN_CHECK(rig->mode() == HybridVisualMode::exact && rig->metrics().snapshot_cancels == 0U &&
+                  rig->metrics().snapshot_attempts == 1U);
+    }
+    {
+        // No ACK at all: the scaled timeout still ends the wait.
+        Rig rig(policy);
+        static_cast<void>(sent_snapshot(rig));
+        rig.clock += 7'900'000;
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_ack);
+        rig.clock += 20'000;
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::video && rig->metrics().snapshot_cancels == 1U);
+    }
+    {
+        // A small snapshot keeps the fixed timeout.
+        Rig rig(policy);
+        rig.source.update(picture(32, 32, 0));
+        rig.clock = 200'000;
+        RWN_CHECK(rig.step());
+        rig->video_idle();
+        RWN_CHECK(rig.step());
+        rig.clock += 3'999'000;
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_ack);
+        rig.clock += 1'000;
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::video);
+    }
+    // The Mac's default: a fixed 1 s, whatever the size.
+    RWN_CHECK(HybridVisualPolicy::defaults(false, true).snapshot_ack_bytes_per_second == 0U);
 }
 
 // A newer picture while the snapshot is on the wire supersedes it.

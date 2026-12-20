@@ -8370,6 +8370,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("hybrid: recovery and timeouts return to video", hybrid_visual_tests::recovery_and_timeouts_return_to_video);
     runner.run("hybrid: a newer source supersedes the snapshot on the wire", hybrid_visual_tests::a_newer_source_supersedes_the_snapshot_on_the_wire);
     runner.run("hybrid: exact-only never uses video", hybrid_visual_tests::exact_only_never_uses_video);
+    runner.run("hybrid: a RAW_RECT ACK with another digest resyncs", hybrid_visual_tests::a_rect_ack_with_another_digest_resyncs);
+    runner.run("hybrid: a slow snapshot ACK is accepted", hybrid_visual_tests::a_slow_snapshot_ack_is_accepted);
     runner.run("hybrid: the CPU source judges like the tile analyzer", hybrid_visual_tests::the_cpu_source_judges_like_the_tile_analyzer);
     runner.run("hybrid: dirty tiles merge into rectangles", hybrid_visual_tests::dirty_tiles_merge_into_rectangles);
     runner.run("visual capability answer round-trips", visual_negotiation_tests::viewer_answer_round_trips);
