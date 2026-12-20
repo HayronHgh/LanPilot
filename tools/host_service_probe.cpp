@@ -1010,7 +1010,9 @@ int elevated_checks(const std::filesystem::path& agent) {
           }).empty());
     check(wait_running(names.service, std::chrono::seconds{30}));
     check(read_rule(names.firewall_rule) == planted_rule && planted_rule.profiles == NET_FW_PROFILE2_PRIVATE &&
-          planted_rule.description == L"LanPilot older rule" && planted_rule.interface_types == L"LAN");
+          planted_rule.description == L"LanPilot older rule" &&
+          // Windows stores the type it was given as "LAN" in its own case.
+          _wcsicmp(planted_rule.interface_types.c_str(), L"LAN") == 0);
     check(read_rule(names.firewall_legacy_tailscale_rule) == planted_legacy && planted_legacy.present &&
           planted_legacy.interface_types == L"RemoteAccess");
     check(run(agent, L"--install-service --test-instance").exit_code == 0);
