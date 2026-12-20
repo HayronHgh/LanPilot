@@ -20,6 +20,22 @@ bool hardware_video_device_available() {
     return SUCCEEDED(device.As(&video));
 }
 
+// The Windows host cases need that device, and those that stream H.264 a
+// Media Foundation H.264 encoder too (absent on some Windows Server images).
+// Without them they skip (77) like the link cases.
+std::optional<std::string> windows_case_skip_reason(const bool needs_h264) {
+    if (!hardware_video_device_available()) return "no hardware Direct3D video device";
+    if (!needs_h264) return std::nullopt;
+    try {
+        rwn::platform::windows::WindowsMediaFoundationH264Encoder encoder(
+            {.width = 64, .height = 64, .frames_per_second = 30, .bitrate_kbps = 500, .keyframe_interval = 600},
+            {.allow_hardware = false, .allow_software = true});
+    } catch (const std::exception& error) {
+        return std::string("no Media Foundation H.264 encoder: ") + error.what();
+    }
+    return std::nullopt;
+}
+
 using RawFrameForProbe = rwn::desktop::RawFrame;
 
 // `slow`: one 1920x1080 snapshot (8 MB) trickled over ~2.5 s with no pause,
@@ -534,6 +550,13 @@ int main(int argc, char** argv) {
     using namespace rwn::desktop;
     if (argc == 2 && (std::string_view(argv[1]) == "slow" || std::string_view(argv[1]) == "resume"))
         return run_link_case(std::string_view(argv[1]) == "resume");
+    if (argc == 2 && (std::string_view(argv[1]) == "windows-h264" || std::string_view(argv[1]) == "windows-old-host" ||
+                      std::string_view(argv[1]) == "windows-restore-resize")) {
+        if (const auto reason = windows_case_skip_reason(std::string_view(argv[1]) != "windows-old-host")) {
+            std::cout << "[SKIP] " << argv[1] << ": " << *reason << "\n";
+            return 77;
+        }
+    }
     if (argc == 2 && std::string_view(argv[1]) == "windows-h264") return run_windows_h264_case(true);
     if (argc == 2 && std::string_view(argv[1]) == "windows-old-host") return run_windows_h264_case(false);
     if (argc == 2 && std::string_view(argv[1]) == "windows-restore-resize") return run_restore_after_resize_case();

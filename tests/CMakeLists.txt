@@ -240,16 +240,16 @@ if(WIN32)
   # exact pixels when it stops; the Viewer acknowledges every exact frame.
   add_test(NAME lanpilot-viewer-windows-h264 COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-h264)
   set_tests_properties(lanpilot-viewer-windows-h264 PROPERTIES
-    LABELS "workflow" TIMEOUT 120 PASS_REGULAR_EXPRESSION "receiver_h264=PASS")
+    LABELS "workflow" TIMEOUT 120 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_h264=PASS")
   add_test(NAME lanpilot-viewer-windows-old-host COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-old-host)
   set_tests_properties(lanpilot-viewer-windows-old-host PROPERTIES
-    LABELS "workflow" TIMEOUT 120 PASS_REGULAR_EXPRESSION "receiver_old_host=PASS")
+    LABELS "workflow" TIMEOUT 120 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_old_host=PASS")
   # Video that changes the surface size drops the exact frame the Viewer
   # kept; a restore against it is refused with a recovery request.
   add_test(NAME lanpilot-viewer-windows-restore-resize
     COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-restore-resize)
   set_tests_properties(lanpilot-viewer-windows-restore-resize PROPERTIES
-    LABELS "workflow" TIMEOUT 60 PASS_REGULAR_EXPRESSION "receiver_restore_resize=PASS")
+    LABELS "workflow" TIMEOUT 60 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_restore_resize=PASS")
   add_test(NAME lanpilot-schannel-label-address
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --label-mismatch)
   set_tests_properties(lanpilot-schannel-label-address PROPERTIES
