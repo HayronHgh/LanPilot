@@ -243,7 +243,11 @@ int main() {
     rwn::test::Runner runner;
     runner.run("NV12 conversion is BT.709 limited range", nv12_conversion_matches_bt709_limited_range);
     runner.run("invalid H.264 settings are refused", invalid_settings_are_refused);
-    if (const auto missing = media_foundation_h264_missing()) {
+    // CTest's SKIP_RETURN_CODE: the run shows as skipped, not passed, when
+    // the encoder tests could not run (and everything else passed).
+    constexpr int skipped_exit_code = 77;
+    const auto missing = media_foundation_h264_missing();
+    if (missing) {
         std::cout << "[SKIP] Media Foundation H.264 encoder tests: no H.264 encoder or decoder MFT on this machine: "
                   << *missing << "\n";
     } else {
@@ -271,5 +275,6 @@ int main() {
     runner.run("host: a Viewer without H.264 gets exact pixels", exact::viewer_without_h264_gets_exact_pixels);
     runner.run("host: interval metrics stay bounded", exact::interval_metrics_stay_bounded);
     runner.run("host: the bitrate follows the link", exact::rate_controller_follows_the_link);
-    return runner.exit_code();
+    if (runner.exit_code() != 0) return runner.exit_code();
+    return missing ? skipped_exit_code : 0;
 }
