@@ -5,7 +5,8 @@ function Get-LanPilotSourceCatalog {
     [pscustomobject]@{
         Files=[string[]]@(
             'README.md','README.en.md','CONTRIBUTING.md','LICENSE','CMakeLists.txt','build.ps1','CMakePresets.json',
-            '.gitignore','.gitattributes','.remoteignore','remote-workspace.toml','.github/workflows/ci.yml',
+            '.gitignore','.gitattributes','.remoteignore','remote-workspace.toml','.github/workflows/ci.yml','.github/workflows/release.yml',
+            'packaging/Assert-ReleaseTag.ps1','tests/release_workflow.ps1',
             'doc/public-guide.md','doc/desktop-preview-install.md','doc/public-releases.md','doc/release-readiness.md',
             'doc/product-status.md','doc/tls-setup-security.md','doc/mac-application-lifecycle.md',
             'doc/native-enrollment-certificates.md','doc/native-enrollment-pairing.md','doc/native-enrollment-identity.md',

@@ -1,0 +1,61 @@
+name: Release
+
+# Pushing a tag vX.Y.Z publishes the GitHub Release the app's update
+# reminder reads (releases/latest): LanPilot-Setup-X.Y.Z.exe and
+# SHA256SUMS.txt. A tag that is not "v" + PROJECT_VERSION fails before
+# anything is built or released. See doc/public-guide.md.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write  # gh release create; nothing else
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Configure Release (tests off)
+        run: cmake -S . -B build -DRWN_BUILD_TESTS=OFF -DRWN_VIEWER_PROCESS_PROBES=OFF
+      # The tag reaches scripts only as an environment variable, never as
+      # workflow-expression text inside a command.
+      - name: Refuse a tag that is not v + PROJECT_VERSION
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = ./packaging/Assert-ReleaseTag.ps1 -CMakeCache build/CMakeCache.txt -Tag $env:RELEASE_TAG
+          "LANPILOT_VERSION=$version" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build LanPilot-Setup
+        run: cmake --build build --config Release --target LanPilot-Setup --parallel 4
+      - name: Name the installer and write SHA256SUMS.txt
+        run: |
+          $built = @(Get-ChildItem -LiteralPath build -Recurse -File -Filter LanPilot-Setup.exe)
+          if ($built.Count -ne 1) { throw 'Expected exactly one built LanPilot-Setup.exe.' }
+          $assets = New-Item -ItemType Directory -Path release-assets
+          $name = "LanPilot-Setup-$env:LANPILOT_VERSION.exe"
+          $installer = Join-Path $assets.FullName $name
+          Copy-Item -LiteralPath $built[0].FullName -Destination $installer
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $assets.FullName 'SHA256SUMS.txt'), "$hash  $name`n", [Text.Encoding]::ASCII)
+      - name: Publish the release (not a draft, not a prerelease)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create $env:RELEASE_TAG "release-assets/LanPilot-Setup-$env:LANPILOT_VERSION.exe" release-assets/SHA256SUMS.txt `
+            --verify-tag --latest --title "LanPilot $env:LANPILOT_VERSION" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }

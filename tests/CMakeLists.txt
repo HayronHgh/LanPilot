@@ -211,6 +211,15 @@ if(WIN32)
   add_test(NAME lanpilot-update-check COMMAND lanpilot_update_check_tests)
   set_tests_properties(lanpilot-update-check PROPERTIES
     LABELS "workflow;security" TIMEOUT 30 PASS_REGULAR_EXPRESSION "update_check=PASS")
+  # The release workflow's tag gate and shape (GitHub alone runs the workflow).
+  add_test(NAME lanpilot-release-workflow
+    COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
+      -File "${CMAKE_CURRENT_SOURCE_DIR}/release_workflow.ps1"
+      -Script "${PROJECT_SOURCE_DIR}/packaging/Assert-ReleaseTag.ps1"
+      -Workflow "${PROJECT_SOURCE_DIR}/.github/workflows/release.yml"
+      -CMakeCache "${CMAKE_BINARY_DIR}/CMakeCache.txt" -Version "${PROJECT_VERSION}")
+  set_tests_properties(lanpilot-release-workflow PROPERTIES
+    LABELS "workflow;packaging;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "release_workflow=PASS")
   add_test(NAME lanpilot-viewer-reconnect-workflow COMMAND "$<TARGET_FILE:rwn-input-queue-probe>" --check-reconnect)
   set_tests_properties(lanpilot-viewer-reconnect-workflow PROPERTIES
     LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "viewer_reconnect=PASS")

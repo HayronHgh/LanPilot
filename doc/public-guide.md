@@ -46,6 +46,31 @@ Mac 未簽章套件是驗證產物；不關閉原生 app 的 publisher gate，�
 且相容工具仍可單獨打包。它不執行安裝、不讀取配對或私鑰、不操作遠端桌面。
 發布資產另須記錄對應來源 commit、平台架構與每個產物的 SHA-256。
 
+## 發布新版本（GitHub Release）
+
+推送 `vX.Y.Z` 標籤即發布；`.github/workflows/release.yml` 在 windows-latest
+建置 `LanPilot-Setup.exe`，以 `LanPilot-Setup-X.Y.Z.exe` 和 `SHA256SUMS.txt`
+建立 GitHub Release（不是草稿，也不是預先發行）。
+
+1. 把根目錄 `CMakeLists.txt` 的 `project(RemoteWorkspaceNode VERSION X.Y.Z ...)`
+   改成新版本，並更新本文與發布說明中的版本號。
+2. Commit 並推送到 `main`，等 CI 通過。
+3. `git tag vX.Y.Z`（與 `PROJECT_VERSION` 完全相同，前面加小寫 `v`，數字不補零）。
+4. `git push origin vX.Y.Z`。
+
+標籤和 `PROJECT_VERSION` 不一致時（例如 `v0.3.1` 對 `0.3.0`、`0.3.1`、
+`v0.3.1-beta`），workflow 在建置與建立 Release 之前就失敗
+（`packaging/Assert-ReleaseTag.ps1`；`lanpilot-release-workflow` 在本機檢查這道關卡與
+workflow 的形狀）。workflow 只用以完整 commit SHA 固定的 `actions/checkout`，
+只要求 `contents: write`，標籤只經由環境變數傳入指令。
+
+App 的更新提醒（⋯ 選單「自動檢查更新」，預設開啟）在啟動 10 秒後、之後每 24 小時
+讀 `https://api.github.com/repos/HayronHgh/LanPilot/releases/latest`，只認
+`vX.Y.Z` 標籤、非草稿、非預先發行、且比目前版本新的 Release，顯示「有新版本 X.Y.Z」
+並開啟該版本的 Release 頁面；不會自動下載或安裝。請求只帶
+`User-Agent: LanPilot/<版本>` 與 `Accept: application/vnd.github+json`。
+主機服務不做這項檢查。
+
 ## 明確選用的相容與工程套件
 
 ```sh
