@@ -4,6 +4,7 @@
 #include "app_connect_tab.hpp"
 
 #include "rwn/host/consent_wire.hpp"
+#include "host_reachability.hpp"
 #include "rwn/platform/windows/dns_sd_discovery.hpp"
 
 #include <winsock2.h>
@@ -464,6 +465,9 @@ struct ConnectTab::State {
     };
     std::vector<Watch> watches;
     std::optional<rwn::platform::windows::DnsSdDiscovery> discovery;
+    // Paired hosts discovery did not see (a VPN route): checked off the UI
+    // thread, at most once per 15 s each (not in a probe).
+    std::unique_ptr<ReachabilityMonitor> reachability;
     int refresh_ticks{};
 
     // The last layout, for scroll-into-view.
@@ -723,6 +727,7 @@ ConnectTab::ConnectTab(Options options) : state_(std::make_unique<State>()) {
         } catch (const std::exception&) {
             s.discovery.reset();
         }
+        s.reachability = std::make_unique<ReachabilityMonitor>();
         SetTimer(s.options.viewport, timer_id, 1000, nullptr);
     }
 }
@@ -734,6 +739,7 @@ ConnectTab::~ConnectTab() {
     for (auto& old : s.retiring)
         if (old->worker.joinable()) old->worker.join();
     for (auto& watch : s.watches) CloseHandle(watch.process);
+    s.reachability.reset();  // stops and joins its probes (each within 50 ms)
     if (s.discovery) s.discovery->stop();
     if (s.options.viewport && IsWindow(s.options.viewport)) KillTimer(s.options.viewport, timer_id);
 }
@@ -765,7 +771,15 @@ void ConnectTab::refresh() {
     }
     std::vector<rwn::viewer::DiscoveredHost> discovered;
     if (s.discovery) discovered = s.discovery->hosts();
-    set_entries(merge_device_lists(paired, mac_profile_present(s.options.data_root), discovered));
+    // mDNS never crosses Tailscale or another VPN: a paired host discovery
+    // did not see is online when its stored address answers a TCP connect
+    // (started here, run off this thread; the answer shows on a later turn).
+    std::set<std::string> reachable;
+    if (s.reachability) {
+        s.reachability->want(reachability_targets(paired, discovered));
+        reachable = s.reachability->reachable();
+    }
+    set_entries(merge_device_lists(paired, mac_profile_present(s.options.data_root), discovered, reachable));
 }
 
 const std::vector<DeviceEntry>& ConnectTab::entries() const { return state_->entries; }

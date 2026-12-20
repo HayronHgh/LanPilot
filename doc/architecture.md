@@ -58,7 +58,14 @@ through a registered message instead.
 
 - **連到其他電腦** (`app_connect_tab.cpp`, `device_list_model.cpp`) merges the
   paired Windows hosts (`hosts.json`), the Mac profile and DNS-SD discovery
-  into 我的裝置 and 附近的裝置. Pairing by address or MagicDNS name runs the
+  into 我的裝置 and 附近的裝置. DNS-SD does not cross Tailscale or another
+  VPN, so a paired Windows host it does not see is checked off the UI thread
+  (`host_reachability.cpp`), at most once per 15 s: a plain TCP connect to its
+  stored address on port 45444, closed at once without sending a byte. A
+  connect that completes shows the host online; the real connect still runs
+  the full mTLS. On the host, a connection that closes before its first four
+  bytes is dropped without a log line, a policy decision or a prompt.
+  Pairing by address or MagicDNS name runs the
   existing enrollment in an in-window panel; only the local 相符，配對 click
   approves it. A connect starts fixed commands:
   `rwn-viewer.exe --connect-host <pairing-id> interactive` for a Windows host

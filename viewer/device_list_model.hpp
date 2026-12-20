@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,9 +50,20 @@ inline constexpr std::string_view mac_device_key = "mac";
 // paired record by device id, or (for a record whose device id is unknown)
 // by one of the record's stored addresses; a match marks the record online
 // and is never listed again under 附近的裝置.
+// mDNS never crosses Tailscale or another VPN: a paired Windows device that
+// no discovered host matches is also online when its shown address (its
+// most recent stored address) is in `reachable` (ReachabilityMonitor's
+// answer for reachability_targets()). Nothing else is ever marked online by it.
 [[nodiscard]] std::vector<DeviceEntry> merge_device_lists(const std::vector<rwn::viewer::PairedHost>& paired,
                                                           bool mac_profile_present,
-                                                          const std::vector<rwn::viewer::DiscoveredHost>& discovered);
+                                                          const std::vector<rwn::viewer::DiscoveredHost>& discovered,
+                                                          const std::set<std::string>& reachable = {});
+
+// The addresses to check for reachability: the shown address of each paired
+// Windows device that no discovered host matches, when it is a route
+// (valid_route_ipv4); each once, in hosts.json order. The Mac is never one.
+[[nodiscard]] std::vector<std::string> reachability_targets(const std::vector<rwn::viewer::PairedHost>& paired,
+                                                            const std::vector<rwn::viewer::DiscoveredHost>& discovered);
 
 // ---- "＋ 用位址新增" ----
 

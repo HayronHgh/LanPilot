@@ -91,8 +91,34 @@ using rwn::viewer::PairedHost;
 
 }  // namespace
 
+namespace {
+
+// Where a paired record is shown while it is not discovered.
+[[nodiscard]] std::string stored_address(const PairedHost& host) {
+    return host.addresses.empty() ? host.label_ipv4 : host.addresses.front();
+}
+
+[[nodiscard]] bool discovered_any(const PairedHost& host, const std::vector<DiscoveredHost>& discovered) {
+    return std::ranges::any_of(discovered, [&](const DiscoveredHost& found) { return matches(host, found); });
+}
+
+}  // namespace
+
+std::vector<std::string> reachability_targets(const std::vector<PairedHost>& paired,
+                                              const std::vector<DiscoveredHost>& discovered) {
+    std::vector<std::string> targets;
+    for (const auto& host : paired) {
+        if (discovered_any(host, discovered)) continue;
+        auto address = stored_address(host);
+        if (!rwn::viewer::valid_route_ipv4(address) || std::ranges::find(targets, address) != targets.end()) continue;
+        targets.push_back(std::move(address));
+    }
+    return targets;
+}
+
 std::vector<DeviceEntry> merge_device_lists(const std::vector<PairedHost>& paired, const bool mac_profile_present,
-                                            const std::vector<DiscoveredHost>& discovered) {
+                                            const std::vector<DiscoveredHost>& discovered,
+                                            const std::set<std::string>& reachable) {
     std::vector<DeviceEntry> mine;
     std::set<std::string> claimed;  // device ids shown under 我的裝置 (or already listed)
     for (const auto& host : paired) {
@@ -101,7 +127,7 @@ std::vector<DeviceEntry> merge_device_lists(const std::vector<PairedHost>& paire
                           .name = wide(host.name),
                           .paired = true,
                           .online = false,
-                          .address = host.addresses.empty() ? host.label_ipv4 : host.addresses.front(),
+                          .address = stored_address(host),
                           .device_id = host.host_device_id};
         for (const auto& found : discovered) {
             if (!matches(host, found)) continue;
@@ -112,6 +138,11 @@ std::vector<DeviceEntry> merge_device_lists(const std::vector<PairedHost>& paire
                 entry.address = rwn::viewer::ipv4_text(found.ipv4);
             entry.online = true;
         }
+        // Not discovered (mDNS stops at a VPN): online when its stored
+        // address answered the reachability check (reachability_targets).
+        if (!entry.online && entry.address && rwn::viewer::valid_route_ipv4(*entry.address) &&
+            reachable.contains(*entry.address))
+            entry.online = true;
         mine.push_back(std::move(entry));
     }
     if (mac_profile_present)

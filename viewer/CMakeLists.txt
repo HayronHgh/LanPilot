@@ -7,13 +7,14 @@ if(WIN32)
   # pairing_client.cpp pairs LanPilotHost hosts into host_directory.cpp.
   # app_window.cpp is the one LanPilot window (--app / --tray); the probes
   # below compile main.cpp, so it travels with the other entry sources.
-  # app_connect_tab.cpp and device_list_model.cpp are its connect tab;
+  # app_connect_tab.cpp, device_list_model.cpp and host_reachability.cpp are
+  # its connect tab;
   # app_host_tab.cpp and host_admin_client.cpp its 這台電腦 tab, which shares
   # local_addresses.cpp with windows_lan_ui.cpp. ui/render.cpp draws them
   # off screen for --render-screens (Task 7, WIC: windowscodecs).
   set(_viewer_entry_sources app_window.cpp app_connect_tab.cpp app_host_tab.cpp device_list_model.cpp
     installed_runtime.cpp installed_runtime_check.cpp preview_host_cleanup.cpp
-    host_admin_client.cpp host_directory.cpp host_tray.cpp local_addresses.cpp pairing_client.cpp
+    host_admin_client.cpp host_directory.cpp host_reachability.cpp host_tray.cpp local_addresses.cpp pairing_client.cpp
     windows_lan_ui.cpp ui/ui_kit.cpp ui/theme.cpp ui/render.cpp)
   # Final fix wave I3: the window's 版本 line shows the product version.
   set_source_files_properties(app_window.cpp PROPERTIES COMPILE_DEFINITIONS LANPILOT_APP_VERSION=L"${PROJECT_VERSION}")

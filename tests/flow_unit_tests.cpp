@@ -82,6 +82,7 @@
 #include "../viewer/host_directory.hpp"
 #include "../viewer/device_list_model.hpp"
 #include "../viewer/host_admin_client.hpp"
+#include "../viewer/host_reachability.hpp"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -104,6 +105,7 @@
 #include <future>
 #include <iomanip>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -2609,6 +2611,163 @@ void merge_device_lists_includes_mac_when_profile_present() {
     RWN_CHECK(rwn::app::merge_device_lists({}, false, {}).empty());
     const auto only_mac = rwn::app::merge_device_lists({}, true, {});
     RWN_CHECK(only_mac.size() == 1 && only_mac[0].kind == DeviceEntry::Kind::mac);
+}
+
+
+// ---- Two-PC test, bug 1: a paired host reachable only over Tailscale ----
+// mDNS never crosses Tailscale, so a paired Windows host that discovery did
+// not see is online when its stored route address answers a TCP connect.
+
+void merge_device_lists_uses_reachability_for_undiscovered_hosts() {
+    constexpr std::string_view slab_id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+    constexpr std::string_view slab_device = "abababababababababababababababab";
+    auto slab = paired_host({"100.104.76.3"}, std::string(slab_device), std::string(slab_id));
+    const std::vector<rwn::viewer::PairedHost> paired{paired_host({"192.168.0.15"}), slab};
+    // Neither discovered: both are probe targets, at their stored routes.
+    RWN_CHECK((rwn::app::reachability_targets(paired, {}) ==
+               std::vector<std::string>{"192.168.0.15", "100.104.76.3"}));
+    // Undiscovered + reachable -> online at its stored address.
+    const auto reachable = rwn::app::merge_device_lists(paired, false, {}, {"100.104.76.3"});
+    RWN_CHECK(reachable.size() == 2);
+    if (reachable.size() != 2) return;
+    RWN_CHECK(reachable[1].key == slab_id && reachable[1].paired && reachable[1].online &&
+              reachable[1].address == std::optional<std::string>("100.104.76.3"));
+    // Undiscovered + unreachable -> offline.
+    RWN_CHECK(reachable[0].key == paired_host_id && !reachable[0].online &&
+              reachable[0].address == std::optional<std::string>("192.168.0.15"));
+    RWN_CHECK(std::ranges::none_of(rwn::app::merge_device_lists(paired, false, {}, {}),
+                                   [](const rwn::app::DeviceEntry& entry) { return entry.online; }));
+    // Discovered -> online without a probe: never a target, online with no
+    // reachability at all.
+    const std::vector<rwn::viewer::DiscoveredHost> found{seen("Office-PC", paired_host_device, ipv4(192, 168, 0, 40))};
+    RWN_CHECK((rwn::app::reachability_targets(paired, found) == std::vector<std::string>{"100.104.76.3"}));
+    const auto discovered = rwn::app::merge_device_lists(paired, false, found, {});
+    RWN_CHECK(discovered.size() == 2 && discovered[0].online &&
+              discovered[0].address == std::optional<std::string>("192.168.0.40") && !discovered[1].online);
+    // Reachability says nothing about a nearby (unpaired) device or the Mac,
+    // and an address no record shows marks nothing online.
+    const auto with_mac = rwn::app::merge_device_lists(paired, true, {}, {"10.9.9.9"});
+    RWN_CHECK(with_mac.size() == 3 && std::ranges::none_of(with_mac, [](const rwn::app::DeviceEntry& entry) {
+                  return entry.online;
+              }));
+    // A record that shares one address is probed once; a record with no
+    // valid route is never probed.
+    auto twin = paired_host({"192.168.0.15"}, "", "bbbbbbbbbbbbbbbbbbbbbbbb");
+    auto broken = paired_host({}, "", "cccccccccccccccccccccccc");
+    broken.label_ipv4 = "0.1.2.3";  // never a route
+    RWN_CHECK((rwn::app::reachability_targets({paired[0], twin, broken}, {}) ==
+               std::vector<std::string>{"192.168.0.15"}));
+}
+
+// The monitor probes off the caller's thread, at most once per ~15 s per
+// address, reports only addresses still wanted, and stops at once.
+void reachability_monitor_rate_limits_and_stops_promptly() {
+    using rwn::app::ReachabilityMonitor;
+    using namespace std::chrono_literals;
+    std::mutex mutex;
+    std::map<std::string, int> calls;
+    std::atomic<std::int64_t> now_ms{1'000'000};
+    const auto now = [&] { return ReachabilityMonitor::Clock::time_point{std::chrono::milliseconds{now_ms.load()}}; };
+    const auto count = [&](const std::string& address) {
+        const std::lock_guard lock(mutex);
+        return calls[address];
+    };
+    const auto wait_completed = [](const ReachabilityMonitor& monitor, const std::size_t target) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (monitor.completed() < target && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        return monitor.completed() >= target;
+    };
+    {
+        const auto caller = std::this_thread::get_id();
+        std::atomic_bool off_thread{true};
+        ReachabilityMonitor monitor(
+            [&](const std::string& address, std::stop_token) {
+                if (std::this_thread::get_id() == caller) off_thread = false;
+                const std::lock_guard lock(mutex);
+                ++calls[address];
+                return address == "100.104.76.3";
+            },
+            now);
+        RWN_CHECK(monitor.reachable().empty());
+        monitor.want({"100.104.76.3", "192.168.0.15"});
+        RWN_CHECK(wait_completed(monitor, 2));
+        RWN_CHECK(off_thread.load());
+        RWN_CHECK((monitor.reachable() == std::set<std::string>{"100.104.76.3"}));
+        // Asked again and again within 15 s: no new probe.
+        for (int i = 0; i < 20; ++i) {
+            now_ms += 500;
+            monitor.want({"100.104.76.3", "192.168.0.15"});
+        }
+        std::this_thread::sleep_for(50ms);
+        RWN_CHECK(count("100.104.76.3") == 1 && count("192.168.0.15") == 1 && monitor.completed() == 2);
+        // 15 s after the last probe: probed once more.
+        now_ms += 5'000;
+        monitor.want({"100.104.76.3", "192.168.0.15"});
+        RWN_CHECK(wait_completed(monitor, 4));
+        RWN_CHECK(count("100.104.76.3") == 2 && count("192.168.0.15") == 2);
+        // An address no longer wanted is not reported.
+        monitor.want({"192.168.0.15"});
+        RWN_CHECK(monitor.reachable().empty());
+        // A result too old (the window was hidden) is not trusted.
+        monitor.want({"100.104.76.3"});
+        RWN_CHECK(!monitor.reachable().empty());
+        now_ms += 60'000;
+        RWN_CHECK(monitor.reachable().empty());
+    }
+    // A probe that would hang is told to stop, and the monitor goes at once.
+    std::atomic_bool started{false};
+    const auto begin = std::chrono::steady_clock::now();
+    {
+        ReachabilityMonitor monitor([&](const std::string&, const std::stop_token stop) {
+            started = true;
+            while (!stop.stop_requested()) std::this_thread::sleep_for(1ms);
+            return true;
+        });
+        monitor.want({"100.104.76.3"});
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!started && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
+        RWN_CHECK(started.load());
+        RWN_CHECK(monitor.reachable().empty());  // still running: not known yet
+    }
+    RWN_CHECK(std::chrono::steady_clock::now() - begin < 3s);
+}
+
+// The real probe: a plain TCP connect on loopback, closed at once.
+void tcp_reachability_probe_connects_and_closes() {
+    using namespace std::chrono_literals;
+    namespace tcp = rwn::platform::enrollment;
+    std::stop_source never;
+    std::uint16_t port{};
+    {
+        const auto listener = tcp::listen(tcp::parse_private_ipv4("127.0.0.1"), 0);
+        port = listener->port();
+        RWN_CHECK(rwn::app::tcp_connects("127.0.0.1", port, 2000ms, never.get_token()));
+        // The peer is accepted and sees end of stream: not one byte was sent.
+        const auto accepted = listener->accept(2000ms);
+        RWN_CHECK(accepted != nullptr);
+        if (accepted) {
+            std::array<std::byte, 1> byte{};
+            rwn::core::enrollment::EnrollmentChannel::Read read{};
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while (!read.eof && read.bytes == 0 && std::chrono::steady_clock::now() < deadline)
+                read = accepted->read(byte, 100ms);
+            RWN_CHECK(read.eof && read.bytes == 0);
+        }
+    }
+    // Nothing listens any more: not reachable, within the timeout.
+    const auto begin = std::chrono::steady_clock::now();
+    RWN_CHECK(!rwn::app::tcp_connects("127.0.0.1", port, 1500ms, never.get_token()));
+    RWN_CHECK(std::chrono::steady_clock::now() - begin < 3s);
+    // Not a strict dotted IPv4: never connects.
+    for (const auto* bad : {"slab", "127.0.0.01", "127.0.0", "127.0.0.1 ", ""})
+        RWN_CHECK(!rwn::app::tcp_connects(bad, port, 1500ms, never.get_token()));
+    // A stop request ends a pending connect early.
+    std::stop_source stop;
+    stop.request_stop();
+    const auto stopped_at = std::chrono::steady_clock::now();
+    RWN_CHECK(!rwn::app::tcp_connects("127.0.0.1", port, 10'000ms, stop.get_token()));
+    RWN_CHECK(std::chrono::steady_clock::now() - stopped_at < 1s);
 }
 
 // ---- Plan 2 Task 4: the 這台電腦 tab's management client ---------------------------
@@ -7989,6 +8148,11 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("merge device lists deduplicates by device id", merge_device_lists_deduplicates_by_device_id);
     runner.run("merge device lists includes the Mac when its profile is present",
                merge_device_lists_includes_mac_when_profile_present);
+    runner.run("merge device lists uses reachability for undiscovered hosts",
+               merge_device_lists_uses_reachability_for_undiscovered_hosts);
+    runner.run("reachability monitor rate limits and stops promptly",
+               reachability_monitor_rate_limits_and_stops_promptly);
+    runner.run("TCP reachability probe connects and closes", tcp_reachability_probe_connects_and_closes);
     runner.run("pairing address refuses outside the admissible ranges",
                pairing_address_refuses_outside_admissible_ranges);
     runner.run("promote paired host waits for the hosts.json lock", promote_paired_host_waits_for_the_hosts_file_lock);
