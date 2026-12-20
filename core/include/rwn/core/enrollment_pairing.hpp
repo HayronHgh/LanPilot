@@ -23,6 +23,18 @@ constexpr bool is_enrollment_ipv4(const std::array<std::byte,4>& ip) noexcept {
     return first != 0 && first < 224;
 }
 
+// The addresses a Mac host binds: exactly what its service profile accepts
+// (desktop-agent/macos/product_configuration.hpp validate_configuration):
+// 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 and loopback. The Mac pairing UI
+// opens no listener for anything else, so it never commits a pairing whose
+// profile it would then refuse. Windows hosts take any unicast address.
+constexpr bool is_mac_host_ipv4(const std::array<std::byte,4>& ip) noexcept {
+    const auto first = std::to_integer<unsigned>(ip[0]);
+    const auto second = std::to_integer<unsigned>(ip[1]);
+    return first == 10 || first == 127 || (first == 172 && second >= 16 && second <= 31) ||
+        (first == 192 && second == 168);
+}
+
 enum class PairRole : std::uint8_t { host=1,client=2 };
 struct PairHello {
     PairRole role;

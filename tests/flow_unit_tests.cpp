@@ -2300,6 +2300,33 @@ void consent_wire_round_trips_and_bounds() {
             static_cast<std::byte>(c), static_cast<std::byte>(d)};
 }
 
+// Review: the Mac host binds only what its service profile accepts
+// (product_configuration.hpp: 10/8, 172.16/12, 192.168/16, 127/8). Its
+// pairing UI uses parse_mac_host_ipv4, so the Mac never commits a pairing
+// to an address its profile then refuses. Windows stays any unicast.
+void mac_host_ipv4_is_the_mac_profile_range() {
+    using rwn::core::enrollment::is_mac_host_ipv4;
+    namespace tcp = rwn::platform::enrollment;
+    for (const auto& address : {ipv4(10, 0, 0, 1), ipv4(10, 255, 255, 254), ipv4(172, 16, 0, 1),
+                                ipv4(172, 31, 255, 254), ipv4(192, 168, 0, 15), ipv4(127, 0, 0, 1)})
+        RWN_CHECK(is_mac_host_ipv4(address));
+    for (const auto& address : {ipv4(26, 12, 34, 56), ipv4(25, 1, 2, 3), ipv4(100, 96, 8, 10),
+                                ipv4(172, 15, 0, 1), ipv4(172, 32, 0, 1), ipv4(192, 169, 0, 1),
+                                ipv4(169, 254, 9, 9), ipv4(8, 8, 8, 8), ipv4(0, 0, 0, 0),
+                                ipv4(224, 0, 0, 251), ipv4(255, 255, 255, 255)})
+        RWN_CHECK(!is_mac_host_ipv4(address));
+    RWN_CHECK(tcp::parse_mac_host_ipv4("192.168.0.15") == ipv4(192, 168, 0, 15));
+    for (const auto* text : {"26.12.34.56", "100.96.8.10", "8.8.8.8", "192.168.00.1", "10.1.1", ""}) {
+        bool threw = false;
+        try {
+            (void)tcp::parse_mac_host_ipv4(text);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        RWN_CHECK(threw);
+    }
+}
+
 // Two-PC test, bug 3: any typed IPv4 must work (Radmin VPN 26.x, Hamachi
 // 25.x, ZeroTier, a public address). Every layer shares one predicate:
 // any unicast IPv4 and loopback; never 0.0.0.0/8, 224.0.0.0/4 or 240.0.0.0/4.
@@ -8291,6 +8318,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("Windows Raw Input maps full standard keyboard", windows_raw_keyboard_maps_full_standard_layout);
     runner.run("Windows CNG verifies P-256 update signatures", windows_cng_verifies_rfc6979_p256_signature);
     runner.run("admissible source accepts any unicast IPv4", admissible_source_accepts_any_unicast_ipv4);
+    runner.run("Mac host IPv4 is the Mac profile range", mac_host_ipv4_is_the_mac_profile_range);
     runner.run("host directory orders candidates discovered then LAN then Tailscale",
                host_directory_orders_candidates_discovered_then_lan_then_tailscale);
     runner.run("host directory caps addresses at 8 most recent first",

@@ -63,7 +63,7 @@ target_link_libraries(lanpilot_agent_shutdown_workflow PRIVATE rwn::desktop rwn_
 add_test(NAME lanpilot-agent-shutdown-workflow COMMAND lanpilot_agent_shutdown_workflow)
 set_tests_properties(lanpilot-agent-shutdown-workflow PROPERTIES LABELS "workflow;security" TIMEOUT 20)
 
-target_link_libraries(lanpilot_mac_configuration_workflow PRIVATE rwn_project_options)
+target_link_libraries(lanpilot_mac_configuration_workflow PRIVATE rwn::core rwn_project_options)
 add_test(NAME lanpilot-macos-configuration-workflow COMMAND lanpilot_mac_configuration_workflow)
 set_tests_properties(lanpilot-macos-configuration-workflow PROPERTIES LABELS "workflow;packaging;security")
 

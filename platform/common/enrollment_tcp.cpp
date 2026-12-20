@@ -119,6 +119,7 @@ std::array<std::byte,4> parse_route_ipv4(std::string_view s){
     }
     require(e::is_enrollment_ipv4(result));return result;
 }
+std::array<std::byte,4> parse_mac_host_ipv4(std::string_view s){const auto result=parse_route_ipv4(s);require(e::is_mac_host_ipv4(result));return result;}
 void secure_random(std::span<std::byte> bytes){require(!bytes.empty() && bytes.size()<=4096);
 #if defined(_WIN32)
     require(BCryptGenRandom(nullptr,reinterpret_cast<PUCHAR>(bytes.data()),static_cast<ULONG>(bytes.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0);

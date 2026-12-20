@@ -1,4 +1,5 @@
 #include "../desktop-agent/macos/product_configuration.hpp"
+#include "rwn/core/enrollment_pairing.hpp"
 
 #include <iostream>
 
@@ -31,6 +32,14 @@ int main(){
         rejects([&]{lp::parse_configuration(text.substr(0,text.size()-1),home);});
         rejects([&]{lp::parse_configuration(std::string(lp::maximum_configuration_bytes+1,'x'),home);});
         rejects([&]{lp::parse_configuration("schema=1\n",home);});
+        // The Mac pairing UI's predicate (is_mac_host_ipv4) is exactly what
+        // this profile accepts: the Mac never commits a pairing it cannot use.
+        for(unsigned first=0;first<256;++first)for(const unsigned second:{0U,15U,16U,31U,32U,64U,127U,168U,169U,255U}){
+            auto c=original;c.bind_address=std::to_string(first)+"."+std::to_string(second)+".1.2";
+            bool accepted=true;try{lp::validate_configuration(c,home);}catch(const std::invalid_argument&){accepted=false;}
+            const std::array ip{static_cast<std::byte>(first),static_cast<std::byte>(second),std::byte{1},std::byte{2}};
+            check(accepted==rwn::core::enrollment::is_mac_host_ipv4(ip));
+        }
         for(const std::string bind:{"0.0.0.0","8.8.8.8","192.168.00.1","127.1","::1","10.1.1.1.5","10.1.1.","+10.1.1.1","10.1.1.256"}){
             auto c=original;c.bind_address=bind;rejects([&]{lp::validate_configuration(c,home);});
         }

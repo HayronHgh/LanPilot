@@ -61,6 +61,8 @@ Never run the agent elevated from a build folder.
 **Tailscale and other VPNs.** Any unicast IPv4 pairs and connects (Radmin
 VPN's 26.x, Hamachi's 25.x, ZeroTier and others; only 0.x and 224.x and above
 are refused); the pairing code comparison and mTLS still decide who connects.
+This is for Windows hosts; a Mac host still binds only a private LAN address
+(10.x, 172.16-31.x, 192.168.x), what its service profile accepts.
 You can also pair directly with the host's Tailscale address
 (`tailscale ip -4`) or MagicDNS name. To reach a computer paired on the LAN
 over a VPN later, no new pairing is needed: find its pairing id with

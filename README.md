@@ -47,7 +47,8 @@ Windows 上只有一個入口。開啟 **LanPilot**（桌面捷徑、開始功�
 
 **Tailscale 與其他 VPN。**任何單播 IPv4 都可以配對與連線（Radmin VPN 的 26.x、
 Hamachi 的 25.x、ZeroTier 等；只有 0.x、224.x 以上不行），配對碼比對與 mTLS
-仍然決定誰能連線。也可以直接用主機的 Tailscale 位址（`tailscale ip -4`）或 MagicDNS
+仍然決定誰能連線（Windows 主機；Mac 主機目前只綁定私人區網位址 10.x、172.16-31.x、
+192.168.x）。也可以直接用主機的 Tailscale 位址（`tailscale ip -4`）或 MagicDNS
 名稱配對。在區網配對、之後想經由 VPN 連線時，不需要重新配對：用
 `rwn-viewer.exe --list-hosts` 找到 pairing id，再執行一次
 `rwn-viewer.exe --add-host-route <pairing-id> <VPN IPv4>`（兩者都在安裝資料夾的

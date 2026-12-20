@@ -7,6 +7,9 @@ inline constexpr std::uint16_t pairing_port=45444;
 // route LanPilot pairs and connects to (core::enrollment::is_enrollment_ipv4:
 // any unicast address and loopback). Throws for anything else.
 std::array<std::byte,4> parse_route_ipv4(std::string_view);
+// The same strict dotted form, limited to what a Mac host binds
+// (core::enrollment::is_mac_host_ipv4). Throws for anything else.
+std::array<std::byte,4> parse_mac_host_ipv4(std::string_view);
 // Sources a LanPilot host listener talks to: the same unicast addresses
 // (anything but 0.0.0.0/8, 224.0.0.0/4 and 240.0.0.0/4). Every other peer
 // is closed before any byte is read. Who may connect is still decided only

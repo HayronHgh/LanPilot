@@ -307,6 +307,10 @@ on the Viewer. The pairing and TLS certificates bind to the selected host
 address. A pairing saved for a different address still uses its original
 address. The VPN's policy and the host firewall must permit the Viewer to
 reach TCP 45444 for pairing and signed status, and TCP 45443 for the desktop.
+A Mac host binds only a private LAN address (10.0.0.0/8, 172.16.0.0/12,
+192.168.0.0/16; `is_mac_host_ipv4`, exactly what its service profile
+accepts): its pairing UI opens no listener for any other address, so it never
+commits a pairing its profile would refuse.
 
 The host address is needed only for pairing. The CLI variants remain available:
 `--pair-windows-lan <host-ip>`, `--host-windows view-only` on the agent, and
