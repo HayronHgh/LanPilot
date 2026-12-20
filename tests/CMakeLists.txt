@@ -258,6 +258,15 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-installed-runtime)
   set_tests_properties(lanpilot-installed-runtime PROPERTIES
     LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "installed_runtime=PASS")
+  # Task 6 fix I2(b): the elevated agent and the viewer that starts it load
+  # their DLL imports from System32 only (PE DependentLoadFlags).
+  add_test(NAME lanpilot-dependent-load-flags
+    COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
+      -File "${CMAKE_CURRENT_SOURCE_DIR}/dependent_load_flags.ps1"
+      -Images "$<TARGET_FILE:rwn-desktop-agent>|$<TARGET_FILE:rwn-viewer>"
+      -Viewer "$<TARGET_FILE:rwn-viewer>")
+  set_tests_properties(lanpilot-dependent-load-flags PROPERTIES
+    LABELS "packaging;security" TIMEOUT 30 PASS_REGULAR_EXPRESSION "dependent_load_flags=PASS images=2 planted_dll_ignored=1")
   add_test(NAME lanpilot-ui-kit-layout
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-ui-kit)
   set_tests_properties(lanpilot-ui-kit-layout PROPERTIES

@@ -9,6 +9,12 @@ if(APPLE)
 endif()
 add_executable(rwn-desktop-agent agent_main.cpp)
 target_link_libraries(rwn-desktop-agent PRIVATE rwn_desktop_agent_entry)
+# Task 6 fix I2(b): DLL imports from System32 only (it runs elevated).
+if(MINGW)
+  target_sources(rwn-desktop-agent PRIVATE "${PROJECT_SOURCE_DIR}/platform/windows/src/system32_dependent_loads.cpp")
+elseif(MSVC)
+  target_link_options(rwn-desktop-agent PRIVATE /DEPENDENTLOADFLAG:0x800)
+endif()
 
 if(APPLE)
   # Language rules enabled in platform/macos do not reach this sibling directory.

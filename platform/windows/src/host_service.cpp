@@ -1128,7 +1128,7 @@ std::string send_management_command(const std::string_view command, const std::w
 }
 
 void install_host_service(const std::filesystem::path& agent_exe, const HostServiceNames& names,
-                          const std::function<void(std::string_view step)>& after_step) {
+                          const std::function<void(std::string_view step)>& after_step, HANDLE agent_image) {
     const auto step = [&](const std::string_view name) {
         if (after_step) after_step(name);
     };
@@ -1138,6 +1138,13 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
     // The pipes' clients expect this image name.
     if (_wcsicmp(agent_exe.filename().c_str(), L"rwn-desktop-agent.exe") != 0)
         throw std::invalid_argument("agent executable must be rwn-desktop-agent.exe");
+    // Task 6 fix M5: the bytes copied into Program Files are the image pinned
+    // (share-read only) before anything else, never re-read by path later.
+    Handle own_image;
+    if (!agent_image || agent_image == INVALID_HANDLE_VALUE) {
+        own_image.value = open_pinned_image(agent_exe);
+        agent_image = own_image.value;
+    }
     const ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE));
     if (!manager.value) fail("service control manager (run as administrator)");
 
@@ -1160,7 +1167,7 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
         stop_service(manager.value, names);
         step("stopped");
         const auto program = host_program_directory(names.program_directory);
-        if (install_program_files(agent_exe, program)) rollback.add([program] { remove_program_files(program); });
+        if (install_program_files(agent_exe, program, agent_image)) rollback.add([program] { remove_program_files(program); });
         step("program_files");
 
         register_event_source(names, [&] { rollback.add([names] { unregister_event_source(names); }); });

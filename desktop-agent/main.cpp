@@ -18,6 +18,7 @@
 #include "rwn/platform/windows/audio_runtime.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/host_service.hpp"
+#include "rwn/platform/windows/host_install.hpp"
 #include <shellapi.h>
 #endif
 
@@ -2353,7 +2354,17 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
                 const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
                 if (length == 0 || length >= path.size()) throw std::runtime_error("agent path unavailable");
                 path.resize(length);
-                rwn::platform::windows::detail::install_host_service(path, names);
+                // Task 6 fix M5: this image, pinned share-read only before any
+                // other step; Program Files receives these bytes, never a file
+                // re-read by path after the service was stopped.
+                const HANDLE image = rwn::platform::windows::detail::open_pinned_image(path);
+                try {
+                    rwn::platform::windows::detail::install_host_service(path, names, {}, image);
+                } catch (...) {
+                    CloseHandle(image);
+                    throw;
+                }
+                CloseHandle(image);
                 std::cout << "LanPilotHost service installed\n";
             } else {
                 rwn::platform::windows::detail::uninstall_host_service(names);

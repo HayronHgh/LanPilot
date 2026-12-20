@@ -157,8 +157,11 @@ struct HostServiceNames {
 // is started again after a failed one (Plan 2 Task 6), or the error says it
 // could not be. The service refuses to run (event 130, exit 4) when its image
 // folder is not protected.
+// `agent_image` is detail::open_pinned_image(agent_exe), opened when the
+// process started (fix M5); without it this opens one first.
 void install_host_service(const std::filesystem::path& agent_exe, const HostServiceNames& names,
-                          const std::function<void(std::string_view step)>& after_step = {});
+                          const std::function<void(std::string_view step)>& after_step = {},
+                          HANDLE agent_image = nullptr);
 void uninstall_host_service(const HostServiceNames& names);
 int run_host_service(const HostServiceNames& names);
 

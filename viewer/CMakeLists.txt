@@ -45,6 +45,12 @@ if(WIN32)
     rwn::desktop rwn::platform_windows
     d3d11 dxgi gdi32 shell32 user32 rwn_project_options)
   add_executable(rwn-viewer WIN32 main.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
+  # Task 6 fix I2(b): DLL imports from System32 only (it starts the elevated agent).
+  if(MINGW)
+    target_sources(rwn-viewer PRIVATE "${PROJECT_SOURCE_DIR}/platform/windows/src/system32_dependent_loads.cpp")
+  elseif(MSVC)
+    target_link_options(rwn-viewer PRIVATE /DEPENDENTLOADFLAG:0x800)
+  endif()
   target_link_libraries(rwn-viewer PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
     d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt rwn_project_options)

@@ -392,7 +392,59 @@ bool pending_reboot_operations_touch(const std::wstring_view operations, const s
     return false;
 }
 
-bool install_program_files(const std::filesystem::path& agent_exe, const std::filesystem::path& destination) {
+std::vector<std::wstring> program_files_to_copy(const std::filesystem::path& agent_exe,
+                                                const std::filesystem::path& destination) {
+    std::vector<std::wstring> files{agent_exe.filename().wstring()};
+    auto imports = local_imports(agent_exe);
+    std::error_code error;
+    const bool in_place = std::filesystem::equivalent(agent_exe, destination / files.front(), error);
+    // I2(a): the package ships no DLLs. One beside an agent in a folder its
+    // user can write would be loaded by, and copied next to, a SYSTEM service.
+    if (!in_place && !imports.empty())
+        throw std::runtime_error(
+            "the agent's folder holds a DLL it would load, and LanPilot ships none; nothing was installed. "
+            "Reinstall LanPilot, then try again");
+    for (auto& name : imports) files.push_back(std::move(name));
+    return files;
+}
+
+HANDLE open_pinned_image(const std::filesystem::path& image) {
+    if (!local_path(image)) throw std::invalid_argument("agent image path");
+    // Share-read only: no writer, and no delete or rename (of it or a folder
+    // above it) while this handle is open.
+    const HANDLE handle = CreateFileW(image.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) fail("agent image");
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        CloseHandle(handle);
+        throw std::runtime_error("the agent image is not a plain file");
+    }
+    return handle;
+}
+
+void copy_pinned_file(const HANDLE source, const std::filesystem::path& target) {
+    if (!source || source == INVALID_HANDLE_VALUE) throw std::invalid_argument("pinned file");
+    LARGE_INTEGER start{};
+    if (!SetFilePointerEx(source, start, nullptr, FILE_BEGIN)) fail("pinned file");
+    const Handle out(CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                 nullptr));
+    if (out.value == INVALID_HANDLE_VALUE) fail("program file copy");
+    std::vector<char> buffer(1U << 16);
+    for (;;) {
+        DWORD read{};
+        if (!ReadFile(source, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr)) fail("pinned file");
+        if (read == 0) break;
+        DWORD written{};
+        if (!WriteFile(out.value, buffer.data(), read, &written, nullptr) || written != read)
+            fail("program file copy");
+    }
+    if (!FlushFileBuffers(out.value)) fail("program file copy");
+}
+
+bool install_program_files(const std::filesystem::path& agent_exe, const std::filesystem::path& destination,
+                           HANDLE agent_image) {
     if (!local_path(agent_exe) || !local_path(destination)) throw std::invalid_argument("program files path");
     // N3: a restart would delete what this installs.
     if (pending_reboot_operations_touch(pending_reboot_operations(), destination))
@@ -418,17 +470,21 @@ bool install_program_files(const std::filesystem::path& agent_exe, const std::fi
                                      "); remove it and install again");
     }
     try {
-        std::vector<std::wstring> files{agent_exe.filename().wstring()};
-        for (auto& name : local_imports(agent_exe)) files.push_back(std::move(name));
+        const auto files = program_files_to_copy(agent_exe, destination);
         std::error_code error;
         const bool in_place = std::filesystem::equivalent(agent_exe, destination / files.front(), error);
         if (!in_place) {
-            for (const auto& name : files) {
-                const auto target = destination / name;
-                if (!CopyFileW((agent_exe.parent_path() / name).c_str(), target.c_str(), FALSE))
-                    fail("program file copy");
-                file_security.apply(target);
+            // M5: from the image pinned since the elevated process started,
+            // never again by its (user-writable) path. Only the agent itself:
+            // program_files_to_copy refused any DLL beside it.
+            Handle own;
+            if (!agent_image || agent_image == INVALID_HANDLE_VALUE) {
+                own.value = open_pinned_image(agent_exe);
+                agent_image = own.value;
             }
+            const auto target = destination / files.front();
+            copy_pinned_file(agent_image, target);
+            file_security.apply(target);
         }
         if (auto failure = program_directory_failure(destination, owners); !failure.empty())
             throw std::runtime_error("the host program directory is not protected: " + failure);

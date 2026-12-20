@@ -3667,6 +3667,49 @@ void host_program_directory_protection_is_checked() {
     std::filesystem::copy_file(std::filesystem::path(system) / "advapi32.dll", imports / "advapi32.dll");
     const auto local = win::detail::local_imports(imports / "image.exe");
     RWN_CHECK(local.size() == 1U && _wcsicmp(local.front().c_str(), L"advapi32.dll") == 0);
+
+    // Task 6 fix I2(a): the package ships no DLLs, so an agent outside the
+    // protected program folder with a DLL it would load beside it is refused
+    // (nothing is copied into Program Files). Without one, only the agent is
+    // copied; in place (the protected folder itself) it is verified as is.
+    const auto elsewhere = parent.root() / "elsewhere";
+    std::filesystem::create_directory(elsewhere);
+    bool refused = false;
+    try {
+        static_cast<void>(win::detail::program_files_to_copy(imports / "image.exe", elsewhere));
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    RWN_CHECK(refused);
+    const auto in_place = win::detail::program_files_to_copy(imports / "image.exe", imports);
+    RWN_CHECK(in_place.size() == 2U && in_place.front() == L"image.exe");
+    std::filesystem::remove(imports / "advapi32.dll");
+    const auto clean = win::detail::program_files_to_copy(imports / "image.exe", elsewhere);
+    RWN_CHECK(clean.size() == 1U && clean.front() == L"image.exe");
+
+    // Task 6 fix M5: the elevated install pins its own image share-read
+    // only and copies from that handle, never again by path: while pinned
+    // nobody can rename, replace or write it, and the copy has its bytes.
+    {
+        const auto image = imports / "image.exe";
+        const auto pinned = win::detail::open_pinned_image(image);
+        RWN_CHECK(pinned != nullptr && pinned != INVALID_HANDLE_VALUE);
+        RWN_CHECK(!MoveFileExW(image.c_str(), (imports / "renamed.exe").c_str(), 0));
+        const HANDLE writer = CreateFileW(image.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                          FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        RWN_CHECK(writer == INVALID_HANDLE_VALUE);
+        if (writer != INVALID_HANDLE_VALUE) CloseHandle(writer);
+        const auto copy = elsewhere / "copy.exe";
+        win::detail::copy_pinned_file(pinned, copy);
+        CloseHandle(pinned);
+        std::ifstream a(image, std::ios::binary), b(copy, std::ios::binary);
+        const std::string left((std::istreambuf_iterator<char>(a)), {}), right((std::istreambuf_iterator<char>(b)), {});
+        RWN_CHECK(!left.empty() && left == right);
+        // The running image itself can be pinned (as --install-service does).
+        const auto running = win::detail::open_pinned_image(self);
+        RWN_CHECK(running != nullptr && running != INVALID_HANDLE_VALUE);
+        CloseHandle(running);
+    }
 }
 
 // Task 9 ruling 4: a save into a protected directory (the host data root,

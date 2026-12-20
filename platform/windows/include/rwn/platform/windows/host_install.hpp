@@ -57,6 +57,22 @@ namespace detail {
 // application directory first.
 [[nodiscard]] std::vector<std::wstring> local_imports(const std::filesystem::path& image);
 
+// The files install_program_files puts in (or, in place, verifies in)
+// `destination`: the agent's own name first, then local_imports(agent_exe).
+// Task 6 fix I2(a): the package ships no DLLs, so an agent outside
+// `destination` (the per-user runtime, which its user can write) with any
+// DLL it would load beside it is refused (std::runtime_error): nothing from
+// there is copied into Program Files. In place, the imports are verified.
+[[nodiscard]] std::vector<std::wstring> program_files_to_copy(const std::filesystem::path& agent_exe,
+                                                             const std::filesystem::path& destination);
+// Task 6 fix M5: `image` opened for reading, sharing read only: while the
+// handle is open nobody can write, delete or rename it (or a directory
+// above it). Throws on failure. The caller closes the handle.
+[[nodiscard]] HANDLE open_pinned_image(const std::filesystem::path& image);
+// Writes everything `source` reads from its start into a new `target`
+// (replaced if it exists). Throws on failure.
+void copy_pinned_file(HANDLE source, const std::filesystem::path& target);
+
 // Copies `agent_exe` and local_imports(agent_exe) into `destination`
 // (created if missing; its parent must exist), each with
 // program_object_sddl, then verifies the result with
@@ -64,7 +80,10 @@ namespace detail {
 // program_directory_owners(). Copying onto itself only verifies. Refuses
 // while an earlier uninstall's deletes of `destination` wait for a restart
 // (N3). Throws on any failure. Returns whether it created `destination`.
-bool install_program_files(const std::filesystem::path& agent_exe, const std::filesystem::path& destination);
+// `agent_image`, when given, is open_pinned_image(agent_exe): the agent is
+// copied from it, never again by path (fix M5); without it this opens one.
+bool install_program_files(const std::filesystem::path& agent_exe, const std::filesystem::path& destination,
+                           HANDLE agent_image = nullptr);
 // N3: the renames and deletes Windows will do at the next restart: both
 // PendingFileRenameOperations values, concatenated as stored (NUL-separated
 // source/destination pairs). Empty when there are none.
