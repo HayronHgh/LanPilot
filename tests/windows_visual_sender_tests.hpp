@@ -373,7 +373,7 @@ inline void recovery_request_resends_exactly() {
     Session session(false);
     session.sender.use_capabilities(both, software_encoder());
     auto t = 0ms;
-    const auto frame = desktop_frame(320, 240, 30, 30, 0, us(t));
+    const auto frame = desktop_frame(640, 360, 30, 30, 0, us(t));
     session.at(t, frame);
     for (t = 50ms; t < 600ms; t += 50ms) session.at(t, std::nullopt);
     session.viewer.require_exact(frame);
@@ -381,6 +381,25 @@ inline void recovery_request_resends_exactly() {
     session.at(t, std::nullopt, true);
     session.viewer.require_exact(frame);
     rwn::test::require(session.viewer.snapshot_commits == snapshots + 1U, "recovery is a snapshot");
+    // While video plays: a snapshot at once, without waiting for quiet.
+    RawFrame moving;
+    for (std::uint32_t i = 1; i <= 4; ++i) {
+        t += 33ms;
+        moving = desktop_frame(640, 360, 10U + i * 45U, 10U + i * 25U, 0, us(t));
+        session.at(t, moving);
+    }
+    rwn::test::require(session.viewer.showing_video, "video before the recovery");
+    t += 33ms;
+    session.at(t, std::nullopt, true);
+    session.viewer.require_exact(moving);
+    rwn::test::require(session.viewer.snapshot_commits == snapshots + 2U, "recovery during video is a snapshot");
+    // A recovery that meets a change restarts video with an IDR (the model
+    // checks the STATE_RESET and the keyframe).
+    for (std::uint32_t i = 1; i <= 3; ++i) {
+        t += 33ms;
+        session.at(t, desktop_frame(640, 360, 190U - i * 60U, 110U - i * 30U, 0, us(t)), i == 2);
+    }
+    rwn::test::require(session.viewer.showing_video, "video resumed after the recovery");
 }
 
 inline void rate_controller_follows_the_link() {

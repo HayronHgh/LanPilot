@@ -26,6 +26,7 @@
 #include "rwn/desktop/desktop.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <exception>
@@ -35,6 +36,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -160,7 +162,12 @@ public:
               const std::function<std::optional<desktop::RawFrame>()>& newer = {}) {
         if (recover) {
             recover_pending_ = true;
-            if (h264_) exact_valid_ = false;
+            if (h264_) {
+                // The Viewer lost its picture: a full snapshot now, and any
+                // video after it starts again with STATE_RESET and an IDR.
+                exact_valid_ = false;
+                if (mode_ == Mode::video) mode_ = Mode::interrupted;
+            }
         }
         if (source) normalize(*source);
         if (!h264_) {
