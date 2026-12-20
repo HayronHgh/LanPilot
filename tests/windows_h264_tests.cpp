@@ -186,6 +186,14 @@ void nv12_conversion_matches_bt709_limited_range() {
                        "white and black luma");
     rwn::test::require(std::abs(std::to_integer<int>(nv12[2]) - 63) <= 1, "BT.709 red luma");
     rwn::test::require(std::abs(std::to_integer<int>(nv12[3]) - 32) <= 1, "BT.709 blue luma");
+    // Neutral greys carry no chroma: Cb and Cr are exactly 128.
+    for (const int level : {0, 37, 128, 200, 255}) {
+        RawFrame grey{.frame_id = 1, .captured_at_us = 1, .width = 2, .height = 2, .row_stride = 8,
+                      .bgra = std::vector<std::byte>(16, static_cast<std::byte>(level))};
+        const auto planes = win::convert_bgra_to_nv12_bt709(grey);
+        rwn::test::require(std::to_integer<int>(planes[4]) == 128 && std::to_integer<int>(planes[5]) == 128,
+                           "grey has neutral chroma");
+    }
     rwn::test::require_throws<std::invalid_argument>(
         [] {
             RawFrame odd{.frame_id = 1, .captured_at_us = 1, .width = 3, .height = 2, .row_stride = 12,
@@ -214,17 +222,37 @@ int hardware_encoder_round_trips() {
     return 1;
 }
 
+// Whether this machine has the Media Foundation H.264 software encoder and
+// decoder at all. Windows Server images without the Media Foundation feature
+// (some CI runners) have neither; the encoder tests are then skipped.
+std::optional<std::string> media_foundation_h264_missing() {
+    try {
+        win::WindowsMediaFoundationH264Encoder encoder({.width = 64, .height = 64, .frames_per_second = 30,
+                                                        .bitrate_kbps = 500, .keyframe_interval = 600},
+                                                       {.allow_hardware = false, .allow_software = true});
+        win::WindowsMediaFoundationH264Decoder decoder;
+    } catch (const std::exception& error) {
+        return std::string(error.what());
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 int main() {
     rwn::test::Runner runner;
     runner.run("NV12 conversion is BT.709 limited range", nv12_conversion_matches_bt709_limited_range);
     runner.run("invalid H.264 settings are refused", invalid_settings_are_refused);
-    runner.run("software H.264 encoder round-trips through the Viewer decoder", software_encoder_round_trips);
-    runner.run("a 1440p desktop round-trips", large_desktop_round_trips);
-    runner.run("padded capture rows round-trip", padded_capture_rows_round_trip);
-    runner.run("keyframes on demand and a live bitrate change", keyframe_on_demand_and_bitrate_change);
-    runner.run("hardware H.264 encoder round-trips when present", [] { static_cast<void>(hardware_encoder_round_trips()); });
+    if (const auto missing = media_foundation_h264_missing()) {
+        std::cout << "[SKIP] Media Foundation H.264 encoder tests: no H.264 encoder or decoder MFT on this machine: "
+                  << *missing << "\n";
+    } else {
+        runner.run("software H.264 encoder round-trips through the Viewer decoder", software_encoder_round_trips);
+        runner.run("a 1440p desktop round-trips", large_desktop_round_trips);
+        runner.run("padded capture rows round-trip", padded_capture_rows_round_trip);
+        runner.run("keyframes on demand and a live bitrate change", keyframe_on_demand_and_bitrate_change);
+        runner.run("hardware H.264 encoder round-trips when present", [] { static_cast<void>(hardware_encoder_round_trips()); });
+    }
     namespace session_io = windows_session_io_tests;
     runner.run("host: a message deadline scales with its size", session_io::message_deadline_scales_with_size);
     runner.run("host: a slow-drip Viewer cannot hold a message", session_io::slow_drip_viewer_cannot_hold_a_message);

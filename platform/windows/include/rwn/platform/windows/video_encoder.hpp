@@ -40,8 +40,12 @@ public:
     WindowsMediaFoundationH264Encoder(const WindowsMediaFoundationH264Encoder&) = delete;
     WindowsMediaFoundationH264Encoder& operator=(const WindowsMediaFoundationH264Encoder&) = delete;
 
-    // One frame in, at most one access unit out. `encoded` is empty when the
-    // encoder held the frame back (it then comes out with a later call). The
+    // One frame in, at most one access unit out: the oldest picture the
+    // encoder has finished, never the outputs of several frames joined.
+    // `encoded` is empty when the encoder still holds every frame (they come
+    // out with later calls). An asynchronous (hardware) encoder whose latency
+    // is more than one frame has its finished outputs taken while it waits
+    // for room for input. The
     // frame must match settings.width x settings.height. A bitrate change in
     // `settings` is applied to the running encoder; a size change restarts it.
     [[nodiscard]] desktop::VideoFrame encode(

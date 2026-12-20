@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <deque>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -84,13 +86,135 @@ public:
     MediaFoundationScope& operator=(const MediaFoundationScope&) = delete;
 };
 
+// BT.709, limited range, 8-bit fixed point (x256): packed NV12 (stride =
+// width) into `y_plane`, chroma from each 2x2 block's average. Each chroma
+// row of coefficients sums to 0, so a neutral grey has Cb = Cr = 128.
+void write_nv12_bt709(const desktop::RawFrame& frame, std::uint8_t* const y_plane) {
+    const auto width = frame.width;
+    const auto height = frame.height;
+    const auto luma_size = static_cast<std::size_t>(width) * height;
+    auto* uv_plane = y_plane + luma_size;
+    const auto* source = reinterpret_cast<const std::uint8_t*>(frame.bgra.data());
+    const auto luma = [](const int r, const int g, const int b) {
+        return static_cast<std::uint8_t>(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8));
+    };
+    for (std::uint32_t y = 0; y < height; y += 2) {
+        const auto* row0 = source + static_cast<std::size_t>(y) * frame.row_stride;
+        const auto* row1 = row0 + frame.row_stride;
+        auto* y0 = y_plane + static_cast<std::size_t>(y) * width;
+        auto* y1 = y0 + width;
+        auto* uv = uv_plane + static_cast<std::size_t>(y / 2U) * width;
+        for (std::uint32_t x = 0; x < width; x += 2) {
+            const auto* p00 = row0 + x * 4U;
+            const auto* p01 = p00 + 4;
+            const auto* p10 = row1 + x * 4U;
+            const auto* p11 = p10 + 4;
+            y0[x] = luma(p00[2], p00[1], p00[0]);
+            y0[x + 1] = luma(p01[2], p01[1], p01[0]);
+            y1[x] = luma(p10[2], p10[1], p10[0]);
+            y1[x + 1] = luma(p11[2], p11[1], p11[0]);
+            const int b = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
+            const int g = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
+            const int r = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
+            uv[x] = static_cast<std::uint8_t>(std::clamp(128 + ((-26 * r - 86 * g + 112 * b + 128) >> 8), 16, 240));
+            uv[x + 1] = static_cast<std::uint8_t>(std::clamp(128 + ((112 * r - 102 * g - 10 * b + 128) >> 8), 16, 240));
+        }
+    }
+}
+
+void validate_nv12_source(const desktop::RawFrame& frame) {
+    if (frame.width == 0 || frame.height == 0 || frame.width % 2 != 0 || frame.height % 2 != 0 ||
+        frame.row_stride < frame.width * 4U ||
+        frame.bgra.size() < static_cast<std::size_t>(frame.row_stride) * frame.height)
+        throw std::invalid_argument("BGRA frame cannot be converted to NV12");
+}
+
+// One encoded picture: what a single ProcessOutput gave.
+struct AccessUnit {
+    std::vector<std::byte> bytes;
+    bool keyframe{};
+};
+
 // One configured MFT. Throws from the constructor when the transform cannot
 // take these settings; the caller then tries the next candidate.
 class ConfiguredEncoder {
 public:
     ConfiguredEncoder(ComPtr<IMFTransform> transform, std::string name, const WindowsH264EncoderKind kind,
-                      const desktop::VideoSettings& settings)
-        : transform_(std::move(transform)), name_(std::move(name)), kind_(kind), settings_(settings) {
+                      const desktop::VideoSettings& settings, ComPtr<IMFActivate> activation = {})
+        : transform_(std::move(transform)), activation_(std::move(activation)), name_(std::move(name)), kind_(kind),
+          settings_(settings) {
+        try {
+            configure();
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+    }
+
+    ~ConfiguredEncoder() { shutdown(); }
+    ConfiguredEncoder(const ConfiguredEncoder&) = delete;
+    ConfiguredEncoder& operator=(const ConfiguredEncoder&) = delete;
+
+    [[nodiscard]] const std::string& name() const noexcept { return name_; }
+    [[nodiscard]] WindowsH264EncoderKind kind() const noexcept { return kind_; }
+    [[nodiscard]] const desktop::VideoSettings& settings() const noexcept { return settings_; }
+
+    void set_bitrate(const std::uint32_t kbps) {
+        if (kbps == settings_.bitrate_kbps) return;
+        settings_.bitrate_kbps = kbps;
+        static_cast<void>(set_codec_value(codec_.Get(), CODECAPI_AVEncCommonMeanBitRate, kbps * 1000U));
+    }
+
+    // One frame in; at most one access unit out, the oldest finished one
+    // (nothing when the encoder still holds every frame). Outputs of several
+    // frames are never joined into one access unit.
+    std::optional<AccessUnit> encode(const desktop::RawFrame& frame, const bool force_keyframe) {
+        auto sample = input_sample(frame, force_keyframe);
+        if (events_) {
+            // Room for input. An encoder whose latency is more than one
+            // frame asks for input only once it has given output, so take
+            // every finished output while waiting.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{500};
+            while (true) {
+                const bool any = pump_events();
+                if (need_input_ > 0) break;
+                if (!any) {
+                    if (std::chrono::steady_clock::now() >= deadline)
+                        throw std::runtime_error("H.264 encoder did not ask for input");
+                    std::this_thread::sleep_for(std::chrono::microseconds{500});
+                }
+            }
+            require_hresult(transform_->ProcessInput(0, sample.Get(), 0), "encode NV12 input");
+            --need_input_;
+            // Low latency usually gives this frame's output shortly after.
+            const auto output_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
+            while (ready_.empty() && std::chrono::steady_clock::now() < output_deadline) {
+                if (!pump_events()) std::this_thread::sleep_for(std::chrono::microseconds{500});
+            }
+        } else {
+            auto result = transform_->ProcessInput(0, sample.Get(), 0);
+            if (result == MF_E_NOTACCEPTING) {
+                drain();
+                result = transform_->ProcessInput(0, sample.Get(), 0);
+            }
+            require_hresult(result, "encode NV12 input");
+            drain();
+        }
+        if (ready_.empty()) return std::nullopt;
+        auto unit = std::move(ready_.front());
+        ready_.pop_front();
+        if (!unit.keyframe) unit.keyframe = h264_annex_b_has_nal(unit.bytes, 5);
+        if (unit.keyframe) {
+            frames_since_keyframe_ = 0;
+            if (!h264_annex_b_has_nal(unit.bytes, 7)) prepend_sequence_header(unit.bytes);
+        } else {
+            ++frames_since_keyframe_;
+        }
+        return unit;
+    }
+
+private:
+    void configure() {
         ComPtr<IMFAttributes> attributes;
         if (SUCCEEDED(transform_->GetAttributes(&attributes))) {
             UINT32 async{};
@@ -117,50 +241,48 @@ public:
         streaming_ = true;
     }
 
-    ~ConfiguredEncoder() {
-        if (streaming_) {
+    // Ends streaming, shuts an asynchronous MFT down, and releases what its
+    // activation object created (for hardware encoders), success or not.
+    void shutdown() noexcept {
+        if (std::exchange(streaming_, false)) {
             static_cast<void>(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0));
             static_cast<void>(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0));
         }
         if (events_) {
-            ComPtr<IMFShutdown> shutdown;
-            if (SUCCEEDED(transform_.As(&shutdown))) static_cast<void>(shutdown->Shutdown());
+            ComPtr<IMFShutdown> closing;
+            if (SUCCEEDED(transform_.As(&closing))) static_cast<void>(closing->Shutdown());
+            events_.Reset();
+        }
+        codec_.Reset();
+        transform_.Reset();
+        if (activation_) {
+            static_cast<void>(activation_->ShutdownObject());
+            activation_.Reset();
         }
     }
-    ConfiguredEncoder(const ConfiguredEncoder&) = delete;
-    ConfiguredEncoder& operator=(const ConfiguredEncoder&) = delete;
 
-    [[nodiscard]] const std::string& name() const noexcept { return name_; }
-    [[nodiscard]] WindowsH264EncoderKind kind() const noexcept { return kind_; }
-    [[nodiscard]] const desktop::VideoSettings& settings() const noexcept { return settings_; }
-
-    void set_bitrate(const std::uint32_t kbps) {
-        if (kbps == settings_.bitrate_kbps) return;
-        settings_.bitrate_kbps = kbps;
-        static_cast<void>(set_codec_value(codec_.Get(), CODECAPI_AVEncCommonMeanBitRate, kbps * 1000U));
-    }
-
-    // NV12 in; Annex B out (empty when the encoder holds the frame back).
-    std::vector<std::byte> encode(const std::vector<std::byte>& nv12, const std::uint64_t timestamp_us,
-                                  const bool force_keyframe, bool& keyframe) {
-        keyframe = false;
+    // The NV12 sample for `frame`, converted straight into the MF buffer.
+    ComPtr<IMFSample> input_sample(const desktop::RawFrame& frame, const bool force_keyframe) {
+        validate_nv12_source(frame);
+        const auto luma = static_cast<std::size_t>(frame.width) * frame.height;
+        const auto size = static_cast<DWORD>(luma + luma / 2U);
         ComPtr<IMFMediaBuffer> buffer;
-        require_hresult(MFCreateMemoryBuffer(static_cast<DWORD>(nv12.size()), &buffer), "create NV12 buffer");
+        require_hresult(MFCreateMemoryBuffer(size, &buffer), "create NV12 buffer");
         BYTE* destination{};
         DWORD capacity{};
         require_hresult(buffer->Lock(&destination, &capacity, nullptr), "lock NV12 buffer");
-        if (capacity < nv12.size()) {
+        if (capacity < size) {
             static_cast<void>(buffer->Unlock());
             throw std::runtime_error("NV12 buffer is undersized");
         }
-        std::memcpy(destination, nv12.data(), nv12.size());
+        write_nv12_bt709(frame, destination);
         require_hresult(buffer->Unlock(), "unlock NV12 buffer");
-        require_hresult(buffer->SetCurrentLength(static_cast<DWORD>(nv12.size())), "set NV12 length");
+        require_hresult(buffer->SetCurrentLength(size), "set NV12 length");
         ComPtr<IMFSample> sample;
         require_hresult(MFCreateSample(&sample), "create NV12 sample");
         require_hresult(sample->AddBuffer(buffer.Get()), "add NV12 buffer");
         // Strictly increasing 100 ns timestamps; the duration is one frame.
-        const auto time = std::max<LONGLONG>(static_cast<LONGLONG>(timestamp_us) * 10, last_time_ + 1);
+        const auto time = std::max<LONGLONG>(static_cast<LONGLONG>(frame.captured_at_us) * 10, last_time_ + 1);
         last_time_ = time;
         require_hresult(sample->SetSampleTime(time), "set NV12 sample time");
         require_hresult(sample->SetSampleDuration(10'000'000LL / settings_.frames_per_second),
@@ -173,46 +295,9 @@ public:
             static_cast<void>(sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE));
         }
         first_frame_ = false;
-        std::vector<std::byte> output;
-        if (events_) {
-            wait_for_event(METransformNeedInput, std::chrono::milliseconds{500});
-            require_hresult(transform_->ProcessInput(0, sample.Get(), 0), "encode NV12 input");
-            --need_input_;
-            // Hardware encoders deliver asynchronously; low latency gives one
-            // output per input shortly after.
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
-            while (output.empty() && std::chrono::steady_clock::now() < deadline) {
-                if (have_output_ == 0 && !poll_events()) {
-                    std::this_thread::sleep_for(std::chrono::microseconds{500});
-                    continue;
-                }
-                while (have_output_ > 0) {
-                    --have_output_;
-                    append_output(output, keyframe);
-                }
-            }
-        } else {
-            auto result = transform_->ProcessInput(0, sample.Get(), 0);
-            if (result == MF_E_NOTACCEPTING) {
-                drain(output, keyframe);
-                result = transform_->ProcessInput(0, sample.Get(), 0);
-            }
-            require_hresult(result, "encode NV12 input");
-            drain(output, keyframe);
-        }
-        if (!output.empty()) {
-            if (!keyframe) keyframe = h264_annex_b_has_nal(output, 5);
-            if (keyframe) {
-                frames_since_keyframe_ = 0;
-                if (!h264_annex_b_has_nal(output, 7)) prepend_sequence_header(output);
-            } else {
-                ++frames_since_keyframe_;
-            }
-        }
-        return output;
+        return sample;
     }
 
-private:
     void apply_static_properties() {
         auto* api = codec_.Get();
         static_cast<void>(set_codec_bool(api, CODECAPI_AVLowLatencyMode, true));
@@ -283,31 +368,39 @@ private:
     }
 
     // Software (synchronous) encoders: every output ready now.
-    void drain(std::vector<std::byte>& output, bool& keyframe) {
+    void drain() {
         for (int guard = 0; guard < 8; ++guard) {
-            if (!append_output(output, keyframe)) return;
+            if (!take_output()) return;
         }
     }
 
-    // One ProcessOutput. False when the encoder needs more input.
-    bool append_output(std::vector<std::byte>& output, bool& keyframe) {
+    // Asynchronous encoders: reads the pending events, then takes every
+    // output they announced. True when there was any event.
+    bool pump_events() {
+        const bool any = poll_events();
+        while (have_output_ > 0) {
+            --have_output_;
+            static_cast<void>(take_output());
+        }
+        return any;
+    }
+
+    // One ProcessOutput; a picture it gives becomes one queued access unit.
+    // False when the encoder needs more input.
+    bool take_output() {
         MFT_OUTPUT_STREAM_INFO info{};
         require_hresult(transform_->GetOutputStreamInfo(0, &info), "read H.264 encoder output requirements");
-        ComPtr<IMFSample> supplied;
-        if ((info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) == 0) {
-            ComPtr<IMFMediaBuffer> buffer;
-            const auto size = std::max<DWORD>(info.cbSize, settings_.width * settings_.height * 3U / 2U);
-            require_hresult(MFCreateSample(&supplied), "create H.264 output sample");
-            require_hresult(MFCreateMemoryBuffer(size, &buffer), "create H.264 output buffer");
-            require_hresult(supplied->AddBuffer(buffer.Get()), "add H.264 output buffer");
-        }
-        MFT_OUTPUT_DATA_BUFFER data{.dwStreamID = 0, .pSample = supplied.Get(), .dwStatus = 0, .pEvents = nullptr};
+        const bool supplies = (info.dwFlags &
+                               (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) == 0;
+        if (supplies) prepare_output_sample(info.cbSize);
+        MFT_OUTPUT_DATA_BUFFER data{
+            .dwStreamID = 0, .pSample = supplies ? output_sample_.Get() : nullptr, .dwStatus = 0, .pEvents = nullptr};
         DWORD status{};
         const auto result = transform_->ProcessOutput(0, 1, &data, &status);
         if (data.pEvents != nullptr) data.pEvents->Release();
         ComPtr<IMFSample> produced;
         if (data.pSample != nullptr) {
-            if (data.pSample == supplied.Get()) produced = supplied;
+            if (data.pSample == output_sample_.Get()) produced = output_sample_;
             else produced.Attach(data.pSample);
         }
         if (result == MF_E_TRANSFORM_NEED_MORE_INPUT) return false;
@@ -320,20 +413,39 @@ private:
         }
         require_hresult(result, "encode H.264 output");
         if (produced == nullptr) return true;
+        AccessUnit unit;
         UINT32 clean_point{};
         if (SUCCEEDED(produced->GetUINT32(MFSampleExtension_CleanPoint, &clean_point)) && clean_point != 0)
-            keyframe = true;
+            unit.keyframe = true;
         ComPtr<IMFMediaBuffer> contiguous;
         require_hresult(produced->ConvertToContiguousBuffer(&contiguous), "read H.264 output buffer");
         BYTE* bytes{};
         DWORD length{};
         require_hresult(contiguous->Lock(&bytes, nullptr, &length), "lock H.264 output");
         const auto* first = reinterpret_cast<const std::byte*>(bytes);
-        output.insert(output.end(), first, first + length);
+        unit.bytes.assign(first, first + length);
         static_cast<void>(contiguous->Unlock());
-        if (output.size() > desktop::maximum_encoded_frame_size)
+        if (unit.bytes.size() > desktop::maximum_encoded_frame_size)
             throw std::runtime_error("H.264 access unit exceeds the RWV2 bound");
+        if (!unit.bytes.empty()) ready_.push_back(std::move(unit));
         return true;
+    }
+
+    // The output sample is allocated once and reused: no w x h x 1.5 buffer
+    // per picture. Attributes the encoder set last time are cleared.
+    void prepare_output_sample(const DWORD minimum) {
+        const auto size = std::max<DWORD>(minimum, settings_.width * settings_.height * 3U / 2U);
+        if (!output_sample_ || output_capacity_ < size) {
+            output_sample_.Reset();
+            output_buffer_.Reset();
+            require_hresult(MFCreateSample(&output_sample_), "create H.264 output sample");
+            require_hresult(MFCreateMemoryBuffer(size, &output_buffer_), "create H.264 output buffer");
+            require_hresult(output_sample_->AddBuffer(output_buffer_.Get()), "add H.264 output buffer");
+            output_capacity_ = size;
+            return;
+        }
+        require_hresult(output_sample_->DeleteAllItems(), "reset H.264 output sample");
+        require_hresult(output_buffer_->SetCurrentLength(0), "reset H.264 output buffer");
     }
 
     void prepend_sequence_header(std::vector<std::byte>& output) {
@@ -366,20 +478,14 @@ private:
         }
     }
 
-    void wait_for_event(const MediaEventType wanted, const std::chrono::milliseconds timeout) {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        while ((wanted == METransformNeedInput ? need_input_ : have_output_) <= 0) {
-            if (!poll_events()) {
-                if (std::chrono::steady_clock::now() >= deadline)
-                    throw std::runtime_error("H.264 encoder did not ask for input");
-                std::this_thread::sleep_for(std::chrono::microseconds{500});
-            }
-        }
-    }
-
     ComPtr<IMFTransform> transform_;
+    ComPtr<IMFActivate> activation_;
     ComPtr<IMFMediaEventGenerator> events_;
     ComPtr<ICodecAPI> codec_;
+    ComPtr<IMFSample> output_sample_;
+    ComPtr<IMFMediaBuffer> output_buffer_;
+    DWORD output_capacity_{};
+    std::deque<AccessUnit> ready_;
     std::string name_;
     WindowsH264EncoderKind kind_;
     desktop::VideoSettings settings_;
@@ -415,7 +521,7 @@ std::unique_ptr<ConfiguredEncoder> open_hardware(const desktop::VideoSettings& s
             ComPtr<IMFTransform> transform;
             require_hresult(activation->ActivateObject(IID_PPV_ARGS(&transform)), "activate hardware H.264 encoder");
             chosen = std::make_unique<ConfiguredEncoder>(std::move(transform), name,
-                                                         WindowsH264EncoderKind::hardware, settings);
+                                                         WindowsH264EncoderKind::hardware, settings, activation);
         } catch (const std::exception& error) {
             static_cast<void>(activation->ShutdownObject());
             errors += name + ": " + error.what() + "; ";
@@ -451,42 +557,10 @@ bool windows_h264_settings_supported(const desktop::VideoSettings& settings) noe
 }
 
 std::vector<std::byte> convert_bgra_to_nv12_bt709(const desktop::RawFrame& frame) {
-    const auto width = frame.width;
-    const auto height = frame.height;
-    if (width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || frame.row_stride < width * 4U ||
-        frame.bgra.size() < static_cast<std::size_t>(frame.row_stride) * height)
-        throw std::invalid_argument("BGRA frame cannot be converted to NV12");
-    const auto luma_size = static_cast<std::size_t>(width) * height;
+    validate_nv12_source(frame);
+    const auto luma_size = static_cast<std::size_t>(frame.width) * frame.height;
     std::vector<std::byte> nv12(luma_size + luma_size / 2U);
-    auto* y_plane = reinterpret_cast<std::uint8_t*>(nv12.data());
-    auto* uv_plane = y_plane + luma_size;
-    const auto* source = reinterpret_cast<const std::uint8_t*>(frame.bgra.data());
-    // BT.709, limited range, 8-bit fixed point (x256).
-    const auto luma = [](const int r, const int g, const int b) {
-        return static_cast<std::uint8_t>(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8));
-    };
-    for (std::uint32_t y = 0; y < height; y += 2) {
-        const auto* row0 = source + static_cast<std::size_t>(y) * frame.row_stride;
-        const auto* row1 = row0 + frame.row_stride;
-        auto* y0 = y_plane + static_cast<std::size_t>(y) * width;
-        auto* y1 = y0 + width;
-        auto* uv = uv_plane + static_cast<std::size_t>(y / 2U) * width;
-        for (std::uint32_t x = 0; x < width; x += 2) {
-            const auto* p00 = row0 + x * 4U;
-            const auto* p01 = p00 + 4;
-            const auto* p10 = row1 + x * 4U;
-            const auto* p11 = p10 + 4;
-            y0[x] = luma(p00[2], p00[1], p00[0]);
-            y0[x + 1] = luma(p01[2], p01[1], p01[0]);
-            y1[x] = luma(p10[2], p10[1], p10[0]);
-            y1[x + 1] = luma(p11[2], p11[1], p11[0]);
-            const int b = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
-            const int g = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
-            const int r = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
-            uv[x] = static_cast<std::uint8_t>(std::clamp(128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8), 16, 240));
-            uv[x + 1] = static_cast<std::uint8_t>(std::clamp(128 + ((112 * r - 102 * g - 10 * b + 128) >> 8), 16, 240));
-        }
-    }
+    write_nv12_bt709(frame, reinterpret_cast<std::uint8_t*>(nv12.data()));
     return nv12;
 }
 
@@ -524,9 +598,9 @@ public:
             open(settings);
         }
         encoder_->set_bitrate(settings.bitrate_kbps);
-        const auto nv12 = convert_bgra_to_nv12_bt709(frame);
-        bool keyframe{};
-        auto encoded = encoder_->encode(nv12, frame.captured_at_us, force_keyframe, keyframe);
+        auto unit = encoder_->encode(frame, force_keyframe);
+        const bool keyframe = unit && unit->keyframe;
+        auto encoded = unit ? std::move(unit->bytes) : std::vector<std::byte>{};
         return desktop::VideoFrame{
             .frame_id = frame.frame_id,
             .representation_epoch = 1,
