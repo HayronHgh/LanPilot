@@ -3713,6 +3713,11 @@ int check_ui_kit() {
                     case Str::setup_install_button: case Str::setup_update_button: case Str::setup_retry:
                     case Str::setup_finish: case Str::setup_close: case Str::setup_open: spec = {148, 16, FW_NORMAL, 1}; break;
                     case Str::setup_error_box: spec = {400, 14, FW_NORMAL, 4}; break;  // a MessageBox
+                    // Final fix wave I1: the uninstaller's message box (the system wraps it).
+                    case Str::uninstall_title: spec = {400, 14, FW_NORMAL, 1}; break;
+                    case Str::uninstall_app_running: case Str::uninstall_failed: spec = {400, 14, FW_NORMAL, 6}; break;
+                    // M6: in the device code's value column and the 分享系統聲音 card.
+                    case Str::host_update_service: spec = {320, 13, FW_NORMAL, 1}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }
                 // The one runtime slot, in this language: a long Tailscale name, an
@@ -3833,20 +3838,26 @@ int WINAPI wWinMain(
             hidden_probe=true;const std::wstring directory(argv[2]);LocalFree(argv);
             return rwn::app::render_screens(directory);
         }
+#if defined(LANPILOT_PROCESS_PROBES)
+        // Final fix wave M5: probes that start other programs (cmd.exe, a given
+        // LanPilot.exe) exist only in a RWN_VIEWER_PROCESS_PROBES test build.
         // Task 6: the installed-runtime helpers (temporary fixtures only).
         if(argc==2 && std::wstring_view(argv[1])==L"--check-installed-runtime"){
             hidden_probe=true;LocalFree(argv);return rwn::app::check_installed_runtime();
         }
+#endif
         // Task 6 (R6.3): the installer's upgrade cleanup of the preview windows_host slot.
         if(argc==4 && std::wstring_view(argv[1])==L"--retire-preview-host" && std::wstring_view(argv[2])==L"--data-root"){
             hidden_probe=true;const std::wstring root(argv[3]);LocalFree(argv);
             return rwn::app::run_retire_preview_host(root);
         }
+#if defined(LANPILOT_PROCESS_PROBES)  // M5
         // The Mac row of a hidden app window, through a given LanPilot.exe (tests only).
         if(argc==4 && std::wstring_view(argv[1])==L"--check-app-mac-connect"){
             hidden_probe=true;const std::wstring launcher(argv[2]),root(argv[3]);LocalFree(argv);
             return rwn::app::check_app_mac_connect(launcher,root);
         }
+#endif
         // One LanPilot window per session; --tray (sign-in) starts hidden in the tray.
         if(argc>=2 && (std::wstring_view(argv[1])==L"--app" || std::wstring_view(argv[1])==L"--tray")){
             std::vector<std::wstring_view> words;

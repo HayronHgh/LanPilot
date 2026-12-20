@@ -269,6 +269,9 @@ if(WIN32)
       LABELS "workflow" TIMEOUT 60 FIXTURES_REQUIRED lanpilot_render_screens
       PASS_REGULAR_EXPRESSION "render_screens=PASS files=20")
   endif()
+  # Final fix wave M5: probes that start other programs exist only in a
+  # build with RWN_VIEWER_PROCESS_PROBES (off for release and packaging).
+  if(RWN_VIEWER_PROCESS_PROBES)
   # Task 6: the verified elevation of the installed runtime's agent, the
   # runtime lease, the quit request an update sends to the running app and
   # the preview windows_host slot cleanup (fixtures in temporary folders).
@@ -276,6 +279,7 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-installed-runtime)
   set_tests_properties(lanpilot-installed-runtime PROPERTIES
     LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "installed_runtime=PASS")
+  endif()
   # Task 6 fix I2(b): the elevated agent and the viewer that starts it load
   # their DLL imports from System32 only (PE DependentLoadFlags). Task 7: so
   # does LanPilot-Setup.exe, which also starts the elevated agent and runs
@@ -325,6 +329,7 @@ if(WIN32)
       -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
   set_tests_properties(lanpilot-launcher-app-route PROPERTIES
     LABELS "workflow;packaging;security" TIMEOUT 180 PASS_REGULAR_EXPRESSION "launcher_app_route=PASS")
+  if(RWN_VIEWER_PROCESS_PROBES)  # M5
   # The app's Mac row through the real launcher and bootstrap (Plan 2 Task 3).
   add_test(NAME lanpilot-app-mac-connect
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
@@ -334,6 +339,7 @@ if(WIN32)
       -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
   set_tests_properties(lanpilot-app-mac-connect PROPERTIES
     LABELS "workflow;packaging;security" TIMEOUT 300 PASS_REGULAR_EXPRESSION "app_mac_connect=PASS")
+  endif()
   add_dependencies(rwn_flow_unit_tests rwn-maintenance-launcher LanPilot)
   add_test(NAME lanpilot-maintenance-launcher-workflow
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass

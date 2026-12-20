@@ -20,6 +20,9 @@
 #include <thread>
 #include <vector>
 
+// Final fix wave M5: it starts cmd.exe and fixture programs, so it exists only
+// in a RWN_VIEWER_PROCESS_PROBES test build.
+#if defined(LANPILOT_PROCESS_PROBES)
 namespace rwn::app {
 namespace {
 
@@ -492,3 +495,4 @@ int check_installed_runtime() {
 }
 
 }  // namespace rwn::app
+#endif

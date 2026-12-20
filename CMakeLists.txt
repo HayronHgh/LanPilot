@@ -9,6 +9,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(RWN_BUILD_TESTS "Build workflow unit and security tests" ON)
 option(RWN_BUILD_PACKAGING "Enable install rules and CPack release archives" ON)
+# Final fix wave M5: rwn-viewer probes that start other programs (a given
+# LanPilot.exe, cmd.exe). Off for release and packaging builds.
+option(RWN_VIEWER_PROCESS_PROBES "Build rwn-viewer probes that start other programs (test builds only)" OFF)
 
 add_library(rwn_project_options INTERFACE)
 if(WIN32)

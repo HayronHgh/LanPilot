@@ -1292,7 +1292,9 @@ void probe_tray_menu(AppWindow& app, const Expect& expect) {
                            .respond = [&] {
                                ++responds;
                                return prompt;
-                           }});
+                           },
+                           .end_session = {},
+                           .session_ending = {}});
     expect(app.tray_menu() == closed, "no prompt open: no 回應連線要求");
     const auto activations = app.activation_count();
     app.tray_command(TrayCommand::respond);
@@ -1351,7 +1353,7 @@ void probe_quit(const Expect& expect) {
         };
         const std::string how = by_request ? " (quit request)" : " (結束 LanPilot)";
         {   // Not controlled: the window goes at once, no 中斷.
-            AppWindow app({.window_class = window_class, .probe = true});
+            AppWindow app({.window_class = window_class, .probe = true, .data_root = {}});
             Session session;
             app.set_consent_route(route(session, true));
             const HWND window = app.window();
@@ -1359,7 +1361,7 @@ void probe_quit(const Expect& expect) {
             expect(!IsWindow(window) && session.ends == 0, (std::string("not controlled: quit at once, nothing ended") + how).c_str());
         }
         {   // Controlled: 中斷 first; the quit waits for the end notice.
-            AppWindow app({.window_class = window_class, .probe = true});
+            AppWindow app({.window_class = window_class, .probe = true, .data_root = {}});
             Session session;
             app.set_consent_route(route(session, true));
             app.set_controlled(true, L"Office-PC");
@@ -1376,7 +1378,7 @@ void probe_quit(const Expect& expect) {
                    (std::string("the end notice lets the quit finish") + how).c_str());
         }
         {   // No end notice: the quit goes on after 1 s, the 中斷 sent.
-            AppWindow app({.window_class = window_class, .probe = true});
+            AppWindow app({.window_class = window_class, .probe = true, .data_root = {}});
             Session session;
             app.set_consent_route(route(session, true));
             app.set_controlled(true, L"Office-PC");
@@ -1390,7 +1392,7 @@ void probe_quit(const Expect& expect) {
                    (std::string("without an end notice the quit waits 1 s, then goes") + how).c_str());
         }
         {   // A 中斷 that could not be sent (the pipe is gone): nothing to wait for.
-            AppWindow app({.window_class = window_class, .probe = true});
+            AppWindow app({.window_class = window_class, .probe = true, .data_root = {}});
             Session session;
             app.set_consent_route(route(session, false));
             app.set_controlled(true, L"Office-PC");
@@ -1404,6 +1406,7 @@ void probe_quit(const Expect& expect) {
         auto started = std::make_shared<std::atomic_bool>(false);
         AppWindow app({.window_class = window_class,
                        .probe = true,
+                       .data_root = {},
                        .host_transport = HostAdminTransport{.status = [] { return ServiceStatus::missing; },
                                                             .send = [](std::string_view) -> std::string {
                                                                 throw std::runtime_error("probe");
@@ -1989,6 +1992,8 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
                    GetTickCount64() - started < 3000,
                "an install that never ends is reported failed after the limit");
         if (never) CloseHandle(never);
+#if defined(LANPILOT_PROCESS_PROBES)
+        // M5: the exits come from cmd.exe, so only in a process-probe build.
         const auto exited = [](const wchar_t* code) -> HANDLE {
             std::wstring command = std::wstring(L"cmd.exe /d /c exit ") + code;
             STARTUPINFOW startup{};
@@ -2006,6 +2011,7 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
         expect(bad && wait_for_install(bad, cancelled) == InstallResult::failed, "another exit code is failed");
         if (ok) CloseHandle(ok);
         if (bad) CloseHandle(bad);
+#endif
     }
     expect(host_tab_draws(app), "missing with a notice: the tab draws");
     // Installed: the fresh list shows the running service (hosting on by default).
@@ -2884,6 +2890,9 @@ int check_app_layout() {
 }
 
 
+#if defined(LANPILOT_PROCESS_PROBES)
+// Final fix wave M5: it starts the given LanPilot.exe, so it exists only in a
+// RWN_VIEWER_PROCESS_PROBES test build.
 int check_app_mac_connect(const std::wstring& launcher, const std::wstring& data_root) {
     // Only a LanPilot.exe and a data root at absolute local paths.
     if (!local_path(launcher) || !local_path(data_root) ||
@@ -2935,6 +2944,7 @@ int check_app_mac_connect(const std::wstring& launcher, const std::wstring& data
     release_connect_fonts();
     return result;
 }
+#endif
 
 // ---- --render-screens <dir> (Task 7, R7.1) ------------------------------------
 

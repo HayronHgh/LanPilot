@@ -55,6 +55,11 @@ if(WIN32)
   target_link_libraries(rwn-viewer PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
     d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs rwn_project_options)
+  # Final fix wave M5: --check-app-mac-connect, --check-installed-runtime and
+  # the app layout probe's cmd.exe exits start other programs: test builds only.
+  if(RWN_VIEWER_PROCESS_PROBES)
+    target_compile_definitions(rwn-viewer PRIVATE LANPILOT_PROCESS_PROBES)
+  endif()
   if(MINGW)
     target_link_options(rwn-viewer PRIVATE -municode)
   endif()

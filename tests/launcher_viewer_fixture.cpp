@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <cwchar>
 #include <string>
 
 namespace {
@@ -62,8 +63,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     {
         int count{};
         auto** words = CommandLineToArgvW(GetCommandLineW(), &count);
-        if (words && (count == 3 || count == 4) && std::wstring(words[1]) == L"--fake-app") {
-            stubborn = count == 4 && std::wstring(words[3]) == L"--stubborn";
+        if (words && (count == 3 || count == 4) && wcscmp(words[1], L"--fake-app") == 0) {
+            stubborn = count == 4 && wcscmp(words[3], L"--stubborn") == 0;
             const std::wstring lease(words[2]);
             LocalFree(words);
             return run_fake_app(lease);

@@ -13,7 +13,8 @@
       "binaryDir": "${sourceDir}/build/dev",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "RWN_BUILD_TESTS": "ON"
+        "RWN_BUILD_TESTS": "ON",
+        "RWN_VIEWER_PROCESS_PROBES": "ON"
       }
     },
     {
@@ -23,7 +24,8 @@
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "RWN_BUILD_TESTS": "ON"
+        "RWN_BUILD_TESTS": "ON",
+        "RWN_VIEWER_PROCESS_PROBES": "OFF"
       }
     }
   ],

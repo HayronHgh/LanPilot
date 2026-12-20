@@ -1268,31 +1268,31 @@ int tray_prompt_probe(const bool visible) {
             {
                 const auto messages = tray_message_window(tray.pid());
                 check(messages != nullptr, "the tray's message window");
-                const auto ask = [&](const wchar_t* name) {
+                const auto tray_ask = [&](const wchar_t* name) {
                     DWORD_PTR result{};
                     check(SendMessageTimeoutW(messages, RegisterWindowMessageW(name), 0, 0, SMTO_ABORTIFHUNG, 3000,
                                               &result) != 0,
                           "the tray answers");
                     return result;
                 };
-                check(ask(host_tray_fixture_end_session_message) == 0 &&
-                          ask(host_tray_fixture_session_ending_message) == 0,
+                check(tray_ask(host_tray_fixture_end_session_message) == 0 &&
+                          tray_ask(host_tray_fixture_session_ending_message) == 0,
                       "no session: the quit ends nothing");
                 pipe->write(
                     host::encode_consent_message(host::SessionNotice{.device_name = "Probe Laptop", .started = true}));
                 check(wait_window(host_tray_bar_class, tray.pid(), 5s).window != nullptr, "bar shows for the quit");
-                check(ask(host_tray_fixture_end_session_message) == 1, "the quit sends the session's 中斷");
+                check(tray_ask(host_tray_fixture_end_session_message) == 1, "the quit sends the session's 中斷");
                 const auto ended = next_reply(*pipe, 3s);
                 check(ended && *ended == host::ConsentReply{.id = 0, .accept = false, .always_accept = false},
                       "the quit's 中斷 is Disconnect's ConsentReply{id=0, accept=false}");
                 check(wait_gone(host_tray_bar_class, tray.pid(), 3s), "the bar goes with it");
-                check(ask(host_tray_fixture_session_ending_message) == 1, "the end notice is awaited");
+                check(tray_ask(host_tray_fixture_session_ending_message) == 1, "the end notice is awaited");
                 pipe->write(
                     host::encode_consent_message(host::SessionNotice{.device_name = "Probe Laptop", .started = false}));
                 const auto deadline = std::chrono::steady_clock::now() + 3s;
-                while (ask(host_tray_fixture_session_ending_message) != 0 && std::chrono::steady_clock::now() < deadline)
+                while (tray_ask(host_tray_fixture_session_ending_message) != 0 && std::chrono::steady_clock::now() < deadline)
                     Sleep(20);
-                check(ask(host_tray_fixture_session_ending_message) == 0, "the end notice ends the wait");
+                check(tray_ask(host_tray_fixture_session_ending_message) == 0, "the end notice ends the wait");
             }
         }
         // A malformed frame makes the tray drop the connection (fail closed);
