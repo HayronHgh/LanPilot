@@ -27,6 +27,7 @@
 #include <wtsapi32.h>
 
 #include "windows_lan_host.hpp"
+#include "rwn/core/accept_gate.hpp"
 #include "rwn/core/enrollment_status.hpp"
 #include "rwn/host/consent_wire.hpp"
 #include "rwn/host/host_service_core.hpp"
@@ -405,6 +406,10 @@ public:
     void close() noexcept override {
         if (socket_ != INVALID_SOCKET) closesocket(std::exchange(socket_, INVALID_SOCKET));
     }
+    // Closes with a reset (nothing read, nothing told), as admission does.
+    void reset() noexcept {
+        if (socket_ != INVALID_SOCKET) reset_socket(std::exchange(socket_, INVALID_SOCKET));
+    }
 
 private:
     // The enrollment stream's own frame cap (as the shared TCP channel).
@@ -482,7 +487,7 @@ public:
             ioctlsocket(socket_, FIONBIO, &nonblocking) != 0 ||
             !SetHandleInformation(reinterpret_cast<HANDLE>(socket_), HANDLE_FLAG_INHERIT, 0) ||
             bind(socket_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
-            listen(socket_, 4) != 0 ||
+            listen(socket_, 16) != 0 ||
             getsockname(socket_, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
             closesocket(std::exchange(socket_, INVALID_SOCKET));
             throw std::runtime_error("pairing listener bind failed");
@@ -541,14 +546,15 @@ private:
 };
 
 // Reads exactly bytes.size() bytes before `deadline`; false on close,
-// timeout or error.
+// timeout, error or a stop request.
 inline bool read_exactly(core::enrollment::EnrollmentChannel& channel, const std::span<std::byte> bytes,
-                         const std::chrono::steady_clock::time_point deadline) {
+                         const std::chrono::steady_clock::time_point deadline,
+                         const core::CancellationToken& stop = {}) {
     std::size_t offset{};
     try {
         while (offset < bytes.size()) {
             const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return false;
+            if (now >= deadline || stop.stop_requested()) return false;
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
             const auto read = channel.read(bytes.subspan(offset), std::min(remaining, std::chrono::milliseconds{100}));
             if (read.eof) return false;
@@ -1605,6 +1611,11 @@ private:
 
     // ---- pairing and status (45444) ----
 
+    // The 45444 accept loop never reads: each admitted connection's request
+    // head (and a status request's body) is read on its own thread, so a
+    // silent peer holds only its slot, never the loop or another request.
+    // The gate drops, at once and unlogged, connections over 8 in flight,
+    // over 4 in flight from one source, or over 10 per 10 s from one source.
     void accept_pairing_port() noexcept {
         while (!stopping()) {
             std::optional<PairingPeer> peer;
@@ -1615,21 +1626,60 @@ private:
                 std::this_thread::sleep_for(std::chrono::seconds{1});
                 continue;
             }
+            reap_pairing_requests();
             if (!peer) continue;
+            auto ticket = pairing_gate_.admit(peer->source, Clock::now());
+            if (!ticket) {
+                peer->channel->reset();
+                continue;
+            }
             try {
-                std::vector<std::byte> head(4);
-                if (!read_exactly(*peer->channel, head, Clock::now() + std::chrono::seconds{3})) continue;
-                if (std::memcmp(head.data(), "LPP1", 4) == 0)
-                    start_pairing(std::move(*peer), std::move(head));
-                else
-                    serve_status(*peer->channel, std::move(head));
-            } catch (const std::exception& error) {
-                // That connection only; it is closed with its channel.
-                std::cerr << "LanPilot host: pairing port request refused: " << error.what() << '\n';
+                auto done = std::make_shared<std::atomic_bool>();
+                pairing_requests_.push_back({std::jthread([this, done, peer = std::move(*peer),
+                                                           ticket = std::move(*ticket)]() mutable {
+                    serve_pairing_request(std::move(peer), std::move(ticket));
+                    done->store(true);
+                }), done});
+            } catch (const std::exception&) {
+                // No thread: that connection is closed with its channel.
             }
         }
+        for (auto& request : pairing_requests_)
+            if (request.thread.joinable()) request.thread.join();
+        pairing_requests_.clear();
         std::lock_guard lock(pairing_worker_mutex_);
         if (pairing_worker_.joinable()) pairing_worker_.join();
+    }
+
+    // Joins finished request threads (the accept thread's own list).
+    void reap_pairing_requests() {
+        for (auto entry = pairing_requests_.begin(); entry != pairing_requests_.end();) {
+            if (entry->done->load()) {
+                entry->thread.join();
+                entry = pairing_requests_.erase(entry);
+            } else {
+                ++entry;
+            }
+        }
+    }
+
+    // One 45444 connection: its 4-byte head within 3 s, then a pairing or a
+    // status request. The gate slot is held only until the head is read
+    // (and a status request answered); a pairing then runs on its own.
+    void serve_pairing_request(PairingPeer peer, core::AcceptGate::Ticket ticket) noexcept {
+        try {
+            std::vector<std::byte> head(4);
+            if (!read_exactly(*peer.channel, head, Clock::now() + std::chrono::seconds{3}, stop_.token())) return;
+            if (std::memcmp(head.data(), "LPP1", 4) == 0) {
+                ticket.release();
+                start_pairing(std::move(peer), std::move(head));
+            } else {
+                serve_status(*peer.channel, std::move(head));
+            }
+        } catch (const std::exception& error) {
+            // That connection only; it is closed with its channel.
+            std::cerr << "LanPilot host: pairing port request refused: " << error.what() << '\n';
+        }
     }
 
     // Answers a status request only for the pairing it matches. Any other
@@ -1637,7 +1687,9 @@ private:
     void serve_status(core::enrollment::EnrollmentChannel& channel, std::vector<std::byte> request) {
         if (std::memcmp(request.data(), "LPQ1", 4) != 0) return;
         request.resize(status_request_bytes);
-        if (!read_exactly(channel, std::span(request).subspan(4), Clock::now() + std::chrono::seconds{3})) return;
+        if (!read_exactly(channel, std::span(request).subspan(4), Clock::now() + std::chrono::seconds{3},
+                          stop_.token()))
+            return;
         core::enrollment::Bytes wire;
         core::enrollment::Time expires{};
         {
@@ -1888,6 +1940,10 @@ private:
     bool closing_{};
 
     std::mutex pairing_worker_mutex_;
+    // The 45444 pre-read stage (accept_pairing_port): its gate, and the
+    // request threads only the accept thread touches.
+    core::AcceptGate pairing_gate_;
+    std::list<Connection> pairing_requests_;
     std::atomic_bool pairing_running_{};
     std::jthread pairing_worker_;
     std::jthread desktop_thread_;

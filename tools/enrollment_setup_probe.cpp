@@ -807,6 +807,36 @@ bool closed_without_reply(e::EnrollmentChannel& channel) {
     return false;
 }
 
+// How the host ended a raw pairing-port connection from `source` that sent
+// `bytes`: a graceful close after reading them, or a reset before reading.
+enum class PortClose { graceful, reset, open };
+PortClose pairing_port_close(const char* source, const std::uint16_t port, const std::string_view bytes) {
+    const auto socket_value = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    check(socket_value != INVALID_SOCKET);
+    struct Close {
+        SOCKET value;
+        ~Close() { closesocket(value); }
+    } owned{socket_value};
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    check(InetPtonA(AF_INET, source, &local.sin_addr) == 1);
+    check(::bind(socket_value, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == 0);
+    sockaddr_in remote{};
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(port);
+    check(InetPtonA(AF_INET, "127.0.0.1", &remote.sin_addr) == 1);
+    check(::connect(socket_value, reinterpret_cast<const sockaddr*>(&remote), sizeof(remote)) == 0);
+    const DWORD timeout = 6000;
+    check(setsockopt(socket_value, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout),
+                     sizeof(timeout)) == 0);
+    if (::send(socket_value, bytes.data(), static_cast<int>(bytes.size()), 0) == SOCKET_ERROR) return PortClose::reset;
+    char buffer[64];
+    const auto received = ::recv(socket_value, buffer, sizeof(buffer), 0);
+    if (received == 0) return PortClose::graceful;
+    if (received == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET) return PortClose::reset;
+    return PortClose::open;
+}
+
 int host_session_loopback(const bool capture) {
     using namespace std::chrono_literals;
     namespace win = rwn::platform::windows;
@@ -1051,7 +1081,7 @@ int host_session_loopback(const bool capture) {
     std::atomic_bool stop{};
     std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
     std::size_t forgotten{}, tray_disconnect_final{}, prompt_cancelled_by_session{}, unreadable_registry_dropped{};
-    std::size_t locked_refused{};
+    std::size_t locked_refused{}, pairing_port_gated{};
     try {
         check(ports_ready.wait_for(15s) == std::future_status::ready);
         const auto [desktop_port, pairing_port] = ports_ready.get();
@@ -1185,6 +1215,48 @@ int host_session_loopback(const bool capture) {
             ProbeStream wire;
             check(pump_windows_stream(*viewer, wire, false) == reason);
         };
+
+        // Review: the firewall opens 45444 on every profile. Silent peers
+        // (below the cap of 8, at most 4 per source) no longer hold up a
+        // real status request: before, each one held the accept loop 3 s.
+        // Over the cap a connection is reset at once; one source gets 10
+        // connections per 10 s and the rest are reset unread.
+        {
+            std::vector<std::unique_ptr<e::EnrollmentChannel>> silent;
+            for (const auto* source : {"127.0.0.70", "127.0.0.70", "127.0.0.70", "127.0.0.70", "127.0.0.71",
+                                       "127.0.0.72", "127.0.0.73"})
+                silent.push_back(connect_pairing_port(source, pairing_port));
+            std::this_thread::sleep_for(300ms);
+            const auto started = std::chrono::steady_clock::now();
+            a->ids = win::enrollment_identity_store();
+            const auto saved = win::saved_windows_lan_connection(*a->file, *a->ids, *a->verifier);
+            static_cast<void>(win::refresh_native_credentials(saved.options, saved.endpoint, *a->file, *a->keys,
+                                                              *a->ids, *a->verifier, pairing_port, session.token()));
+            const auto served_in = std::chrono::steady_clock::now() - started;
+            check(served_in < 2s);
+            // A fifth silent peer from one source, then the eighth in all.
+            check(pairing_port_close("127.0.0.70", pairing_port, "GET ") == PortClose::reset);
+            silent.push_back(connect_pairing_port("127.0.0.74", pairing_port));
+            std::this_thread::sleep_for(300ms);
+            const auto full = std::chrono::steady_clock::now();
+            check(pairing_port_close("127.0.0.75", pairing_port, "GET ") == PortClose::reset);
+            check(std::chrono::steady_clock::now() - full < 1s);
+            silent.clear();
+            std::this_thread::sleep_for(500ms);
+            unsigned graceful = 0, reset = 0;
+            for (int attempt = 0; attempt < 14; ++attempt) {
+                const auto close = pairing_port_close("127.0.0.80", pairing_port, "GET ");
+                graceful += close == PortClose::graceful ? 1U : 0U;
+                reset += close == PortClose::reset ? 1U : 0U;
+            }
+            check(graceful == 10 && reset == 4);
+            // Other sources are not throttled by it.
+            check(pairing_port_close("127.0.0.81", pairing_port, "GET ") == PortClose::graceful);
+            std::cout << "pairing port: status served in "
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(served_in).count()
+                      << " ms with 7 silent peers; flood graceful=" << graceful << " reset=" << reset << '\n';
+            ++pairing_port_gated;
+        }
 
         // No tray: a device that is not always-accept is rejected unasked.
         expect_end(*b, visual_session_end_rejected);
@@ -1732,6 +1804,7 @@ int host_session_loopback(const bool capture) {
                   << " prompt_cancelled_by_session=" << prompt_cancelled_by_session
                   << " unreadable_registry_dropped=" << unreadable_registry_dropped
                   << " locked_screen_no_tray=" << locked_refused
+                  << " pairing_port_gated=" << pairing_port_gated
                   << " busy_while_active=" << (capture ? 1 : 0) << " stale_console_tray_dropped=1 registry_changes_reloaded=4 busy_while_pairing=1 cooldown_only_after_reject_or_timeout=1 renewal_failure_kept=1 always_accept_flag_only=1 controller_left_cools_down=1 accepted_host_failure_no_cooldown=1 integrity_failure_not_served=1" << '\n';
     } catch (...) {
         stop = true;

@@ -9,6 +9,7 @@
 #include "rwn/client/artifact_client.hpp"
 #include "rwn/client/deployment_client.hpp"
 #include "rwn/client/workspace_client.hpp"
+#include "rwn/core/accept_gate.hpp"
 #include "rwn/core/agent_runtime.hpp"
 #include "rwn/core/artifact_store.hpp"
 #include "rwn/core/audit_file.hpp"
@@ -2298,6 +2299,72 @@ void consent_wire_round_trips_and_bounds() {
                                              const unsigned c, const unsigned d) {
     return {static_cast<std::byte>(a), static_cast<std::byte>(b),
             static_cast<std::byte>(c), static_cast<std::byte>(d)};
+}
+
+// Review: with the firewall open on every profile, a silent peer must not
+// stall the host's public listeners (45444 request head, 45443 selector).
+// AcceptGate admits at most 8 such connections at once, 4 of them from one
+// source, and 10 per 10 s from one source; the rest are closed at once.
+void accept_gate_caps_in_flight_and_rate_limits_sources() {
+    using rwn::core::AcceptGate;
+    const auto at = AcceptGate::Clock::time_point{} + std::chrono::hours{1};
+    AcceptGate gate;
+    RWN_CHECK(gate.limits().in_flight == 8 && gate.limits().per_source_in_flight == 4 &&
+              gate.limits().per_source == 10 && gate.limits().window == std::chrono::seconds{10});
+    // Four silent peers from one source hold its share; a fifth is dropped,
+    // while other sources still get in up to the total of eight.
+    std::vector<AcceptGate::Ticket> held;
+    for (int i = 0; i < 4; ++i) {
+        auto ticket = gate.admit(ipv4(203, 0, 113, 9), at);
+        RWN_CHECK(ticket.has_value());
+        if (ticket) held.push_back(std::move(*ticket));
+    }
+    RWN_CHECK(!gate.admit(ipv4(203, 0, 113, 9), at));
+    for (unsigned char host = 1; host <= 4; ++host) {
+        auto ticket = gate.admit(ipv4(198, 51, 100, host), at);
+        RWN_CHECK(ticket.has_value());
+        if (ticket) held.push_back(std::move(*ticket));
+    }
+    RWN_CHECK(gate.in_flight() == 8);
+    RWN_CHECK(!gate.admit(ipv4(192, 168, 0, 15), at));  // full: dropped at once
+    // A finished connection frees its slot at once.
+    held.pop_back();
+    RWN_CHECK(gate.in_flight() == 7);
+    {
+        auto ticket = gate.admit(ipv4(192, 168, 0, 15), at);
+        RWN_CHECK(ticket.has_value());
+    }
+    RWN_CHECK(gate.in_flight() == 7);
+    held.clear();
+    RWN_CHECK(gate.in_flight() == 0);
+
+    // A flood from one source: 10 per 10 s get in (each finishing at once),
+    // the rest are dropped until the window moves on; others are unaffected.
+    AcceptGate flood;
+    unsigned admitted = 0;
+    for (int i = 0; i < 50; ++i)
+        if (flood.admit(ipv4(26, 1, 2, 3), at + std::chrono::milliseconds{i * 10})) ++admitted;
+    RWN_CHECK(admitted == 10);
+    RWN_CHECK(flood.admit(ipv4(26, 1, 2, 4), at + std::chrono::seconds{1}).has_value());
+    RWN_CHECK(!flood.admit(ipv4(26, 1, 2, 3), at + std::chrono::seconds{9}));
+    RWN_CHECK(flood.admit(ipv4(26, 1, 2, 3), at + std::chrono::seconds{11}).has_value());
+    // The reachability probe (one connect per 15 s) is never throttled.
+    AcceptGate probe;
+    for (int i = 0; i < 40; ++i) RWN_CHECK(probe.admit(ipv4(26, 1, 2, 5), at + std::chrono::seconds{15 * i}).has_value());
+    // A ticket may outlive its gate.
+    std::optional<AcceptGate::Ticket> orphan;
+    {
+        AcceptGate shortlived;
+        orphan = shortlived.admit(ipv4(10, 0, 0, 1), at);
+        RWN_CHECK(orphan.has_value());
+    }
+    orphan.reset();
+    // Custom limits (the desktop port's: three channels per session).
+    AcceptGate desktop({.in_flight = 8, .per_source_in_flight = 4, .per_source = 30, .window = std::chrono::seconds{10}});
+    unsigned desktop_admitted = 0;
+    for (int i = 0; i < 40; ++i)
+        if (desktop.admit(ipv4(26, 1, 2, 6), at)) ++desktop_admitted;
+    RWN_CHECK(desktop_admitted == 30);
 }
 
 // Review: the Mac host binds only what its service profile accepts
@@ -8319,6 +8386,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("Windows CNG verifies P-256 update signatures", windows_cng_verifies_rfc6979_p256_signature);
     runner.run("admissible source accepts any unicast IPv4", admissible_source_accepts_any_unicast_ipv4);
     runner.run("Mac host IPv4 is the Mac profile range", mac_host_ipv4_is_the_mac_profile_range);
+    runner.run("accept gate caps in-flight and rate-limits sources", accept_gate_caps_in_flight_and_rate_limits_sources);
     runner.run("host directory orders candidates discovered then LAN then Tailscale",
                host_directory_orders_candidates_discovered_then_lan_then_tailscale);
     runner.run("host directory caps addresses at 8 most recent first",

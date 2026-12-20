@@ -34,7 +34,7 @@ if(TARGET rwn-enrollment-journal-probe)
     # sessions that capture the real desktop and is run by hand.
     add_test(NAME lanpilot-host-session-loopback COMMAND rwn-enrollment-setup-probe --host-session-loopback)
     set_tests_properties(lanpilot-host-session-loopback PROPERTIES
-      LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "host_session_loopback=PASS")
+      LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "host_session_loopback=PASS.* pairing_port_gated=1")
   endif()
   add_test(NAME lanpilot-native-enrollment-journal COMMAND rwn-enrollment-journal-probe)
   set_tests_properties(lanpilot-native-enrollment-journal PROPERTIES LABELS "workflow;security" TIMEOUT 20)

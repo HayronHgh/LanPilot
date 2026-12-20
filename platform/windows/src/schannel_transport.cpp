@@ -1,6 +1,7 @@
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/platform/windows/socket_io_retry.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
+#include "rwn/core/accept_gate.hpp"
 #include "rwn/core/enrollment_pairing.hpp"
 
 #ifndef SECURITY_WIN32
@@ -1863,51 +1864,6 @@ constexpr std::size_t maximum_desktop_credential_sets = 64U;
 
 using PairingSelector = std::array<std::byte, transport::pairing_selector_bytes>;
 
-// Reads exactly the 16 selector bytes and never more, so the ClientHello
-// that follows stays in the socket for the handshake. Every peer-caused
-// failure (short read, close, reset, socket error, deadline) returns
-// nullopt; only the caller's stop request throws.
-[[nodiscard]] std::optional<PairingSelector> read_pairing_selector(
-    const SOCKET socket_value, const std::chrono::steady_clock::time_point deadline,
-    const core::CancellationToken& stop) {
-    PairingSelector selector{};
-    std::size_t received{};
-    while (received < selector.size()) {
-        if (stop.stop_requested())
-            throw transport::TlsTransportInterrupted(
-                transport::TlsTransportInterrupted::Reason::cancelled, "desktop TLS accept cancelled");
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) return std::nullopt;
-        const auto slice = std::min(
-            std::chrono::duration_cast<std::chrono::microseconds>(deadline - now),
-            std::chrono::microseconds{50'000});
-        timeval timeout{
-            .tv_sec = static_cast<long>(slice.count() / 1'000'000),
-            .tv_usec = static_cast<long>(slice.count() % 1'000'000),
-        };
-        fd_set readable;
-        FD_ZERO(&readable);
-        FD_SET(socket_value, &readable);
-        const auto status = select(0, &readable, nullptr, nullptr, &timeout);
-        if (status == 0) continue;
-        if (status == SOCKET_ERROR) {
-            if (WSAGetLastError() == WSAEINTR) continue;
-            return std::nullopt;
-        }
-        const auto amount = recv(socket_value,
-            reinterpret_cast<char*>(selector.data() + received),
-            static_cast<int>(selector.size() - received), 0);
-        if (amount == SOCKET_ERROR) {
-            const auto error = WSAGetLastError();
-            if (error == WSAEWOULDBLOCK || error == WSAEINTR) continue;
-            return std::nullopt;
-        }
-        if (amount == 0) return std::nullopt;
-        received += static_cast<std::size_t>(amount);
-    }
-    return selector;
-}
-
 // The single close used for every selector failure: an abortive reset that
 // looks the same whichever check failed and reveals nothing about tags.
 void reset_connection(SocketHandle socket) noexcept {
@@ -1960,7 +1916,7 @@ public:
         u_long nonblocking = 1;
         if (ioctlsocket(listener_.get(), FIONBIO, &nonblocking) != 0 ||
             bind(listener_.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
-            listen(listener_.get(), 3) != 0)
+            listen(listener_.get(), 16) != 0)
             fail_winsock("desktop TLS bind/listen");
         int length = sizeof(address);
         if (getsockname(listener_.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0)
@@ -1971,63 +1927,109 @@ public:
     [[nodiscard]] std::unique_ptr<SchannelDesktopChannel> accept(
         const std::chrono::milliseconds timeout, const core::CancellationToken stop) {
         const auto deadline = deadline_after(timeout);
+        const std::scoped_lock lock(accept_mutex_);
+        if (legacy_) return accept_legacy(deadline, stop);
+        // Selector mode: the listener and every connection still sending its
+        // 16-byte selector are waited on together, so a silent or slow peer
+        // holds only its own gate slot (5 s at most), never this loop or
+        // another peer's selector. Connections over the gate's limits are
+        // reset at once, unread and unlogged. Exactly the 16 selector bytes
+        // are read, never more, so the ClientHello that follows stays in the
+        // socket for the handshake. A connection whose selector is
+        // still arriving when this call ends is kept for the next call.
         for (;;) {
-            wait_socket(listener_.get(), false, deadline, false, stop);
+            if (stop.stop_requested())
+                throw transport::TlsTransportInterrupted(
+                    transport::TlsTransportInterrupted::Reason::cancelled, "desktop TLS accept cancelled");
+            auto now = std::chrono::steady_clock::now();
+            std::erase_if(pending_, [&](PendingSelector& entry) {
+                if (now < entry.deadline) return false;
+                reset_connection(std::move(entry.socket));
+                return true;
+            });
+            if (now >= deadline)
+                throw transport::TlsTransportInterrupted(
+                    transport::TlsTransportInterrupted::Reason::timeout, "Schannel socket timed out");
+            auto slice = std::min(std::chrono::duration_cast<std::chrono::microseconds>(deadline - now),
+                                  std::chrono::microseconds{50'000});
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(listener_.get(), &readable);
+            for (const auto& entry : pending_) {
+                FD_SET(entry.socket.get(), &readable);
+                slice = std::min(slice, std::chrono::duration_cast<std::chrono::microseconds>(entry.deadline - now));
+            }
+            timeval wait{
+                .tv_sec = static_cast<long>(slice.count() / 1'000'000),
+                .tv_usec = static_cast<long>(slice.count() % 1'000'000),
+            };
+            const auto status = select(0, &readable, nullptr, nullptr, &wait);
+            if (status == SOCKET_ERROR) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                fail_winsock("desktop TLS accept wait");
+            }
+            if (status == 0) continue;
+            for (auto entry = pending_.begin(); entry != pending_.end();) {
+                if (!FD_ISSET(entry->socket.get(), &readable)) {
+                    ++entry;
+                    continue;
+                }
+                const auto amount = recv(entry->socket.get(),
+                    reinterpret_cast<char*>(entry->selector.data() + entry->received),
+                    static_cast<int>(entry->selector.size() - entry->received), 0);
+                if (amount == SOCKET_ERROR) {
+                    const auto error = WSAGetLastError();
+                    if (error == WSAEWOULDBLOCK || error == WSAEINTR) {
+                        ++entry;
+                        continue;
+                    }
+                }
+                if (amount <= 0) {
+                    reset_connection(std::move(entry->socket));
+                    entry = pending_.erase(entry);
+                    continue;
+                }
+                entry->received += static_cast<std::size_t>(amount);
+                if (entry->received < entry->selector.size()) {
+                    ++entry;
+                    continue;
+                }
+                auto socket = std::move(entry->socket);
+                const auto selector = entry->selector;
+                entry = pending_.erase(entry);  // its gate slot ends here
+                const auto selected = transport::decode_pairing_selector(selector);
+                if (!selected) {
+                    reset_connection(std::move(socket));
+                    continue;
+                }
+                if (auto channel = handshake(std::move(socket), *selected, deadline, stop)) return channel;
+            }
+            if (!FD_ISSET(listener_.get(), &readable)) continue;
             sockaddr_in peer{};
             int peer_length = sizeof(peer);
             SocketHandle accepted(::accept(listener_.get(), reinterpret_cast<sockaddr*>(&peer), &peer_length));
             if (accepted.get() == INVALID_SOCKET) {
                 const auto error = WSAGetLastError();
-                if (error == WSAEWOULDBLOCK || error == WSAEINTR) continue;
+                if (error == WSAEWOULDBLOCK || error == WSAEINTR || error == WSAECONNRESET) continue;
                 fail_winsock("desktop TLS accept");
             }
-            // Source admission comes first, in selector and legacy mode
-            // alike: nothing is read from a peer that is not a unicast IPv4
-            // (admissible_source_ipv4), and it gets the same reset as a bad selector.
+            // Source admission comes first: nothing is read from a peer that
+            // is not a unicast IPv4 (admissible_source_ipv4), and it gets the
+            // same reset as a bad selector; then the gate.
+            const auto source = std::bit_cast<std::array<std::byte, 4>>(peer.sin_addr);
             if (peer_length != static_cast<int>(sizeof(peer)) || peer.sin_family != AF_INET ||
-                !platform::enrollment::admissible_source_ipv4(
-                    std::bit_cast<std::array<std::byte, 4>>(peer.sin_addr))) {
+                !platform::enrollment::admissible_source_ipv4(source)) {
                 reset_connection(std::move(accepted));
                 continue;
             }
-            std::optional<transport::PairingTag> selected;
-            if (!legacy_) {
-                const auto selector = read_pairing_selector(accepted.get(),
-                    host_listener_ ? std::chrono::steady_clock::now() + pairing_selector_timeout
-                                   : std::min(deadline, std::chrono::steady_clock::now() + pairing_selector_timeout),
-                    stop);
-                if (selector) selected = transport::decode_pairing_selector(*selector);
-                if (!selected) {
-                    reset_connection(std::move(accepted));
-                    continue;
-                }
-            }
-            // Snapshot after selection: a set replaced from here on does not
-            // affect this handshake, and a removed tag is never selected again.
-            const auto set = snapshot();
-            const auto chosen = legacy_ ? set->begin() : std::ranges::find(
-                *set, *selected, &DesktopCredential::tag);
-            if (chosen == set->end()) {
+            now = std::chrono::steady_clock::now();
+            auto ticket = gate_.admit(source, now);
+            u_long nonblocking = 1;
+            if (!ticket || ioctlsocket(accepted.get(), FIONBIO, &nonblocking) != 0) {
                 reset_connection(std::move(accepted));
                 continue;
             }
-            auto credentials = chosen->options;
-            credentials.establishment_stop = stop;
-            // The host listener is polled in short accept windows: `timeout`
-            // bounds only the wait for a connection there, and every accepted
-            // one gets the whole selector and handshake time, however late
-            // in the window it arrived. Elsewhere it bounds the whole accept.
-            if (!host_listener_) {
-                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now());
-                if (remaining <= std::chrono::milliseconds::zero())
-                    throw transport::TlsTransportInterrupted(
-                        transport::TlsTransportInterrupted::Reason::timeout, "desktop TLS accept timed out");
-                credentials.connect_timeout = std::min(credentials.connect_timeout, remaining);
-            }
-            return std::make_unique<AcceptedDesktopChannel>(
-                std::make_unique<NativeSchannelChannel>(credentials, std::move(accepted)),
-                chosen->tag);
+            pending_.push_back({std::move(accepted), std::move(*ticket), {}, 0, now + pairing_selector_timeout});
         }
     }
 
@@ -2071,6 +2073,69 @@ private:
         SchannelFallbackClientOptions options;
     };
     using CredentialSet = std::vector<DesktopCredential>;
+    // A selector-mode connection whose 16-byte selector is still arriving.
+    struct PendingSelector {
+        SocketHandle socket;
+        core::AcceptGate::Ticket ticket;
+        PairingSelector selector{};
+        std::size_t received{};
+        std::chrono::steady_clock::time_point deadline;
+    };
+
+
+    // Today's single-pairing listener: no selector precedes the handshake.
+    [[nodiscard]] std::unique_ptr<SchannelDesktopChannel> accept_legacy(
+        const std::chrono::steady_clock::time_point deadline, const core::CancellationToken& stop) {
+        for (;;) {
+            wait_socket(listener_.get(), false, deadline, false, stop);
+            sockaddr_in peer{};
+            int peer_length = sizeof(peer);
+            SocketHandle accepted(::accept(listener_.get(), reinterpret_cast<sockaddr*>(&peer), &peer_length));
+            if (accepted.get() == INVALID_SOCKET) {
+                const auto error = WSAGetLastError();
+                if (error == WSAEWOULDBLOCK || error == WSAEINTR) continue;
+                fail_winsock("desktop TLS accept");
+            }
+            if (peer_length != static_cast<int>(sizeof(peer)) || peer.sin_family != AF_INET ||
+                !platform::enrollment::admissible_source_ipv4(
+                    std::bit_cast<std::array<std::byte, 4>>(peer.sin_addr))) {
+                reset_connection(std::move(accepted));
+                continue;
+            }
+            if (auto channel = handshake(std::move(accepted), std::nullopt, deadline, stop)) return channel;
+        }
+    }
+
+    // The TLS handshake with the credential set `selected` chose (the only
+    // set in legacy mode); nullptr, after a reset, for a tag with no set.
+    [[nodiscard]] std::unique_ptr<SchannelDesktopChannel> handshake(
+        SocketHandle accepted, const std::optional<transport::PairingTag>& selected,
+        const std::chrono::steady_clock::time_point deadline, const core::CancellationToken& stop) {
+        // Snapshot after selection: a set replaced from here on does not
+        // affect this handshake, and a removed tag is never selected again.
+        const auto set = snapshot();
+        const auto chosen = legacy_ ? set->begin() : std::ranges::find(*set, *selected, &DesktopCredential::tag);
+        if (chosen == set->end()) {
+            reset_connection(std::move(accepted));
+            return nullptr;
+        }
+        auto credentials = chosen->options;
+        credentials.establishment_stop = stop;
+        // The host listener is polled in short accept windows: `timeout`
+        // bounds only the wait for a connection there, and every accepted
+        // one gets the whole selector and handshake time, however late
+        // in the window it arrived. Elsewhere it bounds the whole accept.
+        if (!host_listener_) {
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (remaining <= std::chrono::milliseconds::zero())
+                throw transport::TlsTransportInterrupted(
+                    transport::TlsTransportInterrupted::Reason::timeout, "desktop TLS accept timed out");
+            credentials.connect_timeout = std::min(credentials.connect_timeout, remaining);
+        }
+        return std::make_unique<AcceptedDesktopChannel>(
+            std::make_unique<NativeSchannelChannel>(credentials, std::move(accepted)), chosen->tag);
+    }
 
     [[nodiscard]] std::shared_ptr<const CredentialSet> snapshot() const {
         std::scoped_lock lock(credentials_mutex_);
@@ -2081,6 +2146,13 @@ private:
     bool host_listener_{};
     mutable std::mutex credentials_mutex_;
     std::shared_ptr<const CredentialSet> credentials_;
+    // The selector stage (accept): at most 8 connections at once, 4 from one
+    // source, and 30 per 10 s from one source (a session opens three
+    // channels, and a Viewer reconnects).
+    core::AcceptGate gate_{{.in_flight = 8, .per_source_in_flight = 4, .per_source = 30,
+                            .window = std::chrono::seconds{10}}};
+    std::mutex accept_mutex_;
+    std::vector<PendingSelector> pending_;
     SocketHandle listener_;
     std::uint16_t port_{};
 };

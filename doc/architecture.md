@@ -256,6 +256,16 @@ rule until the service is installed again. An install that fails puts both
 rules back exactly as they were (every property, read and rebuilt through the
 rule's automation interface), or removes the rule it added.
 
+Since both ports are open on every profile, silent and flooding peers are
+expected. Neither listener reads on its accept loop: a 45444 request head (and
+a status request) is read on its own thread, and 45443 selectors are read
+while the listener waits for the next connection. Each port admits at most 8
+connections in that pre-read stage at once and 4 from one source
+(`core::AcceptGate`); one source may open 10 connections per 10 s on 45444
+and 30 on 45443 (a session opens three channels). A connection over a limit
+is reset at once, unread and unlogged. The 15 s reachability probe and a
+normal connect stay far below.
+
 **DNS-SD.** While hosting is on, the service registers
 `<computer name>._lanpilot._tcp.local` on each connected Private interface
 for port 45443. The TXT is exactly `v=2`, `id=<32 hex device id>` and

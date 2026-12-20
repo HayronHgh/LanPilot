@@ -340,6 +340,20 @@ RawSocket connect_loopback(const std::uint16_t port) {
     return socket_value;
 }
 
+// A raw connection from `source` (a loopback address), for the gate's
+// per-source limits.
+RawSocket connect_from(const char* const source, const std::uint16_t port) {
+    RawSocket socket_value(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    const auto address = loopback(port);
+    if (socket_value.get() == INVALID_SOCKET || InetPtonA(AF_INET, source, &local.sin_addr) != 1 ||
+        ::bind(socket_value.get(), reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0 ||
+        ::connect(socket_value.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0)
+        throw std::runtime_error("selector probe connect failed");
+    return socket_value;
+}
+
 void send_raw(const SOCKET socket_value, std::span<const std::byte> bytes) {
     while (!bytes.empty()) {
         const auto sent = ::send(socket_value, reinterpret_cast<const char*>(bytes.data()),
@@ -652,6 +666,53 @@ int pairing_selector_probe() {
         expect_tag(server, tag_b, "accept did not continue after a slow selector");
         ++accept_continued;
 
+        // Review: the firewall opens 45443 on every profile. Silent peers
+        // (below the gate's 8, at most 4 from one source) no longer hold up
+        // another client's selector and handshake: before, each one held the
+        // accept loop for its whole 5 s. Over a limit a connection is reset
+        // at once, and one source gets 30 connections per 10 s.
+        std::chrono::milliseconds gated_echo{};
+        unsigned flood_admitted = 0, flood_reset = 0;
+        {
+            server = serve(listener, 15s);
+            std::vector<RawSocket> silent;
+            for (const auto* source : {"127.0.0.70", "127.0.0.70", "127.0.0.70", "127.0.0.70", "127.0.0.71",
+                                       "127.0.0.72", "127.0.0.73"})
+                silent.push_back(connect_from(source, listener.listen_port()));
+            std::this_thread::sleep_for(300ms);
+            const auto started = std::chrono::steady_clock::now();
+            echo(client(a, a, tag_a), endpoint);
+            expect_tag(server, tag_a, "silent peers held up a valid client");
+            gated_echo = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started);
+            if (gated_echo > 2s) throw std::runtime_error("silent peers delayed a valid client");
+            server = serve(listener, 15s);
+            // A fifth silent peer from one source, then the ninth in all.
+            auto fifth = connect_from("127.0.0.70", listener.listen_port());
+            if (await_close(fifth.get(), 1s) != PeerClose::reset)
+                throw std::runtime_error("a fifth silent peer from one source was not reset at once");
+            silent.push_back(connect_from("127.0.0.74", listener.listen_port()));
+            std::this_thread::sleep_for(300ms);
+            auto ninth = connect_from("127.0.0.75", listener.listen_port());
+            if (await_close(ninth.get(), 1s) != PeerClose::reset)
+                throw std::runtime_error("a connection over the in-flight cap was not reset at once");
+            silent.clear();
+            std::this_thread::sleep_for(300ms);
+            // One source, one connection at a time: held (admitted) or reset.
+            for (int attempt = 0; attempt < 35; ++attempt) {
+                auto raw = connect_from("127.0.0.80", listener.listen_port());
+                const auto close = await_close(raw.get(), 100ms);
+                flood_admitted += close == PeerClose::none ? 1U : 0U;
+                flood_reset += close == PeerClose::reset ? 1U : 0U;
+                raw.reset();
+                std::this_thread::sleep_for(20ms);  // its slot is free again
+            }
+            if (flood_admitted != 30 || flood_reset != 5)
+                throw std::runtime_error("one source was not limited to 30 connections per 10 s");
+            echo(client(b, b, tag_b), endpoint);
+            expect_tag(server, tag_b, "accept did not continue after the gated peers");
+        }
+
         // An in-flight handshake keeps the set it selected while the whole set
         // is replaced; the relay holds the ClientHello until after the swap.
         server = serve(listener, 15s);
@@ -740,7 +801,9 @@ int pairing_selector_probe() {
                      "client_pin_enforced=1 server_pin_enforced=1 unknown_tag_reset=1 "
                      "bad_magic_reset=1 short_read_reset=1 slow_cut_ms=" << slow_cut.count()
                   << " accept_continued=" << accept_continued
-                  << " in_flight_kept=1 replaced=1 legacy=1 invalid_rejected=" << invalid << '\n';
+                  << " in_flight_kept=1 replaced=1 legacy=1 invalid_rejected=" << invalid
+                  << " gated_echo_ms=" << gated_echo.count() << " flood_admitted=" << flood_admitted
+                  << " flood_reset=" << flood_reset << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "schannel_pairing_selector=FAIL " << error.what() << '\n';
