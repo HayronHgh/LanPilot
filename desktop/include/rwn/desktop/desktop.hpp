@@ -44,6 +44,11 @@ inline constexpr std::uint32_t maximum_preview_width = 1920;
 inline constexpr std::uint32_t maximum_preview_height = 1080;
 inline constexpr std::size_t maximum_preview_frame_size =
     static_cast<std::size_t>(maximum_preview_width) * maximum_preview_height * 4U;
+// H.264 on the RWV2 visual channel. A Windows host streams its desktop at
+// capture size, which may exceed the preview bound (a 1440p or 4K screen);
+// the Mac host stays within the preview bound.
+inline constexpr std::uint32_t maximum_video_width = 3840;
+inline constexpr std::uint32_t maximum_video_height = 2160;
 
 enum class VideoCodec : std::uint8_t { h264 = 1 };
 

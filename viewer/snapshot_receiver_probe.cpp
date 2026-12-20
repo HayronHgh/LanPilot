@@ -244,7 +244,8 @@ int run_windows_h264_case(const bool offered) {
         } sink;
         sink.pipe = write_pipe;
         rwn::preview::WindowsLanVisualSender sender(sink, 77);
-        constexpr std::uint32_t width = 1280, height = 720;
+        // H.264 at 1440p: above the preview bound, as a 1440p desktop streams.
+        const std::uint32_t width = offered ? 2560 : 1280, height = offered ? 1440 : 720;
         RawFrameForProbe last;
         const auto acks_from_viewer = [&] {
             std::vector<FrameCommitAck> acks;

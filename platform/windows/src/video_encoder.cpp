@@ -443,8 +443,8 @@ std::unique_ptr<ConfiguredEncoder> open_software(const desktop::VideoSettings& s
 
 bool windows_h264_settings_supported(const desktop::VideoSettings& settings) noexcept {
     return settings.width >= 16 && settings.height >= 16 && settings.width % 2 == 0 &&
-           settings.height % 2 == 0 && settings.width <= desktop::maximum_preview_width &&
-           settings.height <= desktop::maximum_preview_height && settings.frames_per_second >= 1 &&
+           settings.height % 2 == 0 && settings.width <= desktop::maximum_video_width &&
+           settings.height <= desktop::maximum_video_height && settings.frames_per_second >= 1 &&
            settings.frames_per_second <= 120 && settings.bitrate_kbps >= 100 &&
            settings.bitrate_kbps <= 100'000 && settings.keyframe_interval >= 1 &&
            settings.keyframe_interval <= 100'000;

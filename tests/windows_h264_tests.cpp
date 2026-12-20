@@ -121,6 +121,14 @@ void software_encoder_round_trips() {
     round_trip(encoder, settings, 8, 0);
 }
 
+// A 1440p desktop is streamed at its own size, above the preview bound.
+void large_desktop_round_trips() {
+    const VideoSettings settings{.width = 2560, .height = 1440, .frames_per_second = 30,
+                                 .bitrate_kbps = 14000, .keyframe_interval = 600};
+    win::WindowsMediaFoundationH264Encoder encoder(settings, {.allow_hardware = false, .allow_software = true});
+    round_trip(encoder, settings, 4, 0);
+}
+
 void padded_capture_rows_round_trip() {
     // The capture backend may hand over rows wider than width * 4.
     const VideoSettings settings{.width = 320, .height = 240, .frames_per_second = 30,
@@ -149,9 +157,11 @@ void keyframe_on_demand_and_bitrate_change() {
 
 void invalid_settings_are_refused() {
     rwn::test::require(!win::windows_h264_settings_supported({.width = 641, .height = 360}), "odd width");
-    rwn::test::require(!win::windows_h264_settings_supported({.width = 2560, .height = 1440}),
+    rwn::test::require(!win::windows_h264_settings_supported({.width = 4096, .height = 2160}),
                        "above the RWV2 video bound");
     rwn::test::require(win::windows_h264_settings_supported({.width = 1920, .height = 1080}), "1080p");
+    rwn::test::require(win::windows_h264_settings_supported({.width = 2560, .height = 1440}), "1440p");
+    rwn::test::require(win::windows_h264_settings_supported({.width = 3840, .height = 2160}), "UHD");
     rwn::test::require_throws<std::invalid_argument>(
         [] { win::WindowsMediaFoundationH264Encoder encoder({.width = 641, .height = 360}); }, "odd encoder");
     rwn::test::require_throws<std::runtime_error>(
@@ -210,6 +220,7 @@ int main() {
     runner.run("NV12 conversion is BT.709 limited range", nv12_conversion_matches_bt709_limited_range);
     runner.run("invalid H.264 settings are refused", invalid_settings_are_refused);
     runner.run("software H.264 encoder round-trips through the Viewer decoder", software_encoder_round_trips);
+    runner.run("a 1440p desktop round-trips", large_desktop_round_trips);
     runner.run("padded capture rows round-trip", padded_capture_rows_round_trip);
     runner.run("keyframes on demand and a live bitrate change", keyframe_on_demand_and_bitrate_change);
     runner.run("hardware H.264 encoder round-trips when present", [] { static_cast<void>(hardware_encoder_round_trips()); });

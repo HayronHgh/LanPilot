@@ -958,8 +958,8 @@ bool frame_commit_ack_matches(
 std::vector<std::byte> encode_visual_h264_access_unit(
     const VisualH264AccessUnit& access_unit) {
     validate_dimensions(access_unit.width, access_unit.height);
-    if (access_unit.width > maximum_preview_width ||
-        access_unit.height > maximum_preview_height ||
+    if (access_unit.width > maximum_video_width ||
+        access_unit.height > maximum_video_height ||
         access_unit.encoded.empty() ||
         access_unit.encoded.size() > maximum_encoded_frame_size) {
         throw std::invalid_argument("invalid visual H.264 access unit");
@@ -986,8 +986,8 @@ VisualH264AccessUnit decode_visual_h264_access_unit(
     result.encoded.assign(
         payload.begin() + 8, payload.end());
     validate_dimensions(result.width, result.height);
-    if (result.width > maximum_preview_width ||
-        result.height > maximum_preview_height || result.encoded.empty()) {
+    if (result.width > maximum_video_width ||
+        result.height > maximum_video_height || result.encoded.empty()) {
         throw std::invalid_argument("invalid visual H.264 access unit");
     }
     return result;

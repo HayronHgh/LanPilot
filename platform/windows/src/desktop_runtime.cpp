@@ -627,8 +627,8 @@ public:
         if (frame.codec != desktop::VideoCodec::h264 ||
             frame.frame_id == 0 || frame.captured_at_us == 0 ||
             frame.width == 0 || frame.height == 0 ||
-            frame.width > desktop::maximum_preview_width ||
-            frame.height > desktop::maximum_preview_height ||
+            frame.width > desktop::maximum_video_width ||
+            frame.height > desktop::maximum_video_height ||
             frame.encoded.empty() ||
             frame.encoded.size() > desktop::maximum_encoded_frame_size) {
             throw std::invalid_argument("invalid H.264 preview frame");
