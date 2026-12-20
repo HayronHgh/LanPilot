@@ -8,6 +8,7 @@
 #include "tls_preview.hpp"
 #include "connection_startup.hpp"
 #include "app_window.hpp"
+#include "preview_host_cleanup.hpp"
 #include "pairing_client.hpp"
 #include "ui/ui_kit.hpp"
 #include "rwn/platform/windows/enrollment_status.hpp"
@@ -3687,6 +3688,28 @@ int check_ui_kit() {
                     case Str::pairing_request_title: spec = {400, 16, FW_SEMIBOLD, 1}; break;
                     case Str::consent_countdown: spec = {160, 13, FW_NORMAL, 1}; break;
                     case Str::controlled_elapsed: spec = {400, 14, FW_NORMAL, 1}; break;
+                    // Task 6: setup.cpp's boxes (its --check-setup-layout checks them too).
+                    case Str::setup_window_title: spec = {400, 14, FW_NORMAL, 1}; break;
+                    case Str::setup_edition: case Str::setup_edition_personal: spec = {316, 16, FW_SEMIBOLD, 1}; break;
+                    case Str::setup_version: value = format(key, L"0.3.0"); spec = {160, 13, FW_NORMAL, 1}; break;
+                    case Str::setup_install_title: case Str::setup_update_title: spec = {536, 28, FW_SEMIBOLD, 1}; break;
+                    case Str::setup_intro: spec = {536, 16, FW_NORMAL, 2}; break;
+                    case Str::setup_location: case Str::setup_license: case Str::setup_license_personal:
+                        spec = {536, 13, FW_NORMAL, 1}; break;
+                    case Str::setup_host_option: spec = {472, 16, FW_NORMAL, 2}; break;
+                    case Str::setup_host_detail: spec = {472, 13, FW_NORMAL, 3}; break;
+                    case Str::setup_ready_install: case Str::setup_ready_update: case Str::setup_closing_app:
+                    case Str::setup_app_running: case Str::setup_installing: case Str::setup_host_installing:
+                    case Str::setup_done: case Str::setup_failed: case Str::setup_start_failed:
+                        spec = {536, 16, FW_SEMIBOLD, 1}; break;
+                    case Str::setup_ready_detail: case Str::setup_closing_app_detail: case Str::setup_app_running_detail:
+                    case Str::setup_installing_detail: case Str::setup_host_installing_detail: case Str::setup_done_detail:
+                    case Str::setup_host_done: case Str::setup_host_declined: case Str::setup_host_failed:
+                    case Str::setup_host_unverified: case Str::setup_failed_detail: case Str::setup_start_failed_detail:
+                    case Str::setup_close_blocked: spec = {536, 13, FW_NORMAL, 3}; break;
+                    case Str::setup_install_button: case Str::setup_update_button: case Str::setup_retry:
+                    case Str::setup_finish: case Str::setup_open: spec = {148, 16, FW_NORMAL, 1}; break;
+                    case Str::setup_error_box: spec = {400, 14, FW_NORMAL, 4}; break;  // a MessageBox
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }
                 // The one runtime slot, in this language: a long Tailscale name, an
@@ -3801,6 +3824,15 @@ int WINAPI wWinMain(
         }
         if(argc==2 && std::wstring_view(argv[1])==L"--check-app-layout"){
             hidden_probe=true;LocalFree(argv);return rwn::app::check_app_layout();
+        }
+        // Task 6: the installed-runtime helpers (temporary fixtures only).
+        if(argc==2 && std::wstring_view(argv[1])==L"--check-installed-runtime"){
+            hidden_probe=true;LocalFree(argv);return rwn::app::check_installed_runtime();
+        }
+        // Task 6 (R6.3): the installer's upgrade cleanup of the preview windows_host slot.
+        if(argc==4 && std::wstring_view(argv[1])==L"--retire-preview-host" && std::wstring_view(argv[2])==L"--data-root"){
+            hidden_probe=true;const std::wstring root(argv[3]);LocalFree(argv);
+            return rwn::app::run_retire_preview_host(root);
         }
         // The Mac row of a hidden app window, through a given LanPilot.exe (tests only).
         if(argc==4 && std::wstring_view(argv[1])==L"--check-app-mac-connect"){

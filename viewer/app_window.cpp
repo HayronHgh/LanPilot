@@ -331,7 +331,7 @@ void draw_device_rows(const HDC dc, const std::vector<DeviceRow>& rows, const La
     }
 }
 
-AppNames production_app_names() { return {L"Local\\LanPilot.App", L"LanPilot.App.v1"}; }
+AppNames production_app_names() { return {L"Local\\LanPilot.App", app_window_class}; }
 
 UINT activation_message() {
     static const UINT message = RegisterWindowMessageW(L"LanPilot.App.Activate.v1");
@@ -561,6 +561,13 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
         auto& state = *self->state_;
         if (message == activation_message()) {
             self->activate();
+            return 0;
+        }
+        if (message == app_quit_message()) {
+            // Task 6: an update asks the running app to quit (setup.cpp,
+            // request_app_quit), as 結束 LanPilot does, so it can replace
+            // the runtime instead of failing on files in use.
+            DestroyWindow(window);
             return 0;
         }
         if (message == state.taskbar_created && state.taskbar_created != 0) {
@@ -820,6 +827,7 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             .probe = state.options.probe,
             .transport = state.options.host_transport,
             .install = state.options.host_install,
+            .data_root = state.options.data_root,
             .addresses = state.options.host_addresses,
             .computer_name = state.options.computer_name,
             .active = [&state] { return state.tab == Tab::this_pc && state.window && IsWindowVisible(state.window); },
@@ -925,6 +933,16 @@ int run_app_instance(const AppNames& names, const AppLaunch& launch) {
     // A second launch brings the first window forward (a second sign-in
     // start stays quiet) and exits 0: one process, one icon, one prompt.
     if (!acquire_single_instance(names, !start_hidden, &mutex, &failed)) return failed ? 1 : 0;
+    // Task 6 (Task 2 M1): an installed app holds the runtime lease while it
+    // runs, so an update cannot swap the runtime under it; setup asks it to
+    // quit first (app_quit_message). A development build holds none.
+    HANDLE lease{};
+    const auto production_names = production_app_names();
+    if (names.mutex == production_names.mutex && names.window_class == production_names.window_class &&
+        install_root_of(std::filesystem::path(own_image()))) {
+        lease = open_runtime_lease(launch.data_root.empty() ? default_data_root()
+                                                            : std::filesystem::path(launch.data_root));
+    }
     int result = 1;
     try {
         AppWindow app({.window_class = names.window_class, .probe = false, .data_root = launch.data_root});
@@ -953,6 +971,7 @@ int run_app_instance(const AppNames& names, const AppLaunch& launch) {
     }
     ui::release_fonts();
     release_connect_fonts();
+    if (lease) CloseHandle(lease);
     CloseHandle(mutex);
     return result;
 }
@@ -1246,8 +1265,8 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     expect(mac_command(L"C:\\Program Files\\LanPilot\\LanPilot.exe", L"", false) ==
                    L"\"C:\\Program Files\\LanPilot\\LanPilot.exe\" --connection tls" &&
                mac_command(L"C:\\Program Files\\LanPilot\\LanPilot.exe", L"D:\\Lan Pilot", true) ==
-                   L"\"C:\\Program Files\\LanPilot\\LanPilot.exe\" --connection configure --data-root \"D:\\Lan Pilot\"",
-           "the Mac connect is LanPilot.exe --connection tls; diagnostics --connection configure");
+                   L"\"C:\\Program Files\\LanPilot\\LanPilot.exe\" --connection tls --data-root \"D:\\Lan Pilot\"",
+           "the Mac connect and its diagnostics are LanPilot.exe --connection tls (Task 6)");
     click(buttons[0]);  // Office-PC: a probe starts nothing, it only records the command
     expect(tab.last_command().ends_with(L" --connect-host 0123456789abcdef01234567 interactive") && !tab.busy() &&
                !tab.failed(std::string(office_id)),
@@ -1703,11 +1722,20 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
     fake.status = ServiceStatus::stopped;
     click(retry);
     expect(settle() && tab.view() == View::stopped, "a stopped service is the stopped state");
-    expect(shows(hosting) && !IsWindowEnabled(hosting) && hosting_named(Str::host_state_stopped) &&
+    expect(shows(hosting) && IsWindowEnabled(hosting) && hosting_named(Str::host_state_stopped) &&
                tab.status_message() == text(Str::host_stopped) && shows(retry) && tab.device_count() == 0 &&
                !shows(audio),
-           "stopped: the switch is off, an explanation and a retry, no trust edits");
+           "stopped: the switch offers the repair, an explanation and a retry, no trust edits");
     expect(host_tab_draws(app), "stopped: the tab draws");
+    // Task 6 (Task 4 M4): a stopped or disabled service gets the same elevated
+    // install (it repairs and starts the service), not only Retry.
+    fake.install_result = InstallResult::installed;
+    click(hosting);
+    expect(settle() && fake.installs == 4 && tab.view() == View::on && tab.notice().empty(),
+           "stopped: the switch runs the elevated install once and the fresh state shows it running");
+    fake.status = ServiceStatus::stopped;
+    click(retry);
+    expect(settle() && tab.view() == View::stopped, "stopped again");
     fake.status = ServiceStatus::running;
     fake.reachable = false;
     click(retry);

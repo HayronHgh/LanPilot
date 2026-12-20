@@ -5,7 +5,7 @@ param([Parameter(Mandatory)][string]$Launcher,
 # today's Mac connect, LanPilot.exe --connection tls (bootstrap, then
 # Start-LanPilot.ps1 -Connection tls), with the app's data root; a failure of
 # that script shows the error state on the row; ⋯ 診斷 opens the existing
-# form (--connection configure). Start-LanPilot.ps1 is a fake that records
+# form (--connection tls, Task 6). Start-LanPilot.ps1 is a fake that records
 # how it was started and exits with a chosen code.
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -54,7 +54,8 @@ exit ([int][IO.File]::ReadAllText((Join-Path $DataRoot 'maintenance\fake-exit.tx
     Check ($failed.Launches[0] -ceq ('connection=tls root='+$data)) ('Mac connect did not run Start-LanPilot.ps1 -Connection tls with the data root: '+$failed.Launches[0])
     # ⋯ 診斷: the existing form with its Diagnostics.
     Check ($failed.Text -match 'app_mac_connect diagnostics=1 more_button=1') ('Diagnostics not reachable: '+$failed.Text)
-    Check ($failed.Launches[1] -ceq ('connection=configure root='+$data)) ('Diagnostics did not open the existing form: '+$failed.Launches[1])
+    # Task 6: the WinForms window is reachable only through -Connection tls.
+    Check ($failed.Launches[1] -ceq ('connection=tls root='+$data)) ('Diagnostics did not open the existing form through tls: '+$failed.Launches[1])
 
     # The connect succeeds: the row stays paired.
     $ok=Probe 0

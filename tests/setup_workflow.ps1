@@ -7,6 +7,8 @@ $hostExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.e
 foreach($flag in @('--check-ui','--check-package')){
     $result=Invoke-LanPilotBoundedProcess $Setup @($flag) 100
     Check ($result.ExitCode -eq 0) ('Setup probe failed: '+$flag+' '+$result.Error)
+    # R6.1: the hidden install probe runs with the host option at its default (off): no elevation.
+    if($flag -ceq '--check-ui'){Check ($result.Output.Contains('setup_ui=PASS host_option=0 elevations=0')) ('Setup UI probe: '+$result.Output)}
 }
 $result=Invoke-LanPilotBoundedProcess $Setup @('--script','untrusted.ps1') 10
 Check ($result.ExitCode -ne 0) 'Setup accepts arbitrary script paths'
@@ -31,6 +33,54 @@ try {
     Check ($result.ExitCode -ne 0 -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($layoutPath)) -ceq $layoutBefore) 'Layout overwrote an existing file'
     $result=Invoke-LanPilotBoundedProcess $Setup @('--check-layout','relative-layout.bmp') 15
     Check ($result.ExitCode -ne 0) 'Layout accepted a relative output path'
+    # G3: the restyled setup at 100/150/200 % in zh-TW and en, every text in its box.
+    $result=Invoke-LanPilotBoundedProcess $Setup @('--check-setup-layout') 60
+    Check ($result.ExitCode -eq 0 -and $result.Output.Contains('setup_layout=PASS')) ('Setup layout probe failed: '+$result.Output+$result.Error)
+    # R6.1 / R6.2: the host option after a (fixture) installation, with a fake
+    # elevation that only records. Nothing here elevates, installs a service
+    # or touches the real installation.
+    $hostRoot=Join-Path $root 'host option'
+    $hostInstall=Join-Path $hostRoot 'Programs\LanPilot';$hostData=Join-Path $hostRoot 'state'
+    $null=New-Item -ItemType Directory -Path (Join-Path $hostInstall 'runtime'),(Join-Path $hostData 'maintenance') -Force
+    [IO.File]::WriteAllText((Join-Path $hostInstall 'LanPilot.exe'),'fixture launcher')
+    $hashes=[ordered]@{}
+    foreach($name in @('rwn-viewer.exe','rwn-desktop-agent.exe','rwn-maintenance-launcher.exe','Start-DesktopPreview.ps1',
+        'Start-LanPilot.ps1','Start-LanPilotTls.ps1','TlsConnectionSettings.psm1','TrustMaintenance.psm1','ProductInstall.psm1',
+        'Maintain-LanPilotTrust.ps1','Invoke-LanPilotTrustMaintenance.ps1','Register-LanPilotMaintenance.ps1',
+        'Update-LanPilotTrustBundle.ps1','Uninstall-DesktopPreview.ps1')){
+        $file=Join-Path $hostInstall ('runtime\'+$name)
+        [IO.File]::WriteAllText($file,('fixture:'+$name))
+        $stream=[IO.File]::OpenRead($file);$sha=[Security.Cryptography.SHA256]::Create()
+        try{$hashes[$name]=([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose();$stream.Dispose()}
+    }
+    $journalPath=Join-Path $hostData 'maintenance\program-transaction.json'
+    function Write-HostJournal([string]$Phase){
+        $state=[ordered]@{schema=2;phase=$Phase;installRoot=$hostInstall;stage=(Join-Path $hostInstall ('.LanPilot-stage-'+('0'*32)));
+            previous=(Join-Path $hostData ('maintenance\program-previous-'+('0'*32)));beforeHashes=$null;afterHashes=$hashes}
+        [IO.File]::WriteAllText($journalPath,($state|ConvertTo-Json -Depth 6))
+    }
+    function Host-Option([string]$Choice,[string]$Answer){
+        $run=Invoke-LanPilotBoundedProcess $Setup @('--check-host-option',$hostRoot,$Choice,$Answer) 60
+        Check ($run.ExitCode -eq 0) ('Host option probe failed: '+$run.ExitCode+' '+$run.Output+$run.Error)
+        return $run.Output.Trim()
+    }
+    Write-HostJournal 'committed'
+    $agentFile=(Join-Path $hostInstall 'runtime\rwn-desktop-agent.exe')
+    $off=Host-Option 'off' 'installed'
+    Check ($off -ceq 'setup_host_option=off installed=1 elevations=0') ('Unticked host option: '+$off)
+    $on=Host-Option 'on' 'installed'
+    Check ($on -ceq 'setup_host_option=installed installed=1 elevations=1 file=runtime-agent parameters=--install-service pinned=1') ('Ticked host option: '+$on)
+    $declined=Host-Option 'on' 'declined'
+    Check ($declined -ceq 'setup_host_option=declined installed=1 elevations=1 file=runtime-agent parameters=--install-service pinned=1') ('Declined administrator prompt: '+$declined)
+    $failed=Host-Option 'on' 'failed'
+    Check ($failed -ceq 'setup_host_option=failed installed=1 elevations=1 file=runtime-agent parameters=--install-service pinned=1') ('Failed service install: '+$failed)
+    [IO.File]::WriteAllText($agentFile,'changed after installation')
+    $changed=Host-Option 'on' 'installed'
+    Check ($changed -ceq 'setup_host_option=unverified installed=1 elevations=0') ('A changed agent was elevated: '+$changed)
+    [IO.File]::WriteAllText($agentFile,'fixture:rwn-desktop-agent.exe')
+    Write-HostJournal 'prepared'
+    $pending=Host-Option 'on' 'installed'
+    Check ($pending -ceq 'setup_host_option=unverified installed=1 elevations=0') ('An uncommitted runtime was elevated: '+$pending)
     # Extract only the local preflight function; never run the production driver
     # or access the user's profile/key store in this isolated fixture.
     $tokens=$null;$parseErrors=$null
@@ -114,7 +164,7 @@ Export-ModuleMember Invoke-LanPilotProgramUpdate
     $result=Invoke-LanPilotBoundedProcess $hostExe @('-NoProfile','-STA','-NonInteractive','-ExecutionPolicy','Bypass','-File',
         (Join-Path $PackagingDirectory 'Start-LanPilotTls.ps1'),'-ConfigPath',$profile,'-CheckLayout','-CheckViewerFailure') 15
     Check ($result.ExitCode -eq 0 -and $result.Output.Contains('retry_enabled=1 endpoint_shown=1')) ('Viewer failure recovery failed: '+$result.Error)
-    Write-Output 'setup_workflow=PASS hidden_ui=1 embedded_package=1 negative_archives=6 fixed_dispatch=1 receipt_scope=1 real_install_not_invoked=1'
+    Write-Output 'setup_workflow=PASS hidden_ui=1 setup_layout=1 host_option_off=1 host_option_on=1 embedded_package=1 negative_archives=6 fixed_dispatch=1 receipt_scope=1 real_install_not_invoked=1'
 }finally{
     $resolved=[IO.Path]::GetFullPath($root)
     $parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

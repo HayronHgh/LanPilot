@@ -88,9 +88,11 @@ ConnectRows connect_rows(const std::vector<DeviceEntry>& entries, const std::set
 // <install>\LanPilot.exe when this executable runs as
 // <install>\runtime\rwn-viewer.exe (no link on the way); nullopt otherwise.
 std::optional<std::filesystem::path> installed_launcher();
-// `"<launcher>" --connection tls|configure [--data-root "<root>"]`: today's
-// Mac connect (Start-LanPilotTls.ps1 through the bootstrap) or its form with
-// the existing Diagnostics.
+// `"<launcher>" --connection tls [--data-root "<root>"]`: today's Mac connect
+// (Start-LanPilotTls.ps1 through the bootstrap). Task 6: the diagnostics
+// (`diagnostics`) take the same route: the WinForms window with its
+// Diagnostics is reachable only through -Connection tls, and opens when the
+// saved pairing is not ready or its trust renewal fails.
 std::wstring mac_command(const std::filesystem::path& launcher, const std::wstring& data_root, bool diagnostics);
 // `"<self>" --connect-host <pairing-id> interactive`.
 std::wstring windows_connect_command(const std::filesystem::path& self, const std::string& pairing_id);

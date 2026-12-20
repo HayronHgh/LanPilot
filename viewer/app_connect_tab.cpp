@@ -111,17 +111,6 @@ void draw_wrapped(const HDC dc, RECT rect, const std::wstring_view text, const H
     return path;
 }
 
-[[nodiscard]] std::wstring default_data_root() {
-    PWSTR known{};
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &known)) || !known) {
-        if (known) CoTaskMemFree(known);
-        return {};
-    }
-    std::wstring root = std::wstring(known) + L"\\LanPilot";
-    CoTaskMemFree(known);
-    return root;
-}
-
 // Starts `command` (its program is the quoted first word) in `directory`;
 // the process handle, or nullptr.
 [[nodiscard]] HANDLE spawn(std::wstring command, const std::filesystem::path& directory) {
@@ -349,7 +338,8 @@ std::optional<std::filesystem::path> installed_launcher() {
 }
 
 std::wstring mac_command(const std::filesystem::path& launcher, const std::wstring& data_root, const bool diagnostics) {
-    auto command = quote(launcher.wstring()) + L" --connection " + (diagnostics ? L"configure" : L"tls");
+    static_cast<void>(diagnostics);  // one route since Task 6 (see the header)
+    auto command = quote(launcher.wstring()) + L" --connection tls";
     if (!data_root.empty()) command += L" --data-root " + quote(data_root);
     return command;
 }
@@ -359,7 +349,7 @@ std::wstring windows_connect_command(const std::filesystem::path& self, const st
 }
 
 bool mac_profile_present(const std::wstring& data_root) {
-    const auto root = data_root.empty() ? default_data_root() : data_root;
+    const auto root = data_root.empty() ? default_data_root().wstring() : data_root;
     if (root.empty()) return false;
     const auto profile = std::filesystem::path(root) / L"connections" / L"default.json";
     const auto attributes = GetFileAttributesW(profile.c_str());

@@ -10,6 +10,7 @@
 // here logs; no key, fingerprint or path is ever part of a command or reply
 // the client keeps, and the device id leaves the service only as its first
 // 8 hex digits (`code`).
+#include "installed_runtime.hpp"
 #include "rwn/host/trust_registry.hpp"
 
 #include <windows.h>
@@ -72,8 +73,8 @@ inline constexpr std::size_t maximum_host_admin_reply_bytes = 64U * 1024U;
 [[nodiscard]] std::optional<std::string> parse_device_code(std::string_view reply);
 
 // The LanPilotHost install the 允許遠端控制 switch starts when the service
-// is missing (app_host_tab.cpp: launch_service_install; fakes in probes).
-enum class InstallResult { installed, declined, failed, unavailable };
+// is missing, stopped or disabled (app_host_tab.cpp: launch_service_install;
+// fakes in probes). InstallResult is in installed_runtime.hpp.
 using ServiceInstaller = std::function<InstallResult(HWND owner, const std::atomic_bool& cancelled)>;
 
 class HostAdminClient {

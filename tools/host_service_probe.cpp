@@ -923,6 +923,17 @@ int elevated_checks(const std::filesystem::path& agent) {
     installed = run(agent, L"--install-service --test-instance");
     check(installed.exit_code == 0);
     check(wait_running(names.service, std::chrono::seconds{10}));
+
+    // Plan 2 Task 6: a failed upgrade over the running service rolls back
+    // and starts the previous one again; it is never left stopped.
+    for (const auto* failing : {"stopped", "program_files", "firewall"}) {
+        check(!error_of([&] {
+                  win::detail::install_host_service(agent, names, [&](const std::string_view step) {
+                      if (step == failing) throw std::runtime_error("injected failure");
+                  });
+              }).empty());
+        check(wait_running(names.service, std::chrono::seconds{30}));
+    }
     // I2: registered from the protected copy, not from the build folder.
     check(service_binary_path(names.service) ==
           L"\"" + (program / L"rwn-desktop-agent.exe").wstring() + L"\" --service test");
@@ -955,7 +966,7 @@ int elevated_checks(const std::filesystem::path& agent) {
     check(!read_rule(names.firewall_tailscale_rule).present);
     check(sas_policy() == sas_before);
     std::cout << "host_service_elevated=PASS rollback=5 install_idempotent=1 running_within_10s=1 "
-                 "protected_program_folder=1 admin_list_empty=1 uninstall_idempotent=1\n";
+                 "protected_program_folder=1 admin_list_empty=1 uninstall_idempotent=1 failed_upgrade_restarts=1\n";
     return 0;
 }
 

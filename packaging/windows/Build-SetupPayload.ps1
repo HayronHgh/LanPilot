@@ -3,6 +3,7 @@ param([Parameter(Mandatory)][string]$PackagingDirectory,
       [Parameter(Mandatory)][string]$Viewer,
       [Parameter(Mandatory)][string]$Launcher,
       [Parameter(Mandatory)][string]$Maintenance,
+      [Parameter(Mandatory)][string]$Agent,
       [Parameter(Mandatory)][string]$License,
       [Parameter(Mandatory)][ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$ProductVersion,
       [switch]$ExistingPair,
@@ -18,6 +19,9 @@ foreach($name in @((Get-LanPilotProgramFiles)+@('LanPilot.exe','Start-LanPilotBo
 $files['rwn-viewer.exe']=$Viewer
 $files['LanPilot.exe']=$Launcher
 $files['rwn-maintenance-launcher.exe']=$Maintenance
+# The per-user host agent: setup and the app elevate it (hash-verified) for
+# the optional LanPilotHost service; nothing installs a service here.
+$files['rwn-desktop-agent.exe']=$Agent
 $files['LICENSE.txt']=$License
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem

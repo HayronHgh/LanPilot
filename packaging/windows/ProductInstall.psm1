@@ -11,8 +11,9 @@ function Get-LanPilotInstallFileHash([string]$Path) {
     } finally{$stream.Dispose()}
 }
 
-function Get-LanPilotProgramFiles {
-    # Program files only. No settings, certificates, private keys or logs.
+function Get-LanPilotLegacyProgramFiles {
+    # A runtime installed before the host agent joined the package. Its
+    # inventory stays valid (it launches); the next package adds the agent.
     return @('rwn-viewer.exe','rwn-maintenance-launcher.exe',
         'Start-DesktopPreview.ps1','Start-LanPilot.ps1','Start-LanPilotTls.ps1',
         'TlsConnectionSettings.psm1','TrustMaintenance.psm1','ProductInstall.psm1',
@@ -21,10 +22,17 @@ function Get-LanPilotProgramFiles {
         'Uninstall-DesktopPreview.ps1')
 }
 
-function Get-LanPilotProgramHashes([string]$Directory) {
+function Get-LanPilotProgramFiles {
+    # Program files only. No settings, certificates, private keys or logs.
+    # rwn-desktop-agent.exe: the per-user copy setup and the app elevate,
+    # after a hash check against this inventory, to install the host service.
+    return @(Get-LanPilotLegacyProgramFiles)+@('rwn-desktop-agent.exe')
+}
+
+function Get-LanPilotProgramHashes([string]$Directory,[string[]]$Names=@(Get-LanPilotProgramFiles)) {
     $root=Assert-LanPilotMaintenancePath $Directory
     $hashes=[ordered]@{}
-    foreach($name in Get-LanPilotProgramFiles){
+    foreach($name in $Names){
         $path=Assert-LanPilotMaintenancePath (Join-Path $root $name)
         $file=Get-Item -LiteralPath $path -Force -ErrorAction Stop
         if($file.PSIsContainer -or $file.Length -lt 1 -or $file.Length -gt 268435456){
@@ -36,8 +44,24 @@ function Get-LanPilotProgramHashes([string]$Directory) {
     return $hashes
 }
 
+function Get-LanPilotRuntimeHashes([string]$Directory) {
+    # An installed runtime: the current inventory, or the legacy one when it
+    # predates the host agent. A package is always hashed in full.
+    $root=Assert-LanPilotMaintenancePath $Directory
+    if(Test-Path -LiteralPath (Join-Path $root 'rwn-desktop-agent.exe')){return Get-LanPilotProgramHashes $root}
+    return Get-LanPilotProgramHashes $root @(Get-LanPilotLegacyProgramFiles)
+}
+
+function Get-LanPilotMapNames($Map) {
+    if($Map -is [Collections.IDictionary]){return @($Map.Keys)}
+    return @($Map.PSObject.Properties.Name)
+}
+
 function Test-LanPilotSamePrograms($Left,$Right) {
-    foreach($name in Get-LanPilotProgramFiles){
+    if($null -eq $Left -or $null -eq $Right){return $false}
+    $names=@(Get-LanPilotMapNames $Left)
+    if(@(Compare-Object $names @(Get-LanPilotMapNames $Right)).Count){return $false}
+    foreach($name in $names){
         $leftHash=if($Left -is [Collections.IDictionary]){$Left[$name]}else{$Left.$name}
         $rightHash=if($Right -is [Collections.IDictionary]){$Right[$name]}else{$Right.$name}
         if($leftHash -cne $rightHash){return $false}
@@ -198,18 +222,112 @@ function Get-LanPilotBootstrapFiles {
 
 function Assert-LanPilotHashMap($Map) {
     if($null -eq $Map){throw 'Runtime hash inventory is missing.'}
-    $names=if($Map -is [Collections.IDictionary]){@($Map.Keys)}else{@($Map.PSObject.Properties.Name)}
-    if(@(Compare-Object @(Get-LanPilotProgramFiles) $names).Count){throw 'Unexpected runtime hash inventory.'}
-    foreach($name in Get-LanPilotProgramFiles){
+    $names=@(Get-LanPilotMapNames $Map)
+    # The current inventory, or one from before the host agent joined it.
+    $expected=@(Get-LanPilotProgramFiles)
+    if(@(Compare-Object $expected $names).Count){
+        $expected=@(Get-LanPilotLegacyProgramFiles)
+        if(@(Compare-Object $expected $names).Count){throw 'Unexpected runtime hash inventory.'}
+    }
+    foreach($name in $expected){
         $hash=if($Map -is [Collections.IDictionary]){$Map[$name]}else{$Map.$name}
         if($hash -isnot [string] -or $hash -cnotmatch '^[0-9a-f]{64}$'){throw 'Invalid runtime hash.'}
+    }
+}
+
+function Get-LanPilotBootstrapTarget([string]$Name,$Paths) {
+    if($Name -eq 'LanPilot.exe'){return (Join-Path $Paths.Install $Name)}
+    return (Join-Path (Join-Path $Paths.Install 'bootstrap') $Name)
+}
+
+function Repair-LanPilotBootstrapUpgrade($Paths) {
+    # An upgrade interrupted between its renames: put the verified previous
+    # files back (each was kept as <name>.old-<id>), then forget the upgrade.
+    $directory=Assert-LanPilotMaintenancePath (Join-Path $Paths.Install 'bootstrap')
+    $journal=Join-Path $directory 'bootstrap-upgrade.json'
+    if(-not (Test-Path -LiteralPath $journal -PathType Leaf)){return}
+    if((Get-Item -LiteralPath $journal).Length -gt 8192){throw 'Bootstrap upgrade journal exceeds bound.'}
+    $state=Get-Content -LiteralPath $journal -Raw -Encoding UTF8|ConvertFrom-Json
+    if(@(Compare-Object @('schema','id','from') @($state.PSObject.Properties.Name)).Count -or $state.schema -ne 1 -or
+       [string]$state.id -cnotmatch '^[0-9a-f]{32}$' -or
+       @(Compare-Object @(Get-LanPilotBootstrapFiles) @($state.from.PSObject.Properties.Name)).Count){
+        throw 'Untrusted bootstrap upgrade journal.'
+    }
+    foreach($name in Get-LanPilotBootstrapFiles){
+        $file=Assert-LanPilotMaintenancePath (Get-LanPilotBootstrapTarget $name $Paths)
+        $old=$file+'.old-'+$state.id
+        $hash=[string]$state.from.$name
+        if($hash -cnotmatch '^[0-9a-f]{64}$'){throw 'Untrusted bootstrap upgrade journal.'}
+        if(Test-Path -LiteralPath $old -PathType Leaf){
+            if((Get-LanPilotInstallFileHash $old) -cne $hash){throw 'Stable bootstrap integrity check failed.'}
+            if(Test-Path -LiteralPath $file){
+                $aside=$file+'.failed-'+[Guid]::NewGuid().ToString('N')
+                [IO.File]::Move($file,$aside)
+                try {Remove-Item -LiteralPath $aside -Force -ErrorAction Stop} catch {}
+            }
+            [IO.File]::Move($old,$file)
+        }
+    }
+    Remove-Item -LiteralPath $journal -Force
+}
+
+function Update-LanPilotBootstrap([string]$Source,$Paths) {
+    # Plan 2 Task 6: an installed bootstrap that passes its own integrity check
+    # but came from an earlier package is replaced by this package's. A
+    # changed (tampered) bootstrap was refused by Test-LanPilotBootstrap.
+    $directory=Assert-LanPilotMaintenancePath (Join-Path $Paths.Install 'bootstrap')
+    $marker=Join-Path $directory 'bootstrap-state.json'
+    $state=Get-Content -LiteralPath $marker -Raw -Encoding UTF8|ConvertFrom-Json
+    $wanted=[ordered]@{};$changed=$false
+    foreach($name in Get-LanPilotBootstrapFiles){
+        $wanted[$name]=Get-LanPilotInstallFileHash (Assert-LanPilotMaintenancePath (Join-Path $Source $name))
+        if($wanted[$name] -cne [string]$state.files.$name){$changed=$true}
+    }
+    if(-not $changed){return}
+    $id=[Guid]::NewGuid().ToString('N')
+    $staged=@{}
+    try {
+        foreach($name in Get-LanPilotBootstrapFiles){
+            if($wanted[$name] -ceq [string]$state.files.$name){continue}
+            $to=Get-LanPilotBootstrapTarget $name $Paths
+            $temporary=$to+'.'+$id+'.new'
+            Copy-Item -LiteralPath (Join-Path $Source $name) -Destination $temporary
+            $staged[$name]=$temporary
+            if((Get-LanPilotInstallFileHash $temporary) -cne $wanted[$name]){throw 'Bootstrap staging hash mismatch.'}
+        }
+        $from=[ordered]@{};foreach($name in Get-LanPilotBootstrapFiles){$from[$name]=[string]$state.files.$name}
+        $journal=Join-Path $directory 'bootstrap-upgrade.json'
+        Save-LanPilotMaintenanceState $journal ([ordered]@{schema=1;id=$id;from=$from})
+        try {
+            foreach($name in Get-LanPilotBootstrapFiles){
+                if(-not $staged.ContainsKey($name)){continue}
+                $to=Get-LanPilotBootstrapTarget $name $Paths
+                # A running LanPilot.exe can be renamed, not overwritten.
+                [IO.File]::Move($to,($to+'.old-'+$id))
+                [IO.File]::Move($staged[$name],$to);$staged.Remove($name)
+            }
+            Save-LanPilotMaintenanceState $marker ([ordered]@{schema=1;runtimeSchema=2;files=$wanted})
+        } catch {Repair-LanPilotBootstrapUpgrade $Paths;throw}
+        Remove-Item -LiteralPath $journal -Force
+        foreach($name in Get-LanPilotBootstrapFiles){
+            $old=(Get-LanPilotBootstrapTarget $name $Paths)+'.old-'+$id
+            # A file still in use (the running LanPilot.exe) is left for later.
+            if(Test-Path -LiteralPath $old){try {Remove-Item -LiteralPath $old -Force -ErrorAction Stop} catch {}}
+        }
+    } finally {
+        foreach($temporary in @($staged.Values)){if(Test-Path -LiteralPath $temporary){Remove-Item -LiteralPath $temporary -Force}}
     }
 }
 
 function Initialize-LanPilotBootstrap([string]$Source,$Paths) {
     $directory=Assert-LanPilotMaintenancePath (Join-Path $Paths.Install 'bootstrap')
     $marker=Join-Path $directory 'bootstrap-state.json'
-    if(Test-Path -LiteralPath $marker){Test-LanPilotBootstrap $Paths;return}
+    if(Test-Path -LiteralPath $marker){
+        Repair-LanPilotBootstrapUpgrade $Paths
+        Test-LanPilotBootstrap $Paths
+        Update-LanPilotBootstrap $Source $Paths
+        return
+    }
     $null=New-Item -ItemType Directory -Path $directory -Force
     $hashes=[ordered]@{}
     foreach($name in Get-LanPilotBootstrapFiles){
@@ -261,7 +379,9 @@ function Read-LanPilotRuntimeJournal($Paths) {
 }
 
 function Assert-LanPilotRuntimeHashes([string]$Directory,$Hashes) {
-    if($null -eq $Hashes -or -not (Test-LanPilotSamePrograms (Get-LanPilotProgramHashes $Directory) $Hashes)){
+    # Over the inventory's own names: a legacy runtime has no host agent.
+    if($null -eq $Hashes -or
+       -not (Test-LanPilotSamePrograms (Get-LanPilotProgramHashes $Directory @(Get-LanPilotMapNames $Hashes)) $Hashes)){
         throw 'Runtime integrity check failed. No unverified program was launched.'
     }
 }
@@ -455,7 +575,7 @@ function Invoke-LanPilotProgramUpdate {
         Initialize-LanPilotBootstrap $source $paths
         if(Test-Path -LiteralPath $journal){$null=Repair-LanPilotRuntimeTransaction $paths}
         if(Test-Path -LiteralPath $paths.Runtime -PathType Container){
-            if(Test-LanPilotSamePrograms $expected (Get-LanPilotProgramHashes $paths.Runtime)){
+            if(Test-LanPilotSamePrograms $expected (Get-LanPilotRuntimeHashes $paths.Runtime)){
                 # Program bytes stay unchanged, but a repeated installation must
                 # still reconcile the stable launch/maintenance bindings.
                 & $Activate $paths.Runtime
@@ -470,7 +590,7 @@ function Invoke-LanPilotProgramUpdate {
                 throw 'Close LanPilot before updating. Its running connection was not stopped.'
             }
         }
-        $before=if(Test-Path -LiteralPath $paths.Runtime){Get-LanPilotProgramHashes $paths.Runtime}else{$null}
+        $before=if(Test-Path -LiteralPath $paths.Runtime){Get-LanPilotRuntimeHashes $paths.Runtime}else{$null}
         $id=[Guid]::NewGuid().ToString('N')
         $stage=Join-Path $paths.Install ('.LanPilot-stage-'+$id)
         $previous=Join-Path $paths.Maintenance ('program-previous-'+$id)
@@ -493,4 +613,217 @@ function Invoke-LanPilotProgramUpdate {
     } finally {if($lease){$lease.Dispose()};$lock.Dispose()}
 }
 
-Export-ModuleMember -Function Get-LanPilotProgramFiles,Get-LanPilotProgramHashes,Get-LanPilotInstallFileHash,Invoke-LanPilotProgramUpdate,Open-LanPilotInstalledRuntime,Invoke-LanPilotProgramRemoval
+function Get-LanPilotEntryArguments([string]$InstallRoot,[string]$DataRoot,[string]$Connection) {
+    $arguments=''
+    $data=([IO.Path]::GetFullPath($DataRoot)).TrimEnd([char[]]@('\','/'))
+    $default=[IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'LanPilot'))
+    if(-not $data.Equals($default,[StringComparison]::OrdinalIgnoreCase)){$arguments='--data-root "'+$data+'"'}
+    if($Connection -eq 'ssh'){$arguments=($arguments+' --connection ssh').Trim()}
+    return $arguments
+}
+
+function Set-LanPilotEntryPoints {
+    # One entry point (Plan 2 Global Constraint): the desktop shortcut and the
+    # single Start menu entry open <install>\LanPilot.exe; sign-in starts it
+    # in the tray (Run value exactly "<install>\LanPilot.exe" --tray, as the
+    # app itself writes it). The callers pass the real folders and key; the
+    # workflow test passes temporary ones.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$InstallRoot,
+          [Parameter(Mandatory)][string]$DataRoot,
+          [Parameter(Mandatory)][string]$DesktopDirectory,
+          [Parameter(Mandatory)][string]$StartMenuDirectory,
+          [Parameter(Mandatory)][string]$RunKey,
+          [ValidateSet('','tls','ssh')][string]$Connection='')
+    $install=Assert-LanPilotMaintenancePath $InstallRoot
+    $launcher=Join-Path $install 'LanPilot.exe'
+    if($launcher.Contains('"')){throw 'Unexpected launcher path.'}
+    $arguments=Get-LanPilotEntryArguments $install $DataRoot $Connection
+    $shell=New-Object -ComObject WScript.Shell
+    foreach($folder in @($DesktopDirectory,$StartMenuDirectory)){
+        $directory=Assert-LanPilotMaintenancePath $folder
+        $null=New-Item -ItemType Directory -Path $directory -Force
+        # Exactly one entry: earlier LanPilot links to this installation go.
+        foreach($link in @(Get-ChildItem -LiteralPath $directory -Filter '*.lnk' -File -Force -ErrorAction SilentlyContinue)){
+            if($link.Name -ieq 'LanPilot.lnk'){continue}
+            $target=[string]$shell.CreateShortcut($link.FullName).TargetPath
+            if($target -and $target.StartsWith($install+'\',[StringComparison]::OrdinalIgnoreCase)){
+                Remove-Item -LiteralPath $link.FullName -Force
+            }
+        }
+        $shortcut=$shell.CreateShortcut((Join-Path $directory 'LanPilot.lnk'))
+        $shortcut.TargetPath=$launcher
+        $shortcut.Arguments=$arguments
+        $shortcut.WorkingDirectory=$install
+        $shortcut.Description='LanPilot'
+        $shortcut.IconLocation=$launcher
+        $shortcut.Save()
+    }
+    $null=New-Item -Path $RunKey -Force
+    $null=New-ItemProperty -Path $RunKey -Name 'LanPilot' -Value ('"'+$launcher+'" --tray') -PropertyType String -Force
+}
+
+function Remove-LanPilotPreviewHost {
+    # R6.3: the preview builds' windows_host slot (<data>\windows-lan-host)
+    # is retired by the native command, which removes only what the slot's
+    # own journal records name (its certificates and keys) and the slot.
+    # Mac pairings, connections, trust renewal and every other slot stay.
+    # Nothing here reads, prints or logs a key, path inside the slot or secret.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$DataRoot,[Parameter(Mandatory)][string]$Viewer)
+    $data=(Assert-LanPilotMaintenancePath $DataRoot).TrimEnd([char[]]@('\','/'))
+    $slot=Join-Path $data 'windows-lan-host'
+    if(-not (Test-Path -LiteralPath $slot)){return 'absent'}
+    Assert-LanPilotRemovalTree $slot
+    $viewerPath=Assert-LanPilotMaintenancePath $Viewer
+    $result=Invoke-LanPilotBoundedProcess $viewerPath @('--retire-preview-host','--data-root',$data) 60
+    $status=[regex]::Match([string]$result.Output,'(?m)^preview_host=(absent|removed|incomplete|refused)\r?$')
+    if($result.ExitCode -eq 0 -and $status.Success -and $status.Groups[1].Value -cin @('absent','removed')){
+        return $status.Groups[1].Value
+    }
+    throw 'The preview host settings could not be removed. They were left in place.'
+}
+
+function Test-LanPilotHostService {
+    $service=Get-Service -Name 'LanPilotHost' -ErrorAction SilentlyContinue
+    return [bool]$service
+}
+
+function Invoke-LanPilotElevatedAgent([string]$Program,[string]$Arguments) {
+    # The one administrator prompt; declining it throws (ERROR_CANCELLED).
+    $process=Start-Process -FilePath $Program -ArgumentList $Arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    try {return $process.ExitCode} finally {$process.Dispose()}
+}
+
+function Invoke-LanPilotUninstall {
+    # R6.4: removes the host service (when present, through ONE elevated
+    # --uninstall-service of the installed, hash-verified and pinned agent),
+    # the programs, the shortcuts, the Run value, the maintenance task and the
+    # Apps entry. User data stays unless -RemoveConfiguration.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$InstallRoot,
+          [Parameter(Mandatory)][string]$ConfigRoot,
+          [Parameter(Mandatory)][hashtable]$Locations,
+          [scriptblock]$ServiceExists={Test-LanPilotHostService},
+          [scriptblock]$Elevate={param($Program,$Arguments) Invoke-LanPilotElevatedAgent $Program $Arguments},
+          [switch]$RemoveConfiguration,[switch]$CheckOnly)
+    foreach($name in @('Desktop','StartMenu','RunKey','Registration','TaskName')){
+        if(-not $Locations.ContainsKey($name) -or -not [string]$Locations[$name]){throw 'Incomplete uninstall locations.'}
+    }
+    $install=Assert-LanPilotMaintenancePath $InstallRoot
+    $config=(Assert-LanPilotMaintenancePath $ConfigRoot).TrimEnd([char[]]@('\','/'))
+    $launcher=Join-Path $install 'LanPilot.exe'
+    $taskName=[string]$Locations.TaskName
+    $registration=[string]$Locations.Registration
+    $runKey=[string]$Locations.RunKey
+    $links=@((Join-Path $Locations.Desktop 'LanPilot.lnk'),(Join-Path $Locations.StartMenu 'LanPilot.lnk'))
+    $bindings=@{Shortcuts=@{};Task=$null;TaskXml=$null;TaskDisabled=$false;HadRegistration=$false;Registry=@();Run=$null}
+    $prepare={
+        # Snapshot ONLY this product's bindings, after installation ownership
+        # and runtime leases have been acquired. No native key or trust operations.
+        $bindings.Shortcuts=@{}
+        foreach($shortcutPath in $links){
+            if(-not (Test-Path -LiteralPath $shortcutPath)){continue}
+            $null=Assert-LanPilotMaintenancePath $shortcutPath
+            if((Get-Item -LiteralPath $shortcutPath).Length -gt 65536){throw 'Shortcut exceeds removal bound.'}
+            $link=(New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
+            $owned=$link.TargetPath -ieq $launcher
+            $systemHost=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            if($link.TargetPath -ieq $systemHost){
+                foreach($name in @('Start-LanPilot.ps1','Start-LanPilotTls.ps1','Start-DesktopPreview.ps1')){
+                    if($link.Arguments.Contains(('"'+(Join-Path $install $name)+'"'))){$owned=$true}
+                }
+            }
+            if(-not $owned){throw 'LanPilot shortcut points to another installation; no bindings were removed.'}
+            $bindings.Shortcuts[$shortcutPath]=[IO.File]::ReadAllBytes($shortcutPath)
+        }
+        $bindings.Task=Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if($bindings.Task){
+            $task=$bindings.Task
+            $expectedArguments='--data-root "'+$config+'"'
+            $native=$task.Actions.Count -eq 1 -and $task.Actions[0].Execute -ieq $launcher -and
+                $task.Actions[0].Arguments -ceq ('--maintenance '+$expectedArguments)
+            $legacy=$task.Actions.Count -eq 1 -and $task.Actions[0].Execute -ieq (Join-Path $install 'rwn-maintenance-launcher.exe') -and
+                $task.Actions[0].Arguments -ceq $expectedArguments
+            if(-not ($native -or $legacy)){throw 'Maintenance task points to another installation; no bindings were removed.'}
+            $bindings.TaskXml=Export-ScheduledTask -TaskName $taskName
+            if($bindings.TaskXml.Length -gt 65536){throw 'Task definition exceeds removal bound.'}
+            $bindings.TaskDisabled=$task.State -eq 'Disabled'
+        }
+        $bindings.HadRegistration=Test-Path -LiteralPath $registration
+        $bindings.Registry=@()
+        if($bindings.HadRegistration){
+            $record=Get-ItemProperty -LiteralPath $registration
+            if(-not ([string]$record.InstallLocation).Equals($install,[StringComparison]::OrdinalIgnoreCase)){
+                throw 'Apps registration refers to another installation.'
+            }
+            $key=Get-Item -LiteralPath $registration
+            foreach($name in $key.GetValueNames()){
+                $bindings.Registry+=@{Name=$name;Value=$key.GetValue($name,$null,
+                    [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames);Kind=$key.GetValueKind($name)}
+            }
+        }
+        # The Run value only when it starts this installation.
+        $bindings.Run=$null
+        if(Test-Path -LiteralPath $runKey){
+            $value=(Get-Item -LiteralPath $runKey).GetValue('LanPilot',$null)
+            if($value -is [string] -and $value.StartsWith('"'+$launcher+'"',[StringComparison]::OrdinalIgnoreCase)){$bindings.Run=$value}
+        }
+    }
+    $deactivate={
+        if($bindings.Task){Stop-ScheduledTask -TaskName $taskName;Unregister-ScheduledTask -TaskName $taskName -Confirm:$false}
+        foreach($shortcutPath in @($bindings.Shortcuts.Keys)){Remove-Item -LiteralPath $shortcutPath -Force -ErrorAction Stop}
+        if($null -ne $bindings.Run){Remove-ItemProperty -LiteralPath $runKey -Name 'LanPilot' -ErrorAction Stop}
+        if($bindings.HadRegistration){Remove-Item -LiteralPath $registration -Recurse -Force -ErrorAction Stop}
+    }
+    $restore={
+        # The engine restores the program directory before this callback.
+        if($bindings.TaskXml){
+            $null=Register-ScheduledTask -TaskName $taskName -Xml $bindings.TaskXml -Force
+            if($bindings.TaskDisabled){$null=Disable-ScheduledTask -TaskName $taskName}
+        }
+        foreach($entry in $bindings.Shortcuts.GetEnumerator()){[IO.File]::WriteAllBytes($entry.Key,$entry.Value)}
+        if($null -ne $bindings.Run){
+            $null=New-Item -Path $runKey -Force
+            $null=New-ItemProperty -LiteralPath $runKey -Name 'LanPilot' -Value $bindings.Run -PropertyType String -Force
+        }
+        if($bindings.HadRegistration){
+            $null=New-Item -Path $registration -Force
+            foreach($value in $bindings.Registry){
+                $null=New-ItemProperty -LiteralPath $registration -Name $value.Name -Value $value.Value -PropertyType ([string]$value.Kind) -Force
+            }
+        }
+    }
+    # A read-only preflight first: nothing (the service included) is removed
+    # unless the programs and bindings can be.
+    $null=Invoke-LanPilotProgramRemoval -InstallRoot $install -DataRoot $config -RemoveConfiguration:$RemoveConfiguration -CheckOnly -PrepareBindings $prepare
+    if($CheckOnly){return [pscustomobject]@{Status='checked';ConfigurationRemoved=$false;CleanupPending=$false;ServiceRemoved=$false}}
+    $serviceRemoved=$false
+    if(& $ServiceExists){
+        $paths=Get-LanPilotInstallPaths $install $config
+        $state=Read-LanPilotRuntimeJournal $paths
+        $inventory=if($state.phase -eq 'committed'){$state.afterHashes}elseif($state.phase -eq 'rolled_back'){$state.beforeHashes}else{$null}
+        $expected=if($null -ne $inventory){[string]$inventory.'rwn-desktop-agent.exe'}else{''}
+        if($expected -cnotmatch '^[0-9a-f]{64}$'){throw 'The installed host agent cannot be verified. The host service and LanPilot were not removed.'}
+        $agent=Assert-LanPilotMaintenancePath (Join-Path $paths.Runtime 'rwn-desktop-agent.exe')
+        # Share-read only: the verified bytes are the ones that run elevated.
+        $pin=[IO.File]::Open($agent,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        try {
+            $sha=[Security.Cryptography.SHA256]::Create()
+            try {$actual=([BitConverter]::ToString($sha.ComputeHash($pin))).Replace('-','').ToLowerInvariant()}
+            finally {$sha.Dispose()}
+            if($actual -cne $expected){throw 'The installed host agent changed. The host service and LanPilot were not removed.'}
+            try {$code=& $Elevate $agent '--uninstall-service'}
+            catch {throw 'The host service was not removed (administrator approval was not given). LanPilot was not uninstalled.'}
+            if($code -ne 0){throw 'The host service could not be removed. LanPilot was not uninstalled.'}
+            $serviceRemoved=$true
+        } finally {$pin.Dispose()}
+    }
+    $result=Invoke-LanPilotProgramRemoval -InstallRoot $install -DataRoot $config -RemoveConfiguration:$RemoveConfiguration `
+        -PrepareBindings $prepare -Deactivate $deactivate -RestoreBindings $restore
+    return [pscustomobject]@{Status=$result.Status;ConfigurationRemoved=$result.ConfigurationRemoved;
+        CleanupPending=$result.CleanupPending;ServiceRemoved=$serviceRemoved}
+}
+
+Export-ModuleMember -Function Get-LanPilotProgramFiles,Get-LanPilotProgramHashes,Get-LanPilotInstallFileHash,Invoke-LanPilotProgramUpdate,Open-LanPilotInstalledRuntime,Invoke-LanPilotProgramRemoval,
+    Set-LanPilotEntryPoints,Remove-LanPilotPreviewHost,Invoke-LanPilotUninstall

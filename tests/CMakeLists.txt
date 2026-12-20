@@ -251,6 +251,13 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-app-layout)
   set_tests_properties(lanpilot-app-layout PROPERTIES
     LABELS "workflow;security" TIMEOUT 20 PASS_REGULAR_EXPRESSION "app_layout=PASS")
+  # Task 6: the verified elevation of the installed runtime's agent, the
+  # runtime lease, the quit request an update sends to the running app and
+  # the preview windows_host slot cleanup (fixtures in temporary folders).
+  add_test(NAME lanpilot-installed-runtime
+    COMMAND "$<TARGET_FILE:rwn-viewer>" --check-installed-runtime)
+  set_tests_properties(lanpilot-installed-runtime PROPERTIES
+    LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "installed_runtime=PASS")
   add_test(NAME lanpilot-ui-kit-layout
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-ui-kit)
   set_tests_properties(lanpilot-ui-kit-layout PROPERTIES
@@ -264,8 +271,9 @@ if(WIN32)
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/product_install_workflow.ps1"
       -Launcher "$<TARGET_FILE:LanPilot>"
+      -Viewer "$<TARGET_FILE:rwn-viewer>"
       -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
-  set_tests_properties(lanpilot-product-install-workflow PROPERTIES LABELS "workflow;packaging;security")
+  set_tests_properties(lanpilot-product-install-workflow PROPERTIES LABELS "workflow;packaging;security" TIMEOUT 600)
   add_executable(lanpilot_launcher_viewer_fixture WIN32 launcher_viewer_fixture.cpp)
   target_link_libraries(lanpilot_launcher_viewer_fixture PRIVATE shell32 rwn_project_options)
   if(MINGW)
@@ -300,6 +308,7 @@ if(WIN32)
   add_test(NAME lanpilot-product-layout-workflow
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/lanpilot_product_layout_workflow.ps1"
+      -ViewerFixture "$<TARGET_FILE:lanpilot_launcher_viewer_fixture>"
       -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
   set_tests_properties(lanpilot-product-layout-workflow PROPERTIES
     LABELS "workflow;packaging")

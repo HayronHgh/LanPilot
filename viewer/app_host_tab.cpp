@@ -147,21 +147,6 @@ void set_text(const HWND control, const std::wstring& text) {
     return path;
 }
 
-[[nodiscard]] std::filesystem::path program_files() {
-    PWSTR known{};
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, nullptr, &known)) || !known) {
-        if (known) CoTaskMemFree(known);
-        return {};
-    }
-    std::filesystem::path out(known);
-    CoTaskMemFree(known);
-    return out;
-}
-
-[[nodiscard]] bool same_path(const std::filesystem::path& a, const std::filesystem::path& b) {
-    return !a.empty() && !b.empty() && _wcsicmp(a.lexically_normal().c_str(), b.lexically_normal().c_str()) == 0;
-}
-
 const Str field_label[3]{Str::always_accept, Str::keyboard_mouse, Str::sound};
 const std::string_view field_name[3]{"always_accept", "allow_input", "allow_audio"};
 
@@ -313,67 +298,28 @@ HostPanelLayout layout_host_panel(const Scale scale, const int width) {
 // ---- the elevated install -------------------------------------------------------
 
 std::optional<std::filesystem::path> installed_agent() {
-    // Only %ProgramFiles%\LanPilot\runtime\rwn-desktop-agent.exe beside this
-    // program: never a user-writable copy, never a link on the way.
+    // Ruling 1 (Task 6): the installed per-user runtime beside this program
+    // (%LOCALAPPDATA%\Programs\LanPilot\runtime), never a link on the way.
     const auto self = own_executable();
     if (self.empty()) return std::nullopt;
-    const auto runtime = self.parent_path();
-    const auto install = runtime.parent_path();
-    if (_wcsicmp(runtime.filename().c_str(), L"runtime") != 0 ||
-        _wcsicmp(install.filename().c_str(), L"LanPilot") != 0 || !same_path(install.parent_path(), program_files()))
+    const auto install = install_root_of(self);
+    if (!install) return std::nullopt;
+    const auto agent = *install / L"runtime" / host_agent_file;
+    const auto attributes = GetFileAttributesW(agent.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        !unlinked_path(agent))
         return std::nullopt;
-    const auto agent = runtime / L"rwn-desktop-agent.exe";
-    for (auto path = agent; !path.empty(); path = path.parent_path()) {
-        const auto attributes = GetFileAttributesW(path.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-            (path == agent && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0))
-            return std::nullopt;
-        if (path.parent_path() == path) break;
-    }
     return agent;
 }
 
-InstallResult launch_service_install(const HWND owner, const std::atomic_bool& cancelled) {
+InstallResult launch_service_install(const HWND owner, const std::atomic_bool& cancelled,
+                                     const std::wstring& data_root) {
     const auto agent = installed_agent();
     if (!agent) return InstallResult::unavailable;
-    const auto directory = agent->parent_path();
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    SHELLEXECUTEINFOW info{};
-    info.cbSize = sizeof(info);
-    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    info.hwnd = owner;
-    info.lpVerb = L"runas";
-    info.lpFile = agent->c_str();
-    info.lpParameters = L"--install-service";
-    info.lpDirectory = directory.c_str();
-    info.nShow = SW_HIDE;
-    const BOOL started = ShellExecuteExW(&info);
-    const DWORD error = started ? ERROR_SUCCESS : GetLastError();
-    if (SUCCEEDED(com)) CoUninitialize();
-    // A refused administrator prompt: nothing ran, nothing changed.
-    if (!started) return error == ERROR_CANCELLED ? InstallResult::declined : InstallResult::failed;
-    if (!info.hProcess) return InstallResult::failed;
-    const auto result = wait_for_install(info.hProcess, cancelled);
-    CloseHandle(info.hProcess);
-    return result;
-}
-
-InstallResult wait_for_install(const HANDLE process, const std::atomic_bool& cancelled,
-                               const std::chrono::milliseconds limit) {
-    if (!process) return InstallResult::failed;
-    // M1: never longer than `limit`; the elevated program is left to finish
-    // (or not) on its own, and the next read shows what it did.
-    const auto deadline = GetTickCount64() + static_cast<ULONGLONG>(std::max<std::int64_t>(0, limit.count()));
-    DWORD wait = WAIT_TIMEOUT;
-    while (!cancelled) {
-        const auto now = GetTickCount64();
-        if (now >= deadline) break;
-        wait = WaitForSingleObject(process, static_cast<DWORD>(std::min<ULONGLONG>(200, deadline - now)));
-        if (wait != WAIT_TIMEOUT) break;
-    }
-    DWORD code = 1;
-    if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(process, &code)) return InstallResult::failed;
-    return code == 0 ? InstallResult::installed : InstallResult::failed;
+    const auto root = data_root.empty() ? default_data_root() : std::filesystem::path(data_root);
+    // The shared helper pins the agent, checks it against the runtime
+    // inventory and elevates it once (setup's host option uses the same).
+    return run_verified_agent(agent->parent_path().parent_path(), root, L"--install-service", owner, cancelled);
 }
 
 std::wstring this_computer_name() {
@@ -607,7 +553,7 @@ struct HostTab::State {
         const auto v = view();
         const std::wstring separator(ui::text(Str::status_separator));
         set_text(hosting, std::wstring(ui::text(Str::allow_remote)) + separator + std::wstring(ui::text(state_label(v))));
-        if (hosting) EnableWindow(hosting, v == View::missing || v == View::off || v == View::on);
+        if (hosting) EnableWindow(hosting, v == View::missing || v == View::stopped || v == View::off || v == View::on);
         set_text(retry, std::wstring(ui::text(Str::host_retry)));
         set_text(message, std::wstring(ui::text(state_message(v))));
         set_text(notice_text, notice);
@@ -825,7 +771,10 @@ HostTab::HostTab(Options options) : state_(std::make_unique<State>()) {
     else
         transport = system_host_admin_transport();
     ServiceInstaller install = s.options.install;
-    if (!install && !s.options.probe) install = launch_service_install;
+    if (!install && !s.options.probe)
+        install = [root = s.options.data_root](const HWND owner, const std::atomic_bool& cancelled) {
+            return launch_service_install(owner, cancelled, root);
+        };
     if (!install) install = [](HWND, const std::atomic_bool&) { return InstallResult::unavailable; };
     std::function<std::vector<LocalAddress>()> addresses = s.options.addresses;
     if (!addresses) {
@@ -1173,8 +1122,10 @@ void HostTab::toggle_hosting() {
     auto& s = *state_;
     const auto v = s.view();
     if (s.changes_pending > 0) return;
-    if (v == View::missing) {
+    if (v == View::missing || v == View::stopped) {
         // R4.4: the elevated install of the installed agent, once at a time.
+        // Stopped or disabled (Task 4 M4): the same install repairs the
+        // service (re-registers it automatic) and starts it.
         s.notice = ui::text(Str::install_running);
         s.enqueue({.kind = Job::Kind::install, .change = {}, .follow = Follow::none, .device = {}});
         s.restate();

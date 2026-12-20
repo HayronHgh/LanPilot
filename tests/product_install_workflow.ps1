@@ -1,8 +1,12 @@
 param([Parameter(Mandatory)][string]$Launcher,
+      [Parameter(Mandatory)][string]$Viewer,
       [string]$PackagingDirectory=(Join-Path $PSScriptRoot '..\packaging\windows'))
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $PackagingDirectory=[IO.Path]::GetFullPath($PackagingDirectory)
+# The built rwn-viewer.exe (Task 6 cleanup). The body later reuses $viewer
+# (PowerShell names ignore case) for the installed fixture runtime.
+$nativeViewer=[IO.Path]::GetFullPath($Viewer)
 Import-Module (Join-Path $PackagingDirectory 'ProductInstall.psm1') -Force
 Import-Module (Join-Path $PackagingDirectory 'TrustMaintenance.psm1')
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
@@ -12,6 +16,7 @@ $install=Join-Path $root 'Programs with spaces\LanPilot'
 $runtime=Join-Path $install 'runtime'
 $data=Join-Path $root 'state with spaces'
 $child=$null
+$cleanupKeys=[Collections.Generic.List[string]]::new()
 function Check([bool]$Value,[string]$Reason){if(-not $Value){throw $Reason}}
 function Reject([scriptblock]$Operation){$rejected=$false;try{& $Operation|Out-Null}catch{$rejected=$true};Check $rejected 'Unsafe update was accepted'}
 function Same-Hash([string]$Path,[string]$Expected){Check ((Get-LanPilotInstallFileHash $Path) -ceq $Expected) ('Unexpected file change: '+$Path)}
@@ -22,10 +27,15 @@ function Launch([string[]]$Arguments,[bool]$Success=$true){
 function Journal($State){[IO.File]::WriteAllText((Join-Path $data 'maintenance\program-transaction.json'),($State|ConvertTo-Json -Depth 6))}
 try {
     $start=[IO.File]::ReadAllText((Join-Path $PackagingDirectory 'Start-LanPilot.ps1'))
-    Check ($start.Contains('$Connection=''configure''')) 'Normal startup opens version chooser'
+    # Task 6: configure opens the unified app; the WinForms window is reachable
+    # only through -Connection tls (lanpilot_product_layout_workflow.ps1 runs it).
+    Check ($start.Contains("'--app'")) 'configure does not hand over to the unified app'
     $installer=[IO.File]::ReadAllText((Join-Path $PackagingDirectory 'Install-DesktopPreview.ps1'))
     Check ($installer.Contains('$Transport = ''tls''')) 'New installation defaults to legacy SSH'
-    Check ($installer.Contains('$shortcut.TargetPath = Join-Path $InstallRoot ''LanPilot.exe''')) 'Shortcut bypasses stable bootstrap'
+    Check ($installer.Contains('Set-LanPilotEntryPoints') -and $installer.Contains("GetFolderPath('Programs')")) 'Installer does not set the Start menu, desktop and Run entry points'
+    Check ($installer.Contains('Remove-LanPilotPreviewHost')) 'Installer skips the preview host cleanup'
+    # R6.1: the per-user install never elevates (only setup's opt-in step does).
+    Check (-not ($installer -match 'RunAs|--install-service')) 'Per-user installer elevates'
     $null=New-Item -ItemType Directory -Path $source
     $null=New-Item -ItemType Directory -Path (Join-Path $data 'connections'),(Join-Path $data 'identity')
     $profile=Join-Path $data 'connections\default.json';$identity=Join-Path $data 'identity\opaque-protected-identity'
@@ -63,7 +73,7 @@ if(Test-Path -LiteralPath (Join-Path $DataRoot 'maintenance\hold')){
 [IO.File]::WriteAllText((Join-Path $DataRoot 'maintenance\maintenance-launch.json'),('{"console":'+[FixtureConsole]::GetConsoleWindow().ToInt64()+'}'))
 '@)
     $result=Invoke-LanPilotProgramUpdate $source $install $data
-    Check ($result.Status -eq 'updated' -and $result.ProgramFiles -eq 13 -and -not $result.StateReplaced) 'First install failed'
+    Check ($result.Status -eq 'updated' -and $result.ProgramFiles -eq 14 -and -not $result.StateReplaced) 'First install failed'
     $viewer=Join-Path $runtime 'rwn-viewer.exe';$firstHash=Get-LanPilotInstallFileHash $viewer
     $owner=& (Get-Module ProductInstall) {
         param($program,$state)
@@ -283,9 +293,149 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     Check ((Invoke-LanPilotProgramUpdate $source $freshInstall $freshData).Status -eq 'unchanged') 'Interrupted removal did not recover known programs'
     $recovered=Get-Content -Raw -LiteralPath (Join-Path $freshData 'maintenance\program-removal.json')|ConvertFrom-Json
     Check ($recovered.phase -eq 'rolled_back') 'Interrupted removal recovery was not recorded'
-    Write-Output 'product_install_workflow=PASS first_install=1 identical_noop=1 upgrade=1 activation_rollback=1 killed_updater_normal_startup_recovery=1 damaged_candidate_recovery=1 first_install_quarantine=1 stable_bootstrap=1 runtime_lease=1 windowless_startup=1 windowless_maintenance=1 orphaned_maintenance_children=0 journal_path_guard=1 installation_owner=1 removal_serialized=1 removal_rollback=1 removal_recovery=1 default_state_preserved=1 retained_state_reinstall=1 explicit_fixture_state_removal=1 actual_install=0'
+
+    # ---- Task 6 -----------------------------------------------------------
+    $shell=New-Object -ComObject WScript.Shell
+    $testKey='HKCU:\Software\LanPilot-WorkflowTest-'+[Guid]::NewGuid().ToString('N')
+    $cleanupKeys.Add($testKey)
+    function Lnk-Count([string]$Directory,[string]$Program){
+        return @(Get-ChildItem -LiteralPath $Directory -Filter '*.lnk' -Force|Where-Object {
+            $shell.CreateShortcut($_.FullName).TargetPath -ieq (Join-Path $Program 'LanPilot.exe')}).Count
+    }
+
+    # An older installation: an earlier stable bootstrap and a runtime (and
+    # journal) without rwn-desktop-agent.exe. Its launch still passes, and a
+    # new package upgrades the bootstrap and adds the agent.
+    $legacyInstall=Join-Path $root 'legacyPrograms\LanPilot';$legacyData=Join-Path $root 'legacy state'
+    Check ((Invoke-LanPilotProgramUpdate $source $legacyInstall $legacyData).Status -eq 'updated') 'Legacy fixture install failed'
+    $legacyJournal=Join-Path $legacyData 'maintenance\program-transaction.json'
+    $state=Get-Content -Raw -LiteralPath $legacyJournal|ConvertFrom-Json
+    $state.afterHashes.PSObject.Properties.Remove('rwn-desktop-agent.exe')
+    [IO.File]::WriteAllText($legacyJournal,($state|ConvertTo-Json -Depth 6))
+    Remove-Item -LiteralPath (Join-Path $legacyInstall 'runtime\rwn-desktop-agent.exe')
+    $oldBootstrap=Join-Path $legacyInstall 'bootstrap\Start-LanPilotBootstrap.ps1'
+    [IO.File]::AppendAllText($oldBootstrap,"`r`n# an earlier stable bootstrap")
+    $marker=Join-Path $legacyInstall 'bootstrap\bootstrap-state.json'
+    $bootstrapState=Get-Content -Raw -LiteralPath $marker|ConvertFrom-Json
+    $bootstrapState.files.'Start-LanPilotBootstrap.ps1'=Get-LanPilotInstallFileHash $oldBootstrap
+    [IO.File]::WriteAllText($marker,($bootstrapState|ConvertTo-Json -Depth 4))
+    $check=Invoke-LanPilotBoundedProcess (Join-Path $legacyInstall 'LanPilot.exe') @('--check-startup','--data-root',$legacyData) 30
+    Check ($check.ExitCode -eq 0) ('A runtime without the host agent no longer starts: '+$check.ExitCode)
+    Check ((Invoke-LanPilotProgramUpdate $source $legacyInstall $legacyData).Status -eq 'updated') 'Legacy installation was not upgraded'
+    Same-Hash $oldBootstrap (Get-LanPilotInstallFileHash (Join-Path $source 'Start-LanPilotBootstrap.ps1'))
+    Check (Test-Path -LiteralPath (Join-Path $legacyInstall 'runtime\rwn-desktop-agent.exe') -PathType Leaf) 'Upgrade did not add the host agent'
+    Check (@((Get-Content -Raw -LiteralPath $legacyJournal|ConvertFrom-Json).afterHashes.PSObject.Properties.Name) -contains 'rwn-desktop-agent.exe') 'Upgrade inventory misses the host agent'
+    $check=Invoke-LanPilotBoundedProcess (Join-Path $legacyInstall 'LanPilot.exe') @('--check-startup','--data-root',$legacyData) 30
+    Check ($check.ExitCode -eq 0) ('Upgraded installation does not start: '+$check.ExitCode)
+    # A changed (not merely older) bootstrap is still refused.
+    [IO.File]::AppendAllText($oldBootstrap,'# tampered')
+    Reject {Invoke-LanPilotProgramUpdate $source $legacyInstall $legacyData}
+    Copy-Item -LiteralPath (Join-Path $source 'Start-LanPilotBootstrap.ps1') -Destination $oldBootstrap -Force
+
+    # R6.5 and the Run key: temporary folders and a temporary HKCU key, never
+    # the real desktop, Start menu or Run key.
+    $desk=Join-Path $root 'desktop';$menu=Join-Path $root 'start menu programs'
+    $null=New-Item -ItemType Directory -Path $desk,$menu
+    $runKey=$testKey+'\Run'
+    foreach($pass in 1,2){
+        Set-LanPilotEntryPoints -InstallRoot $legacyInstall -DataRoot $legacyData -DesktopDirectory $desk -StartMenuDirectory $menu -RunKey $runKey
+    }
+    Check ((Lnk-Count $menu $legacyInstall) -eq 1 -and @(Get-ChildItem -LiteralPath $menu -Force).Count -eq 1 -and
+           (Test-Path -LiteralPath (Join-Path $menu 'LanPilot.lnk'))) 'The Start menu must hold exactly one LanPilot entry'
+    Check ((Lnk-Count $desk $legacyInstall) -eq 1 -and (Test-Path -LiteralPath (Join-Path $desk 'LanPilot.lnk'))) 'Desktop shortcut missing'
+    $link=$shell.CreateShortcut((Join-Path $menu 'LanPilot.lnk'))
+    Check ($link.Arguments -ceq ('--data-root "'+$legacyData+'"') -and $link.WorkingDirectory -ieq $legacyInstall) ('Start menu entry arguments: '+$link.Arguments)
+    $run=(Get-ItemProperty -LiteralPath $runKey -Name 'LanPilot').LanPilot
+    Check ($run -ceq ('"'+(Join-Path $legacyInstall 'LanPilot.exe')+'" --tray')) ('Run value: '+$run)
+
+    # R6.3: the upgrade cleanup removes only the preview windows_host slot,
+    # through the real native command and the slot's own records.
+    $cData=Join-Path $root 'cleanup state'
+    $kept=[ordered]@{}
+    foreach($relative in @('connections\default.json','maintenance\trust-renewal.json','enrollment\enrollment.pending',
+                           'identity\enrolled-v1\mac-pairing.bin','windows-lan-client\connection.json','desktop.json')){
+        $file=Join-Path $cData $relative
+        $null=New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($file)) -Force
+        [IO.File]::WriteAllText($file,('keep:'+$relative))
+        $kept[$file]=Get-LanPilotInstallFileHash $file
+    }
+    Check ((Remove-LanPilotPreviewHost -DataRoot $cData -Viewer $nativeViewer) -ceq 'absent') 'Absent preview slot was not reported absent'
+    $slot=Join-Path $cData 'windows-lan-host'
+    $null=New-Item -ItemType Directory -Path $slot
+    $me=[Security.Principal.WindowsIdentity]::GetCurrent().User
+    $system=[Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::LocalSystemSid,$null)
+    $acl=[Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner($me);$acl.SetAccessRuleProtection($true,$false)
+    foreach($sid in @($me,$system)){
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    }
+    Set-Acl -LiteralPath $slot -AclObject $acl
+    [IO.File]::WriteAllText((Join-Path $slot 'host.json'),'{"preview":"windows_host"}')
+    $outside=Join-Path $root 'outside the slot'
+    $null=New-Item -ItemType Directory -Path $outside
+    [IO.File]::WriteAllText((Join-Path $outside 'preserve'),'keep')
+    $junction=Join-Path $slot 'linked'
+    $null=New-Item -ItemType Junction -Path $junction -Target $outside
+    try {Reject {Remove-LanPilotPreviewHost -DataRoot $cData -Viewer $nativeViewer}}
+    finally {[IO.Directory]::Delete($junction)}
+    Check ([IO.File]::ReadAllText((Join-Path $outside 'preserve')) -eq 'keep' -and (Test-Path -LiteralPath $slot)) 'A linked preview slot was followed'
+    $removed=Remove-LanPilotPreviewHost -DataRoot $cData -Viewer $nativeViewer
+    Check ($removed -ceq 'removed' -and -not (Test-Path -LiteralPath $slot)) ('Preview slot not removed: '+$removed)
+    foreach($entry in $kept.GetEnumerator()){Same-Hash $entry.Key $entry.Value}
+    Check ((Remove-LanPilotPreviewHost -DataRoot $cData -Viewer $nativeViewer) -ceq 'absent') 'Second cleanup was not a no-op'
+
+    # R6.4: uninstall removes the service (one elevated --uninstall-service of
+    # the hash-verified, pinned runtime agent, only when the service exists),
+    # the shortcuts, the Run value and the Apps entry; it keeps user data.
+    $registration=$testKey+'\Uninstall\LanPilot'
+    $null=New-Item -Path $registration -Force
+    $null=New-ItemProperty -Path $registration -Name 'InstallLocation' -Value $legacyInstall -PropertyType String -Force
+    $locations=@{Desktop=$desk;StartMenu=$menu;RunKey=$runKey;Registration=$registration;
+                 TaskName=('LanPilot-WorkflowTest-'+[Guid]::NewGuid().ToString('N'))}
+    $agent=Join-Path $legacyInstall 'runtime\rwn-desktop-agent.exe'
+    $elevations=[Collections.Generic.List[string]]::new()
+    $accept={param($Program,$Arguments)
+        $elevations.Add($Arguments)
+        Check ($Program -ieq $agent) ('Elevated another program: '+$Program)
+        $pinned=$false
+        try {[IO.File]::Open($Program,'Open','ReadWrite','ReadWrite').Dispose()} catch {$pinned=$true}
+        Check $pinned 'The agent was not pinned while elevated'
+        return 0}
+    $legacyProfile=Join-Path $legacyData 'connections\default.json'
+    $null=New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($legacyProfile)) -Force
+    [IO.File]::WriteAllText($legacyProfile,'{"paired":"keep"}');$legacyProfileHash=Get-LanPilotInstallFileHash $legacyProfile
+    # Declined administrator prompt: nothing is removed.
+    Reject {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate {
+        param($Program,$Arguments) $elevations.Add($Arguments);throw [ComponentModel.Win32Exception]::new(1223)}}
+    Check ($elevations.Count -eq 1 -and (Test-Path -LiteralPath $legacyInstall) -and (Lnk-Count $menu $legacyInstall) -eq 1) 'Declined service removal removed the installation'
+    # A changed agent is never elevated.
+    $agentBytes=[IO.File]::ReadAllBytes($agent)
+    [IO.File]::WriteAllText($agent,'tampered agent')
+    Reject {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept}
+    Check ($elevations.Count -eq 1) 'A changed agent was elevated'
+    [IO.File]::WriteAllBytes($agent,$agentBytes)
+    $elevations.Clear()
+    $result=Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept
+    Check ($elevations.Count -eq 1 -and $elevations[0] -ceq '--uninstall-service') ('Service removal elevations: '+($elevations -join ','))
+    Check ($result.Status -eq 'removed' -and -not $result.ConfigurationRemoved -and -not (Test-Path -LiteralPath $legacyInstall)) 'Uninstall left the programs'
+    Check (-not (Test-Path -LiteralPath (Join-Path $menu 'LanPilot.lnk')) -and -not (Test-Path -LiteralPath (Join-Path $desk 'LanPilot.lnk'))) 'Uninstall left a shortcut'
+    Check (-not (@((Get-Item -LiteralPath $runKey).GetValueNames()) -contains 'LanPilot')) 'Uninstall left the Run value'
+    Check (-not (Test-Path -LiteralPath $registration)) 'Uninstall left the Apps entry'
+    Same-Hash $legacyProfile $legacyProfileHash
+    # No service: no administrator prompt at all; the remove-data option removes user data.
+    Check ((Invoke-LanPilotProgramUpdate $source $legacyInstall $legacyData).Status -eq 'updated') 'Reinstall failed'
+    Set-LanPilotEntryPoints -InstallRoot $legacyInstall -DataRoot $legacyData -DesktopDirectory $desk -StartMenuDirectory $menu -RunKey $runKey
+    $elevations.Clear()
+    $result=Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$false} -Elevate $accept -RemoveConfiguration
+    Check ($elevations.Count -eq 0 -and $result.ConfigurationRemoved -and -not (Test-Path -LiteralPath $legacyData)) 'Uninstall without a service elevated or kept requested data'
+    Check ((Lnk-Count $menu $legacyInstall) -eq 0 -and (Lnk-Count $desk $legacyInstall) -eq 0) 'Uninstall without a service left a shortcut'
+    Write-Output 'product_install_workflow=PASS first_install=1 identical_noop=1 upgrade=1 activation_rollback=1 killed_updater_normal_startup_recovery=1 damaged_candidate_recovery=1 first_install_quarantine=1 stable_bootstrap=1 runtime_lease=1 windowless_startup=1 windowless_maintenance=1 orphaned_maintenance_children=0 journal_path_guard=1 installation_owner=1 removal_serialized=1 removal_rollback=1 removal_recovery=1 default_state_preserved=1 retained_state_reinstall=1 explicit_fixture_state_removal=1 legacy_upgrade=1 one_start_menu_entry=1 run_key=1 preview_host_cleanup=1 uninstall_service=1 actual_install=0'
 } finally {
     if($child){if(-not $child.HasExited){$child.Kill();$child.WaitForExit()};$child.Dispose()}
+    foreach($key in $cleanupKeys){
+        # Only the temporary test key this run created under HKCU:\Software.
+        if($key -match '^HKCU:\\Software\\LanPilot-WorkflowTest-[0-9a-f]{32}$' -and (Test-Path -LiteralPath $key)){Remove-Item -LiteralPath $key -Recurse -Force}
+    }
     $resolved=[IO.Path]::GetFullPath($root)
     if(-not $resolved.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($resolved) -notmatch '^lanpilot-install-[0-9a-f]{32}$'){throw 'Refusing unexpected fixture cleanup target.'}
     if(Test-Path -LiteralPath $resolved){Remove-Item -LiteralPath $resolved -Recurse -Force}

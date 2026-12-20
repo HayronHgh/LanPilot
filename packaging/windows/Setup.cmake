@@ -33,14 +33,17 @@ add_custom_command(OUTPUT "${_setup_dir}/payload.rc"
     -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows"
     -Destination "${_setup_dir}"
     -Viewer "${_setup_viewer}" -Launcher "$<TARGET_FILE:LanPilot>"
-    -Maintenance "$<TARGET_FILE:rwn-maintenance-launcher>"
+    -Maintenance "$<TARGET_FILE:rwn-maintenance-launcher>" -Agent "$<TARGET_FILE:rwn-desktop-agent>"
     -License "${PROJECT_SOURCE_DIR}/LICENSE" -ProductVersion "${PROJECT_VERSION}" ${_setup_personal_args}
-  DEPENDS rwn-viewer LanPilot rwn-maintenance-launcher ${_setup_scripts} "${_setup_viewer}"
+  DEPENDS rwn-viewer LanPilot rwn-maintenance-launcher rwn-desktop-agent ${_setup_scripts} "${_setup_viewer}"
     "${PROJECT_SOURCE_DIR}/LICENSE"
   VERBATIM)
 add_executable(LanPilot-Setup WIN32
-  "${PROJECT_SOURCE_DIR}/viewer/setup.cpp" "${_setup_dir}/payload.rc")
-target_link_libraries(LanPilot-Setup PRIVATE rwn_project_options user32 gdi32 shell32 ole32 uuid comctl32 advapi32)
+  "${PROJECT_SOURCE_DIR}/viewer/setup.cpp" "${PROJECT_SOURCE_DIR}/viewer/installed_runtime.cpp"
+  "${PROJECT_SOURCE_DIR}/viewer/ui/ui_kit.cpp" "${PROJECT_SOURCE_DIR}/viewer/ui/theme.cpp" "${_setup_dir}/payload.rc")
+# Task 6: the UI kit and the shared verified-elevation helper (system libraries only).
+target_include_directories(LanPilot-Setup PRIVATE "${PROJECT_SOURCE_DIR}/viewer")
+target_link_libraries(LanPilot-Setup PRIVATE rwn_project_options user32 gdi32 shell32 ole32 oleaut32 uuid comctl32 advapi32 bcrypt)
 target_compile_definitions(LanPilot-Setup PRIVATE LANPILOT_SETUP_VERSION=L"${PROJECT_VERSION}")
 if(NOT LANPILOT_SETUP_EXISTING_VIEWER STREQUAL "")
   target_compile_definitions(LanPilot-Setup PRIVATE LANPILOT_PERSONAL_SETUP=1)

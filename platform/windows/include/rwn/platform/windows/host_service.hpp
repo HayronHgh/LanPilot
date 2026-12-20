@@ -151,10 +151,12 @@ struct HostServiceNames {
 // LanPilotHostTest: rules "LanPilot Host Test 45443/45444", source LanPilotTest.
 [[nodiscard]] HostServiceNames test_service_names();
 [[nodiscard]] std::optional<HostServiceNames> service_names_for_argument(std::wstring_view argument);
-// `after_step` (the elevated probe) runs after "program_files",
+// `after_step` (the elevated probe) runs after "stopped", "program_files",
 // "event_source", "service", "sas" and "firewall"; a throw from it fails the
-// install there, which then rolls back. The service refuses to run (event
-// 130, exit 4) when its image folder is not protected.
+// install there, which then rolls back. A service that ran before the install
+// is started again after a failed one (Plan 2 Task 6), or the error says it
+// could not be. The service refuses to run (event 130, exit 4) when its image
+// folder is not protected.
 void install_host_service(const std::filesystem::path& agent_exe, const HostServiceNames& names,
                           const std::function<void(std::string_view step)>& after_step = {});
 void uninstall_host_service(const HostServiceNames& names);

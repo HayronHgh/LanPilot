@@ -443,6 +443,31 @@ void stop_service(const SC_HANDLE manager, const detail::HostServiceNames& names
         throw std::runtime_error("the service did not stop within 30 s");
 }
 
+// Whether the installation's service exists and runs (or is starting).
+bool service_running(const SC_HANDLE manager, const detail::HostServiceNames& names) {
+    const ServiceHandle service(OpenServiceW(manager, names.service.c_str(), SERVICE_QUERY_STATUS));
+    if (!service.value) return false;
+    SERVICE_STATUS_PROCESS status{};
+    DWORD needed{};
+    if (!QueryServiceStatusEx(service.value, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&status), sizeof(status),
+                              &needed))
+        return false;
+    return status.dwCurrentState == SERVICE_RUNNING || status.dwCurrentState == SERVICE_START_PENDING;
+}
+
+// Starts the installation's existing service again and waits (30 s) for it
+// to run. False when it does not exist, refuses to start or does not run.
+bool start_existing_service(const SC_HANDLE manager, const detail::HostServiceNames& names) noexcept {
+    try {
+        const ServiceHandle service(OpenServiceW(manager, names.service.c_str(), SERVICE_START | SERVICE_QUERY_STATUS));
+        if (!service.value) return false;
+        if (!StartServiceW(service.value, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) return false;
+        return wait_for_state(service.value, SERVICE_RUNNING, std::chrono::seconds{30});
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 // Undoes, newest first, what an install created, unless it completed.
 class Rollback {
 public:
@@ -1115,65 +1140,81 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
         throw std::invalid_argument("agent executable must be rwn-desktop-agent.exe");
     const ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE));
     if (!manager.value) fail("service control manager (run as administrator)");
-    Rollback rollback;
 
-    // Data: kept on uninstall and never rolled back.
-    const auto root = service_data_root(names);
-    static_cast<void>(host_device_id_in_root(names, root));
+    // Plan 2 Task 6: a reinstall over a running service (an upgrade or a
+    // repair) stops it first. If the install then fails, the rollback runs
+    // and the previous service is started again; a failure to restart it is
+    // named in the error, so the service is never left stopped silently.
+    const bool was_running = service_running(manager.value, names);
+    try {
+        Rollback rollback;
 
-    // I2: LocalSystem runs only a protected copy, in
-    // %ProgramFiles%\LanPilot\<program_directory>, never the installer's
-    // own folder (user-writable for a per-user install). A running copy is
-    // stopped first so that its files can be replaced.
-    stop_service(manager.value, names);
-    const auto program = host_program_directory(names.program_directory);
-    if (install_program_files(agent_exe, program)) rollback.add([program] { remove_program_files(program); });
-    step("program_files");
+        // Data: kept on uninstall and never rolled back.
+        const auto root = service_data_root(names);
+        static_cast<void>(host_device_id_in_root(names, root));
 
-    register_event_source(names, [&] { rollback.add([names] { unregister_event_source(names); }); });
-    step("event_source");
+        // I2: LocalSystem runs only a protected copy, in
+        // %ProgramFiles%\LanPilot\<program_directory>, never the installer's
+        // own folder (user-writable for a per-user install). A running copy is
+        // stopped first so that its files can be replaced.
+        stop_service(manager.value, names);
+        step("stopped");
+        const auto program = host_program_directory(names.program_directory);
+        if (install_program_files(agent_exe, program)) rollback.add([program] { remove_program_files(program); });
+        step("program_files");
 
-    const auto command = service_command_line(program / agent_exe.filename(), names);
-    ServiceHandle service(OpenServiceW(manager.value, names.service.c_str(), SERVICE_ALL_ACCESS));
-    if (service.value) {
-        if (!ChangeServiceConfigW(service.value, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                                  command.c_str(), nullptr, nullptr, nullptr, L"LocalSystem", nullptr,
-                                  names.display.c_str()))
-            fail("service update");
-    } else {
-        if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST) fail("service lookup");
-        service.value = CreateServiceW(manager.value, names.service.c_str(), names.display.c_str(),
-                                       SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
-                                       SERVICE_ERROR_NORMAL, command.c_str(), nullptr, nullptr, nullptr, nullptr,
-                                       nullptr);
-        if (!service.value) fail("service creation");
-        rollback.add([names] { delete_service(names); });
+        register_event_source(names, [&] { rollback.add([names] { unregister_event_source(names); }); });
+        step("event_source");
+
+        const auto command = service_command_line(program / agent_exe.filename(), names);
+        ServiceHandle service(OpenServiceW(manager.value, names.service.c_str(), SERVICE_ALL_ACCESS));
+        if (service.value) {
+            if (!ChangeServiceConfigW(service.value, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                                      SERVICE_ERROR_NORMAL, command.c_str(), nullptr, nullptr, nullptr, L"LocalSystem",
+                                      nullptr, names.display.c_str()))
+                fail("service update");
+        } else {
+            if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST) fail("service lookup");
+            service.value = CreateServiceW(manager.value, names.service.c_str(), names.display.c_str(),
+                                           SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                                           SERVICE_ERROR_NORMAL, command.c_str(), nullptr, nullptr, nullptr, nullptr,
+                                           nullptr);
+            if (!service.value) fail("service creation");
+            rollback.add([names] { delete_service(names); });
+        }
+        configure_service(service.value);
+        step("service");
+
+        if (enable_software_sas(names)) rollback.add([names] { restore_software_sas(names); });
+        step("sas");
+
+        {
+            ComScope com;
+            const Firewall firewall;
+            const bool had_rule = firewall.exists(names.firewall_rule);
+            const bool had_tailscale = firewall.exists(names.firewall_tailscale_rule);
+            rollback.add([names, had_rule, had_tailscale] {
+                ComScope undo_com;
+                const Firewall undo;
+                if (!had_rule) undo.remove(names.firewall_rule);
+                if (!had_tailscale) undo.remove(names.firewall_tailscale_rule);
+            });
+            firewall.add(names.firewall_rule, std::nullopt);
+            refresh_tailscale_rule(firewall, names);
+        }
+        step("firewall");
+
+        if (!StartServiceW(service.value, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+            fail("service start");
+        rollback.commit();
+    } catch (const std::exception& failure) {
+        // The rollback above has run (its scope ended).
+        if (was_running && !start_existing_service(manager.value, names))
+            throw std::runtime_error(std::string(failure.what()) +
+                                     "; the previous LanPilotHost service could not be started again: start it "
+                                     "in Services or install again");
+        throw;
     }
-    configure_service(service.value);
-    step("service");
-
-    if (enable_software_sas(names)) rollback.add([names] { restore_software_sas(names); });
-    step("sas");
-
-    {
-        ComScope com;
-        const Firewall firewall;
-        const bool had_rule = firewall.exists(names.firewall_rule);
-        const bool had_tailscale = firewall.exists(names.firewall_tailscale_rule);
-        rollback.add([names, had_rule, had_tailscale] {
-            ComScope undo_com;
-            const Firewall undo;
-            if (!had_rule) undo.remove(names.firewall_rule);
-            if (!had_tailscale) undo.remove(names.firewall_tailscale_rule);
-        });
-        firewall.add(names.firewall_rule, std::nullopt);
-        refresh_tailscale_rule(firewall, names);
-    }
-    step("firewall");
-
-    if (!StartServiceW(service.value, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
-        fail("service start");
-    rollback.commit();
 }
 
 void uninstall_host_service(const HostServiceNames& names) {

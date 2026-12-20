@@ -74,18 +74,12 @@ $update=Invoke-LanPilotProgramUpdate -SourceDirectory $PSScriptRoot -InstallRoot
             $configPath, $configJson, (New-Object Text.UTF8Encoding($false)))
     }
 
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($shortcutPath)
-    $shortcut.TargetPath = Join-Path $InstallRoot 'LanPilot.exe'
-    $shortcut.Arguments = if($Transport -eq 'ssh'){'--connection ssh'}else{''}
-    $defaultData=[IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'LanPilot'))
-    if(-not $ConfigRoot.Equals($defaultData,[StringComparison]::OrdinalIgnoreCase)){
-        $shortcut.Arguments=('--data-root "'+$ConfigRoot.TrimEnd([char[]]@('\','/'))+'" '+$shortcut.Arguments).TrimEnd()
-    }
-    $shortcut.WorkingDirectory = $InstallRoot
-    $shortcut.Description = 'Connect to a paired computer with LanPilot'
-    $shortcut.IconLocation = Join-Path $InstallRoot 'LanPilot.exe'
-    $shortcut.Save()
+    # One entry point: the desktop shortcut and the single Start menu entry
+    # open LanPilot.exe; sign-in starts it in the tray (HKCU Run only).
+    Set-LanPilotEntryPoints -InstallRoot $InstallRoot -DataRoot $ConfigRoot -Connection $Transport `
+        -DesktopDirectory ([Environment]::GetFolderPath('DesktopDirectory')) `
+        -StartMenuDirectory ([Environment]::GetFolderPath('Programs')) `
+        -RunKey 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
     # One per-user Apps entry. Updating replaces these values, not the user's state.
     $registration='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LanPilot'
@@ -100,11 +94,21 @@ $update=Invoke-LanPilotProgramUpdate -SourceDirectory $PSScriptRoot -InstallRoot
     $null=& (Join-Path $activeRoot 'Register-LanPilotMaintenance.ps1') -DataRoot $ConfigRoot
 }
 
+# R6.3: an upgrade from a preview build retires that build's windows_host
+# settings slot (only what its own records name). Mac pairings, connections
+# and trust renewal stay. Not fatal: on failure the slot is left in place.
+try {
+    $retired = Remove-LanPilotPreviewHost -DataRoot $ConfigRoot -Viewer (Join-Path $InstallRoot 'runtime\rwn-viewer.exe')
+    if ($retired -ceq 'removed') { Write-Host 'Preview host settings of this computer were removed.' }
+} catch {
+    Write-Warning 'Preview host settings could not be removed; they were left in place.'
+}
+
 Write-Host "Installed: $InstallRoot"
 Write-Host "Program transaction: $($update.Status); identity/settings replacement: false"
 Write-Host "Configuration: $configPath"
 Write-Host "Shortcut: $shortcutPath"
-Write-Host 'Only LanPilot.lnk is placed on the desktop. Settings, identity metadata, logs and maintenance state remain under LocalAppData\LanPilot.'
+Write-Host 'LanPilot.lnk is placed on the desktop and as the only Start menu entry; LanPilot starts in the tray at sign-in. Settings, identity metadata, logs and maintenance state remain under LocalAppData\LanPilot.'
 Write-Host 'The default mode is h264 until Hybrid promotion evidence passes.'
 if ($Transport -eq 'tls') {
     Write-Host 'TLS mode selected. Existing paired identities and profiles are retained and loaded by the unified launcher.'

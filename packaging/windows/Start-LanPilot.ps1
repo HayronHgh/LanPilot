@@ -62,30 +62,56 @@ try {
         Write-Output "lanpilot_product_layout=PASS status=$($layout.Status) profile=$($layout.Profile) desktop_artifacts=0"
         return
     }
+    if($Connection -eq 'configure' -and -not $CheckLayout){
+        # Plan 2 Task 6: configure opens the unified app (one entry point).
+        # The WinForms connection window and its Diagnostics are reachable
+        # only through -Connection tls, which the app's Mac row uses.
+        $arguments='--app'
+        $default=[IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'LanPilot'))
+        $root=$DataRoot.TrimEnd([char[]]@('\','/'))
+        if(-not $root.Equals($default.TrimEnd([char[]]@('\','/')),[StringComparison]::OrdinalIgnoreCase)){
+            if($root.Contains('"')){throw 'LanPilot data root must be an absolute local path.'}
+            $arguments+=' --data-root "'+$root+'"'
+        }
+        $start=[Diagnostics.ProcessStartInfo]::new((Join-Path $PSScriptRoot 'rwn-viewer.exe'))
+        $start.UseShellExecute=$false;$start.Arguments=$arguments;$start.WorkingDirectory=$PSScriptRoot
+        $app=[Diagnostics.Process]::Start($start)
+        if($app){$app.Dispose()}
+        return
+    }
     Add-Type -AssemblyName System.Windows.Forms
     [Windows.Forms.Application]::EnableVisualStyles()
-    if($CheckLayout){$Connection='configure'}
-    if($Connection -eq 'ssh') {
+    if($Connection -eq 'ssh' -and -not $CheckLayout) {
         & (Join-Path $PSScriptRoot 'Start-DesktopPreview.ps1') -ConfigPath (Join-Path $DataRoot 'desktop.json')
     } else {
-        $immediate=$Connection -eq 'tls'
+        $immediate=$Connection -eq 'tls' -and -not $CheckLayout
         $tlsProfilePath=$layout.Profile
         if(-not (Test-Path -LiteralPath $tlsProfilePath -PathType Leaf)){$immediate=$false}
         $renewalProfile=Join-Path $DataRoot 'maintenance\trust-renewal.json'
         $macMaintenanceRoot=''
+        $renewalFailed=$false
         if(Test-Path -LiteralPath $renewalProfile -PathType Leaf){
             if($immediate){
                 $maintenanceScript=Join-Path $PSScriptRoot 'Invoke-LanPilotTrustMaintenance.ps1'
                 if(-not (Test-Path -LiteralPath $maintenanceScript -PathType Leaf)){
                     throw 'Trust maintenance component is missing. Reinstall the verified LanPilot package.'
                 }
-                $null=& $maintenanceScript -DataRoot $DataRoot -RequireReady
-            }else{$macMaintenanceRoot=$DataRoot}
+                try {$null=& $maintenanceScript -DataRoot $DataRoot -RequireReady}
+                catch {
+                    # A failed renewal opens the connection window with its
+                    # Diagnostics instead of connecting; the exit code still
+                    # tells the app's Mac row the connect did not happen.
+                    $immediate=$false;$renewalFailed=$true
+                }
+            }
+            if(-not $immediate){$macMaintenanceRoot=$DataRoot}
         }
         & (Join-Path $PSScriptRoot 'Start-LanPilotTls.ps1') -ConfigPath $tlsProfilePath -ViewerPath (Join-Path $PSScriptRoot 'rwn-viewer.exe') -ConnectImmediately:$immediate -CheckLayout:$CheckLayout -MacMaintenanceRoot $macMaintenanceRoot
+        if($renewalFailed){exit 1}
     }
 } catch {
     if($MigrateOnly){throw}
+    Add-Type -AssemblyName System.Windows.Forms
     [Windows.Forms.MessageBox]::Show($_.Exception.Message,'LanPilot - Connection failed',
         [Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Error) | Out-Null
     exit 1

@@ -72,21 +72,19 @@ struct HostPanelLayout {
 };
 HostPanelLayout layout_host_panel(rwn::ui::Scale scale, int width);
 
-// ---- the elevated install (R4.4) ---------------------------------------------
+// ---- the elevated install (R4.4, Task 6 ruling 1) ------------------------------
 
 // <install>\runtime\rwn-desktop-agent.exe beside this executable when it
-// runs as <install>\runtime\rwn-viewer.exe (no link on the way); nullopt
-// otherwise. Never any other program.
+// runs as <install>\runtime\rwn-viewer.exe of an installed (per-user)
+// LanPilot (installed_runtime.hpp: install_root_of, no link on the way);
+// nullopt otherwise (a development build). Never any other program.
 std::optional<std::filesystem::path> installed_agent();
-// ShellExecuteExW(runas) on installed_agent() --install-service, once, and
-// its exit code: declined when the UAC prompt was refused.
-InstallResult launch_service_install(HWND owner, const std::atomic_bool& cancelled);
-// The started install's end: installed for exit code 0; failed for any other
-// code, an unreadable code, or no end within `limit` (the worker is freed and
-// the switch can be used again).
-inline constexpr std::chrono::minutes install_wait_limit{3};
-InstallResult wait_for_install(HANDLE process, const std::atomic_bool& cancelled,
-                               std::chrono::milliseconds limit = install_wait_limit);
+// run_verified_agent(<install>, data root, "--install-service"): the
+// installed agent, pinned and hash-verified against the runtime inventory of
+// `data_root` (empty: %LOCALAPPDATA%\LanPilot), elevated once; unavailable
+// (nothing elevated) for a development build or an unverified agent.
+InstallResult launch_service_install(HWND owner, const std::atomic_bool& cancelled,
+                                     const std::wstring& data_root = {});
 
 // GetComputerNameExW(ComputerNameDnsHostname).
 std::wstring this_computer_name();
@@ -102,6 +100,7 @@ public:
         // missing, without touching the SCM or the pipe).
         std::optional<HostAdminTransport> transport;
         ServiceInstaller install;  // default launch_service_install (a probe: unavailable)
+        std::wstring data_root;    // the app's settings root (empty: the default) for the install check
         std::function<std::vector<LocalAddress>()> addresses;  // default local_lan_addresses
         std::function<std::wstring()> computer_name;           // default this_computer_name
         std::function<bool()> active;   // the tab shows (the timer re-reads only then)
@@ -133,7 +132,7 @@ public:
 
     // Actions (the controls call these; probes too). Each change is one
     // management command followed by a fresh list().
-    void toggle_hosting();  // missing: the elevated install; on/off: hosting 0|1
+    void toggle_hosting();  // missing, stopped: the elevated install (repair); on/off: hosting 0|1
     void retry();
     void toggle_audio();
     void toggle_device(std::size_t device, Field field);
