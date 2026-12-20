@@ -60,6 +60,10 @@ public:
     // advancing the visual generation or re-decoding an obsolete video frame.
     [[nodiscard]] bool present_framebuffer(HWND window);
     void begin_framebuffer_update();
+    // An update that starts from the last exact frame (snapshot or RAW_RECT
+    // commit) rather than from what is shown; throws when none is kept.
+    void begin_framebuffer_restore();
+    [[nodiscard]] bool has_retained_exact() const noexcept;
     void patch_bgra(
         std::uint32_t x, std::uint32_t y,
         std::uint32_t width, std::uint32_t height,

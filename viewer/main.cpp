@@ -647,6 +647,8 @@ struct ViewerState {
     bool user_closed{};
     // Windows LAN host only; a Mac host never sends session_end.
     bool windows_host{};
+    // A Windows host's H.264 offer, read with the admission (frame reader answers).
+    std::optional<rwn::desktop::VisualCapabilityOffer> windows_visual_offer;
     // A Windows host chosen by selector: closing the window on purpose sends
     // session_close, so the host ends the session instead of keeping a grace.
     bool send_session_close{};
@@ -1449,6 +1451,10 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                             throw std::runtime_error(
                                 "raw rectangle canonical precondition failed");
                         }
+                        // After video: patch the exact frame kept from before it.
+                        if (state.canonical_framebuffer.restoring_retained_exact()) {
+                            state.renderer->begin_framebuffer_restore();
+                        }
                         const auto patch_started_at_us = steady_timestamp_us();
                         for (const auto& rectangle :
                              snapshot_command->rectangles) {
@@ -1820,15 +1826,50 @@ void frame_reader_loop(
     ViewerState& state,
     const bool visual_protocol,
     const bool raw_rect_experimental,
-    const bool exact_only) {
+    const bool exact_only_requested) {
     try {
         std::unique_ptr<
             rwn::platform::windows::WindowsMediaFoundationH264Decoder> decoder;
+        bool exact_only = exact_only_requested;
+        // After video, RAW_RECT may restore the exact frame kept from before
+        // it (a Windows host that negotiated exact_restore).
+        bool exact_restore = false;
         if (!exact_only) {
             decoder = std::make_unique<
                 rwn::platform::windows::WindowsMediaFoundationH264Decoder>(
                     state.renderer->native_device());
-        } else {
+        } else if (const auto offer = state.windows_host
+                       ? state.windows_visual_offer : std::nullopt) {
+            // A Windows host offered H.264 with exact refresh: take it when
+            // the decoder starts, and answer either way so that the host
+            // knows. Without an answer it keeps sending exact pixels.
+            std::uint32_t wanted{};
+            if (raw_rect_experimental && !state.verify_exact_pixels) {
+                try {
+                    decoder = std::make_unique<
+                        rwn::platform::windows::WindowsMediaFoundationH264Decoder>(
+                            state.renderer->native_device());
+                    wanted = rwn::desktop::visual_capability_h264 |
+                             rwn::desktop::visual_capability_exact_restore;
+                } catch (const std::exception& error) {
+                    std::cerr << "LanPilot: H.264 decoder unavailable, exact pixels only: "
+                              << error.what() << '\n';
+                }
+            }
+            const auto answer =
+                rwn::desktop::negotiate_visual_capabilities(offer, wanted);
+            if ((answer & rwn::desktop::visual_capability_h264) == 0) decoder.reset();
+            exact_only = decoder == nullptr;
+            exact_restore = (answer & rwn::desktop::visual_capability_exact_restore) != 0;
+            state.enqueue_control({
+                .type = rwn::desktop::ReverseControlType::visual_capabilities,
+                .payload = rwn::desktop::encode_visual_capabilities(answer),
+                .occurred_at_us = steady_timestamp_us(),
+            }, false);
+            std::cerr << "LanPilot Windows picture: "
+                      << (exact_only ? "exact pixels" : "H.264 with exact refresh") << '\n';
+        }
+        if (exact_only) {
             state.set_status(
                 L"Exact-only: Media Foundation decoder not started");
         }
@@ -1874,7 +1915,9 @@ void frame_reader_loop(
         std::optional<IncomingSnapshot> incoming_snapshot;
         std::optional<IncomingRect> incoming_rect;
         std::uint64_t pixel_representation_epoch{};
-        std::uint64_t pixel_frame_id{};
+        // The last exact frame (snapshot or RAW_RECT commit): what RAW_RECT
+        // builds on, also after video when exact_restore keeps it.
+        std::uint64_t exact_frame_id{};
         rwn::core::Sha256Digest pixel_canonical_digest{};
         bool pixel_canonical_digest_valid{};
         std::optional<rwn::desktop::VisualRepresentation>
@@ -2069,7 +2112,7 @@ void frame_reader_loop(
                             .rectangles = {},
                         };
                     }
-                    if (incoming_rect->base_frame_id != pixel_frame_id ||
+                    if (incoming_rect->base_frame_id != exact_frame_id ||
                         !incoming_rect->guard.accept(header, rectangle)) {
                         poison_raw_rect_transaction(
                             header.representation_epoch,
@@ -2218,7 +2261,7 @@ void frame_reader_loop(
                             header.representation_epoch;
                         pixel_representation =
                             rwn::desktop::VisualRepresentation::rect;
-                        pixel_frame_id = header.frame_id;
+                        exact_frame_id = header.frame_id;
                         pixel_canonical_digest = digest;
                         reset_epoch.reset();
                         incoming_rect.reset();
@@ -2254,7 +2297,7 @@ void frame_reader_loop(
                     pixel_representation_epoch = header.representation_epoch;
                     pixel_representation =
                         rwn::desktop::VisualRepresentation::snapshot;
-                    pixel_frame_id = header.frame_id;
+                    exact_frame_id = header.frame_id;
                     pixel_canonical_digest = digest;
                     pixel_canonical_digest_valid = true;
                     state.video_liveness_enabled.store(
@@ -2309,8 +2352,9 @@ void frame_reader_loop(
                     pixel_representation =
                         rwn::desktop::VisualRepresentation::video;
                     pixel_representation_epoch = header.representation_epoch;
-                    pixel_canonical_digest_valid = false;
-                    pixel_frame_id = header.frame_id;
+                    // The exact frame survives video only for exact_restore.
+                    pixel_canonical_digest_valid =
+                        pixel_canonical_digest_valid && exact_restore;
                     reset_epoch.reset();
                     state.video_liveness_enabled.store(
                         true, std::memory_order_release);
@@ -3479,13 +3523,15 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                             options.tls_options,options.tls_endpoint,stop,
                             options.windows_lan?Slot::windows_client:Slot::mac_client);
                     }
-                    return std::make_unique<rwn::viewer::TlsPreviewConnection>(options.tls_options,options.tls_endpoint,options.interactive);
+                    return std::make_unique<rwn::viewer::TlsPreviewConnection>(options.tls_options,options.tls_endpoint,options.interactive,
+                        nullptr,options.windows_lan);
                 });
             if(!rwn::viewer::wait_for_connection(window,startup,[&]{return !state.stopping && !state.retry_forbidden;})){
                 if(state.retry_forbidden && !state.user_closed)throw std::runtime_error("Viewer initialization failed while connecting. No connection was activated.");
                 return options.probe_seconds?3:0;
             }
             state.tls=startup.take();
+            state.windows_visual_offer=state.tls->visual_offer();
             if(options.probe_seconds==0 && created){ShowWindow(window,show_command);UpdateWindow(window);}
             state.connection_usable=true;
             connected_at=rwn::desktop::SessionReconnectPolicy::Clock::now();

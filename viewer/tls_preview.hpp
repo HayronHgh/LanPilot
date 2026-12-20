@@ -21,6 +21,7 @@ class TlsPreviewConnection {
     std::array<std::unique_ptr<transport::TlsStreamIo>,3> io_;
     std::jthread audio_worker_;
     bool clipboard_allowed_{};
+    std::optional<desktop::VisualCapabilityOffer> visual_offer_;
 public:
     static std::string ascii(std::wstring_view value) {
         std::string result;
@@ -43,7 +44,7 @@ public:
     }
     TlsPreviewConnection(const platform::windows::SchannelFallbackClientOptions& options,
                          const transport::TransportEndpoint& endpoint, bool request_input = false,
-                         bool* verified = nullptr) {
+                         bool* verified = nullptr, bool accept_visual_offer = false) {
         using namespace std::chrono_literals;
         auto check_stop=[&]{if(options.establishment_stop.stop_requested())throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,"TLS admission cancelled");};
         check_stop();channels_[0]=platform::windows::connect_dedicated_tls_channel(options,endpoint);
@@ -85,6 +86,13 @@ public:
         io_[1]->read_exact(admission,10s);
         const auto admitted = transport::decode_channel_admission(admission);
         transport::validate_channel_admission(admitted, issued, request_input);
+        // A Windows host that can stream H.264 offers it in the admission's
+        // TLS record, right after it. A host that does not leaves nothing.
+        if (accept_visual_offer && io_[1]->buffered_bytes() >= desktop::visual_capability_offer_bytes) {
+            std::array<std::byte, desktop::visual_capability_offer_bytes> offer{};
+            io_[1]->read_exact(offer, 1s);
+            visual_offer_ = desktop::decode_visual_capability_offer(offer);
+        }
         clipboard_allowed_ = request_input && admitted.grants.text_clipboard;
         if (admitted.grants.system_audio) {
             try {
@@ -135,6 +143,8 @@ public:
         }
     }
     bool clipboard_allowed()const noexcept{return clipboard_allowed_;}
+    // The host's visual offer, when it made one (only read when asked for).
+    std::optional<desktop::VisualCapabilityOffer> visual_offer()const noexcept{return visual_offer_;}
     std::optional<desktop::TextClipboardMessage> read_clipboard(){
         if(!clipboard_allowed_)throw std::logic_error("clipboard is not granted");
         if(!io_[1]->wait_message_start(std::chrono::milliseconds(500)))return {};
@@ -207,7 +217,8 @@ RoutedConnection connect_paired_windows_host(const platform::windows::SchannelFa
             active.pairing_tag = pinned.pairing_tag;
             active.establishment_stop = pinned.establishment_stop;
             active.connect_timeout = std::min(pinned.connect_timeout, route_connect_timeout);
-            return {std::make_unique<TlsPreviewConnection>(active, route, request_input, &verified), address};
+            // Every paired Windows host may offer H.264.
+            return {std::make_unique<TlsPreviewConnection>(active, route, request_input, &verified, true), address};
         });
 }
 }

@@ -248,6 +248,26 @@ public:
         framebuffer_update_active_ = true;
     }
 
+    // Starts an update from the last exact frame instead of what is shown
+    // (video since then): the RAW_RECT that follows restores exact pixels.
+    void begin_framebuffer_restore() {
+        if (!exact_retained_ || exact_bgra_ == nullptr || framebuffer_update_active_ ||
+            snapshot_update_active_) {
+            throw std::logic_error("no retained exact framebuffer to restore from");
+        }
+        context_->CopyResource(working_bgra_.Get(), exact_bgra_.Get());
+        framebuffer_update_active_ = true;
+    }
+
+    [[nodiscard]] bool has_retained_exact() const noexcept { return exact_retained_; }
+
+    // Keeps the frame just committed exactly (snapshot or RAW_RECT).
+    void retain_exact() {
+        if (exact_bgra_ == nullptr) return;
+        context_->CopyResource(exact_bgra_.Get(), committed_bgra_.Get());
+        exact_retained_ = true;
+    }
+
     void patch_bgra(
         const std::uint32_t x, const std::uint32_t y,
         const std::uint32_t width, const std::uint32_t height,
@@ -309,6 +329,7 @@ public:
         }
         working_bgra_.Swap(committed_bgra_);
         framebuffer_update_active_ = false;
+        retain_exact();
         const auto committed_at_us = steady_timestamp_us();
         RECT client{};
         GetClientRect(window, &client);
@@ -389,6 +410,7 @@ public:
         working_bgra_.Swap(committed_bgra_);
         snapshot_update_active_ = false;
         framebuffer_initialized_ = true;
+        retain_exact();
         const auto committed_at_us = steady_timestamp_us();
         RECT client{};
         GetClientRect(window, &client);
@@ -674,6 +696,8 @@ private:
             working_bgra_.Reset();
             committed_bgra_.Reset();
             scratch_bgra_.Reset();
+            exact_bgra_.Reset();
+            exact_retained_ = false;
             hash_staging_bgra_.Reset();
             converter_enumerator_.Reset();
             converter_.Reset();
@@ -713,6 +737,9 @@ private:
             require_hresult(
                 device_->CreateTexture2D(&bgra, nullptr, &scratch_bgra_),
                 "create persistent copy-rect scratch texture");
+            require_hresult(
+                device_->CreateTexture2D(&bgra, nullptr, &exact_bgra_),
+                "create retained exact framebuffer");
             auto staging = bgra;
             staging.Usage = D3D11_USAGE_STAGING;
             staging.BindFlags = 0;
@@ -894,6 +921,9 @@ private:
     ComPtr<ID3D11Texture2D> working_bgra_;
     ComPtr<ID3D11Texture2D> committed_bgra_;
     ComPtr<ID3D11Texture2D> scratch_bgra_;
+    // The last exact frame, kept while video is shown.
+    ComPtr<ID3D11Texture2D> exact_bgra_;
+    bool exact_retained_{};
     ComPtr<ID3D11Texture2D> hash_staging_bgra_;
     ComPtr<ID3D11VideoProcessorEnumerator> converter_enumerator_;
     ComPtr<ID3D11VideoProcessor> converter_;
@@ -958,6 +988,12 @@ bool D3D11Nv12Renderer::present_framebuffer(const HWND window) {
 }
 void D3D11Nv12Renderer::begin_framebuffer_update() {
     impl_->begin_framebuffer_update();
+}
+void D3D11Nv12Renderer::begin_framebuffer_restore() {
+    impl_->begin_framebuffer_restore();
+}
+bool D3D11Nv12Renderer::has_retained_exact() const noexcept {
+    return impl_->has_retained_exact();
 }
 void D3D11Nv12Renderer::patch_bgra(
     const std::uint32_t x, const std::uint32_t y,

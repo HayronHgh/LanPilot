@@ -2,6 +2,8 @@
 // runtime probe. This avoids a second implementation and changes no viewer CLI.
 #include "main.cpp"
 #include "../desktop-agent/windows_lan_damage.hpp"
+#include "../desktop-agent/windows_lan_visual.hpp"
+#include "rwn/platform/windows/video_encoder.hpp"
 #include <iostream>
 
 namespace {
@@ -17,6 +19,8 @@ bool hardware_video_device_available() {
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> video;
     return SUCCEEDED(device.As(&video));
 }
+
+using RawFrameForProbe = rwn::desktop::RawFrame;
 
 // `slow`: one 1920x1080 snapshot (8 MB) trickled over ~2.5 s with no pause,
 // as a Tailscale relay delivers it. It must commit, without a recovery
@@ -159,12 +163,217 @@ int run_link_case(const bool resume) {
     }
 }
 
+// `windows-h264`: the Windows host's visual sender, with the software H.264
+// encoder, feeds the production reader and compositor through a pipe, as a
+// new Windows host does for a Viewer that took its offer. The first picture
+// (an IDR, then a full snapshot once quiet), a window drag (video), the
+// quiet after it (exact restore from the frame kept before the video),
+// typing (exact RAW_RECT), a second drag and its quiet. Every exact commit must be acknowledged with the digest the host
+// expects, nothing may ask for recovery, video must be shown, and the final
+// picture must equal the host's last capture bit for bit.
+RawFrameForProbe probe_desktop(const std::uint32_t width, const std::uint32_t height, const std::uint32_t window_x,
+                               const std::uint32_t window_y, const std::uint32_t glyphs) {
+    RawFrameForProbe frame{.frame_id = 1, .captured_at_us = steady_timestamp_us(), .width = width,
+                           .height = height, .row_stride = width * 4U, .bgra = {}};
+    frame.bgra.resize(static_cast<std::size_t>(width) * height * 4U);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            auto* pixel = frame.bgra.data() + (static_cast<std::size_t>(y) * width + x) * 4U;
+            std::uint8_t r = 30, g = 90, b = 150;
+            const auto inside = x >= window_x && x < window_x + width / 2U && y >= window_y &&
+                                y < window_y + height / 2U;
+            if (inside) {
+                r = g = b = 245;
+                const auto lx = x - window_x, ly = y - window_y;
+                if (ly > 24 && (ly % 18U) < 10U && ((lx * 7U + ly * 3U) % 11U) < 4U) r = g = b = 25;
+            }
+            if (y >= 20 && y < 34 && x >= 20 && x < 20U + glyphs * 10U && ((x - 20U) % 10U) < 8U &&
+                ((x + y) % 3U) != 0U)
+                r = g = b = 10;
+            pixel[0] = static_cast<std::byte>(b);
+            pixel[1] = static_cast<std::byte>(g);
+            pixel[2] = static_cast<std::byte>(r);
+            pixel[3] = std::byte{255};
+        }
+    }
+    return frame;
+}
+
+// `windows-old-host`: the same session from a Windows host that makes no
+// offer (an older host): the Viewer sends no answer, stays on exact pixels
+// and receives what that host always sent.
+int run_windows_h264_case(const bool offered) {
+    using namespace rwn::desktop;
+    using namespace std::chrono_literals;
+    HWND window{};
+    HANDLE write_pipe{};
+    HANDLE unused_control_read{};
+    try {
+        ViewerState state;
+        window = CreateWindowExW(0, L"STATIC", L"RWN receiver probe", WS_POPUP,
+            0, 0, 320, 180, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!window) throw std::runtime_error("hidden window failed");
+        state.window = window;
+        state.interactive = true; // ACK queue only; never install input hooks.
+        state.visual_protocol = true;
+        state.windows_host = true;
+        if (offered) state.windows_visual_offer = VisualCapabilityOffer{visual_capabilities_known};
+        state.renderer = std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
+        state.renderer->initialize(window);
+        if (!CreatePipe(&state.output_read, &write_pipe, nullptr, 0) ||
+            !CreatePipe(&unused_control_read, &state.input_write, nullptr, 0))
+            throw std::runtime_error("probe pipe creation failed");
+        struct PipeSink final : rwn::preview::WindowsVisualSink {
+            HANDLE pipe{};
+            std::uint64_t sequence{};
+            std::vector<FrameCommitAck> expected;
+            void expect_ack(const std::optional<FrameCommitAck> ack) override {
+                if (ack) expected.push_back(*ack);
+                else if (!expected.empty()) expected.pop_back();
+            }
+            void send(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
+                      const std::uint64_t frame_id, const std::uint64_t captured_at_us,
+                      const std::span<const std::byte> payload) override {
+                const auto header = encode_visual_message_header({
+                    .type = type, .flags = flags, .payload_size = static_cast<std::uint32_t>(payload.size()),
+                    .session_generation = 77, .representation_epoch = epoch, .visual_sequence = ++sequence,
+                    .frame_id = frame_id, .captured_at_us = captured_at_us});
+                write_exact(pipe, std::span<const std::byte>(header));
+                if (!payload.empty()) write_exact(pipe, payload);
+            }
+        } sink;
+        sink.pipe = write_pipe;
+        rwn::preview::WindowsLanVisualSender sender(sink, 77);
+        constexpr std::uint32_t width = 1280, height = 720;
+        RawFrameForProbe last;
+        const auto acks_from_viewer = [&] {
+            std::vector<FrameCommitAck> acks;
+            std::lock_guard lock(state.control_mutex);
+            for (const auto& control : state.reliable_control)
+                if (control.type == ReverseControlType::frame_commit_ack)
+                    acks.push_back(decode_frame_commit_ack(control.payload));
+            return acks;
+        };
+        state.compositor = std::jthread([&](std::stop_token stop) { compositor_loop(state, stop); });
+        std::exception_ptr writer_error;
+        std::jthread writer([&] {
+            try {
+                // The Viewer's answer comes first, as the host waits for it.
+                if (offered) {
+                    const auto answer_deadline = std::chrono::steady_clock::now() + 5s;
+                    std::optional<std::uint32_t> answer;
+                    while (!answer && std::chrono::steady_clock::now() < answer_deadline) {
+                        {
+                            std::lock_guard lock(state.control_mutex);
+                            for (const auto& control : state.reliable_control)
+                                if (control.type == ReverseControlType::visual_capabilities)
+                                    answer = decode_visual_capabilities(control.payload);
+                        }
+                        std::this_thread::sleep_for(1ms);
+                    }
+                    if (!answer || *answer != visual_capabilities_known)
+                        throw std::runtime_error("the Viewer did not take the H.264 offer");
+                    sender.use_capabilities(
+                        negotiate_visual_capabilities(VisualCapabilityOffer{visual_capabilities_known}, *answer),
+                        [](const VideoSettings& settings) -> std::unique_ptr<VideoEncoder> {
+                            return std::make_unique<rwn::platform::windows::WindowsMediaFoundationH264Encoder>(
+                                settings, rwn::platform::windows::WindowsH264EncoderOptions{
+                                    .allow_hardware = false, .allow_software = true});
+                        });
+                }
+                // The host steps only once the previous exact frame is
+                // acknowledged; video needs no ACK.
+                const auto wait_acks = [&] {
+                    const auto deadline = std::chrono::steady_clock::now() + 10s;
+                    while (acks_from_viewer().size() < sink.expected.size()) {
+                        if (std::chrono::steady_clock::now() >= deadline)
+                            throw std::runtime_error("an exact frame was not acknowledged");
+                        std::this_thread::sleep_for(1ms);
+                    }
+                };
+                auto clock = rwn::preview::VisualClock::now();
+                const auto step = [&](std::optional<RawFrameForProbe> frame, const std::chrono::milliseconds after) {
+                    wait_acks();
+                    clock += after;
+                    if (frame) last = *frame;
+                    sender.step(std::move(frame), false, clock);
+                    std::this_thread::sleep_for(after / 4);
+                };
+                const auto quiet = [&] { for (int i = 0; i < 12; ++i) step(std::nullopt, 50ms); };
+                step(probe_desktop(width, height, 40, 40, 0), 0ms);
+                quiet();
+                for (std::uint32_t i = 1; i <= 20; ++i) step(probe_desktop(width, height, 40 + i * 15, 40 + i * 6, 0), 33ms);
+                quiet();
+                for (std::uint32_t glyph = 1; glyph <= 5; ++glyph)
+                    step(probe_desktop(width, height, 340, 160, glyph), 150ms);
+                quiet();
+                for (std::uint32_t i = 1; i <= 15; ++i)
+                    step(probe_desktop(width, height, 340 - i * 18, 160 - i * 7, 5), 33ms);
+                quiet();
+                wait_acks();
+                // Let the last commit reach the screen before the stream ends.
+                std::this_thread::sleep_for(200ms);
+            } catch (...) { writer_error = std::current_exception(); }
+            CloseHandle(write_pipe);
+            write_pipe = nullptr;
+        });
+        frame_reader_loop(state, true, true, true);
+        writer.join();
+        if (writer_error) std::rethrow_exception(writer_error);
+        state.compositor.request_stop();
+        state.compositor_ready.notify_all();
+        state.compositor.join();
+        const auto acks = acks_from_viewer();
+        std::size_t recovery_requests{};
+        for (const auto& control : state.reliable_control)
+            if (control.type == ReverseControlType::request_full_snapshot) ++recovery_requests;
+        const auto& counted = sender.counters();
+        if (acks != sink.expected)
+            throw std::runtime_error("the Viewer's ACKs differ from the frames the host committed (acks=" +
+                                     std::to_string(acks.size()) + " expected=" +
+                                     std::to_string(sink.expected.size()) + ")");
+        if (recovery_requests != 0) throw std::runtime_error("the Viewer asked for recovery");
+        bool answered{};
+        for (const auto& control : state.reliable_control)
+            answered |= control.type == ReverseControlType::visual_capabilities;
+        if (!offered && (answered || counted.video_frames != 0 || state.rendered_frames.load() != 0 ||
+                         counted.snapshots != 1 || counted.rect_frames < 40))
+            throw std::runtime_error("a Windows host without the offer did not get the exact stream");
+        if (offered && (counted.video_frames < 30 || counted.exact_refreshes < 3 || counted.snapshots != 1 ||
+            counted.encoder_failed))
+            throw std::runtime_error("the host did not stream video with exact refreshes (video=" +
+                                     std::to_string(counted.video_frames) + " refreshes=" +
+                                     std::to_string(counted.exact_refreshes) + " snapshots=" +
+                                     std::to_string(counted.snapshots) + ")");
+        if (offered && state.rendered_frames.load() == 0) throw std::runtime_error("no video frame was shown");
+        if (state.renderer->committed_framebuffer_bgra() != last.bgra)
+            throw std::runtime_error("the final picture is not the host's last capture");
+        std::cout << (offered ? "receiver_h264=PASS" : "receiver_old_host=PASS") << " video_frames=" << counted.video_frames
+                  << " shown=" << state.rendered_frames.load() << " exact_refreshes=" << counted.exact_refreshes
+                  << " rect_frames=" << counted.rect_frames << " snapshots=" << counted.snapshots
+                  << " acks=" << acks.size() << " video_bytes=" << counted.video_bytes
+                  << " exact_bytes=" << counted.exact_bytes << '\n';
+        state.stop();
+        CloseHandle(unused_control_read);
+        DestroyWindow(window);
+        return 0;
+    } catch (const std::exception& error) {
+        if (write_pipe) CloseHandle(write_pipe);
+        if (unused_control_read) CloseHandle(unused_control_read);
+        if (window) DestroyWindow(window);
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     using namespace rwn::desktop;
     if (argc == 2 && (std::string_view(argv[1]) == "slow" || std::string_view(argv[1]) == "resume"))
         return run_link_case(std::string_view(argv[1]) == "resume");
+    if (argc == 2 && std::string_view(argv[1]) == "windows-h264") return run_windows_h264_case(true);
+    if (argc == 2 && std::string_view(argv[1]) == "windows-old-host") return run_windows_h264_case(false);
     const bool timeout_case = argc == 2 && std::string_view(argv[1]) == "timeout";
     const bool malformed = argc == 2 && std::string_view(argv[1]) == "malformed";
     const bool uhd = argc == 2 && std::string_view(argv[1]) == "uhd";

@@ -236,6 +236,14 @@ if(WIN32)
   add_test(NAME lanpilot-viewer-stalled-snapshot COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" resume)
   set_tests_properties(lanpilot-viewer-stalled-snapshot PROPERTIES
     LABELS "workflow" TIMEOUT 60 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_link=PASS case=resume")
+  # A new Windows host streams H.264 while the screen moves and restores
+  # exact pixels when it stops; the Viewer acknowledges every exact frame.
+  add_test(NAME lanpilot-viewer-windows-h264 COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-h264)
+  set_tests_properties(lanpilot-viewer-windows-h264 PROPERTIES
+    LABELS "workflow" TIMEOUT 120 PASS_REGULAR_EXPRESSION "receiver_h264=PASS")
+  add_test(NAME lanpilot-viewer-windows-old-host COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-old-host)
+  set_tests_properties(lanpilot-viewer-windows-old-host PROPERTIES
+    LABELS "workflow" TIMEOUT 120 PASS_REGULAR_EXPRESSION "receiver_old_host=PASS")
   add_test(NAME lanpilot-schannel-label-address
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --label-mismatch)
   set_tests_properties(lanpilot-schannel-label-address PROPERTIES
