@@ -2303,38 +2303,42 @@ void consent_wire_round_trips_and_bounds() {
 
 // Review: with the firewall open on every profile, a silent peer must not
 // stall the host's public listeners (45444 request head, 45443 selector).
-// AcceptGate admits at most 8 such connections at once, 4 of them from one
-// source, and 10 per 10 s from one source; the rest are closed at once.
+// AcceptGate admits at most 8 such connections at once (by default), 4 of
+// them from one source, and 10 per 10 s from one source. When it is full, a
+// newcomer evicts the oldest connection still in it (its owner then closes
+// it), so a few sources holding silent connections cannot refuse everyone.
 void accept_gate_caps_in_flight_and_rate_limits_sources() {
     using rwn::core::AcceptGate;
     const auto at = AcceptGate::Clock::time_point{} + std::chrono::hours{1};
     AcceptGate gate;
     RWN_CHECK(gate.limits().in_flight == 8 && gate.limits().per_source_in_flight == 4 &&
               gate.limits().per_source == 10 && gate.limits().window == std::chrono::seconds{10});
-    // Four silent peers from one source hold its share; a fifth is dropped,
-    // while other sources still get in up to the total of eight.
+    // Two sources fill the gate with silent peers; a fifth from one of them
+    // is refused (its own share is full).
     std::vector<AcceptGate::Ticket> held;
-    for (int i = 0; i < 4; ++i) {
-        auto ticket = gate.admit(ipv4(203, 0, 113, 9), at);
-        RWN_CHECK(ticket.has_value());
-        if (ticket) held.push_back(std::move(*ticket));
-    }
-    RWN_CHECK(!gate.admit(ipv4(203, 0, 113, 9), at));
-    for (unsigned char host = 1; host <= 4; ++host) {
-        auto ticket = gate.admit(ipv4(198, 51, 100, host), at);
+    for (int i = 0; i < 8; ++i) {
+        auto ticket = gate.admit(ipv4(203, 0, 113, i < 4 ? 9 : 10), at + std::chrono::milliseconds{i});
         RWN_CHECK(ticket.has_value());
         if (ticket) held.push_back(std::move(*ticket));
     }
     RWN_CHECK(gate.in_flight() == 8);
-    RWN_CHECK(!gate.admit(ipv4(192, 168, 0, 15), at));  // full: dropped at once
-    // A finished connection frees its slot at once.
-    held.pop_back();
-    RWN_CHECK(gate.in_flight() == 7);
+    RWN_CHECK(!gate.admit(ipv4(203, 0, 113, 9), at + std::chrono::seconds{1}));
+    RWN_CHECK(std::ranges::none_of(held, [](const AcceptGate::Ticket& ticket) { return ticket.evicted(); }));
+    // A legitimate newcomer gets in: the oldest silent peer is evicted.
     {
-        auto ticket = gate.admit(ipv4(192, 168, 0, 15), at);
-        RWN_CHECK(ticket.has_value());
+        auto newcomer = gate.admit(ipv4(192, 168, 0, 15), at + std::chrono::seconds{1});
+        RWN_CHECK(newcomer.has_value());
+        RWN_CHECK(held.size() == 8 && held[0].evicted() && !held[1].evicted());
+        RWN_CHECK(gate.in_flight() == 8);
+        // Releasing an evicted ticket changes nothing more.
+        held.erase(held.begin());
+        RWN_CHECK(gate.in_flight() == 8);
+        // The evicted source has room again for one.
+        auto again = gate.admit(ipv4(203, 0, 113, 9), at + std::chrono::seconds{2});
+        RWN_CHECK(again.has_value() && held[0].evicted());
     }
-    RWN_CHECK(gate.in_flight() == 7);
+    // The newcomer and `again` are gone: two free slots.
+    RWN_CHECK(gate.in_flight() == 6);
     held.clear();
     RWN_CHECK(gate.in_flight() == 0);
 
@@ -2348,9 +2352,29 @@ void accept_gate_caps_in_flight_and_rate_limits_sources() {
     RWN_CHECK(flood.admit(ipv4(26, 1, 2, 4), at + std::chrono::seconds{1}).has_value());
     RWN_CHECK(!flood.admit(ipv4(26, 1, 2, 3), at + std::chrono::seconds{9}));
     RWN_CHECK(flood.admit(ipv4(26, 1, 2, 3), at + std::chrono::seconds{11}).has_value());
+    // A flooding source cannot evict others beyond its own share: with the
+    // gate full of other sources' peers, it holds at most 4 and then waits.
+    AcceptGate shared;
+    std::vector<AcceptGate::Ticket> others;
+    for (unsigned char host = 1; host <= 8; ++host)
+        if (auto ticket = shared.admit(ipv4(10, 0, 0, host), at)) others.push_back(std::move(*ticket));
+    std::vector<AcceptGate::Ticket> flooder;
+    for (int i = 0; i < 10; ++i)
+        if (auto ticket = shared.admit(ipv4(26, 9, 9, 9), at + std::chrono::milliseconds{i}))
+            flooder.push_back(std::move(*ticket));
+    RWN_CHECK(flooder.size() == 4);
+    RWN_CHECK(std::ranges::count_if(others, [](const AcceptGate::Ticket& ticket) { return ticket.evicted(); }) == 4);
     // The reachability probe (one connect per 15 s) is never throttled.
     AcceptGate probe;
-    for (int i = 0; i < 40; ++i) RWN_CHECK(probe.admit(ipv4(26, 1, 2, 5), at + std::chrono::seconds{15 * i}).has_value());
+    for (int i = 0; i < 40; ++i)
+        RWN_CHECK(probe.admit(ipv4(26, 1, 2, 5), at + std::chrono::seconds{15 * i}).has_value());
+    // The idle-source table stays bounded across many sources.
+    AcceptGate many;
+    for (unsigned i = 0; i < 5000; ++i)
+        RWN_CHECK(many.admit(ipv4(10, static_cast<unsigned char>(i >> 8), static_cast<unsigned char>(i), 1),
+                             at + std::chrono::seconds{20} * i / 100)
+                      .has_value());
+    RWN_CHECK(many.tracked_sources() < 1024);
     // A ticket may outlive its gate.
     std::optional<AcceptGate::Ticket> orphan;
     {
@@ -2359,8 +2383,8 @@ void accept_gate_caps_in_flight_and_rate_limits_sources() {
         RWN_CHECK(orphan.has_value());
     }
     orphan.reset();
-    // Custom limits (the desktop port's: three channels per session).
-    AcceptGate desktop({.in_flight = 8, .per_source_in_flight = 4, .per_source = 30, .window = std::chrono::seconds{10}});
+    // Custom limits (the desktop port's: 32 in flight, three channels per session).
+    AcceptGate desktop({.in_flight = 32, .per_source_in_flight = 4, .per_source = 30, .window = std::chrono::seconds{10}});
     unsigned desktop_admitted = 0;
     for (int i = 0; i < 40; ++i)
         if (desktop.admit(ipv4(26, 1, 2, 6), at)) ++desktop_admitted;

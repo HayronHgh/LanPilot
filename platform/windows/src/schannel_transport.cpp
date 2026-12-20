@@ -1859,7 +1859,8 @@ private:
     transport::PairingTag tag_;
 };
 
-constexpr std::chrono::seconds pairing_selector_timeout{5};
+// A real selector arrives right after the connect.
+constexpr std::chrono::seconds pairing_selector_timeout{2};
 constexpr std::size_t maximum_desktop_credential_sets = 64U;
 
 using PairingSelector = std::array<std::byte, transport::pairing_selector_bytes>;
@@ -1931,8 +1932,9 @@ public:
         if (legacy_) return accept_legacy(deadline, stop);
         // Selector mode: the listener and every connection still sending its
         // 16-byte selector are waited on together, so a silent or slow peer
-        // holds only its own gate slot (5 s at most), never this loop or
-        // another peer's selector. Connections over the gate's limits are
+        // holds only its own gate slot (2 s at most), never this loop or
+        // another peer's selector. When the gate is full a newcomer evicts
+        // the oldest of them; connections over a per-source limit are
         // reset at once, unread and unlogged. Exactly the 16 selector bytes
         // are read, never more, so the ClientHello that follows stays in the
         // socket for the handshake. A connection whose selector is
@@ -1942,8 +1944,17 @@ public:
                 throw transport::TlsTransportInterrupted(
                     transport::TlsTransportInterrupted::Reason::cancelled, "desktop TLS accept cancelled");
             auto now = std::chrono::steady_clock::now();
+            // Evicted (a newcomer took the slot) or past the deadline: reset.
+            // A selector whose bytes are already buffered (they arrived while
+            // a handshake held this loop) is read instead.
             std::erase_if(pending_, [&](PendingSelector& entry) {
-                if (now < entry.deadline) return false;
+                if (!entry.ticket.evicted()) {
+                    if (now < entry.deadline) return false;
+                    u_long buffered{};
+                    if (ioctlsocket(entry.socket.get(), FIONREAD, &buffered) == 0 &&
+                        buffered >= entry.selector.size() - entry.received)
+                        return false;
+                }
                 reset_connection(std::move(entry.socket));
                 return true;
             });
@@ -1957,7 +1968,9 @@ public:
             FD_SET(listener_.get(), &readable);
             for (const auto& entry : pending_) {
                 FD_SET(entry.socket.get(), &readable);
-                slice = std::min(slice, std::chrono::duration_cast<std::chrono::microseconds>(entry.deadline - now));
+                slice = std::min(slice, std::max(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                     entry.deadline - now),
+                                                 std::chrono::microseconds::zero()));
             }
             timeval wait{
                 .tv_sec = static_cast<long>(slice.count() / 1'000'000),
@@ -2146,10 +2159,13 @@ private:
     bool host_listener_{};
     mutable std::mutex credentials_mutex_;
     std::shared_ptr<const CredentialSet> credentials_;
-    // The selector stage (accept): at most 8 connections at once, 4 from one
-    // source, and 30 per 10 s from one source (a session opens three
-    // channels, and a Viewer reconnects).
-    core::AcceptGate gate_{{.in_flight = 8, .per_source_in_flight = 4, .per_source = 30,
+    // The selector stage (accept): at most 32 connections at once (the oldest
+    // is evicted for a newcomer), 4 from one source, and 30 per 10 s from one
+    // source (a session opens three channels, and a Viewer reconnects). All
+    // of them and the listener fit one select() set.
+    static constexpr std::size_t selector_stage = 32;
+    static_assert(selector_stage < FD_SETSIZE);
+    core::AcceptGate gate_{{.in_flight = selector_stage, .per_source_in_flight = 4, .per_source = 30,
                             .window = std::chrono::seconds{10}}};
     std::mutex accept_mutex_;
     std::vector<PendingSelector> pending_;

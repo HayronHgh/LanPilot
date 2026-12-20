@@ -647,7 +647,7 @@ int pairing_selector_probe() {
         expect_tag(server, tag_a, "accept did not continue after a short selector");
         ++accept_continued;
 
-        // Slow sender: 15 of 16 bytes, then silence. Cut at 5 s.
+        // Slow sender: 15 of 16 bytes, then silence. Cut at 2 s.
         server = serve(listener, 20s);
         std::chrono::milliseconds slow_cut{};
         {
@@ -659,43 +659,45 @@ int pairing_selector_probe() {
                 throw std::runtime_error("slow selector was not reset");
             slow_cut = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - started);
-            if (slow_cut < 4500ms || slow_cut > 7000ms)
-                throw std::runtime_error("slow selector was not cut at 5 s");
+            if (slow_cut < 1500ms || slow_cut > 4000ms)
+                throw std::runtime_error("slow selector was not cut at 2 s");
         }
         echo(client(b, b, tag_b), endpoint);
         expect_tag(server, tag_b, "accept did not continue after a slow selector");
         ++accept_continued;
 
-        // Review: the firewall opens 45443 on every profile. Silent peers
-        // (below the gate's 8, at most 4 from one source) no longer hold up
-        // another client's selector and handshake: before, each one held the
-        // accept loop for its whole 5 s. Over a limit a connection is reset
-        // at once, and one source gets 30 connections per 10 s.
+        // Review: the firewall opens 45443 on every profile. Silent peers no
+        // longer hold up another client's selector and handshake (before,
+        // each one held the accept loop for its whole 5 s), and a gate full
+        // of them (32, at most 4 from one source) cannot refuse it either: a
+        // newcomer evicts the oldest, which is reset. A fifth from one source
+        // is reset at once, and one source gets 30 connections per 10 s.
         std::chrono::milliseconds gated_echo{};
         unsigned flood_admitted = 0, flood_reset = 0;
         {
             server = serve(listener, 15s);
             std::vector<RawSocket> silent;
-            for (const auto* source : {"127.0.0.70", "127.0.0.70", "127.0.0.70", "127.0.0.70", "127.0.0.71",
-                                       "127.0.0.72", "127.0.0.73"})
-                silent.push_back(connect_from(source, listener.listen_port()));
-            std::this_thread::sleep_for(300ms);
+            for (int source = 0; source < 8; ++source)
+                for (int each = 0; each < 4; ++each) {
+                    const auto address = "127.0.0." + std::to_string(100 + source);
+                    silent.push_back(connect_from(address.c_str(), listener.listen_port()));
+                    std::this_thread::sleep_for(5ms);  // admitted in this order
+                }
+            std::this_thread::sleep_for(200ms);
             const auto started = std::chrono::steady_clock::now();
             echo(client(a, a, tag_a), endpoint);
-            expect_tag(server, tag_a, "silent peers held up a valid client");
+            expect_tag(server, tag_a, "a gate full of silent peers held up a valid client");
             gated_echo = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - started);
-            if (gated_echo > 2s) throw std::runtime_error("silent peers delayed a valid client");
+            if (gated_echo > 1500ms) throw std::runtime_error("silent peers delayed a valid client");
+            if (await_close(silent.front().get(), 300ms) != PeerClose::reset ||
+                await_close(silent[1].get(), 0ms) != PeerClose::none)
+                throw std::runtime_error("the oldest silent peer was not evicted");
             server = serve(listener, 15s);
-            // A fifth silent peer from one source, then the ninth in all.
-            auto fifth = connect_from("127.0.0.70", listener.listen_port());
+            // A fifth silent peer from one source is reset at once.
+            auto fifth = connect_from("127.0.0.107", listener.listen_port());
             if (await_close(fifth.get(), 1s) != PeerClose::reset)
                 throw std::runtime_error("a fifth silent peer from one source was not reset at once");
-            silent.push_back(connect_from("127.0.0.74", listener.listen_port()));
-            std::this_thread::sleep_for(300ms);
-            auto ninth = connect_from("127.0.0.75", listener.listen_port());
-            if (await_close(ninth.get(), 1s) != PeerClose::reset)
-                throw std::runtime_error("a connection over the in-flight cap was not reset at once");
             silent.clear();
             std::this_thread::sleep_for(300ms);
             // One source, one connection at a time: held (admitted) or reset.
@@ -711,6 +713,36 @@ int pairing_selector_probe() {
                 throw std::runtime_error("one source was not limited to 30 connections per 10 s");
             echo(client(b, b, tag_b), endpoint);
             expect_tag(server, tag_b, "accept did not continue after the gated peers");
+        }
+
+        // Review: a selector that is already buffered does not expire while
+        // another client's handshake runs. C connects silently; A's handshake
+        // then blocks (the relay holds its ClientHello) past C's 2 s; C's
+        // selector arrives meanwhile. The next accept reads it and starts
+        // C's handshake instead of resetting C.
+        bool buffered_kept = false;
+        {
+            server = serve(listener, 15s);
+            auto late = connect_from("127.0.0.90", listener.listen_port());
+            std::this_thread::sleep_for(100ms);
+            HoldingRelay relay(listener.listen_port());
+            const transport::TransportEndpoint relayed{"127.0.0.1", relay.port(), transport::NetworkPath::lan};
+            auto in_flight = std::async(std::launch::async, [&] { echo(client(a, a, tag_a), relayed); });
+            relay.wait_selector_forwarded();
+            std::this_thread::sleep_for(200ms);
+            send_raw(late.get(), transport::encode_pairing_selector(tag_b));
+            std::this_thread::sleep_for(2300ms);
+            relay.release();
+            in_flight.get();
+            expect_tag(server, tag_a, "the held handshake did not complete");
+            auto next = std::async(std::launch::async, [&] {
+                try { static_cast<void>(listener.accept(3s)); }
+                catch (const std::exception&) {}
+            });
+            buffered_kept = await_close(late.get(), 1s) == PeerClose::none;
+            late.reset();
+            next.get();
+            if (!buffered_kept) throw std::runtime_error("a buffered selector expired during a handshake");
         }
 
         // An in-flight handshake keeps the set it selected while the whole set
@@ -803,7 +835,7 @@ int pairing_selector_probe() {
                   << " accept_continued=" << accept_continued
                   << " in_flight_kept=1 replaced=1 legacy=1 invalid_rejected=" << invalid
                   << " gated_echo_ms=" << gated_echo.count() << " flood_admitted=" << flood_admitted
-                  << " flood_reset=" << flood_reset << '\n';
+                  << " flood_reset=" << flood_reset << " buffered_kept=" << buffered_kept << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "schannel_pairing_selector=FAIL " << error.what() << '\n';

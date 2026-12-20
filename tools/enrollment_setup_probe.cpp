@@ -1216,31 +1216,42 @@ int host_session_loopback(const bool capture) {
             check(pump_windows_stream(*viewer, wire, false) == reason);
         };
 
-        // Review: the firewall opens 45444 on every profile. Silent peers
-        // (below the cap of 8, at most 4 per source) no longer hold up a
-        // real status request: before, each one held the accept loop 3 s.
-        // Over the cap a connection is reset at once; one source gets 10
-        // connections per 10 s and the rest are reset unread.
+        // Review: the firewall opens 45444 on every profile. Silent peers no
+        // longer hold up a real status request (before, each one held the
+        // accept loop 3 s), and two sources filling the gate (8 in all, 4
+        // each) cannot refuse it either: a newcomer evicts the oldest silent
+        // peer, which is reset. A fifth from one source is reset at once,
+        // and one source gets 10 connections per 10 s.
         {
+            const auto status_request = [&] {
+                const auto started = std::chrono::steady_clock::now();
+                a->ids = win::enrollment_identity_store();
+                const auto saved = win::saved_windows_lan_connection(*a->file, *a->ids, *a->verifier);
+                static_cast<void>(win::refresh_native_credentials(saved.options, saved.endpoint, *a->file, *a->keys,
+                                                                  *a->ids, *a->verifier, pairing_port,
+                                                                  session.token()));
+                return std::chrono::steady_clock::now() - started;
+            };
             std::vector<std::unique_ptr<e::EnrollmentChannel>> silent;
             for (const auto* source : {"127.0.0.70", "127.0.0.70", "127.0.0.70", "127.0.0.70", "127.0.0.71",
-                                       "127.0.0.72", "127.0.0.73"})
+                                       "127.0.0.71", "127.0.0.71", "127.0.0.71"}) {
+                silent.push_back(connect_pairing_port(source, pairing_port));
+                std::this_thread::sleep_for(20ms);  // admitted in this order
+            }
+            std::this_thread::sleep_for(300ms);
+            const auto served_in = status_request();
+            check(served_in < 2s);
+            // The oldest silent peer made room and was reset.
+            check(closed_without_reply(*silent.front()));
+            // A fifth from a source that holds four is reset at once.
+            const auto fifth = std::chrono::steady_clock::now();
+            check(pairing_port_close("127.0.0.71", pairing_port, "GET ") == PortClose::reset);
+            check(std::chrono::steady_clock::now() - fifth < 1s);
+            // A third source refills the gate; a status request still gets in.
+            for (const auto* source : {"127.0.0.72", "127.0.0.72", "127.0.0.72"})
                 silent.push_back(connect_pairing_port(source, pairing_port));
             std::this_thread::sleep_for(300ms);
-            const auto started = std::chrono::steady_clock::now();
-            a->ids = win::enrollment_identity_store();
-            const auto saved = win::saved_windows_lan_connection(*a->file, *a->ids, *a->verifier);
-            static_cast<void>(win::refresh_native_credentials(saved.options, saved.endpoint, *a->file, *a->keys,
-                                                              *a->ids, *a->verifier, pairing_port, session.token()));
-            const auto served_in = std::chrono::steady_clock::now() - started;
-            check(served_in < 2s);
-            // A fifth silent peer from one source, then the eighth in all.
-            check(pairing_port_close("127.0.0.70", pairing_port, "GET ") == PortClose::reset);
-            silent.push_back(connect_pairing_port("127.0.0.74", pairing_port));
-            std::this_thread::sleep_for(300ms);
-            const auto full = std::chrono::steady_clock::now();
-            check(pairing_port_close("127.0.0.75", pairing_port, "GET ") == PortClose::reset);
-            check(std::chrono::steady_clock::now() - full < 1s);
+            check(status_request() < 2s);
             silent.clear();
             std::this_thread::sleep_for(500ms);
             unsigned graceful = 0, reset = 0;
@@ -1254,7 +1265,8 @@ int host_session_loopback(const bool capture) {
             check(pairing_port_close("127.0.0.81", pairing_port, "GET ") == PortClose::graceful);
             std::cout << "pairing port: status served in "
                       << std::chrono::duration_cast<std::chrono::milliseconds>(served_in).count()
-                      << " ms with 7 silent peers; flood graceful=" << graceful << " reset=" << reset << '\n';
+                      << " ms with the gate full of silent peers; flood graceful=" << graceful << " reset=" << reset
+                      << '\n';
             ++pairing_port_gated;
         }
 

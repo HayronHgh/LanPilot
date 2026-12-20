@@ -546,15 +546,15 @@ private:
 };
 
 // Reads exactly bytes.size() bytes before `deadline`; false on close,
-// timeout, error or a stop request.
+// timeout, error or once `abandon` answers true (checked every 100 ms).
 inline bool read_exactly(core::enrollment::EnrollmentChannel& channel, const std::span<std::byte> bytes,
                          const std::chrono::steady_clock::time_point deadline,
-                         const core::CancellationToken& stop = {}) {
+                         const std::function<bool()>& abandon = {}) {
     std::size_t offset{};
     try {
         while (offset < bytes.size()) {
             const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline || stop.stop_requested()) return false;
+            if (now >= deadline || (abandon && abandon())) return false;
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
             const auto read = channel.read(bytes.subspan(offset), std::min(remaining, std::chrono::milliseconds{100}));
             if (read.eof) return false;
@@ -1665,16 +1665,21 @@ private:
 
     // One 45444 connection: its 4-byte head within 3 s, then a pairing or a
     // status request. The gate slot is held only until the head is read
-    // (and a status request answered); a pairing then runs on its own.
+    // (and a status request answered); a pairing then runs on its own. A
+    // connection the gate evicted (a newcomer needed its slot) is reset.
     void serve_pairing_request(PairingPeer peer, core::AcceptGate::Ticket ticket) noexcept {
+        const auto abandon = [&] { return stopping() || ticket.evicted(); };
         try {
             std::vector<std::byte> head(4);
-            if (!read_exactly(*peer.channel, head, Clock::now() + std::chrono::seconds{3}, stop_.token())) return;
+            if (!read_exactly(*peer.channel, head, Clock::now() + std::chrono::seconds{3}, abandon)) {
+                if (ticket.evicted()) peer.channel->reset();
+                return;
+            }
             if (std::memcmp(head.data(), "LPP1", 4) == 0) {
                 ticket.release();
                 start_pairing(std::move(peer), std::move(head));
             } else {
-                serve_status(*peer.channel, std::move(head));
+                serve_status(*peer.channel, std::move(head), abandon);
             }
         } catch (const std::exception& error) {
             // That connection only; it is closed with its channel.
@@ -1684,11 +1689,11 @@ private:
 
     // Answers a status request only for the pairing it matches. Any other
     // request is closed without a byte, the same for every mismatch.
-    void serve_status(core::enrollment::EnrollmentChannel& channel, std::vector<std::byte> request) {
+    void serve_status(core::enrollment::EnrollmentChannel& channel, std::vector<std::byte> request,
+                      const std::function<bool()>& abandon) {
         if (std::memcmp(request.data(), "LPQ1", 4) != 0) return;
         request.resize(status_request_bytes);
-        if (!read_exactly(channel, std::span(request).subspan(4), Clock::now() + std::chrono::seconds{3},
-                          stop_.token()))
+        if (!read_exactly(channel, std::span(request).subspan(4), Clock::now() + std::chrono::seconds{3}, abandon))
             return;
         core::enrollment::Bytes wire;
         core::enrollment::Time expires{};
