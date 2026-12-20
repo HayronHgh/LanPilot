@@ -65,6 +65,13 @@ using WindowsVideoEncoderFactory =
     policy.rect_ack_timeout_us = 1'000'000U;
     policy.snapshot_ack_timeout_us = 4'000'000U;
     policy.snapshot_ack_bytes_per_second = 1024U * 1024U;
+    // Relays and VPNs: a caret does not throw a snapshot away, cancels back
+    // off, and a snapshot the link would need over 1.5 s for is not sent:
+    // the video picture is refined instead (field case: a DERP relay at
+    // ~1 MB/s with an 8 MB snapshot and a blinking caret).
+    policy.snapshot_survives_small_changes = true;
+    policy.reentry_cooldown_max_us = 8'000'000U;
+    policy.snapshot_transfer_limit_us = 1'500'000U;
     return policy;
 }
 
@@ -129,6 +136,8 @@ struct WindowsVideoCounters {
     std::uint64_t video_frames{};
     std::uint64_t keyframes{};
     std::uint64_t tail_repeats{};
+    // Slow-link refines (repeats of a quiet picture instead of a snapshot).
+    std::uint64_t refines{};
     // Frames an asynchronous encoder delivered after an IDR request but
     // before the IDR: dropped, they predate the transition.
     std::uint64_t dropped_before_idr{};
@@ -157,6 +166,11 @@ public:
         idr_requested_ = false;
     }
     void publish_epoch(const std::uint64_t epoch) override { epoch_ = epoch; }
+    // A slow link refines the picture instead of a snapshot: the stream
+    // repeats the latest frame again (tail repeats), which a static picture
+    // makes small P-frames that converge on it.
+    void request_refine() override { refine_ = true; }
+    [[nodiscard]] bool take_refine() noexcept { return std::exchange(refine_, false); }
     [[nodiscard]] desktop::HybridEncoderQueue queue() const override { return {}; }
 
     void use_encoder(WindowsVideoEncoderFactory factory) { factory_ = std::move(factory); }
@@ -271,6 +285,7 @@ private:
     bool idr_{};
     // That IDR was already asked of the encoder.
     bool idr_requested_{};
+    bool refine_{};
     std::uint64_t epoch_{1};
     std::uint64_t sequence_{};
     unsigned empty_outputs_{};
@@ -422,6 +437,13 @@ private:
         const auto latest = source_.latest();
         if (!latest) return false;
         const auto now = now_us_();
+        // A refine (slow link, quiet picture): the latest frame's repeats
+        // start again.
+        if (video_.take_refine() && !fresh_) {
+            tail_frame_id_ = source_.latest_frame_id();
+            tail_.publish_visual(tail_frame_id_, std::max<std::uint64_t>(now, 1));
+            ++video_.counters.refines;
+        }
         const bool tail = !fresh_ && !video_.idr_pending() && tail_.repeat_due(now);
         if (!fresh_ && !video_.idr_pending() && !tail) return false;
         if (now < next_video_at_us_) return false;
