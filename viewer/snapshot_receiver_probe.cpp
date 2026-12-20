@@ -163,14 +163,15 @@ int run_link_case(const bool resume) {
     }
 }
 
-// `windows-h264`: the Windows host's visual sender, with the software H.264
-// encoder, feeds the production reader and compositor through a pipe, as a
-// new Windows host does for a Viewer that took its offer. The first picture
-// (an IDR, then a full snapshot once quiet), a window drag (video), the
-// quiet after it (exact restore from the frame kept before the video),
-// typing (exact RAW_RECT), a second drag and its quiet. Every exact commit must be acknowledged with the digest the host
-// expects, nothing may ask for recovery, video must be shown, and the final
-// picture must equal the host's last capture bit for bit.
+// `windows-h264`: the Windows host's visual stream (the shared hybrid
+// controller with the software H.264 encoder) feeds the production reader
+// and compositor through a pipe, in real time, as a new Windows host does
+// for a Viewer that took its offer. The first picture (an IDR, then a full
+// snapshot once quiet), a window drag (video), the quiet after it (a new
+// snapshot), typing (exact RAW_RECT), a second drag and its quiet. Every
+// exact commit must be acknowledged with the digest the host expects,
+// nothing may ask for recovery, video must be shown, and the final picture
+// must equal the host's last capture bit for bit.
 RawFrameForProbe probe_desktop(const std::uint32_t width, const std::uint32_t height, const std::uint32_t window_x,
                                const std::uint32_t window_y, const std::uint32_t glyphs) {
     RawFrameForProbe frame{.frame_id = 1, .captured_at_us = steady_timestamp_us(), .width = width,
@@ -199,9 +200,8 @@ RawFrameForProbe probe_desktop(const std::uint32_t width, const std::uint32_t he
     return frame;
 }
 
-// `windows-old-host`: the same session from a Windows host that makes no
-// offer (an older host): the Viewer sends no answer, stays on exact pixels
-// and receives what that host always sent.
+// `windows-old-host`: the same session with no offer: the Viewer sends no
+// answer and the stream stays exact-only (a snapshot, then RAW_RECT).
 int run_windows_h264_case(const bool offered) {
     using namespace rwn::desktop;
     using namespace std::chrono_literals;
@@ -223,17 +223,12 @@ int run_windows_h264_case(const bool offered) {
         if (!CreatePipe(&state.output_read, &write_pipe, nullptr, 0) ||
             !CreatePipe(&unused_control_read, &state.input_write, nullptr, 0))
             throw std::runtime_error("probe pipe creation failed");
-        struct PipeSink final : rwn::preview::WindowsVisualSink {
+        struct PipeWire final : HybridVisualWire {
             HANDLE pipe{};
             std::uint64_t sequence{};
-            std::vector<FrameCommitAck> expected;
-            void expect_ack(const std::optional<FrameCommitAck> ack) override {
-                if (ack) expected.push_back(*ack);
-                else if (!expected.empty()) expected.pop_back();
-            }
-            void send(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
-                      const std::uint64_t frame_id, const std::uint64_t captured_at_us,
-                      const std::span<const std::byte> payload) override {
+            void write(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
+                       const std::uint64_t frame_id, const std::uint64_t captured_at_us,
+                       const std::span<const std::byte> payload, bool) override {
                 const auto header = encode_visual_message_header({
                     .type = type, .flags = flags, .payload_size = static_cast<std::uint32_t>(payload.size()),
                     .session_generation = 77, .representation_epoch = epoch, .visual_sequence = ++sequence,
@@ -241,25 +236,38 @@ int run_windows_h264_case(const bool offered) {
                 write_exact(pipe, std::span<const std::byte>(header));
                 if (!payload.empty()) write_exact(pipe, payload);
             }
-        } sink;
-        sink.pipe = write_pipe;
-        rwn::preview::WindowsLanVisualSender sender(sink, 77);
+            void flush() override {}
+        } wire;
+        wire.pipe = write_pipe;
+        rwn::preview::WindowsHybridVisualStream stream(wire, 77, [] { return steady_timestamp_us(); });
         // H.264 at 1440p: above the preview bound, as a 1440p desktop streams.
         const std::uint32_t width = offered ? 2560 : 1280, height = offered ? 1440 : 720;
         RawFrameForProbe last;
-        const auto acks_from_viewer = [&] {
-            std::vector<FrameCommitAck> acks;
+        std::size_t acks_taken{};
+        std::size_t recoveries_taken{};
+        // The Viewer's control messages since the last pass: its latest ACK
+        // and whether it asked for recovery, as the host's reader hands them.
+        const auto from_viewer = [&] {
+            std::optional<FrameCommitAck> ack;
+            bool recovery{};
             std::lock_guard lock(state.control_mutex);
-            for (const auto& control : state.reliable_control)
-                if (control.type == ReverseControlType::frame_commit_ack)
-                    acks.push_back(decode_frame_commit_ack(control.payload));
-            return acks;
+            std::size_t acks_seen{}, recoveries_seen{};
+            for (const auto& control : state.reliable_control) {
+                if (control.type == ReverseControlType::frame_commit_ack && ++acks_seen > acks_taken)
+                    ack = decode_frame_commit_ack(control.payload);
+                if (control.type == ReverseControlType::request_full_snapshot && ++recoveries_seen > recoveries_taken)
+                    recovery = true;
+            }
+            acks_taken = acks_seen;
+            recoveries_taken = recoveries_seen;
+            return std::pair{ack, recovery};
         };
         state.compositor = std::jthread([&](std::stop_token stop) { compositor_loop(state, stop); });
         std::exception_ptr writer_error;
         std::jthread writer([&] {
             try {
-                // The Viewer's answer comes first, as the host waits for it.
+                // The Viewer's answer comes first here (a real host starts
+                // exact-only and takes it whenever it arrives).
                 if (offered) {
                     const auto answer_deadline = std::chrono::steady_clock::now() + 5s;
                     std::optional<std::uint32_t> answer;
@@ -274,44 +282,51 @@ int run_windows_h264_case(const bool offered) {
                     }
                     if (!answer || *answer != visual_capabilities_known)
                         throw std::runtime_error("the Viewer did not take the H.264 offer");
-                    sender.use_capabilities(
-                        negotiate_visual_capabilities(VisualCapabilityOffer{visual_capabilities_known}, *answer),
-                        [](const VideoSettings& settings) -> std::unique_ptr<VideoEncoder> {
-                            return std::make_unique<rwn::platform::windows::WindowsMediaFoundationH264Encoder>(
-                                settings, rwn::platform::windows::WindowsH264EncoderOptions{
-                                    .allow_hardware = false, .allow_software = true});
-                        });
+                    if ((negotiate_visual_capabilities(VisualCapabilityOffer{visual_capability_h264}, *answer) &
+                         visual_capability_h264) == 0)
+                        throw std::runtime_error("H.264 was not negotiated");
+                    stream.use_h264([](const VideoSettings& settings) -> std::unique_ptr<VideoEncoder> {
+                        return std::make_unique<rwn::platform::windows::WindowsMediaFoundationH264Encoder>(
+                            settings, rwn::platform::windows::WindowsH264EncoderOptions{
+                                .allow_hardware = false, .allow_software = true});
+                    });
                 }
-                // The host steps only once the previous exact frame is
-                // acknowledged; video needs no ACK.
-                const auto wait_acks = [&] {
-                    const auto deadline = std::chrono::steady_clock::now() + 10s;
-                    while (acks_from_viewer().size() < sink.expected.size()) {
-                        if (std::chrono::steady_clock::now() >= deadline)
-                            throw std::runtime_error("an exact frame was not acknowledged");
-                        std::this_thread::sleep_for(1ms);
+                // The host loop: a pass per capture or per 5 ms without one.
+                const auto pass = [&](std::optional<RawFrameForProbe> frame) {
+                    if (frame) last = *frame;
+                    const auto [ack, recovery] = from_viewer();
+                    stream.pass(std::move(frame), recovery, ack);
+                };
+                const auto run_for = [&](const std::chrono::milliseconds duration) {
+                    const auto until = std::chrono::steady_clock::now() + duration;
+                    while (std::chrono::steady_clock::now() < until) {
+                        pass(std::nullopt);
+                        std::this_thread::sleep_for(5ms);
                     }
                 };
-                auto clock = rwn::preview::VisualClock::now();
-                const auto step = [&](std::optional<RawFrameForProbe> frame, const std::chrono::milliseconds after) {
-                    wait_acks();
-                    clock += after;
-                    if (frame) last = *frame;
-                    sender.step(std::move(frame), false, clock);
-                    std::this_thread::sleep_for(after / 4);
+                const auto capture = [&](RawFrameForProbe frame, const std::chrono::milliseconds then) {
+                    pass(std::move(frame));
+                    run_for(then);
                 };
-                const auto quiet = [&] { for (int i = 0; i < 12; ++i) step(std::nullopt, 50ms); };
-                step(probe_desktop(width, height, 40, 40, 0), 0ms);
-                quiet();
-                for (std::uint32_t i = 1; i <= 20; ++i) step(probe_desktop(width, height, 40 + i * 15, 40 + i * 6, 0), 33ms);
-                quiet();
+                capture(probe_desktop(width, height, 40, 40, 0), 1000ms);
+                for (std::uint32_t i = 1; i <= 20; ++i)
+                    capture(probe_desktop(width, height, 40 + i * 15, 40 + i * 6, 0), 33ms);
+                run_for(1000ms);
                 for (std::uint32_t glyph = 1; glyph <= 5; ++glyph)
-                    step(probe_desktop(width, height, 340, 160, glyph), 150ms);
-                quiet();
+                    capture(probe_desktop(width, height, 340, 160, glyph), 150ms);
+                run_for(1000ms);
                 for (std::uint32_t i = 1; i <= 15; ++i)
-                    step(probe_desktop(width, height, 340 - i * 18, 160 - i * 7, 5), 33ms);
-                quiet();
-                wait_acks();
+                    capture(probe_desktop(width, height, 340 - i * 18, 160 - i * 7, 5), 33ms);
+                // Quiet until the last picture is exact and acknowledged.
+                const auto deadline = std::chrono::steady_clock::now() + 10s;
+                while (stream.controller().mode() != HybridVisualMode::exact ||
+                       stream.controller().metrics().snapshot_attempts == 0) {
+                    if (std::chrono::steady_clock::now() >= deadline)
+                        throw std::runtime_error("the last picture never became exact");
+                    pass(std::nullopt);
+                    std::this_thread::sleep_for(5ms);
+                }
+                run_for(100ms);
                 // Let the last commit reach the screen before the stream ends.
                 std::this_thread::sleep_for(200ms);
             } catch (...) { writer_error = std::current_exception(); }
@@ -324,36 +339,37 @@ int run_windows_h264_case(const bool offered) {
         state.compositor.request_stop();
         state.compositor_ready.notify_all();
         state.compositor.join();
-        const auto acks = acks_from_viewer();
         std::size_t recovery_requests{};
         for (const auto& control : state.reliable_control)
             if (control.type == ReverseControlType::request_full_snapshot) ++recovery_requests;
-        const auto& counted = sender.counters();
-        if (acks != sink.expected)
-            throw std::runtime_error("the Viewer's ACKs differ from the frames the host committed (acks=" +
-                                     std::to_string(acks.size()) + " expected=" +
-                                     std::to_string(sink.expected.size()) + ")");
+        const auto& counted = stream.counters();
+        const auto& hybrid = stream.controller().metrics();
         if (recovery_requests != 0) throw std::runtime_error("the Viewer asked for recovery");
+        // Every ACK matched the frame the host waited for. (rect_cancels
+        // also counts each drag that ends exact mode, so it is not checked.)
+        if (hybrid.stale_snapshot_acks != 0)
+            throw std::runtime_error("an ACK did not match the committed frame (stale=" +
+                                     std::to_string(hybrid.stale_snapshot_acks) + ")");
         bool answered{};
         for (const auto& control : state.reliable_control)
             answered |= control.type == ReverseControlType::visual_capabilities;
         if (!offered && (answered || counted.video_frames != 0 || state.rendered_frames.load() != 0 ||
-                         counted.snapshots != 1 || counted.rect_frames < 40))
+                         hybrid.rect_transactions < 30))
             throw std::runtime_error("a Windows host without the offer did not get the exact stream");
-        if (offered && (counted.video_frames < 30 || counted.exact_refreshes < 3 || counted.snapshots != 1 ||
-            counted.encoder_failed))
-            throw std::runtime_error("the host did not stream video with exact refreshes (video=" +
-                                     std::to_string(counted.video_frames) + " refreshes=" +
-                                     std::to_string(counted.exact_refreshes) + " snapshots=" +
-                                     std::to_string(counted.snapshots) + ")");
+        if (offered && (counted.video_frames < 20 || hybrid.snapshot_attempts < 3 || hybrid.rect_transactions < 4 ||
+                        counted.encoder_failed))
+            throw std::runtime_error("the host did not stream the hybrid picture (video=" +
+                                     std::to_string(counted.video_frames) + " snapshots=" +
+                                     std::to_string(hybrid.snapshot_attempts) + " rects=" +
+                                     std::to_string(hybrid.rect_transactions) + ")");
         if (offered && state.rendered_frames.load() == 0) throw std::runtime_error("no video frame was shown");
         if (state.renderer->committed_framebuffer_bgra() != last.bgra)
             throw std::runtime_error("the final picture is not the host's last capture");
         std::cout << (offered ? "receiver_h264=PASS" : "receiver_old_host=PASS") << " video_frames=" << counted.video_frames
-                  << " shown=" << state.rendered_frames.load() << " exact_refreshes=" << counted.exact_refreshes
-                  << " rect_frames=" << counted.rect_frames << " snapshots=" << counted.snapshots
-                  << " acks=" << acks.size() << " video_bytes=" << counted.video_bytes
-                  << " exact_bytes=" << counted.exact_bytes << '\n';
+                  << " shown=" << state.rendered_frames.load() << " snapshot_attempts=" << hybrid.snapshot_attempts
+                  << " snapshot_cancels=" << hybrid.snapshot_cancels
+                  << " rect_transactions=" << hybrid.rect_transactions << " acks=" << acks_taken
+                  << " video_bytes=" << counted.video_bytes << " exact_bytes=" << counted.exact_bytes << '\n';
         state.stop();
         CloseHandle(unused_control_read);
         DestroyWindow(window);

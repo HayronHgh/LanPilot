@@ -397,8 +397,10 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                 using namespace rwn::desktop;
                 auto viewer = connect(status_port, false, true);
                 const auto offer = viewer->visual_offer();
+                // H.264 only: the shared hybrid policy refreshes with a full
+                // snapshot after video, so it never asks for exact_restore.
                 check(offer && (offer->capabilities & visual_capability_h264) != 0 &&
-                      (offer->capabilities & visual_capability_exact_restore) != 0);
+                      (offer->capabilities & visual_capability_exact_restore) == 0);
                 ProbeStream wire;
                 send_windows_control(*viewer, wire, ReverseControlType::visual_capabilities,
                     encode_visual_capabilities(visual_capability_h264 | visual_capability_exact_restore));

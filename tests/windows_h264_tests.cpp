@@ -7,7 +7,7 @@
 #include "rwn/platform/windows/video_encoder.hpp"
 #include "test_support.hpp"
 #include "windows_session_io_tests.hpp"
-#include "windows_visual_sender_tests.hpp"
+#include "windows_hybrid_stream_tests.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -252,20 +252,23 @@ int main() {
         runner.run("padded capture rows round-trip", padded_capture_rows_round_trip);
         runner.run("keyframes on demand and a live bitrate change", keyframe_on_demand_and_bitrate_change);
         runner.run("hardware H.264 encoder round-trips when present", [] { static_cast<void>(hardware_encoder_round_trips()); });
+        namespace stream = windows_hybrid_stream_tests;
+        runner.run("host: motion, then quiet, ends bit-exact", stream::motion_then_quiet_ends_bit_exact);
+        runner.run("host: a snapshot gives way to new changes", stream::snapshot_gives_way_to_new_changes);
+        runner.run("host: a recovery request resends exactly", stream::recovery_request_resends_exactly);
+        runner.run("host: a new desktop size restarts video", stream::a_new_desktop_size_restarts_video);
+        runner.run("host: frames before the IDR are dropped", stream::frames_before_the_idr_are_dropped);
+        runner.run("host: typical activity bandwidth at 1080p", stream::typical_activity_bandwidth);
     }
     namespace session_io = windows_session_io_tests;
     runner.run("host: a message deadline scales with its size", session_io::message_deadline_scales_with_size);
     runner.run("host: a slow-drip Viewer cannot hold a message", session_io::slow_drip_viewer_cannot_hold_a_message);
     runner.run("host: Disconnect interrupts a blocked write", session_io::disconnect_interrupts_a_blocked_write);
     runner.run("host: an acknowledged end is not cancelled", session_io::acknowledged_end_is_not_cancelled);
-    namespace sender = windows_visual_sender_tests;
-    runner.run("host: the final frame after idle is bit-exact", sender::exact_on_idle_final_frame_is_bit_exact);
-    runner.run("host: small changes stay exact", sender::small_changes_stay_exact);
-    runner.run("host: no encoder falls back to exact pixels", sender::no_encoder_falls_back_to_exact_pixels);
-    runner.run("host: a Viewer without H.264 gets exact pixels", sender::viewer_without_h264_gets_exact_pixels);
-    runner.run("host: a refresh gives way to new changes", sender::refresh_gives_way_to_new_changes);
-    runner.run("host: a recovery request resends exactly", sender::recovery_request_resends_exactly);
-    runner.run("host: the bitrate follows the link", sender::rate_controller_follows_the_link);
-    runner.run("host: typical activity bandwidth at 1080p", sender::typical_activity_bandwidth);
+    namespace exact = windows_hybrid_stream_tests;
+    runner.run("host: the Windows policy is the shared policy", exact::windows_policy_is_the_shared_policy);
+    runner.run("host: no encoder falls back to exact pixels", exact::no_encoder_falls_back_to_exact_pixels);
+    runner.run("host: a Viewer without H.264 gets exact pixels", exact::viewer_without_h264_gets_exact_pixels);
+    runner.run("host: the bitrate follows the link", exact::rate_controller_follows_the_link);
     return runner.exit_code();
 }

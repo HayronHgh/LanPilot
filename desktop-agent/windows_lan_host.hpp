@@ -1,6 +1,5 @@
 #pragma once
 
-#include "windows_lan_damage.hpp"
 #include "windows_lan_session_io.hpp"
 #include "windows_lan_visual.hpp"
 #include "rwn/core/content_hash.hpp"
@@ -171,19 +170,23 @@ private:
 //    sent, so the Viewer sees a drop and reconnects; the caller records
 //    on_session_lost.
 //  - Anything else throws, as before: transport timeout or error, a protocol
-//    violation, an ACK timeout, input that was not granted, or a close
+//    violation, input that was not granted, or a close
 //    without session_close. A throw after decide() returned
 //    grants is an unexpected drop (SessionPolicy::on_session_lost). A throw
 //    before then, or from decide(), means no session started.
 //
-// The picture: a granted session offers H.264 with exact refresh
+// The picture: the hybrid policy both hosts share (WindowsHybridVisualStream
+// over desktop::HybridVisualController). A granted session offers H.264
 // (VisualCapabilityOffer) right after the admission message, in the same
 // write. A Viewer that understands it answers with visual_capabilities; an
-// older Viewer never reads it and keeps the exact RAW_RECT stream, as does a
-// Viewer that answers without H.264. Until an answer arrives the host sends
-// exact pixels, which every Viewer accepts. `encoder_factory` makes the
-// encoder (empty: make_default_windows_video_encoder); when it returns null
-// or throws, the session continues on exact pixels.
+// older Viewer never reads it and gets the exact-only stream (a snapshot,
+// then RAW_RECT transactions), as does a Viewer that answers without H.264.
+// Until an answer arrives the stream is exact-only, which every Viewer
+// accepts. `encoder_factory` makes the encoder (empty:
+// make_default_windows_video_encoder); when it returns null or throws, the
+// session continues exact-only. Exact frames are acknowledged by the
+// Viewer; a missing or wrong ACK costs a resync (a new snapshot), never the
+// session.
 inline host::EndReason serve_windows_lan_connection(
     DesktopChannelSource& channel_source,
     const std::function<WindowsLanAdmission(const transport::PairingTag&)>& decide,
@@ -288,7 +291,9 @@ inline host::EndReason serve_windows_lan_connection(
     // grant to an older Viewer, say), that Viewer would read the offer as the
     // start of the message. Send the offer only to Viewers that will read it
     // before doing so.
-    constexpr std::uint32_t offered_visual = visual_capabilities_known;
+    // H.264 only: after video the shared policy always refreshes with a full
+    // snapshot, so the Viewer need not keep an exact frame (exact_restore).
+    constexpr std::uint32_t offered_visual = visual_capability_h264;
     {
         const auto admitted = transport::encode_channel_admission({id, generation, grants});
         const auto offer = encode_visual_capability_offer({offered_visual});
@@ -342,9 +347,11 @@ inline host::EndReason serve_windows_lan_connection(
 
     std::mutex mutex;
     std::condition_variable changed;
-    std::optional<FrameCommitAck> expected_ack;
-    std::uint64_t acknowledged_frames{};
-    bool recover = true;
+    // What the reader hands the visual loop: the latest frame ACK and a
+    // recovery request, taken at its next pass.
+    std::optional<FrameCommitAck> received_ack;
+    std::uint64_t received_acks{};
+    bool recover = false;
     bool closed = false;
     // The Viewer's answer to the visual offer (visual_capabilities).
     std::optional<std::uint32_t> visual_answer;
@@ -454,17 +461,14 @@ inline host::EndReason serve_windows_lan_connection(
                     std::lock_guard lock(mutex);
                     if (header.type == ReverseControlType::request_full_snapshot) {
                         recover = true;
-                        expected_ack.reset();
                     } else if (header.type == ReverseControlType::frame_commit_ack) {
                         const auto ack = decode_frame_commit_ack(payload);
                         if (ack.session_generation != generation)
                             throw std::invalid_argument("cross-session Windows framebuffer ACK");
-                        if (expected_ack && ack.frame_id == expected_ack->frame_id &&
-                            ack.representation_epoch == expected_ack->representation_epoch) {
-                            if (ack == *expected_ack) ++acknowledged_frames;
-                            else recover = true;
-                            expected_ack.reset();
-                        }
+                        // The hybrid controller matches it against the frame it
+                        // waits for; a stale one is counted there and ignored.
+                        received_ack = ack;
+                        ++received_acks;
                     }
                 }
                 changed.notify_one();
@@ -493,52 +497,49 @@ inline host::EndReason serve_windows_lan_connection(
     };
 
     // The visual channel: every message through here, so that cursor
-    // messages and frames share one sequence.
-    struct TlsVisualSink final : WindowsVisualSink {
+    // messages and frames share one sequence. Each message within its own
+    // deadline: a Viewer that drains slowly cannot hold the session
+    // (write_windows_visual_message).
+    struct TlsVisualWire final : HybridVisualWire {
         transport::TlsStreamIo& io;
-        std::mutex& mutex;
-        std::optional<FrameCommitAck>& expected;
         std::uint64_t generation;
         std::uint64_t sequence{};
-        TlsVisualSink(transport::TlsStreamIo& io_, std::mutex& mutex_, std::optional<FrameCommitAck>& expected_,
-                      const std::uint64_t generation_)
-            : io(io_), mutex(mutex_), expected(expected_), generation(generation_) {}
-        void expect_ack(const std::optional<FrameCommitAck> ack) override {
-            std::lock_guard lock(mutex);
-            expected = ack;
-        }
-        void send(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
-                  const std::uint64_t frame_id, const std::uint64_t captured_at_us,
-                  const std::span<const std::byte> payload) override {
-            // Each message within its own deadline: a Viewer that drains
-            // slowly cannot hold the session (write_windows_visual_message).
+        TlsVisualWire(transport::TlsStreamIo& io_, const std::uint64_t generation_)
+            : io(io_), generation(generation_) {}
+        void write(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
+                   const std::uint64_t frame_id, const std::uint64_t captured_at_us,
+                   const std::span<const std::byte> payload, bool) override {
             const auto header = encode_visual_message_header({
                 type, flags, static_cast<std::uint32_t>(payload.size()), generation,
-                epoch, ++sequence, frame_id, captured_at_us,
+                epoch, ++sequence, frame_id, std::max<std::uint64_t>(captured_at_us, 1),
             });
             write_windows_visual_message(io, header, payload);
         }
-    } sink(visual_io, mutex, expected_ack, generation);
-    WindowsLanVisualSender sender(sink, generation);
-    bool visual_negotiated = false;
-    std::uint64_t cursor_messages{};
-    std::optional<VisualCursorPosition> previous_pointer;
+        // Every message is written through at once.
+        void flush() override {}
+    } wire(visual_io, generation);
     const auto now_us = [] {
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
             Clock::now().time_since_epoch()).count());
     };
+    // The representation events (quiescing, sending, exact, resyncs) go to
+    // the host log; the once-a-second status lines do not.
+    WindowsHybridVisualStream stream(wire, generation, now_us,
+                                     [](const HybridReportKind kind, const std::string_view line) {
+                                         if (kind == HybridReportKind::snapshot_event) std::cerr << line;
+                                     });
+    bool visual_negotiated = false;
+    std::uint64_t cursor_messages{};
+    std::optional<VisualCursorPosition> previous_pointer;
     const auto send_pointer = [&] {
-        if (!interactive || sender.epoch() == 0) return;
+        if (!interactive || !stream.started()) return;
         const auto pointer = capture.separate_pointer();
         if (!pointer || pointer == previous_pointer) return;
-        sink.send(VisualMessageType::cursor_position, 0, sender.epoch(), 0, std::max<std::uint64_t>(now_us(), 1),
-                  encode_visual_cursor_position(*pointer));
+        wire.write(VisualMessageType::cursor_position, 0, stream.epoch(), 0, std::max<std::uint64_t>(now_us(), 1),
+                   encode_visual_cursor_position(*pointer), true);
         previous_pointer = pointer;
         ++cursor_messages;
     };
-    // While an exact refresh is on the wire: a newer picture, if any, so the
-    // refresh can give way to video.
-    const std::function<std::optional<RawFrame>()> newer = [&] { return capture.capture(0ms); };
     std::optional<host::EndReason> ended;
     // The owner's end decision, watched on its own thread every 250 ms: the
     // loop takes it between frames, and a write that is blocked (a Viewer
@@ -566,40 +567,37 @@ inline host::EndReason serve_windows_lan_connection(
         ended = owner_ends();
         while (!ended && !host_stop.stop_requested()) {
             if (take_end()) break;
-            bool send_recovery{};
+            bool recovery{};
+            std::optional<FrameCommitAck> ack;
             std::optional<std::uint32_t> answer;
             {
-                std::unique_lock lock(mutex);
-                if (!changed.wait_for(lock, 4s, [&] { return closed || !expected_ack || watcher.ended(); }))
-                    throw std::runtime_error("Windows framebuffer ACK timed out");
-                if (watcher.ended()) continue;
+                std::lock_guard lock(mutex);
                 if (closed) break;
-                send_recovery = std::exchange(recover, false);
+                recovery = std::exchange(recover, false);
+                ack = std::exchange(received_ack, std::nullopt);
                 answer = visual_answer;
             }
             if (!visual_negotiated && answer) {
                 visual_negotiated = true;
                 const auto negotiated = negotiate_visual_capabilities(VisualCapabilityOffer{offered_visual}, *answer);
-                sender.use_capabilities(negotiated, encoder_factory ? encoder_factory
-                                                                    : WindowsVideoEncoderFactory{
-                                                                          make_default_windows_video_encoder});
+                if ((negotiated & visual_capability_h264) != 0)
+                    stream.use_h264(encoder_factory ? encoder_factory
+                                                    : WindowsVideoEncoderFactory{make_default_windows_video_encoder});
                 std::cerr << "Windows desktop picture: "
-                          << ((negotiated & visual_capability_h264) != 0 ? "H.264 with exact refresh"
+                          << ((negotiated & visual_capability_h264) != 0 ? "hybrid (H.264 and exact pixels)"
                                                                           : "exact pixels") << '\n';
             }
-            // The frame-rate cap while video plays.
-            if (const auto delay = sender.pacing_delay(Clock::now()); delay > 0ms) std::this_thread::sleep_for(delay);
-            auto source = capture.capture(50ms);
+            auto source = capture.capture(stream.capture_timeout());
+            const bool first = !stream.started();
+            stream.pass(std::move(source), recovery, ack);
             send_pointer();
-            const bool first = sender.epoch() == 0;
-            sender.step(std::move(source), send_recovery, Clock::now(), newer);
-            if (first) send_pointer();
+            if (first && stream.started()) send_pointer();
         }
         if (ended) {
             // Taken here: the watcher must not cancel the session_end.
             watcher.stop();
             ending = true;
-            send_windows_lan_session_end(visual_io, generation, sender.epoch(), ++sink.sequence, *ended);
+            send_windows_lan_session_end(visual_io, generation, stream.epoch(), ++wire.sequence, *ended);
             std::unique_lock lock(mutex);
             static_cast<void>(changed.wait_for(lock, session_end_linger, [&] { return closed; }));
         }
@@ -624,13 +622,19 @@ inline host::EndReason serve_windows_lan_connection(
     }
     watcher.stop();
     stop_reader();
-    const auto& counted = sender.counters();
-    std::cerr << "Windows desktop session snapshots=" << counted.snapshots << " rects=" << counted.rectangles
-              << " video_frames=" << counted.video_frames << " keyframes=" << counted.keyframes
-              << " exact_refreshes=" << counted.exact_refreshes
-              << " abandoned_refreshes=" << counted.abandoned_refreshes << " video_bytes=" << counted.video_bytes
-              << " exact_bytes=" << counted.exact_bytes
-              << " cursor_messages=" << cursor_messages << " acknowledged_frames=" << acknowledged_frames << '\n';
+    {
+        const auto& counted = stream.counters();
+        const auto& hybrid = stream.controller().metrics();
+        std::cerr << "Windows desktop session snapshot_attempts=" << hybrid.snapshot_attempts
+                  << " snapshot_cancels=" << hybrid.snapshot_cancels
+                  << " rect_transactions=" << hybrid.rect_transactions << " rect_cancels=" << hybrid.rect_cancels
+                  << " representation_switches=" << hybrid.representation_switches
+                  << " stale_acks=" << hybrid.stale_snapshot_acks << " video_frames=" << counted.video_frames
+                  << " keyframes=" << counted.keyframes << " tail_repeats=" << counted.tail_repeats
+                  << " dropped_before_idr=" << counted.dropped_before_idr << " video_bytes=" << counted.video_bytes
+                  << " exact_bytes=" << counted.exact_bytes << " encoder_failed=" << counted.encoder_failed
+                  << " cursor_messages=" << cursor_messages << " received_acks=" << received_acks << '\n';
+    }
     if (ended) {
         std::cerr << (*ended == host::EndReason::revoked ? "Windows desktop session ended: device no longer trusted\n"
                       : *ended == host::EndReason::host_disconnect
