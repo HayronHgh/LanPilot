@@ -8362,6 +8362,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("reverse control session_close round-trips", reverse_control_session_close_round_trips);
     runner.run("visual capability offer round-trips and is strict",
                visual_negotiation_tests::offer_round_trips_and_is_strict);
+    runner.run("an unreadable visual offer is no offer", visual_negotiation_tests::unreadable_offer_is_no_offer);
     runner.run("visual capability answer round-trips", visual_negotiation_tests::viewer_answer_round_trips);
     runner.run("visual negotiation takes the intersection",
                visual_negotiation_tests::negotiation_takes_the_intersection);

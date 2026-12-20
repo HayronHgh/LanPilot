@@ -598,6 +598,15 @@ VisualCapabilityOffer decode_visual_capability_offer(
     return offer;
 }
 
+std::optional<VisualCapabilityOffer> read_visual_capability_offer(
+    const std::span<const std::byte> bytes) noexcept {
+    try {
+        return decode_visual_capability_offer(bytes);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
 std::vector<std::byte> encode_visual_capabilities(
     const std::uint32_t capabilities) {
     if ((capabilities & ~visual_capabilities_known) != 0) {

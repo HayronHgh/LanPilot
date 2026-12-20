@@ -88,10 +88,17 @@ public:
         transport::validate_channel_admission(admitted, issued, request_input);
         // A Windows host that can stream H.264 offers it in the admission's
         // TLS record, right after it. A host that does not leaves nothing.
+        // The 16 bytes are taken whatever they hold; an offer this Viewer
+        // cannot read (a later version) is no offer, so the stream stays on
+        // exact pixels instead of failing. An older Viewer never reads them:
+        // they stay buffered on this channel unread, which is harmless only
+        // while nothing else is read from it before the visual stream (see
+        // the host's offer write).
         if (accept_visual_offer && io_[1]->buffered_bytes() >= desktop::visual_capability_offer_bytes) {
             std::array<std::byte, desktop::visual_capability_offer_bytes> offer{};
             io_[1]->read_exact(offer, 1s);
-            visual_offer_ = desktop::decode_visual_capability_offer(offer);
+            visual_offer_ = desktop::read_visual_capability_offer(offer);
+            if (!visual_offer_) std::cerr << "LanPilot: unreadable visual offer ignored; exact pixels\n";
         }
         clipboard_allowed_ = request_input && admitted.grants.text_clipboard;
         if (admitted.grants.system_audio) {

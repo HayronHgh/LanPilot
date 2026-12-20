@@ -282,6 +282,12 @@ inline host::EndReason serve_windows_lan_connection(
     platform::windows::WindowsDesktopCaptureBackend capture(session.follow_input_desktop);
     // The admission and, in the same TLS record, the visual offer: an older
     // Viewer reads the admission and never the rest of that record.
+    // Caution: those 16 bytes then stay buffered, unread, on an older
+    // Viewer's control channel. Nothing is sent to it there today; if this
+    // host ever sends it anything on the control channel (a text clipboard
+    // grant to an older Viewer, say), that Viewer would read the offer as the
+    // start of the message. Send the offer only to Viewers that will read it
+    // before doing so.
     constexpr std::uint32_t offered_visual = visual_capabilities_known;
     {
         const auto admitted = transport::encode_channel_admission({id, generation, grants});

@@ -49,6 +49,29 @@ inline void offer_round_trips_and_is_strict() {
         "truncated offer");
 }
 
+// The Viewer takes the 16 bytes after the admission whatever they hold. An
+// offer it cannot read (a later version, a reserved field set) is no offer:
+// the stream stays on exact pixels and a later host still connects.
+inline void unreadable_offer_is_no_offer() {
+    using namespace rwn::desktop;
+    const auto wire = encode_visual_capability_offer({.capabilities = visual_capability_h264});
+    RWN_CHECK(read_visual_capability_offer(wire) == VisualCapabilityOffer{.capabilities = visual_capability_h264});
+    auto later = wire;
+    later.at(5) = std::byte{2};  // version 2
+    RWN_CHECK(!read_visual_capability_offer(later));
+    for (const std::size_t index : {6U, 7U, 12U, 15U}) {
+        auto reserved = wire;
+        reserved.at(index) = std::byte{1};
+        RWN_CHECK(!read_visual_capability_offer(reserved));
+    }
+    auto empty = wire;
+    empty.at(11) = std::byte{0};
+    RWN_CHECK(!read_visual_capability_offer(empty));
+    auto other = wire;
+    other.at(0) = std::byte{'X'};
+    RWN_CHECK(!read_visual_capability_offer(other));
+}
+
 // The Viewer's answer is a reverse-control message that only a host which
 // offered ever receives: an old host rejects the type, so it is never sent
 // there.

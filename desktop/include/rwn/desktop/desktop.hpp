@@ -457,6 +457,11 @@ encode_visual_capability_offer(const VisualCapabilityOffer& offer);
 // negotiate_visual_capabilities never answers with them.
 [[nodiscard]] VisualCapabilityOffer decode_visual_capability_offer(
     std::span<const std::byte> bytes);
+// How the Viewer reads the 16 bytes after a host's admission: an offer it
+// cannot read (a later version, a reserved field set, an empty offer) is no
+// offer, so the stream stays on exact pixels and a later host still connects.
+[[nodiscard]] std::optional<VisualCapabilityOffer> read_visual_capability_offer(
+    std::span<const std::byte> bytes) noexcept;
 // The answer's payload. Zero is a valid answer (exact pixels only).
 [[nodiscard]] std::vector<std::byte> encode_visual_capabilities(
     std::uint32_t capabilities);
