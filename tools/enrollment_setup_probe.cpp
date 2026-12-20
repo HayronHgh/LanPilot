@@ -371,7 +371,8 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                 }
             };
             rwn::core::CancellationSource session;
-            const auto connect = [&](const std::uint16_t status_port, const bool request_input) {
+            const auto connect = [&](const std::uint16_t status_port, const bool request_input,
+                                     const bool accept_visual_offer = false) {
                 // The Viewer opens its native stores per connection. The
                 // old fixture handle can cache the pre-upgrade properties.
                 client.ids = win::enrollment_identity_store();
@@ -380,15 +381,28 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                     *client.file, *client.keys, *client.ids, *client.verifier, status_port, session.token());
                 check(client_status().has_value());
                 verify_fixture_key_spec(client_reference);
-                return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, connection.endpoint, request_input);
+                return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, connection.endpoint, request_input,
+                                                                           nullptr, accept_visual_offer);
             };
             // --host-windows as shipped: today's grants and the idle policy.
+            // These Viewers do not read the H.264 offer, as an older Viewer.
             with_host({}, [&](const std::uint16_t status_port) {
                 verify_fixture_key_spec(host_reference);
                 for (unsigned cycle = 0; cycle < 2; ++cycle) {
                     auto viewer = connect(status_port, false);
                     receive_first_windows_snapshot(*viewer);
                 }
+                // A Viewer that takes the offer: the host may show video first,
+                // and its exact frame still commits and is acknowledged.
+                using namespace rwn::desktop;
+                auto viewer = connect(status_port, false, true);
+                const auto offer = viewer->visual_offer();
+                check(offer && (offer->capabilities & visual_capability_h264) != 0 &&
+                      (offer->capabilities & visual_capability_exact_restore) != 0);
+                ProbeStream wire;
+                send_windows_control(*viewer, wire, ReverseControlType::visual_capabilities,
+                    encode_visual_capabilities(visual_capability_h264 | visual_capability_exact_restore));
+                check(!pump_windows_stream(*viewer, wire, true));
             });
             // Session end and activity, through the same stream with probe
             // hooks: cycle 0 has input and ends idle, cycle 1 is refused as
