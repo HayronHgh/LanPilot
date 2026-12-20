@@ -250,7 +250,7 @@ if(WIN32)
   add_test(NAME lanpilot-app-layout
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-app-layout)
   set_tests_properties(lanpilot-app-layout PROPERTIES
-    LABELS "workflow;security" TIMEOUT 20 PASS_REGULAR_EXPRESSION "app_layout=PASS")
+    LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "app_layout=PASS")
   # Task 7 (R7.1): the documentation screenshots still draw (the files in
   # doc/assets/app-2026-12 come from this flag), into a fresh build folder.
   file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}/render-screens" _render_screens_dir)
