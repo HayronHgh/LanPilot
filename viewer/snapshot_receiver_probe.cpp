@@ -6,6 +6,18 @@
 
 namespace {
 
+// The compositor needs a hardware Direct3D video device. CI runners have no
+// GPU, so the link cases skip there (exit 77) instead of failing.
+bool hardware_video_device_available() {
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                 D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+        return false;
+    Microsoft::WRL::ComPtr<ID3D11VideoDevice> video;
+    return SUCCEEDED(device.As(&video));
+}
+
 // `slow`: one 1920x1080 snapshot (8 MB) trickled over ~2.5 s with no pause,
 // as a Tailscale relay delivers it. It must commit, without a recovery
 // request: a slow link is not a stalled one.
@@ -15,6 +27,10 @@ namespace {
 // the new snapshot commits.
 int run_link_case(const bool resume) {
     using namespace rwn::desktop;
+    if (!hardware_video_device_available()) {
+        std::cout << "[SKIP] receiver link: no hardware Direct3D video device\n";
+        return 77;
+    }
     HWND window{};
     HANDLE write_pipe{};
     HANDLE unused_control_read{};
