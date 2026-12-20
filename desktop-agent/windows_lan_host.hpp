@@ -1,6 +1,7 @@
 #pragma once
 
 #include "windows_lan_damage.hpp"
+#include "windows_lan_session_io.hpp"
 #include "windows_lan_visual.hpp"
 #include "rwn/core/content_hash.hpp"
 #include "rwn/core/enrollment_credentials.hpp"
@@ -103,19 +104,6 @@ inline std::unique_ptr<desktop::VideoEncoder> make_default_windows_video_encoder
         settings, platform::windows::WindowsH264EncoderOptions{});
 }
 
-// Writes `bytes` in pieces of at most 64 KiB, each with its own deadline, so
-// that a large exact frame on a slow link does not exceed one total deadline
-// while the link keeps taking data.
-inline void write_windows_visual_progressively(transport::TlsStreamIo& io, std::span<const std::byte> bytes,
-                                               const std::chrono::milliseconds piece_timeout) {
-    constexpr std::size_t piece = 64U * 1024U;
-    do {
-        const auto size = std::min(bytes.size(), piece);
-        io.write_all(bytes.first(size), piece_timeout);
-        bytes = bytes.subspan(size);
-    } while (!bytes.empty());
-}
-
 // Where serve_windows_lan_connection takes one connection's channels from:
 // visual first, then control, then audio when granted.
 class DesktopChannelSource {
@@ -161,7 +149,9 @@ private:
 // text_clipboard, its third type, is never granted here) and for nothing
 // else, so keyboard_state reports, frame ACKs and snapshot requests never
 // extend the session, and input refused for a view-only device is not
-// activity. should_end is polled by the visual loop, at least every 4 s. The
+// activity. should_end is polled once before the first frame, then every
+// 250 ms on a watcher thread, so it acts within about a second even while a
+// visual write is blocked (the write is then cancelled). The
 // owner returns idle once the activity deadline passed, revoked once the
 // device left the trust list, or host_disconnect once the person at this
 // computer pressed Disconnect; the host then sends session_end(reason) and
@@ -514,11 +504,13 @@ inline host::EndReason serve_windows_lan_connection(
         void send(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
                   const std::uint64_t frame_id, const std::uint64_t captured_at_us,
                   const std::span<const std::byte> payload) override {
-            io.write_all(encode_visual_message_header({
+            // Each message within its own deadline: a Viewer that drains
+            // slowly cannot hold the session (write_windows_visual_message).
+            const auto header = encode_visual_message_header({
                 type, flags, static_cast<std::uint32_t>(payload.size()), generation,
                 epoch, ++sequence, frame_id, captured_at_us,
-            }), 2s);
-            if (!payload.empty()) write_windows_visual_progressively(io, payload, 2s);
+            });
+            write_windows_visual_message(io, header, payload);
         }
     } sink(visual_io, mutex, expected_ack, generation);
     WindowsLanVisualSender sender(sink, generation);
@@ -542,15 +534,39 @@ inline host::EndReason serve_windows_lan_connection(
     // refresh can give way to video.
     const std::function<std::optional<RawFrame>()> newer = [&] { return capture.capture(0ms); };
     std::optional<host::EndReason> ended;
+    // The owner's end decision, watched on its own thread every 250 ms: the
+    // loop takes it between frames, and a write that is blocked (a Viewer
+    // that stopped reading) is interrupted after 750 ms, so idle, revoked and
+    // the host's Disconnect act within about a second. From then on the
+    // reader applies nothing more.
+    SessionEndWatcher<host::EndReason> watcher(
+        owner_ends,
+        [&] {
+            ending = true;
+            { std::lock_guard lock(mutex); }
+            changed.notify_all();
+        },
+        [&] { visual->cancel(); });
+    // Takes the watcher's decision: a reason to end with, or its error.
+    const auto take_end = [&] {
+        if (!watcher.ended()) return false;
+        watcher.acknowledge();
+        if (const auto error = watcher.error()) std::rethrow_exception(error);
+        ended = watcher.reason();
+        return true;
+    };
     try {
-        while (!host_stop.stop_requested()) {
-            if ((ended = owner_ends())) break;
+        // Once before the first frame, as before.
+        ended = owner_ends();
+        while (!ended && !host_stop.stop_requested()) {
+            if (take_end()) break;
             bool send_recovery{};
             std::optional<std::uint32_t> answer;
             {
                 std::unique_lock lock(mutex);
-                if (!changed.wait_for(lock, 4s, [&] { return closed || !expected_ack; }))
+                if (!changed.wait_for(lock, 4s, [&] { return closed || !expected_ack || watcher.ended(); }))
                     throw std::runtime_error("Windows framebuffer ACK timed out");
+                if (watcher.ended()) continue;
                 if (closed) break;
                 send_recovery = std::exchange(recover, false);
                 answer = visual_answer;
@@ -574,13 +590,18 @@ inline host::EndReason serve_windows_lan_connection(
             if (first) send_pointer();
         }
         if (ended) {
+            // Taken here: the watcher must not cancel the session_end.
+            watcher.stop();
             ending = true;
             send_windows_lan_session_end(visual_io, generation, sender.epoch(), ++sink.sequence, *ended);
             std::unique_lock lock(mutex);
             static_cast<void>(changed.wait_for(lock, session_end_linger, [&] { return closed; }));
         }
     } catch (...) {
+        watcher.stop();
         stop_reader();
+        // Ended by the watcher while a write was blocked.
+        if (!ended) ended = watcher.reason();
         // The host had already ended the session (idle, revoked or the host
         // user's Disconnect); only delivering the session_end failed, and the
         // session is over either way.
@@ -591,8 +612,11 @@ inline host::EndReason serve_windows_lan_connection(
         // The reader's failure, such as the Viewer's channel closing, is the
         // cause; this side then only saw its own channel cancelled.
         if (control_error) std::rethrow_exception(control_error);
+        // should_end threw while a write was blocked.
+        if (const auto error = watcher.error()) std::rethrow_exception(error);
         throw;
     }
+    watcher.stop();
     stop_reader();
     const auto& counted = sender.counters();
     std::cerr << "Windows desktop session snapshots=" << counted.snapshots << " rects=" << counted.rectangles

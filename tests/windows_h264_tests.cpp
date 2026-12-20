@@ -6,6 +6,7 @@
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/video_encoder.hpp"
 #include "test_support.hpp"
+#include "windows_session_io_tests.hpp"
 #include "windows_visual_sender_tests.hpp"
 
 #include <algorithm>
@@ -224,6 +225,11 @@ int main() {
     runner.run("padded capture rows round-trip", padded_capture_rows_round_trip);
     runner.run("keyframes on demand and a live bitrate change", keyframe_on_demand_and_bitrate_change);
     runner.run("hardware H.264 encoder round-trips when present", [] { static_cast<void>(hardware_encoder_round_trips()); });
+    namespace session_io = windows_session_io_tests;
+    runner.run("host: a message deadline scales with its size", session_io::message_deadline_scales_with_size);
+    runner.run("host: a slow-drip Viewer cannot hold a message", session_io::slow_drip_viewer_cannot_hold_a_message);
+    runner.run("host: Disconnect interrupts a blocked write", session_io::disconnect_interrupts_a_blocked_write);
+    runner.run("host: an acknowledged end is not cancelled", session_io::acknowledged_end_is_not_cancelled);
     namespace sender = windows_visual_sender_tests;
     runner.run("host: the final frame after idle is bit-exact", sender::exact_on_idle_final_frame_is_bit_exact);
     runner.run("host: small changes stay exact", sender::small_changes_stay_exact);
