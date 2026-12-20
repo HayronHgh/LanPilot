@@ -940,12 +940,13 @@ int elevated_checks(const std::filesystem::path& agent) {
     }
     check(agent.is_absolute() && std::filesystem::is_regular_file(agent));
     const auto names = win::detail::test_service_names();
-    const auto sas_before = sas_policy();
     const auto program = win::host_program_directory(names.program_directory);
     const auto owners = win::detail::program_directory_owners();
-    // Leftovers of an interrupted run.
+    // Leftovers of an interrupted run. Read the SAS policy only afterwards:
+    // a leftover test service still holds it raised until it is removed.
     static_cast<void>(run(agent, L"--uninstall-service --test-instance"));
     check(!std::filesystem::exists(program));
+    const auto sas_before = sas_policy();
 
     // R9.5: a failed install rolls back everything it created, the copied
     // program folder included.
