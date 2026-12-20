@@ -117,6 +117,33 @@ void HybridVisualController::set_epoch(const std::uint64_t epoch) {
     ports_.video->publish_epoch(epoch);
 }
 
+std::uint64_t HybridVisualController::reentry_cooldown_us(const std::uint64_t streak) const noexcept {
+    const auto cap = std::max(policy_.reentry_cooldown_max_us, policy_.reentry_cooldown_us);
+    auto cooldown = policy_.reentry_cooldown_us;
+    for (std::uint64_t doubling = 1; doubling < streak && cooldown < cap; ++doubling)
+        cooldown = cooldown > cap / 2U ? cap : cooldown * 2U;
+    return std::min(cooldown, cap);
+}
+
+void HybridVisualController::measure_link(const std::uint64_t bytes, const std::uint64_t elapsed_us,
+                                          const std::uint64_t now_us) noexcept {
+    if (bytes == 0 || elapsed_us == 0) return;
+    const auto sample = static_cast<std::uint64_t>(static_cast<long double>(bytes) * 1'000'000.0L /
+                                                   static_cast<long double>(elapsed_us));
+    const bool current = metrics_.link_bytes_per_second != 0 &&
+                         now_us - link_measured_at_us_ < policy_.link_estimate_lifetime_us;
+    metrics_.link_bytes_per_second = current ? (metrics_.link_bytes_per_second + sample) / 2U : sample;
+    link_measured_at_us_ = now_us;
+}
+
+bool HybridVisualController::link_too_slow_for(const std::uint64_t bytes, const std::uint64_t now_us) const noexcept {
+    if (policy_.snapshot_transfer_limit_us == 0 || metrics_.link_bytes_per_second == 0 ||
+        now_us - link_measured_at_us_ >= policy_.link_estimate_lifetime_us)
+        return false;
+    return static_cast<long double>(bytes) * 1'000'000.0L / static_cast<long double>(metrics_.link_bytes_per_second) >
+           static_cast<long double>(policy_.snapshot_transfer_limit_us);
+}
+
 void HybridVisualController::reset_interval_metrics() noexcept {
     metrics_.snapshot_bytes = 0;
     metrics_.snapshot_chunks = 0;
@@ -135,6 +162,9 @@ void HybridVisualController::resync(const VisualStateResetReason reason,
     auto& video = *ports_.video;
     std::lock_guard gate(video);
     const auto transition_now_us = now();
+    const bool abandoned_snapshot = mode_ == HybridVisualMode::quiescing || mode_ == HybridVisualMode::sending ||
+                                    mode_ == HybridVisualMode::awaiting_ack;
+    if (abandoned_snapshot) ++snapshot_cancel_streak_;
     video.set_submissions_enabled(false);
     const auto old_epoch = epoch_;
     if (old_epoch == std::numeric_limits<std::uint64_t>::max()) {
@@ -161,6 +191,9 @@ void HybridVisualController::resync(const VisualStateResetReason reason,
     snapshot_epoch_ = 0;
     snapshot_sent_at_us_ = 0;
     snapshot_wire_started_at_us_ = 0;
+    snapshot_bytes_written_ = 0;
+    snapshot_judged_content_frame_id_ = 0;
+    snapshot_judged_small_ = false;
     exact_frame_id_ = 0;
     exact_content_frame_id_ = 0;
     rect_epoch_ = 0;
@@ -188,9 +221,9 @@ void HybridVisualController::resync(const VisualStateResetReason reason,
         mode_ = HybridVisualMode::video;
         ++metrics_.snapshot_cooldown_entries;
         metrics_.snapshot_reentry_not_before_us =
-            transition_now_us > std::numeric_limits<std::uint64_t>::max() - policy_.reentry_cooldown_us
+            transition_now_us > std::numeric_limits<std::uint64_t>::max() - reentry_cooldown_us(snapshot_cancel_streak_)
                 ? std::numeric_limits<std::uint64_t>::max()
-                : transition_now_us + policy_.reentry_cooldown_us;
+                : transition_now_us + reentry_cooldown_us(snapshot_cancel_streak_);
     }
     trace_state(fallback_reason, reset_frame_id, new_epoch, transition_now_us);
 }
@@ -220,6 +253,7 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
             exact_frame_id_ = snapshot_frame_id_;
             exact_content_frame_id_ = snapshot_content_frame_id_;
             exact_digest_ = snapshot_sha256_;
+            snapshot_cancel_streak_ = 0;
             rect_epoch_ = snapshot_epoch_;
             if (policy_.raw_rect) {
                 if (snapshot_epoch_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -319,7 +353,20 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
             return false;
         }
         if (exact_state) snapshot_wire_drain_.observe_latest_source(exact_state->content_frame_id);
-        if (!policy_.exact_only && snapshot_wire_drain_.superseded()) {
+        // A change the RAW_RECT selector takes against the snapshot keeps it
+        // (snapshot_survives_small_changes): judged once per new content.
+        bool small_change{};
+        if (policy_.snapshot_survives_small_changes && exact_state && snapshot_wire_drain_.superseded()) {
+            if (exact_state->content_frame_id != snapshot_judged_content_frame_id_) {
+                const auto judged = source.evaluate_latest_against_pending(policy_.rect_ratio_ppm,
+                                                                           policy_.rect_count, policy_.rect_bytes);
+                snapshot_judged_content_frame_id_ = exact_state->content_frame_id;
+                snapshot_judged_small_ = judged.decision == HybridRectDecision::selected ||
+                                         judged.decision == HybridRectDecision::unchanged;
+            }
+            small_change = snapshot_judged_small_;
+        }
+        if (!policy_.exact_only && snapshot_wire_drain_.superseded() && !small_change) {
             if (lifecycle) {
                 lifecycle->record(VisualLifecycleStage::superseded, snapshot_frame_id_, now_us,
                                   VisualTraceEvent{
@@ -353,13 +400,38 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
             wrote_snapshot_chunk = true;
             ++metrics_.snapshot_chunks;
             metrics_.snapshot_bytes += size;
+            snapshot_bytes_written_ += size;
         }
         if (wrote_snapshot_chunk) ports_.wire->flush();
+        // A link too slow for the snapshot: its bytes so far say how long
+        // the rest would take (judged after 1 MiB, or half the limit, so a
+        // send buffer that took the first burst at once does not count).
+        if (!policy_.exact_only && policy_.snapshot_transfer_limit_us != 0 && !snapshot_wire_drain_.complete()) {
+            const auto written_at_us = now();
+            const auto elapsed = written_at_us - snapshot_wire_started_at_us_;
+            const auto total = static_cast<std::uint64_t>(pending_snapshot_->bgra.size());
+            if (elapsed != 0 && snapshot_bytes_written_ != 0 &&
+                (snapshot_bytes_written_ >= 1024U * 1024U || elapsed >= policy_.snapshot_transfer_limit_us / 2U) &&
+                static_cast<long double>(total) * static_cast<long double>(elapsed) /
+                        static_cast<long double>(snapshot_bytes_written_) >
+                    static_cast<long double>(policy_.snapshot_transfer_limit_us)) {
+                measure_link(snapshot_bytes_written_, elapsed, written_at_us);
+                ++metrics_.slow_link_snapshot_aborts;
+                ++metrics_.snapshot_cancels;
+                report_snapshot_event("slow_link", snapshot_epoch_, snapshot_frame_id_, 0.0,
+                                      static_cast<double>(elapsed) / 1000.0, 0.0, 0.0,
+                                      static_cast<std::uint32_t>(metrics_.link_bytes_per_second / 1024U));
+                resync(VisualStateResetReason::representation_transition, VisualFallbackReason::packed_bytes);
+                return false;
+            }
+        }
         if (snapshot_wire_drain_.complete()) {
             const auto commit = encode_visual_frame_commit({.base_frame_id = 0});
             write(VisualMessageType::frame_commit, visual_flag_frame_final, snapshot_epoch_, snapshot_frame_id_,
                   pending_snapshot_->captured_at_us, commit);
             snapshot_sent_at_us_ = now();
+            measure_link(static_cast<std::uint64_t>(pending_snapshot_->bgra.size()),
+                         snapshot_sent_at_us_ - snapshot_wire_started_at_us_, snapshot_sent_at_us_);
             snapshot_ack_timeout_effective_us_ = policy_.snapshot_ack_timeout_us;
             if (policy_.snapshot_ack_bytes_per_second != 0) {
                 const auto bytes = static_cast<std::uint64_t>(pending_snapshot_->bgra.size());
@@ -490,6 +562,33 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
                 (now_us >= exact_state->updated_at_us &&
                  now_us - exact_state->updated_at_us >= policy_.quiet_interval_us)) &&
                now_us >= metrics_.snapshot_reentry_not_before_us) {
+        // A link too slow for the snapshot (snapshot_transfer_limit_us): the
+        // video picture is refined instead, and the link stays idle until
+        // the next change. A change the RAW_RECT selector would take against
+        // the last refined picture (a caret, a few typed letters) needs
+        // neither: the video already carries it. Once the measurement
+        // expires, the next larger change is a snapshot again, which
+        // measures the link anew.
+        if (policy_.snapshot_transfer_limit_us != 0) {
+            const auto snapshot_bytes = static_cast<std::uint64_t>(exact_state->width) * exact_state->height * 4U;
+            if (exact_state->content_frame_id == refined_content_frame_id_) return true;
+            const auto since_refine =
+                source.evaluate_latest_against_refined(policy_.rect_ratio_ppm, policy_.rect_count, policy_.rect_bytes);
+            if (since_refine.decision == HybridRectDecision::selected ||
+                since_refine.decision == HybridRectDecision::unchanged) {
+                refined_content_frame_id_ = exact_state->content_frame_id;
+                return true;
+            }
+            if (link_too_slow_for(snapshot_bytes, now_us)) {
+                refined_content_frame_id_ = exact_state->content_frame_id;
+                source.mark_refined();
+                ports_.video->request_refine();
+                ++metrics_.video_refines;
+                report_snapshot_event("refine", epoch_, exact_state->frame_id, 0.0, 0.0, 0.0, 0.0,
+                                      static_cast<std::uint32_t>(metrics_.link_bytes_per_second / 1024U));
+                return true;
+            }
+        }
         // Stop the producer from reacquiring the gate while it waits for a
         // capture. Then drain any already-entered submission before changing
         // epochs; mutex fairness is not guaranteed.
@@ -513,7 +612,8 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
         mode_ = HybridVisualMode::quiescing;
         trace_state(VisualFallbackReason::none, exact_state->frame_id, snapshot_epoch_, now_us);
         report_snapshot_event("quiescing", snapshot_epoch_, exact_state->frame_id, 0.0, 0.0, 0.0, 0.0, 0);
-    } else if (!policy_.exact_only && mode_ == HybridVisualMode::quiescing && exact_state &&
+    } else if (!policy_.exact_only && !policy_.snapshot_survives_small_changes &&
+               mode_ == HybridVisualMode::quiescing && exact_state &&
                now_us - exact_state->updated_at_us < policy_.quiet_interval_us) {
         ++metrics_.snapshot_cancels;
         resync(VisualStateResetReason::representation_transition, VisualFallbackReason::newer_incompatible_source);
@@ -542,6 +642,9 @@ void HybridVisualController::video_idle() {
         }
         snapshot_wire_started_at_us_ = now();
         pending_snapshot_.emplace(std::move(snapshot));
+        snapshot_bytes_written_ = 0;
+        snapshot_judged_content_frame_id_ = 0;
+        snapshot_judged_small_ = false;
         mode_ = HybridVisualMode::sending;
         report_snapshot_event("sending", snapshot_epoch_, snapshot_frame_id_, metrics_.snapshot_readback_ms.back(),
                               0.0, 0.0, 0.0, 0);
@@ -605,6 +708,74 @@ namespace {
 std::uint64_t elapsed_us(const std::chrono::steady_clock::time_point started) {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
+}
+
+// `latest` against `base` in 16 px tiles, judged against the three limits:
+// the decision, tile counts, ratio and bytes in `result`; the merged
+// rectangles when selected.
+std::vector<DirtyTileRect> judge_tiles(const RawFrame& base, const RawFrame& latest,
+                                       const std::uint32_t maximum_dirty_ratio_ppm,
+                                       const std::uint32_t maximum_rectangles,
+                                       const std::size_t maximum_packed_bytes, HybridRectCandidate& result) {
+    const auto started = std::chrono::steady_clock::now();
+    constexpr std::uint32_t tile = 16;
+    const auto columns = (latest.width + tile - 1U) / tile;
+    const auto rows = (latest.height + tile - 1U) / tile;
+    const auto tile_count = static_cast<std::size_t>(columns) * rows;
+    if (base.width != latest.width || base.height != latest.height) {
+        // A new surface size: every tile is new.
+        result.dirty_tiles = static_cast<std::uint32_t>(tile_count);
+        result.dirty_ratio_ppm = 1'000'000U;
+        result.compare_us = elapsed_us(started);
+        result.decision = HybridRectDecision::ratio_exceeded;
+        return {};
+    }
+    std::vector<std::uint8_t> dirty(tile_count, 0);
+    for (std::uint32_t tile_y = 0; tile_y < rows; ++tile_y) {
+        const auto top = tile_y * tile;
+        const auto bottom = std::min(latest.height, top + tile);
+        for (std::uint32_t tile_x = 0; tile_x < columns; ++tile_x) {
+            const auto left = tile_x * tile;
+            const auto bytes = static_cast<std::size_t>(std::min(latest.width, left + tile) - left) * 4U;
+            for (auto y = top; y < bottom; ++y) {
+                if (std::memcmp(base.bgra.data() + static_cast<std::size_t>(y) * base.row_stride + left * 4U,
+                                latest.bgra.data() + static_cast<std::size_t>(y) * latest.row_stride + left * 4U,
+                                bytes) != 0) {
+                    dirty[static_cast<std::size_t>(tile_y) * columns + tile_x] = 1;
+                    ++result.dirty_tiles;
+                    break;
+                }
+            }
+        }
+    }
+    result.compare_us = elapsed_us(started);
+    result.dirty_ratio_ppm = tile_count == 0
+        ? 0U
+        : static_cast<std::uint32_t>(static_cast<std::uint64_t>(result.dirty_tiles) * 1'000'000U / tile_count);
+    if (result.dirty_tiles == 0) {
+        result.decision = HybridRectDecision::unchanged;
+        return {};
+    }
+    if (result.dirty_ratio_ppm > maximum_dirty_ratio_ppm) {
+        result.decision = HybridRectDecision::ratio_exceeded;
+        return {};
+    }
+    auto merged = merge_dirty_tiles(dirty, columns, rows, latest.width, latest.height);
+    result.merged_rectangles = static_cast<std::uint32_t>(merged.size());
+    if (merged.empty() || merged.size() > maximum_rectangles) {
+        result.decision = HybridRectDecision::rectangle_count_exceeded;
+        return {};
+    }
+    for (const auto& rectangle : merged) {
+        const auto bytes = static_cast<std::size_t>(rectangle.width) * rectangle.height * 4U;
+        if (bytes > maximum_packed_bytes - result.packed_bytes) {
+            result.decision = HybridRectDecision::byte_limit_exceeded;
+            return {};
+        }
+        result.packed_bytes += bytes;
+    }
+    result.decision = HybridRectDecision::selected;
+    return merged;
 }
 
 bool same_pixels(const RawFrame& a, const RawFrame& b) {
@@ -692,67 +863,10 @@ HybridRectCandidate CpuHybridExactSource::evaluate_latest_rect(const std::uint64
         (reserve_target && pending_)) {
         return result;
     }
-    const auto started = std::chrono::steady_clock::now();
-    const auto& base = *base_->frame;
     const auto& latest = *latest_;
-    constexpr std::uint32_t tile = 16;
-    const auto columns = (latest.width + tile - 1U) / tile;
-    const auto rows = (latest.height + tile - 1U) / tile;
-    const auto tile_count = static_cast<std::size_t>(columns) * rows;
-    if (base.width != latest.width || base.height != latest.height) {
-        // A new surface size: every tile is new.
-        result.dirty_tiles = static_cast<std::uint32_t>(tile_count);
-        result.dirty_ratio_ppm = 1'000'000U;
-        result.compare_us = elapsed_us(started);
-        result.decision = HybridRectDecision::ratio_exceeded;
-        return result;
-    }
-    std::vector<std::uint8_t> dirty(tile_count, 0);
-    for (std::uint32_t tile_y = 0; tile_y < rows; ++tile_y) {
-        const auto top = tile_y * tile;
-        const auto bottom = std::min(latest.height, top + tile);
-        for (std::uint32_t tile_x = 0; tile_x < columns; ++tile_x) {
-            const auto left = tile_x * tile;
-            const auto bytes = static_cast<std::size_t>(std::min(latest.width, left + tile) - left) * 4U;
-            for (auto y = top; y < bottom; ++y) {
-                if (std::memcmp(base.bgra.data() + static_cast<std::size_t>(y) * base.row_stride + left * 4U,
-                                latest.bgra.data() + static_cast<std::size_t>(y) * latest.row_stride + left * 4U,
-                                bytes) != 0) {
-                    dirty[static_cast<std::size_t>(tile_y) * columns + tile_x] = 1;
-                    ++result.dirty_tiles;
-                    break;
-                }
-            }
-        }
-    }
-    result.compare_us = elapsed_us(started);
-    result.dirty_ratio_ppm = tile_count == 0
-        ? 0U
-        : static_cast<std::uint32_t>(static_cast<std::uint64_t>(result.dirty_tiles) * 1'000'000U / tile_count);
-    if (result.dirty_tiles == 0) {
-        result.decision = HybridRectDecision::unchanged;
-        return result;
-    }
-    if (result.dirty_ratio_ppm > maximum_dirty_ratio_ppm) {
-        result.decision = HybridRectDecision::ratio_exceeded;
-        return result;
-    }
-    const auto merged = merge_dirty_tiles(dirty, columns, rows, latest.width, latest.height);
-    result.merged_rectangles = static_cast<std::uint32_t>(merged.size());
-    if (merged.empty() || merged.size() > maximum_rectangles) {
-        result.decision = HybridRectDecision::rectangle_count_exceeded;
-        return result;
-    }
-    for (const auto& rectangle : merged) {
-        const auto bytes = static_cast<std::size_t>(rectangle.width) * rectangle.height * 4U;
-        if (bytes > maximum_packed_bytes - result.packed_bytes) {
-            result.decision = HybridRectDecision::byte_limit_exceeded;
-            return result;
-        }
-        result.packed_bytes += bytes;
-    }
-    result.decision = HybridRectDecision::selected;
-    if (!reserve_target) return result;
+    const auto merged = judge_tiles(*base_->frame, latest, maximum_dirty_ratio_ppm, maximum_rectangles,
+                                    maximum_packed_bytes, result);
+    if (result.decision != HybridRectDecision::selected || !reserve_target) return result;
     const auto readback_started = std::chrono::steady_clock::now();
     result.rectangles.reserve(merged.size());
     for (const auto& rectangle : merged) {
@@ -779,6 +893,40 @@ HybridRectCandidate CpuHybridExactSource::evaluate_latest_rect(const std::uint64
     }
     result.readback_us = elapsed_us(readback_started);
     pending_ = Target{latest_, latest_frame_id_, latest_content_frame_id_, latest_captured_at_us_};
+    return result;
+}
+
+HybridRectCandidate CpuHybridExactSource::evaluate_latest_against_pending(
+    const std::uint32_t maximum_dirty_ratio_ppm, const std::uint32_t maximum_rectangles,
+    const std::size_t maximum_packed_bytes) {
+    HybridRectCandidate result{
+        .base_frame_id = pending_ ? pending_->frame_id : 0U,
+        .target_frame_id = latest_frame_id_,
+        .content_frame_id = latest_content_frame_id_,
+        .captured_at_us = latest_captured_at_us_,
+        .rectangles = {},
+    };
+    if (!pending_ || !latest_ || latest_frame_id_ <= pending_->frame_id) return result;
+    static_cast<void>(judge_tiles(*pending_->frame, *latest_, maximum_dirty_ratio_ppm, maximum_rectangles,
+                                  maximum_packed_bytes, result));
+    return result;
+}
+
+void CpuHybridExactSource::mark_refined() { refined_ = latest_; }
+
+HybridRectCandidate CpuHybridExactSource::evaluate_latest_against_refined(
+    const std::uint32_t maximum_dirty_ratio_ppm, const std::uint32_t maximum_rectangles,
+    const std::size_t maximum_packed_bytes) {
+    HybridRectCandidate result{
+        .base_frame_id = 0U,
+        .target_frame_id = latest_frame_id_,
+        .content_frame_id = latest_content_frame_id_,
+        .captured_at_us = latest_captured_at_us_,
+        .rectangles = {},
+    };
+    if (!refined_ || !latest_) return result;
+    static_cast<void>(judge_tiles(*refined_, *latest_, maximum_dirty_ratio_ppm, maximum_rectangles,
+                                  maximum_packed_bytes, result));
     return result;
 }
 

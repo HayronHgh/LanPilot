@@ -5,9 +5,11 @@
 // -> exact -> RAW_RECT -> video, its cancels, the cooldown and recovery.
 #include "rwn/core/content_hash.hpp"
 #include "rwn/desktop/hybrid_visual.hpp"
+#include "simulated_link.hpp"
 #include "test_support.hpp"
 
 #include <cstdint>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <utility>
@@ -82,6 +84,11 @@ struct FakeVideo final : HybridVideoControl {
         epoch = value;
         events.emplace_back("epoch " + std::to_string(value));
     }
+    void request_refine() override {
+        ++refines;
+        events.emplace_back("refine");
+    }
+    int refines{};
     [[nodiscard]] HybridEncoderQueue queue() const override { return stats; }
     [[nodiscard]] std::vector<std::string> take_events() { return std::exchange(events, {}); }
 };
@@ -486,6 +493,288 @@ inline void dirty_tiles_merge_into_rectangles() {
     RWN_CHECK(merged.size() == 2U);
     RWN_CHECK(merged[0].x == 0U && merged[0].y == 0U && merged[0].width == 32U && merged[0].height == 32U);
     RWN_CHECK(merged[1].x == 32U && merged[1].y == 32U && merged[1].width == 8U && merged[1].height == 8U);
+}
+
+// The slow-link options, as the Windows host sets them. The defaults (the
+// Mac's) keep every one of them off.
+HybridVisualPolicy slow_link_policy() {
+    auto policy = HybridVisualPolicy::defaults(false, true);
+    policy.snapshot_survives_small_changes = true;
+    policy.reentry_cooldown_max_us = 8'000'000U;
+    policy.snapshot_transfer_limit_us = 1'500'000U;
+    return policy;
+}
+
+inline void the_slow_link_options_are_off_by_default() {
+    const auto policy = HybridVisualPolicy::defaults(false, true);
+    RWN_CHECK(!policy.snapshot_survives_small_changes);
+    RWN_CHECK(policy.reentry_cooldown_max_us == policy.reentry_cooldown_us);
+    RWN_CHECK(policy.snapshot_transfer_limit_us == 0U);
+}
+
+// With snapshot_survives_small_changes, a change the RAW_RECT selector takes
+// does not cancel the snapshot on the wire: it commits, and the difference
+// follows as one RAW_RECT transaction against it. A larger change still
+// goes back to video.
+inline void a_small_change_keeps_the_snapshot() {
+    {
+        Rig rig(slow_link_policy());
+        const auto base = picture(640, 480, 0);  // 1.2 MB: three bursts
+        rig.source.update(base);
+        rig.clock = 200'000;
+        RWN_CHECK(rig.step());
+        rig->video_idle();
+        const auto start = rig.wire.messages.size();
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::sending);
+        const auto caret = with_patch(base, 300, 200, 2, 20);
+        rig.source.update(caret);
+        rig.clock += 1'000;
+        while (rig->mode() == HybridVisualMode::sending) RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_ack && rig->metrics().snapshot_cancels == 0U);
+        // The ACK makes it the exact base, and the same pass sends the caret
+        // against it.
+        const auto rect_start = rig.wire.messages.size();
+        RWN_CHECK(rig.step(false, rig.ack_for(snapshot_digest(rig, start))));
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_rect_ack);
+        RWN_CHECK(rig.wire.types_since(rect_start) ==
+                  (std::vector{VisualMessageType::state_reset, VisualMessageType::raw_rect,
+                               VisualMessageType::frame_commit}));
+        RWN_CHECK(decode_visual_raw_rect(rig.wire.messages[rect_start + 1U].payload).base_frame_id ==
+                  rig.wire.messages[start].frame_id);
+    }
+    {
+        Rig rig(slow_link_policy());
+        rig.source.update(picture(640, 480, 0));
+        rig.clock = 200'000;
+        RWN_CHECK(rig.step());
+        rig->video_idle();
+        RWN_CHECK(rig.step());
+        rig.source.update(picture(640, 480, 3));
+        RWN_CHECK(!rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::video && rig->metrics().snapshot_cancels == 1U);
+    }
+    {
+        // While quiescing (the snapshot is not taken yet) any change waits
+        // for it: the snapshot takes the latest picture.
+        Rig rig(slow_link_policy());
+        rig.source.update(picture(32, 32, 0));
+        rig.clock = 160'000;
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::quiescing);
+        rig.source.update(picture(32, 32, 7));
+        rig.clock += 1'000;
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::quiescing && rig->metrics().snapshot_cancels == 0U);
+        rig->video_idle();
+        RWN_CHECK(rig->mode() == HybridVisualMode::sending && rig->snapshot_frame_id() == 2U);
+    }
+}
+
+// Consecutive snapshot cancels double the cooldown: 0.5, 1, 2, 4, 8 s, then
+// 8 s; a committed snapshot starts again at 0.5 s.
+inline void cancels_back_off_the_next_snapshot() {
+    auto policy = HybridVisualPolicy::defaults(false, true);
+    policy.reentry_cooldown_max_us = 8'000'000U;
+    Rig rig(policy);
+    std::uint8_t shade = 0;
+    rig.source.update(picture(32, 32, shade));
+    rig.clock = 200'000;
+    for (const std::uint64_t expected : {500'000U, 1'000'000U, 2'000'000U, 4'000'000U, 8'000'000U, 8'000'000U}) {
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::quiescing);
+        rig.source.update(picture(32, 32, ++shade));
+        rig.clock += 1'000;
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::video);
+        RWN_CHECK(rig->metrics().snapshot_reentry_not_before_us == rig.clock + expected);
+        rig.clock += expected;
+    }
+    // A commit, then a cancel: 0.5 s again.
+    RWN_CHECK(rig.step());
+    rig->video_idle();
+    const auto start = rig.wire.messages.size();
+    RWN_CHECK(rig.step());
+    RWN_CHECK(rig.step(false, rig.ack_for(snapshot_digest(rig, start))));
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact);
+    // The recovery itself waits the base cooldown (as on the Mac).
+    RWN_CHECK(rig.step(true));
+    rig.clock += 1'000;
+    rig.source.update(picture(32, 32, ++shade));
+    rig.clock += 600'000;
+    RWN_CHECK(rig.step());
+    RWN_CHECK(rig->mode() == HybridVisualMode::quiescing);
+    rig.source.update(picture(32, 32, ++shade));
+    rig.clock += 1'000;
+    RWN_CHECK(rig.step());
+    RWN_CHECK(rig->metrics().snapshot_reentry_not_before_us == rig.clock + 500'000U);
+}
+
+// A Viewer model behind a simulated link: applies what arrives and ACKs
+// each commit with the digest it reaches.
+struct LinkRig {
+    std::uint64_t clock{};
+    rwn::test::SimulatedLink link;
+    FakeVideo video;
+    CpuHybridExactSource source{[this] { return clock; }};
+    std::optional<HybridVisualController> controller;
+    rwn::core::Sha256Accumulator snapshot_hash;
+    std::vector<VisualRawRect> rects;
+    rwn::core::Sha256Digest digest{};
+    std::uint64_t snapshot_commits{};
+    std::uint64_t rect_commits{};
+
+    LinkRig(const rwn::test::LinkShape shape, const HybridVisualPolicy policy) : link(shape, clock) {
+        controller.emplace(policy, generation, 1,
+                           HybridVisualPorts{.source = &source, .video = &video, .wire = &link,
+                                             .now_us = [this] { return clock; }, .lifecycle = nullptr,
+                                             .report = [](HybridReportKind, std::string_view) {}});
+    }
+    void arrive(const rwn::test::LinkMessage& message) {
+        switch (message.type) {
+        case VisualMessageType::state_reset:
+            snapshot_hash = {};
+            rects.clear();
+            return;
+        case VisualMessageType::full_snapshot:
+            snapshot_hash.update(decode_visual_full_snapshot_chunk(message.payload).chunk);
+            return;
+        case VisualMessageType::raw_rect:
+            rects.push_back(decode_visual_raw_rect(message.payload));
+            return;
+        case VisualMessageType::frame_commit:
+            if (rects.empty()) {
+                digest = snapshot_hash.finish();
+                snapshot_hash = {};
+                ++snapshot_commits;
+            } else {
+                digest = advance_canonical_rect_digest(digest, message.frame_id, rects);
+                rects.clear();
+                ++rect_commits;
+            }
+            link.send_back(FrameCommitAck{generation, message.epoch, message.frame_id, digest}, message);
+            return;
+        default:
+            return;
+        }
+    }
+    // One host pass, as the Windows host's loop makes them (no video here:
+    // the producer is always idle).
+    void pass() {
+        link.deliver([this](const rwn::test::LinkMessage& message) { arrive(message); });
+        static_cast<void>(controller->step(false, link.take_ack()));
+        controller->video_idle();
+    }
+};
+
+struct CaretRun {
+    std::uint64_t changes{};
+    std::uint64_t snapshot_commits{};
+    std::uint64_t rect_commits{};
+    std::uint64_t snapshot_cancels{};
+    std::uint64_t refines{};
+    std::uint64_t idrs{};
+    // What the controller wrote in the second half of the run.
+    std::uint64_t late_bytes{};
+};
+
+// A 1080p desktop whose caret (2 x 20 px) blinks every 530 ms, for 20 s.
+CaretRun caret_blinks(const rwn::test::LinkShape shape, const HybridVisualPolicy& policy) {
+    LinkRig rig(shape, policy);
+    const auto base = picture(1920, 1080, 0);
+    const auto caret = with_patch(base, 900, 500, 2, 20);
+    CaretRun run;
+    rig.source.update(base);
+    std::uint64_t next_blink = 530'000;
+    bool shown = false;
+    std::uint64_t half_bytes{};
+    bool half{};
+    while (rig.clock < 20'000'000U) {
+        if (rig.clock >= next_blink) {
+            shown = !shown;
+            rig.source.update(shown ? caret : base);
+            ++run.changes;
+            next_blink += 530'000;
+        }
+        if (!half && rig.clock >= 10'000'000U) {
+            half = true;
+            half_bytes = rig.link.bytes_written;
+        }
+        rig.pass();
+        rig.clock += 5'000;
+    }
+    const auto& metrics = rig.controller->metrics();
+    run.snapshot_commits = rig.snapshot_commits;
+    run.rect_commits = rig.rect_commits;
+    run.snapshot_cancels = metrics.snapshot_cancels;
+    run.refines = static_cast<std::uint64_t>(rig.video.refines);
+    run.idrs = static_cast<std::uint64_t>(rig.video.idrs);
+    run.late_bytes = rig.link.bytes_written - half_bytes;
+    return run;
+}
+
+void print(const char* name, const CaretRun& run) {
+    std::cout << "  " << name << ": changes " << run.changes << ", snapshot commits " << run.snapshot_commits
+              << ", rect commits " << run.rect_commits << ", snapshot cancels " << run.snapshot_cancels
+              << ", refines " << run.refines << ", IDRs " << run.idrs << ", bytes in the last 10 s "
+              << run.late_bytes << "\n";
+}
+
+// The field case: a DERP relay (1 MB/s, 80 ms round trip) and a blinking
+// caret. Today's policy starts an 8 MB snapshot at every quiet gate and the
+// next blink abandons it. The slow-link policy measures the link on its first
+// snapshot, gives up on it once its first bytes show it would take over
+// 1.5 s, and refines the video picture once instead: the blinks since are
+// small against it, so the link is then idle between blinks. On a fast link the snapshot commits and every
+// blink is a RAW_RECT transaction.
+inline void a_blinking_caret_on_a_slow_link() {
+    const rwn::test::LinkShape relay{.bytes_per_second = 1'000'000U, .round_trip_us = 80'000U};
+    const rwn::test::LinkShape lan{.bytes_per_second = 100'000'000U, .round_trip_us = 2'000U};
+    const auto before = caret_blinks(relay, HybridVisualPolicy::defaults(false, true));
+    const auto after = caret_blinks(relay, slow_link_policy());
+    const auto fast = caret_blinks(lan, slow_link_policy());
+    print("relay, today's policy", before);
+    print("relay, slow-link policy", after);
+    print("LAN, slow-link policy", fast);
+    RWN_CHECK(before.snapshot_commits == 0U && before.snapshot_cancels >= 10U);
+    // The slow link: one snapshot measures it, then only refines.
+    RWN_CHECK(after.snapshot_cancels <= 1U && after.snapshot_commits == 0U);
+    // One refine after the measurement; the blinks since are small against
+    // it, and the video P-frames carry them.
+    RWN_CHECK(after.refines == 1U);
+    RWN_CHECK(after.late_bytes == 0U);
+    // The fast link: one snapshot, then the caret as RAW_RECT, never video.
+    RWN_CHECK(fast.snapshot_commits == 1U && fast.snapshot_cancels == 0U);
+    RWN_CHECK(fast.rect_commits + 1U >= fast.changes && fast.refines == 0U && fast.idrs == 0U);
+}
+
+// The link measurement expires: a link that became fast is measured again
+// by the next snapshot, which then commits.
+inline void a_link_that_became_fast_gets_exact_pixels_again() {
+    auto policy = slow_link_policy();
+    policy.link_estimate_lifetime_us = 5'000'000U;
+    LinkRig rig({.bytes_per_second = 1'000'000U, .round_trip_us = 80'000U}, policy);
+    rig.source.update(picture(1920, 1080, 0));
+    while (rig.clock < 2'000'000U) {
+        rig.pass();
+        rig.clock += 5'000;
+    }
+    RWN_CHECK(rig.snapshot_commits == 0U && rig.video.refines == 1);
+    // The link gets fast (a direct path after the relay).
+    rig.link.reshape({.bytes_per_second = 100'000'000U, .round_trip_us = 2'000U});
+    while (rig.clock < 6'000'000U) {
+        rig.pass();
+        rig.clock += 5'000;
+    }
+    RWN_CHECK(rig.snapshot_commits == 0U);
+    // A larger change after the measurement expired: a snapshot, which
+    // commits. (A small one would be carried by the video.)
+    rig.source.update(picture(1920, 1080, 5));
+    while (rig.clock < 8'000'000U) {
+        rig.pass();
+        rig.clock += 5'000;
+    }
+    RWN_CHECK(rig.snapshot_commits == 1U && rig.controller->mode() == HybridVisualMode::exact);
 }
 
 }  // namespace hybrid_visual_tests

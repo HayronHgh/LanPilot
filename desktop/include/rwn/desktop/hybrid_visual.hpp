@@ -98,9 +98,29 @@ public:
         std::size_t maximum_packed_bytes, bool reserve_target) = 0;
     // The pending target `frame_id` becomes the exact base. False when it is
     // not the pending target.
+    // The latest capture against the pending target (the snapshot on its
+    // way), judged like evaluate_latest_rect without reserving anything.
+    // not_ready when there is no pending target or nothing newer; a source
+    // that cannot judge it keeps the default.
+    [[nodiscard]] virtual HybridRectCandidate evaluate_latest_against_pending(
+        std::uint32_t /*maximum_dirty_ratio_ppm*/, std::uint32_t /*maximum_rectangles*/,
+        std::size_t /*maximum_packed_bytes*/) {
+        return {};
+    }
     [[nodiscard]] virtual bool promote_pending_exact(std::uint64_t frame_id) = 0;
     // No exact base and no pending target any more.
     virtual void invalidate_exact_base() noexcept = 0;
+    // The picture a video refine was asked for (mark_refined), and the
+    // latest capture judged against it like evaluate_latest_rect, without
+    // reserving anything: a small change since (a caret) needs no new
+    // refine, the video already carries it. not_ready without one; a source
+    // that cannot judge it keeps the defaults (every change refines).
+    virtual void mark_refined() {}
+    [[nodiscard]] virtual HybridRectCandidate evaluate_latest_against_refined(
+        std::uint32_t /*maximum_dirty_ratio_ppm*/, std::uint32_t /*maximum_rectangles*/,
+        std::size_t /*maximum_packed_bytes*/) {
+        return {};
+    }
 };
 
 struct HybridEncoderQueue {
@@ -124,6 +144,10 @@ public:
     // The representation epoch is now `epoch`: video of older epochs is
     // dropped from here on, and new video carries it.
     virtual void publish_epoch(std::uint64_t epoch) = 0;
+    // Once, after the quiet gate, instead of a snapshot the link cannot
+    // carry in time: encode the latest picture again at a higher quality.
+    // A producer without it keeps the default (the policy never asks it).
+    virtual void request_refine() {}
     [[nodiscard]] virtual HybridEncoderQueue queue() const = 0;
 };
 
@@ -152,6 +176,27 @@ struct HybridVisualPolicy {
     // the fixed timeout (the Mac's LAN behaviour).
     std::uint64_t snapshot_ack_bytes_per_second{0U};
     std::uint64_t rect_ack_timeout_us{100'000U};
+    // Slow links (a relay, a VPN). The defaults turn all of it off: the
+    // Mac's LAN behaviour.
+    //
+    // A change while a snapshot is quiescing or on the wire that the
+    // RAW_RECT selector takes against it keeps the snapshot: it commits and
+    // the difference follows as RAW_RECT. Only a larger change cancels it.
+    // Without it any change cancels a snapshot not yet sent.
+    bool snapshot_survives_small_changes{};
+    // Consecutive snapshot cancels double the re-entry cooldown up to this;
+    // a committed snapshot starts again at reentry_cooldown_us. Equal to
+    // reentry_cooldown_us: no backoff.
+    std::uint64_t reentry_cooldown_max_us{500'000U};
+    // When nonzero, a snapshot that would take longer than this on the link
+    // (its bytes at the rate the visual wire was measured at) is not sent:
+    // one that is on the wire is given up as soon as its bytes so far show
+    // it, and at each quiet gate after a change the video producer refines
+    // the picture instead (request_refine). A measurement older than
+    // link_estimate_lifetime_us is taken again by the next snapshot, so a
+    // link that became fast gets exact pixels again.
+    std::uint64_t snapshot_transfer_limit_us{0U};
+    std::uint64_t link_estimate_lifetime_us{30'000'000U};
     std::uint64_t status_interval_us{1'000'000U};
     // No video at all: every resync goes to a new snapshot.
     bool exact_only{};
@@ -196,6 +241,12 @@ struct HybridVisualMetrics {
     std::uint64_t snapshot_cooldown_entries{};
     std::uint64_t snapshot_reentry_not_before_us{};
     std::uint64_t stale_snapshot_acks{};
+    // Snapshots given up because the link was too slow for them, and the
+    // video refines sent instead.
+    std::uint64_t slow_link_snapshot_aborts{};
+    std::uint64_t video_refines{};
+    // The visual wire's measured rate (bytes per second); 0 when unknown.
+    std::uint64_t link_bytes_per_second{};
     std::vector<double> snapshot_readback_ms;
     std::vector<double> snapshot_wire_ms;
     std::vector<double> snapshot_ack_ms;
@@ -260,6 +311,13 @@ private:
                std::uint64_t captured_at_us, std::span<const std::byte> payload, bool flush = true);
     [[nodiscard]] std::uint64_t now() const { return ports_.now_us(); }
     void set_epoch(std::uint64_t epoch);
+    // The re-entry cooldown after `streak` consecutive snapshot cancels.
+    [[nodiscard]] std::uint64_t reentry_cooldown_us(std::uint64_t streak) const noexcept;
+    // A rate sample of the visual wire: `bytes` written in `elapsed_us`.
+    void measure_link(std::uint64_t bytes, std::uint64_t elapsed_us, std::uint64_t now_us) noexcept;
+    // Whether a snapshot of `bytes` would take longer than the limit at the
+    // measured rate (false while unmeasured or the measurement expired).
+    [[nodiscard]] bool link_too_slow_for(std::uint64_t bytes, std::uint64_t now_us) const noexcept;
 
     HybridVisualPolicy policy_;
     std::uint64_t session_generation_;
@@ -273,6 +331,15 @@ private:
     std::uint64_t snapshot_ack_timeout_effective_us_{};
     std::uint64_t snapshot_source_updated_at_us_{};
     std::uint64_t snapshot_wire_started_at_us_{};
+    std::uint64_t snapshot_bytes_written_{};
+    // The content the last judgement against the snapshot on the wire was of,
+    // and whether the selector took it.
+    std::uint64_t snapshot_judged_content_frame_id_{};
+    bool snapshot_judged_small_{};
+    std::uint64_t snapshot_cancel_streak_{};
+    std::uint64_t link_measured_at_us_{};
+    // The content the last video refine was of.
+    std::uint64_t refined_content_frame_id_{};
     std::optional<HybridExactSnapshot> pending_snapshot_;
     SnapshotWireDrainPlan snapshot_wire_drain_;
     std::array<std::byte, 32> snapshot_sha256_{};
@@ -335,8 +402,15 @@ public:
                                                            std::uint32_t maximum_rectangles,
                                                            std::size_t maximum_packed_bytes,
                                                            bool reserve_target) override;
+    [[nodiscard]] HybridRectCandidate evaluate_latest_against_pending(std::uint32_t maximum_dirty_ratio_ppm,
+                                                                      std::uint32_t maximum_rectangles,
+                                                                      std::size_t maximum_packed_bytes) override;
     [[nodiscard]] bool promote_pending_exact(std::uint64_t frame_id) override;
     void invalidate_exact_base() noexcept override;
+    void mark_refined() override;
+    [[nodiscard]] HybridRectCandidate evaluate_latest_against_refined(std::uint32_t maximum_dirty_ratio_ppm,
+                                                                      std::uint32_t maximum_rectangles,
+                                                                      std::size_t maximum_packed_bytes) override;
 
 private:
     struct Target {
@@ -354,6 +428,7 @@ private:
     std::uint64_t latest_updated_at_us_{};
     std::optional<Target> base_;
     std::optional<Target> pending_;
+    std::shared_ptr<const RawFrame> refined_;
 };
 
 }  // namespace rwn::desktop

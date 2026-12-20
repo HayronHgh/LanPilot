@@ -8372,6 +8372,11 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("hybrid: exact-only never uses video", hybrid_visual_tests::exact_only_never_uses_video);
     runner.run("hybrid: a RAW_RECT ACK with another digest resyncs", hybrid_visual_tests::a_rect_ack_with_another_digest_resyncs);
     runner.run("hybrid: a slow snapshot ACK is accepted", hybrid_visual_tests::a_slow_snapshot_ack_is_accepted);
+    runner.run("hybrid: the slow-link options are off by default", hybrid_visual_tests::the_slow_link_options_are_off_by_default);
+    runner.run("hybrid: a small change keeps the snapshot", hybrid_visual_tests::a_small_change_keeps_the_snapshot);
+    runner.run("hybrid: cancels back off the next snapshot", hybrid_visual_tests::cancels_back_off_the_next_snapshot);
+    runner.run("hybrid: a blinking caret on a slow link", hybrid_visual_tests::a_blinking_caret_on_a_slow_link);
+    runner.run("hybrid: a link that became fast gets exact pixels again", hybrid_visual_tests::a_link_that_became_fast_gets_exact_pixels_again);
     runner.run("hybrid: the CPU source judges like the tile analyzer", hybrid_visual_tests::the_cpu_source_judges_like_the_tile_analyzer);
     runner.run("hybrid: dirty tiles merge into rectangles", hybrid_visual_tests::dirty_tiles_merge_into_rectangles);
     runner.run("visual capability answer round-trips", visual_negotiation_tests::viewer_answer_round_trips);
