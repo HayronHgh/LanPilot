@@ -8,7 +8,8 @@ foreach($flag in @('--check-ui','--check-package')){
     $result=Invoke-LanPilotBoundedProcess $Setup @($flag) 100
     Check ($result.ExitCode -eq 0) ('Setup probe failed: '+$flag+' '+$result.Error)
     # R6.1: the hidden install probe runs with the host option at its default (off): no elevation.
-    if($flag -ceq '--check-ui'){Check ($result.Output.Contains('setup_ui=PASS host_option=0 elevations=0')) ('Setup UI probe: '+$result.Output)}
+    # Final fix wave M8: an app the update closed is started again with --tray.
+    if($flag -ceq '--check-ui'){Check ($result.Output.Contains('setup_ui=PASS host_option=0 elevations=0 app_relaunch=tray')) ('Setup UI probe: '+$result.Output)}
 }
 $result=Invoke-LanPilotBoundedProcess $Setup @('--script','untrusted.ps1') 10
 Check ($result.ExitCode -ne 0) 'Setup accepts arbitrary script paths'

@@ -146,6 +146,11 @@ struct Setup {
 Setup state;
 
 bool running{}, hidden{}, ui_probe{}, workspace_created{}, pair_probe{};
+// Final fix wave M8: the update closed a running app (request_app_quit
+// answered quit), so a finished install starts it again in the
+// notification area, as sign-in would. The probe records the command.
+bool app_was_running{};
+std::wstring relaunched;
 int probe_result = 1;
 std::atomic_int elevations{0};  // counted for the probes; production elevates at most once
 HANDLE child{}, log_handle{};
@@ -745,6 +750,27 @@ bool write_layout(const fs::path& path) {
 
 // ---- the flow ----------------------------------------------------------------------
 
+// M8: `"<install>\LanPilot.exe" --tray`, the Run value's command (setup
+// installs with the default data root, so no --data-root), once.
+void relaunch_app() {
+    if (!app_was_running) return;
+    app_was_running = false;
+    const auto program = install_root / L"LanPilot.exe";
+    auto command = quote(program.wstring()) + L" --tray";
+    if (ui_probe) {
+        relaunched = command;
+        return;
+    }
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, install_root.c_str(),
+                       &startup, &process)) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+}
+
 void begin_install(const HWND window) {
     try {
         start(ui_probe);
@@ -769,8 +795,9 @@ void on_action(const HWND window) {
         return;
     }
     if (ui_probe) {
-        // The probe never asks a real app to quit.
-        begin_install(window);
+        // The probe never asks a real app to quit: it acts as if one had
+        // (M8: so the finished install starts it again).
+        PostMessageW(window, msg_app_quit, static_cast<WPARAM>(AppQuit::quit), 0);
         return;
     }
     // Task 6 (Task 2 M1): a running app holds the runtime; ask it to quit
@@ -811,6 +838,7 @@ void finish_install(const HWND window, const bool succeeded, const Failure failu
         state.host_outcome = HostOutcome::off;
         state.phase = Phase::done;
         set_status(Str::setup_done, Str::setup_done_detail, false, true);
+        relaunch_app();
         return;
     }
     // R6.2: exactly one administrator prompt, for the agent just installed.
@@ -918,9 +946,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             if (ui_probe) {
                 const bool passed = state.phase == Phase::done && IsWindowEnabled(state.action) &&
                                     (GetWindowLongW(state.open, GWL_STYLE) & WS_VISIBLE) != 0 && !state.host_option &&
-                                    elevations == 0;
+                                    elevations == 0 &&
+                                    relaunched == quote((install_root / L"LanPilot.exe").wstring()) + L" --tray";
                 probe_result = passed ? 0 : 1;
-                if (passed) print("setup_ui=PASS host_option=0 elevations=0");
+                if (passed) print("setup_ui=PASS host_option=0 elevations=0 app_relaunch=tray");
                 DestroyWindow(window);
                 return 0;
             }
@@ -938,6 +967,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             if (static_cast<AppQuit>(wp) == AppQuit::still_running) {
                 show_failure(Failure::app_running);
             } else {
+                app_was_running = static_cast<AppQuit>(wp) == AppQuit::quit;
                 begin_install(window);
             }
             return 0;
@@ -948,6 +978,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             state.phase = Phase::done;
             set_status(Str::setup_done, outcome_text(state.host_outcome), false,
                        state.host_outcome == HostOutcome::installed);
+            relaunch_app();  // M8: after the host option, so its tray finds the helper
             return 0;
         }
         break;
