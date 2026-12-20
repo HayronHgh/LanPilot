@@ -462,10 +462,23 @@ public:
         return found;
     }
 
-    // Puts the rules named `name` back to `before` (removed when it is empty).
-    void restore(const std::wstring& name, const std::vector<SavedFirewallRule>& before) const {
-        remove(name);
-        for (const auto& rule : before) require(rules_->Add(rule.build().Get()), "firewall rule restore");
+    // Puts the rules named `name` back to `before` (removed when it is
+    // empty), building every rule object before anything is removed
+    // (detail::restore_firewall_rule). With `standard_fallback` (the main
+    // rule) a failed Add leaves the standard rule rather than none.
+    void restore(const std::wstring& name, const std::vector<SavedFirewallRule>& before,
+                 const bool standard_fallback) const {
+        detail::restore_firewall_rule(
+            [&] {
+                std::vector<std::function<void()>> adds;
+                for (const auto& rule : before)
+                    adds.push_back([this, built = rule.build()] {
+                        require(rules_->Add(built.Get()), "firewall rule restore");
+                    });
+                return adds;
+            },
+            [&] { remove(name); },
+            standard_fallback ? std::function<void()>([&] { add(name); }) : std::function<void()>{});
     }
 
     [[nodiscard]] INetFwRules* rules() const noexcept { return rules_.Get(); }
@@ -513,6 +526,25 @@ void register_event_source(const detail::HostServiceNames& names, const std::fun
 }  // namespace
 
 namespace detail {
+
+void restore_firewall_rule(const std::function<std::vector<std::function<void()>>()>& build,
+                           const std::function<void()>& remove, const std::function<void()>& standard) {
+    const auto adds = build();  // nothing is changed until every rule is built
+    remove();
+    try {
+        for (const auto& add : adds) add();
+    } catch (const std::exception&) {
+        if (standard) {
+            try {
+                remove();
+                standard();
+            } catch (const std::exception&) {
+                // The Add failure below is what is reported.
+            }
+        }
+        throw;
+    }
+}
 
 std::pair<std::size_t, std::string> firewall_rule_round_trip(const std::size_t limit) {
     const ComScope com;
@@ -1441,11 +1473,14 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
             };
             const auto before = std::make_shared<const Before>(
                 Before{firewall.saved(names.firewall_rule), firewall.saved(names.firewall_legacy_tailscale_rule)});
+            // Two steps: one failing never stops the other.
             rollback.add([names, before] {
                 ComScope undo_com;
-                const Firewall undo;
-                undo.restore(names.firewall_rule, before->rule);
-                undo.restore(names.firewall_legacy_tailscale_rule, before->legacy);
+                Firewall().restore(names.firewall_rule, before->rule, true);
+            });
+            rollback.add([names, before] {
+                ComScope undo_com;
+                Firewall().restore(names.firewall_legacy_tailscale_rule, before->legacy, false);
             });
             firewall.add(names.firewall_rule);
             // The Tailscale-only rule of older versions is redundant now.

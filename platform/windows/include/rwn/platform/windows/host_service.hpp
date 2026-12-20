@@ -193,6 +193,13 @@ inline constexpr std::wstring_view firewall_local_ports = L"45443,45444";
 // checked and, for the first that differs, "<rule name>: <property>" (empty
 // when every one matched).
 [[nodiscard]] std::pair<std::size_t, std::string> firewall_rule_round_trip(std::size_t limit);
+// The install rollback's restore of the rules of one name: `build` makes
+// every rule object first (one Add each); only then are the rules of that
+// name removed and the objects added. A build that throws changes nothing. An
+// Add that throws, with a `standard` fallback (the main rule), removes the
+// name again and adds the standard rule; the Add failure is rethrown.
+void restore_firewall_rule(const std::function<std::vector<std::function<void()>>()>& build,
+                           const std::function<void()>& remove, const std::function<void()>& standard);
 
 // SYSTEM, Administrators and INTERACTIVE: who may open the management pipe.
 // The service then checks the caller itself (management_caller_allowed).

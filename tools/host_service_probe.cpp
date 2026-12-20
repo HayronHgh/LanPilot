@@ -1040,6 +1040,58 @@ int elevated_checks(const std::filesystem::path& agent) {
 
 }  // namespace
 
+// Review: a rollback never leaves the old rule removed with nothing in its
+// place. Every rule object is built before anything is removed; a failed
+// build changes nothing, and a failed Add falls back to the standard rule.
+// A fake rule store records the order.
+void firewall_restore_order() {
+    std::vector<std::string> log;
+    bool fail_build = false, fail_add = false, fail_fallback = false;
+    const auto restore = [&](const std::size_t rules, const bool fallback) {
+        log.clear();
+        return error_of([&] {
+            win::detail::restore_firewall_rule(
+                [&] {
+                    std::vector<std::function<void()>> adds;
+                    for (std::size_t at = 0; at < rules; ++at) {
+                        if (fail_build && at == rules - 1) throw std::runtime_error("build failed");
+                        log.push_back("build " + std::to_string(at));
+                        adds.push_back([&log, &fail_add, at] {
+                            if (fail_add && at == 1) throw std::runtime_error("add failed");
+                            log.push_back("add " + std::to_string(at));
+                        });
+                    }
+                    return adds;
+                },
+                [&] { log.push_back("remove"); },
+                fallback ? std::function<void()>([&] {
+                    if (fail_fallback) throw std::runtime_error("fallback failed");
+                    log.push_back("standard");
+                })
+                         : std::function<void()>{});
+        });
+    };
+    check(restore(2, true).empty());
+    check((log == std::vector<std::string>{"build 0", "build 1", "remove", "add 0", "add 1"}));
+    // No rule before: only removed.
+    check(restore(0, true).empty() && (log == std::vector<std::string>{"remove"}));
+    // A build that fails removes nothing.
+    fail_build = true;
+    check(!restore(2, true).empty() && (log == std::vector<std::string>{"build 0"}));
+    fail_build = false;
+    // An Add that fails: removed again, then the standard rule, and the
+    // failure is still reported.
+    fail_add = true;
+    check(!restore(2, true).empty());
+    check((log == std::vector<std::string>{"build 0", "build 1", "remove", "add 0", "remove", "standard"}));
+    // Without a fallback (the legacy rule) what was added stays.
+    check(!restore(2, false).empty());
+    check((log == std::vector<std::string>{"build 0", "build 1", "remove", "add 0"}));
+    // A failing fallback still reports the Add failure.
+    fail_fallback = true;
+    check(restore(2, true) == "add failed");
+}
+
 // Review: a failed install puts the firewall rules back exactly as they
 // were. Without changing the firewall, every existing rule is read, rebuilt
 // as a new (never added) rule object from what was read, and read again:
@@ -1074,9 +1126,10 @@ int main(const int argc, char** argv) {
         stage("DNS-SD registration lifetime", dns_sd_registration_lifetime);
         stage("pipe retry", pipe_retry_backs_off_and_reports_once);
         stage("firewall rule round trip", firewall_rules_round_trip);
+        stage("firewall restore order", firewall_restore_order);
         std::cout << "host_service_probe=PASS fixed_strings=1 management_console_only=1 "
                      "helper_policy_over_pipe=1 desktop_following=1 program_folder=1 "
-                     "event_source_undo_at_create=1 dns_sd_lifetime=1 pipe_retry=1 firewall_round_trip=1\n";
+                     "event_source_undo_at_create=1 dns_sd_lifetime=1 pipe_retry=1 firewall_round_trip=1 firewall_restore_order=1\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "host service probe: " << error.what() << '\n';
