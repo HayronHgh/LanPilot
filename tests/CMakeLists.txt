@@ -308,6 +308,7 @@ if(WIN32)
       -File "${CMAKE_CURRENT_SOURCE_DIR}/product_install_workflow.ps1"
       -Launcher "$<TARGET_FILE:LanPilot>"
       -Viewer "$<TARGET_FILE:rwn-viewer>"
+      -AppFixture "$<TARGET_FILE:lanpilot_launcher_viewer_fixture>"
       -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
   set_tests_properties(lanpilot-product-install-workflow PROPERTIES LABELS "workflow;packaging;security" TIMEOUT 600)
   add_executable(lanpilot_launcher_viewer_fixture WIN32 launcher_viewer_fixture.cpp)

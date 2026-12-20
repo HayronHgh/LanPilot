@@ -158,6 +158,12 @@ enum class Str : std::uint16_t {
     setup_damaged_failed,
     setup_damaged_failed_detail,
     tray_respond,
+    // Final fix wave I1: the uninstaller's refusals (Uninstall-DesktopPreview.ps1
+    // shows them; ProductInstall.psm1 carries the same text, checked by
+    // product_install_workflow.ps1).
+    uninstall_title,
+    uninstall_app_running,
+    uninstall_failed,
     count_
 };
 
@@ -371,6 +377,11 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
      L"安裝已停止，沒有執行未經驗證的程式，你的設定和金鑰都沒有被重設。再執行一次這個安裝程式也無法修正：請先在 Windows 設定的「應用程式」解除安裝 LanPilot，再執行安裝程式。",
      L"Installation stopped and no unverified program was run. Your settings and keys were not reset. Running this setup again will not fix it: uninstall LanPilot in Windows Settings > Apps first, then run setup."},
     {Str::tray_respond, L"回應連線要求", L"Respond to connection request"},
+    {Str::uninstall_title, L"解除安裝 LanPilot", L"Uninstall LanPilot"},
+    {Str::uninstall_app_running,
+     L"LanPilot 仍在執行，所以沒有解除安裝。請在通知區域的 LanPilot 圖示上選「結束 LanPilot」，然後再解除安裝一次。",
+     L"LanPilot is still running, so it was not uninstalled. Choose Quit LanPilot from its icon in the notification area, then uninstall again."},
+    {Str::uninstall_failed, L"LanPilot 沒有解除安裝。原因：", L"LanPilot was not uninstalled. Reason:"},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

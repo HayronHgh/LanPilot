@@ -88,7 +88,7 @@ $update=Invoke-LanPilotProgramUpdate -SourceDirectory $PSScriptRoot -InstallRoot
     $hostPath=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $values=@{DisplayName='LanPilot';DisplayVersion=$ProductVersion;Publisher='LanPilot Project';InstallLocation=$InstallRoot;
         DisplayIcon=(Join-Path $InstallRoot 'LanPilot.exe');
-        UninstallString=('"'+$hostPath+'" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$uninstaller+'" -InstallRoot "'+$InstallRoot+'" -ConfigRoot "'+$ConfigRoot+'"')}
+        UninstallString=('"'+$hostPath+'" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$uninstaller+'" -InstallRoot "'+$InstallRoot+'" -ConfigRoot "'+$ConfigRoot+'" -Interactive')}
     foreach($value in $values.GetEnumerator()){$null=New-ItemProperty -Path $registration -Name $value.Key -Value $value.Value -PropertyType String -Force}
     foreach($name in @('NoModify','NoRepair')){$null=New-ItemProperty -Path $registration -Name $name -Value 1 -PropertyType DWord -Force}
     $null=& (Join-Path $activeRoot 'Register-LanPilotMaintenance.ps1') -DataRoot $ConfigRoot

@@ -1,5 +1,7 @@
 param([Parameter(Mandatory)][string]$Launcher,
       [Parameter(Mandatory)][string]$Viewer,
+      # Final fix wave I1: stands in for the running app (--fake-app).
+      [Parameter(Mandatory)][string]$AppFixture,
       [string]$PackagingDirectory=(Join-Path $PSScriptRoot '..\packaging\windows'))
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -531,7 +533,46 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     Check ((Invoke-LanPilotProgramUpdate $source $legacyInstall $legacyData).Status -eq 'updated') 'Reinstall failed'
     Set-LanPilotEntryPoints -InstallRoot $legacyInstall -DataRoot $legacyData -DesktopDirectory $desk -StartMenuDirectory $menu -RunKey $runKey
     $elevations.Clear()
-    $result=Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$false} -Elevate $accept -RemoveConfiguration
+    # Final fix wave I1: the app runs (it starts at sign-in) and holds the
+    # runtime lease. The uninstall asks it to quit first; one that stays is
+    # named in the refusal, and nothing is removed.
+    $fakeViewer=Join-Path $legacyInstall 'runtime\rwn-viewer.exe'
+    Copy-Item -LiteralPath $AppFixture -Destination $fakeViewer -Force
+    $lease=Join-Path $legacyData 'maintenance\runtime-in-use.lock'
+    function Start-FakeApp([string[]]$Extra){
+        $process=Start-Process -FilePath $fakeViewer -ArgumentList (@('--fake-app',('"'+$lease+'"'))+$Extra) -PassThru
+        $deadline=[DateTime]::UtcNow.AddSeconds(15)
+        while([DateTime]::UtcNow -lt $deadline){
+            if(Test-Path -LiteralPath $lease){try {[IO.File]::Open($lease,'Open','Read','Read').Dispose()} catch {return $process}}
+            Check (-not $process.HasExited) ('The fake app ended: '+$process.ExitCode)
+            Start-Sleep -Milliseconds 50
+        }
+        throw 'The fake app never held the runtime lease'
+    }
+    $stubborn=Start-FakeApp @('--stubborn')
+    try {
+        $refusal=Refusal {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$false} -Elevate $accept -RemoveConfiguration -QuitSeconds 2}
+        Check ($refusal -ceq (Get-LanPilotUninstallText 'uninstall_app_running' $false)) ('An app that stays running is not named: '+$refusal)
+        Check ((Test-Path -LiteralPath $fakeViewer) -and (Test-Path -LiteralPath $legacyProfile) -and (Lnk-Count $menu $legacyInstall) -eq 1) 'A refused uninstall removed something'
+    } finally {if(-not $stubborn.HasExited){$stubborn.Kill();$stubborn.WaitForExit()};$stubborn.Dispose()}
+    $app=Start-FakeApp @()
+    try {
+        $result=Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$false} -Elevate $accept -RemoveConfiguration
+        Check ($app.WaitForExit(5000) -and $app.ExitCode -eq 0) 'The running app was not asked to quit'
+    } finally {if(-not $app.HasExited){$app.Kill();$app.WaitForExit()};$app.Dispose()}
+    # The refusal the user sees is strings.hpp's, in both languages, and the
+    # Apps entry runs the uninstaller in its interactive (message box) mode.
+    $stringsFile=[IO.Path]::GetFullPath((Join-Path $PackagingDirectory '..\..\viewer\ui\strings.hpp'))
+    $stringsText=[IO.File]::ReadAllText($stringsFile,[Text.Encoding]::UTF8)
+    foreach($key in @('uninstall_title','uninstall_app_running','uninstall_failed')){
+        $entry=[regex]::Match($stringsText,'\{Str::'+$key+',\s*L"((?:[^"\\]|\\.)*)",\s*L"((?:[^"\\]|\\.)*)"\}')
+        Check $entry.Success ('strings.hpp has no '+$key)
+        Check ((Get-LanPilotUninstallText $key $true) -ceq [regex]::Unescape($entry.Groups[1].Value) -and
+               (Get-LanPilotUninstallText $key $false) -ceq [regex]::Unescape($entry.Groups[2].Value)) ('The uninstaller''s '+$key+' differs from strings.hpp')
+    }
+    Check ($installer.Contains('+$ConfigRoot+''" -Interactive'')')) 'The Apps entry runs the uninstaller without its message box'
+    $uninstallScript=[IO.File]::ReadAllText((Join-Path $PackagingDirectory 'Uninstall-DesktopPreview.ps1'))
+    Check ($uninstallScript.Contains('[Windows.Forms.MessageBox]::Show(') -and $uninstallScript.Contains('if(-not $Interactive){throw}')) 'The uninstaller''s refusals are silent'
     Check ($elevations.Count -eq 0 -and $result.ConfigurationRemoved -and -not (Test-Path -LiteralPath $legacyData)) 'Uninstall without a service elevated or kept requested data'
     Check ((Lnk-Count $menu $legacyInstall) -eq 0 -and (Lnk-Count $desk $legacyInstall) -eq 0) 'Uninstall without a service left a shortcut'
     Write-Output 'product_install_workflow=PASS first_install=1 identical_noop=1 upgrade=1 activation_rollback=1 killed_updater_normal_startup_recovery=1 damaged_candidate_recovery=1 first_install_quarantine=1 stable_bootstrap=1 runtime_lease=1 windowless_startup=1 windowless_maintenance=1 orphaned_maintenance_children=0 journal_path_guard=1 installation_owner=1 removal_serialized=1 removal_rollback=1 removal_recovery=1 default_state_preserved=1 retained_state_reinstall=1 explicit_fixture_state_removal=1 legacy_upgrade=1 one_start_menu_entry=1 run_key=1 preview_host_cleanup=1 uninstall_service=1 actual_install=0'

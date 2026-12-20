@@ -783,6 +783,91 @@ function Invoke-LanPilotElevatedAgent([string]$Program,[string]$Arguments) {
     try {return $process.ExitCode} finally {$process.Dispose()}
 }
 
+function Get-LanPilotUninstallText([string]$Key,[bool]$Chinese) {
+    # Final fix wave I1: the uninstaller's own words, the same as
+    # viewer/ui/strings.hpp (product_install_workflow.ps1 compares them).
+    # zh-TW as \u escapes: Windows PowerShell reads a BOM-less module as ANSI.
+    $texts=@{
+        uninstall_title=@('\u89e3\u9664\u5b89\u88dd LanPilot','Uninstall LanPilot')
+        uninstall_app_running=@('LanPilot \u4ecd\u5728\u57f7\u884c\uff0c\u6240\u4ee5\u6c92\u6709\u89e3\u9664\u5b89\u88dd\u3002\u8acb\u5728\u901a\u77e5\u5340\u57df\u7684 LanPilot \u5716\u793a\u4e0a\u9078\u300c\u7d50\u675f LanPilot\u300d\uff0c\u7136\u5f8c\u518d\u89e3\u9664\u5b89\u88dd\u4e00\u6b21\u3002',
+            'LanPilot is still running, so it was not uninstalled. Choose Quit LanPilot from its icon in the notification area, then uninstall again.')
+        uninstall_failed=@('LanPilot \u6c92\u6709\u89e3\u9664\u5b89\u88dd\u3002\u539f\u56e0\uff1a','LanPilot was not uninstalled. Reason:')
+    }
+    if(-not $texts.ContainsKey($Key)){throw 'Unknown uninstall text.'}
+    if($Chinese){return [regex]::Unescape($texts[$Key][0])}
+    return $texts[$Key][1]
+}
+
+function Test-LanPilotTraditionalChinese {
+    # The app's rule (strings.hpp is_traditional_chinese): zh-TW, zh-HK,
+    # zh-MO and zh-Hant read Traditional Chinese, everything else English.
+    $id=[Globalization.CultureInfo]::CurrentUICulture.LCID
+    return $id -in @(0x0404,0x0C04,0x1404,0x7C04)
+}
+
+function Request-LanPilotAppQuit([string]$Image,[int]$Seconds=10) {
+    # Final fix wave I1: as setup's request_app_quit (installed_runtime.cpp):
+    # posts LanPilot.App.Quit.v1 to every top-level LanPilot.App.v1 window
+    # whose process runs exactly $Image, then waits up to $Seconds for those
+    # windows to go and their processes to end. The app's own quit ends a
+    # controlled session first (its Disconnect). none | quit | still_running.
+    if(-not ('LanPilotAppQuit' -as [type])){
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LanPilotAppQuit {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string type, string title);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessageW(string name);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr window);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint id);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, StringBuilder name, ref uint size);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    public static string Request(string image, int milliseconds) {
+        uint quit = RegisterWindowMessageW("LanPilot.App.Quit.v1");
+        if (quit == 0) return "still_running";
+        var windows = new List<IntPtr>();
+        var processes = new List<IntPtr>();
+        for (IntPtr window = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "LanPilot.App.v1", null); window != IntPtr.Zero;
+             window = FindWindowExW(IntPtr.Zero, window, "LanPilot.App.v1", null)) {
+            uint id;
+            GetWindowThreadProcessId(window, out id);
+            IntPtr process = OpenProcess(0x1000 | 0x00100000, false, id);
+            if (process == IntPtr.Zero) continue;
+            var name = new StringBuilder(32768);
+            uint size = (uint)name.Capacity;
+            if (!QueryFullProcessImageNameW(process, 0, name, ref size) ||
+                !string.Equals(name.ToString(), image, StringComparison.OrdinalIgnoreCase)) {
+                CloseHandle(process);
+                continue;
+            }
+            windows.Add(window);
+            processes.Add(process);
+        }
+        if (windows.Count == 0) return "none";
+        foreach (var window in windows) PostMessageW(window, quit, IntPtr.Zero, IntPtr.Zero);
+        var deadline = DateTime.UtcNow.AddMilliseconds(milliseconds);
+        bool gone = false;
+        for (;;) {
+            gone = true;
+            for (int i = 0; i < windows.Count; ++i)
+                if (IsWindow(windows[i]) || WaitForSingleObject(processes[i], 0) != 0) gone = false;
+            if (gone || DateTime.UtcNow >= deadline) break;
+            System.Threading.Thread.Sleep(50);
+        }
+        foreach (var process in processes) CloseHandle(process);
+        return gone ? "quit" : "still_running";
+    }
+}
+'@
+    }
+    return [LanPilotAppQuit]::Request([IO.Path]::GetFullPath($Image),[Math]::Max(0,$Seconds)*1000)
+}
+
 function Invoke-LanPilotUninstall {
     # R6.4: removes the host service (when present, through ONE elevated
     # --uninstall-service of the installed, hash-verified and pinned agent),
@@ -794,12 +879,21 @@ function Invoke-LanPilotUninstall {
           [Parameter(Mandatory)][hashtable]$Locations,
           [scriptblock]$ServiceExists={Test-LanPilotHostService},
           [scriptblock]$Elevate={param($Program,$Arguments) Invoke-LanPilotElevatedAgent $Program $Arguments},
+          [int]$QuitSeconds=10,
           [switch]$RemoveConfiguration,[switch]$CheckOnly)
     foreach($name in @('Desktop','StartMenu','RunKey','Registration','TaskName')){
         if(-not $Locations.ContainsKey($name) -or -not [string]$Locations[$name]){throw 'Incomplete uninstall locations.'}
     }
     $install=Assert-LanPilotMaintenancePath $InstallRoot
     $config=(Assert-LanPilotMaintenancePath $ConfigRoot).TrimEnd([char[]]@('\','/'))
+    # Final fix wave I1: the app starts at sign-in and holds the runtime lease
+    # while it runs, so the uninstall first asks it to quit (as an update
+    # does; the app ends a controlled session first) and says so plainly if
+    # it is still running. A check only asks nothing of the app.
+    if(-not $CheckOnly){
+        $quit=Request-LanPilotAppQuit (Join-Path $install 'runtime\rwn-viewer.exe') $QuitSeconds
+        if($quit -ceq 'still_running'){throw (Get-LanPilotUninstallText 'uninstall_app_running' $false)}
+    }
     $launcher=Join-Path $install 'LanPilot.exe'
     $taskName=[string]$Locations.TaskName
     $registration=[string]$Locations.Registration
@@ -916,4 +1010,5 @@ function Invoke-LanPilotUninstall {
 }
 
 Export-ModuleMember -Function Get-LanPilotProgramFiles,Get-LanPilotProgramHashes,Get-LanPilotInstallFileHash,Invoke-LanPilotProgramUpdate,Open-LanPilotInstalledRuntime,Invoke-LanPilotProgramRemoval,
-    Set-LanPilotEntryPoints,Remove-LanPilotPreviewHost,Invoke-LanPilotUninstall
+    Set-LanPilotEntryPoints,Remove-LanPilotPreviewHost,Invoke-LanPilotUninstall,Request-LanPilotAppQuit,
+    Get-LanPilotUninstallText,Test-LanPilotTraditionalChinese
