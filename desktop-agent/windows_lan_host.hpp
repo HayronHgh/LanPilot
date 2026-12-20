@@ -1,6 +1,7 @@
 #pragma once
 
 #include "windows_lan_damage.hpp"
+#include "windows_lan_visual.hpp"
 #include "rwn/core/content_hash.hpp"
 #include "rwn/core/enrollment_credentials.hpp"
 #include "rwn/core/enrollment_status.hpp"
@@ -12,6 +13,7 @@
 #include "rwn/platform/windows/enrollment_journal.hpp"
 #include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/windows/schannel_transport.hpp"
+#include "rwn/platform/windows/video_encoder.hpp"
 #include "rwn/transport/channel_session.hpp"
 #include "rwn/transport/tls_stream_io.hpp"
 
@@ -93,6 +95,27 @@ inline void send_windows_lan_session_end(transport::TlsStreamIo& visual_io,
     visual_io.write_all(payload, 2s);
 }
 
+// The H.264 encoder a Windows host session uses by default: the GPU's Media
+// Foundation encoder when there is one, else Microsoft's software encoder.
+inline std::unique_ptr<desktop::VideoEncoder> make_default_windows_video_encoder(
+    const desktop::VideoSettings& settings) {
+    return std::make_unique<platform::windows::WindowsMediaFoundationH264Encoder>(
+        settings, platform::windows::WindowsH264EncoderOptions{});
+}
+
+// Writes `bytes` in pieces of at most 64 KiB, each with its own deadline, so
+// that a large exact frame on a slow link does not exceed one total deadline
+// while the link keeps taking data.
+inline void write_windows_visual_progressively(transport::TlsStreamIo& io, std::span<const std::byte> bytes,
+                                               const std::chrono::milliseconds piece_timeout) {
+    constexpr std::size_t piece = 64U * 1024U;
+    do {
+        const auto size = std::min(bytes.size(), piece);
+        io.write_all(bytes.first(size), piece_timeout);
+        bytes = bytes.subspan(size);
+    } while (!bytes.empty());
+}
+
 // Where serve_windows_lan_connection takes one connection's channels from:
 // visual first, then control, then audio when granted.
 class DesktopChannelSource {
@@ -162,12 +185,22 @@ private:
 //    without session_close. A throw after decide() returned
 //    grants is an unexpected drop (SessionPolicy::on_session_lost). A throw
 //    before then, or from decide(), means no session started.
+//
+// The picture: a granted session offers H.264 with exact refresh
+// (VisualCapabilityOffer) right after the admission message, in the same
+// write. A Viewer that understands it answers with visual_capabilities; an
+// older Viewer never reads it and keeps the exact RAW_RECT stream, as does a
+// Viewer that answers without H.264. Until an answer arrives the host sends
+// exact pixels, which every Viewer accepts. `encoder_factory` makes the
+// encoder (empty: make_default_windows_video_encoder); when it returns null
+// or throws, the session continues on exact pixels.
 inline host::EndReason serve_windows_lan_connection(
     DesktopChannelSource& channel_source,
     const std::function<WindowsLanAdmission(const transport::PairingTag&)>& decide,
     core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
     const std::function<void()>& on_activity,
-    const std::function<std::optional<host::EndReason>()>& should_end) {
+    const std::function<std::optional<host::EndReason>()>& should_end,
+    const WindowsVideoEncoderFactory& encoder_factory = {}) {
     using namespace std::chrono_literals;
     using namespace desktop;
     using Clock = std::chrono::steady_clock;
@@ -257,7 +290,17 @@ inline host::EndReason serve_windows_lan_connection(
     }
     const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
     platform::windows::WindowsDesktopCaptureBackend capture(session.follow_input_desktop);
-    control_io.write_all(transport::encode_channel_admission({id, generation, grants}), 5s);
+    // The admission and, in the same TLS record, the visual offer: an older
+    // Viewer reads the admission and never the rest of that record.
+    constexpr std::uint32_t offered_visual = visual_capabilities_known;
+    {
+        const auto admitted = transport::encode_channel_admission({id, generation, grants});
+        const auto offer = encode_visual_capability_offer({offered_visual});
+        std::array<std::byte, transport::channel_admission_bytes + visual_capability_offer_bytes> wire{};
+        std::ranges::copy(admitted, wire.begin());
+        std::ranges::copy(offer, wire.begin() + transport::channel_admission_bytes);
+        control_io.write_all(wire, 5s);
+    }
 
     std::unique_ptr<platform::windows::SchannelDesktopChannel> audio_channel;
     std::jthread audio_worker;
@@ -307,6 +350,8 @@ inline host::EndReason serve_windows_lan_connection(
     std::uint64_t acknowledged_frames{};
     bool recover = true;
     bool closed = false;
+    // The Viewer's answer to the visual offer (visual_capabilities).
+    std::optional<std::uint32_t> visual_answer;
     bool viewer_left = false;
     std::exception_ptr control_error;
     // Set once the host has decided to end the session: the reader then
@@ -363,6 +408,14 @@ inline host::EndReason serve_windows_lan_connection(
                     // The Viewer ended the session on purpose. Not activity.
                     viewer_left = true;
                     break;
+                }
+                if (header.type == ReverseControlType::visual_capabilities) {
+                    // The answer to the visual offer, once. Not activity.
+                    const auto answer = decode_visual_capabilities(payload);
+                    std::lock_guard lock(mutex);
+                    if (visual_answer) throw std::invalid_argument("Windows visual capabilities repeated");
+                    visual_answer = answer;
+                    continue;
                 }
                 if (header.type == ReverseControlType::input_event ||
                     header.type == ReverseControlType::release_all_input) {
@@ -443,111 +496,86 @@ inline host::EndReason serve_windows_lan_connection(
         reader.join();
     };
 
-    std::uint64_t sequence{}, epoch{}, frame_id{};
-    std::uint64_t snapshots{}, rectangles{}, cursor_messages{};
-    std::optional<RawFrame> latest;
+    // The visual channel: every message through here, so that cursor
+    // messages and frames share one sequence.
+    struct TlsVisualSink final : WindowsVisualSink {
+        transport::TlsStreamIo& io;
+        std::mutex& mutex;
+        std::optional<FrameCommitAck>& expected;
+        std::uint64_t generation;
+        std::uint64_t sequence{};
+        TlsVisualSink(transport::TlsStreamIo& io_, std::mutex& mutex_, std::optional<FrameCommitAck>& expected_,
+                      const std::uint64_t generation_)
+            : io(io_), mutex(mutex_), expected(expected_), generation(generation_) {}
+        void expect_ack(const std::optional<FrameCommitAck> ack) override {
+            std::lock_guard lock(mutex);
+            expected = ack;
+        }
+        void send(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
+                  const std::uint64_t frame_id, const std::uint64_t captured_at_us,
+                  const std::span<const std::byte> payload) override {
+            io.write_all(encode_visual_message_header({
+                type, flags, static_cast<std::uint32_t>(payload.size()), generation,
+                epoch, ++sequence, frame_id, captured_at_us,
+            }), 2s);
+            if (!payload.empty()) write_windows_visual_progressively(io, payload, 2s);
+        }
+    } sink(visual_io, mutex, expected_ack, generation);
+    WindowsLanVisualSender sender(sink, generation);
+    bool visual_negotiated = false;
+    std::uint64_t cursor_messages{};
     std::optional<VisualCursorPosition> previous_pointer;
-    std::array<std::byte, 32> digest{};
-    bool rect_epoch = false;
-    const auto send = [&](VisualMessageType type, std::uint8_t flags,
-                          std::span<const std::byte> payload) {
-        const bool cursor = type == VisualMessageType::cursor_position;
-        const auto sampled = cursor ? static_cast<std::uint64_t>(std::chrono::duration_cast<
-            std::chrono::microseconds>(Clock::now().time_since_epoch()).count()) : latest->captured_at_us;
-        const auto header = encode_visual_message_header({
-            type, flags, static_cast<std::uint32_t>(payload.size()), generation,
-            epoch, ++sequence, cursor ? 0 : frame_id, sampled,
-        });
-        visual_io.write_all(header, 2s);
-        visual_io.write_all(payload, 2s);
+    const auto now_us = [] {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now().time_since_epoch()).count());
     };
     const auto send_pointer = [&] {
-        if (!interactive || epoch == 0) return;
+        if (!interactive || sender.epoch() == 0) return;
         const auto pointer = capture.separate_pointer();
         if (!pointer || pointer == previous_pointer) return;
-        send(VisualMessageType::cursor_position, 0, encode_visual_cursor_position(*pointer));
+        sink.send(VisualMessageType::cursor_position, 0, sender.epoch(), 0, std::max<std::uint64_t>(now_us(), 1),
+                  encode_visual_cursor_position(*pointer));
         previous_pointer = pointer;
         ++cursor_messages;
     };
+    // While an exact refresh is on the wire: a newer picture, if any, so the
+    // refresh can give way to video.
+    const std::function<std::optional<RawFrame>()> newer = [&] { return capture.capture(0ms); };
     std::optional<host::EndReason> ended;
     try {
         while (!host_stop.stop_requested()) {
             if ((ended = owner_ends())) break;
             bool send_recovery{};
+            std::optional<std::uint32_t> answer;
             {
                 std::unique_lock lock(mutex);
                 if (!changed.wait_for(lock, 4s, [&] { return closed || !expected_ack; }))
                     throw std::runtime_error("Windows framebuffer ACK timed out");
                 if (closed) break;
                 send_recovery = std::exchange(recover, false);
+                answer = visual_answer;
             }
+            if (!visual_negotiated && answer) {
+                visual_negotiated = true;
+                const auto negotiated = negotiate_visual_capabilities(VisualCapabilityOffer{offered_visual}, *answer);
+                sender.use_capabilities(negotiated, encoder_factory ? encoder_factory
+                                                                    : WindowsVideoEncoderFactory{
+                                                                          make_default_windows_video_encoder});
+                std::cerr << "Windows desktop picture: "
+                          << ((negotiated & visual_capability_h264) != 0 ? "H.264 with exact refresh"
+                                                                          : "exact pixels") << '\n';
+            }
+            // The frame-rate cap while video plays.
+            if (const auto delay = sender.pacing_delay(Clock::now()); delay > 0ms) std::this_thread::sleep_for(delay);
             auto source = capture.capture(50ms);
             send_pointer();
-            std::optional<std::vector<VisualRawRect>> patches;
-            if (source) {
-                if (source->bgra.size() > maximum_snapshot_total_bytes)
-                    throw std::runtime_error("Windows capture exceeds snapshot size limit");
-                for (std::size_t i = 3; i < source->bgra.size(); i += 4)
-                    source->bgra[i] = std::byte{255};
-                if (!send_recovery && latest && latest->width == source->width &&
-                    latest->height == source->height && latest->row_stride == source->row_stride) {
-                    patches = pack_windows_lan_damage(*latest, *source, frame_id);
-                    if (patches && patches->empty()) continue;
-                }
-                latest = std::move(source);
-            } else if (!latest) {
-                std::lock_guard lock(mutex);
-                recover |= send_recovery;
-                continue;
-            } else if (!send_recovery) {
-                continue;
-            }
-            const bool send_reset = !patches || !rect_epoch;
-            if (send_reset) ++epoch;
-            rect_epoch = patches.has_value();
-            ++frame_id;
-            digest = patches
-                ? advance_canonical_rect_digest(digest, frame_id, *patches)
-                : core::sha256(latest->bgra);
-            {
-                std::lock_guard lock(mutex);
-                if (closed) break;
-                expected_ack = FrameCommitAck{generation, epoch, frame_id, digest};
-            }
-            if (send_reset)
-                send(VisualMessageType::state_reset, 0, encode_visual_state_reset(
-                    {patches ? VisualStateResetReason::representation_transition
-                               : VisualStateResetReason::snapshot_required}));
-            if (frame_id == 1) send_pointer();
-            if (patches) {
-                for (const auto& rectangle : *patches)
-                    send(VisualMessageType::raw_rect, 0, encode_visual_raw_rect(rectangle));
-                send(VisualMessageType::frame_commit, visual_flag_frame_final,
-                     encode_visual_frame_commit({patches->front().base_frame_id}));
-                rectangles += patches->size();
-                continue;
-            }
-            const auto count = latest->bgra.size();
-            for (std::size_t offset = 0; offset < count;) {
-                const auto size = std::min(count - offset, maximum_snapshot_wire_chunk_bytes);
-                const auto bytes = std::span(latest->bgra).subspan(offset, size);
-                const auto chunk = encode_visual_full_snapshot_chunk({
-                    .surface_width = latest->width,
-                    .surface_height = latest->height,
-                    .row_stride = latest->row_stride,
-                    .total_bytes = static_cast<std::uint32_t>(count),
-                    .chunk_offset = static_cast<std::uint32_t>(offset),
-                    .chunk = {bytes.begin(), bytes.end()},
-                });
-                offset += size;
-                send(VisualMessageType::full_snapshot, offset == count ? visual_flag_frame_final : 0, chunk);
-            }
-            send(VisualMessageType::frame_commit, visual_flag_frame_final, encode_visual_frame_commit({0}));
-            ++snapshots;
+            const bool first = sender.epoch() == 0;
+            sender.step(std::move(source), send_recovery, Clock::now(), newer);
+            if (first) send_pointer();
         }
         if (ended) {
             ending = true;
-            send_windows_lan_session_end(visual_io, generation, epoch, ++sequence, *ended);
+            send_windows_lan_session_end(visual_io, generation, sender.epoch(), ++sink.sequence, *ended);
             std::unique_lock lock(mutex);
             static_cast<void>(changed.wait_for(lock, session_end_linger, [&] { return closed; }));
         }
@@ -566,7 +594,12 @@ inline host::EndReason serve_windows_lan_connection(
         throw;
     }
     stop_reader();
-    std::cerr << "Windows desktop session snapshots=" << snapshots << " rects=" << rectangles
+    const auto& counted = sender.counters();
+    std::cerr << "Windows desktop session snapshots=" << counted.snapshots << " rects=" << counted.rectangles
+              << " video_frames=" << counted.video_frames << " keyframes=" << counted.keyframes
+              << " exact_refreshes=" << counted.exact_refreshes
+              << " abandoned_refreshes=" << counted.abandoned_refreshes << " video_bytes=" << counted.video_bytes
+              << " exact_bytes=" << counted.exact_bytes
               << " cursor_messages=" << cursor_messages << " acknowledged_frames=" << acknowledged_frames << '\n';
     if (ended) {
         std::cerr << (*ended == host::EndReason::revoked ? "Windows desktop session ended: device no longer trusted\n"
@@ -587,9 +620,11 @@ inline host::EndReason serve_windows_lan_connection(
     const std::function<WindowsLanAdmission(const transport::PairingTag&)>& decide,
     core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
     const std::function<void()>& on_activity,
-    const std::function<std::optional<host::EndReason>()>& should_end) {
+    const std::function<std::optional<host::EndReason>()>& should_end,
+    const WindowsVideoEncoderFactory& encoder_factory = {}) {
     ListenerChannelSource channels(listener);
-    return serve_windows_lan_connection(channels, decide, host_stop, accept_timeout, on_activity, should_end);
+    return serve_windows_lan_connection(channels, decide, host_stop, accept_timeout, on_activity, should_end,
+                                        encoder_factory);
 }
 
 // serve_windows_lan_connection with fixed grants: every connection is served.

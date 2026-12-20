@@ -6,6 +6,7 @@
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/video_encoder.hpp"
 #include "test_support.hpp"
+#include "windows_visual_sender_tests.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -212,5 +213,14 @@ int main() {
     runner.run("padded capture rows round-trip", padded_capture_rows_round_trip);
     runner.run("keyframes on demand and a live bitrate change", keyframe_on_demand_and_bitrate_change);
     runner.run("hardware H.264 encoder round-trips when present", [] { static_cast<void>(hardware_encoder_round_trips()); });
+    namespace sender = windows_visual_sender_tests;
+    runner.run("host: the final frame after idle is bit-exact", sender::exact_on_idle_final_frame_is_bit_exact);
+    runner.run("host: small changes stay exact", sender::small_changes_stay_exact);
+    runner.run("host: no encoder falls back to exact pixels", sender::no_encoder_falls_back_to_exact_pixels);
+    runner.run("host: a Viewer without H.264 gets exact pixels", sender::viewer_without_h264_gets_exact_pixels);
+    runner.run("host: a refresh gives way to new changes", sender::refresh_gives_way_to_new_changes);
+    runner.run("host: a recovery request resends exactly", sender::recovery_request_resends_exactly);
+    runner.run("host: the bitrate follows the link", sender::rate_controller_follows_the_link);
+    runner.run("host: typical activity bandwidth at 1080p", sender::typical_activity_bandwidth);
     return runner.exit_code();
 }
