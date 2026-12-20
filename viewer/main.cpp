@@ -3868,6 +3868,13 @@ int WINAPI wWinMain(
             hidden_probe=true;const std::wstring launcher(argv[2]),root(argv[3]);LocalFree(argv);
             return rwn::app::check_app_mac_connect(launcher,root);
         }
+#else
+        // Final fix wave M5: the shipped viewer refuses the process probes
+        // outright (only rwn-viewer-probes.exe has them); never a launch.
+        if(argc>=2 && (std::wstring_view(argv[1])==L"--check-app-mac-connect" ||
+                       std::wstring_view(argv[1])==L"--check-installed-runtime")){
+            LocalFree(argv);return 64;
+        }
 #endif
         // One LanPilot window per session; --tray (sign-in) starts hidden in the tray.
         if(argc>=2 && (std::wstring_view(argv[1])==L"--app" || std::wstring_view(argv[1])==L"--tray")){

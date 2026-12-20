@@ -22,7 +22,15 @@ cmake --install build/dev --config Release --component desktop --prefix /absolut
 ```
 
 Windows prefix 請使用如 `C:/LanPilot-stage`。這只是產生套件，不會安裝或
-啟動任何服務。輸出恰好三個檔案：
+啟動任何服務。
+
+`dev` preset 會開啟 `RWN_VIEWER_PROCESS_PROBES`，但這只另外建置測試用的
+`rwn-viewer-probes.exe`（含會啟動其他程式的探針）；它不在任何 install 規則、
+CPack 元件或 `LanPilot-Setup.exe` 中。安裝器內嵌的 `rwn-viewer.exe` 在任何組態
+都沒有這些探針（`lanpilot-viewer-without-probes` 會檢查），若有人把探針編進
+`rwn-viewer` 且同時開啟 `RWN_BUILD_PACKAGING`，configure 會直接失敗。
+
+輸出恰好三個檔案：
 
 | 平台 | 唯一安裝入口 | 隨附檔案 |
 | --- | --- | --- |

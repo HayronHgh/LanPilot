@@ -57,12 +57,26 @@ if(WIN32)
   target_link_libraries(rwn-viewer PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
     d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs rwn_project_options)
-  # Final fix wave M5: --check-app-mac-connect, --check-installed-runtime and
-  # the app layout probe's cmd.exe exits start other programs: test builds only.
-  if(RWN_VIEWER_PROCESS_PROBES)
-    target_compile_definitions(rwn-viewer PRIVATE LANPILOT_PROCESS_PROBES)
-  endif()
   if(MINGW)
     target_link_options(rwn-viewer PRIVATE -municode)
+  endif()
+  # Final fix wave M5: --check-app-mac-connect, --check-installed-runtime and
+  # the app layout probe's cmd.exe exits start other programs. They are built
+  # only into rwn-viewer-probes.exe, a test-only copy of the viewer that no
+  # install rule, CPack component or setup package ever names. rwn-viewer.exe
+  # (what setup embeds) never has them, whatever this option says; the root
+  # CMakeLists.txt refuses to configure packaging if it ever did.
+  if(RWN_VIEWER_PROCESS_PROBES)
+    add_executable(rwn-viewer-probes WIN32 main.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
+    if(MINGW)
+      target_sources(rwn-viewer-probes PRIVATE "${PROJECT_SOURCE_DIR}/platform/windows/src/system32_dependent_loads.cpp")
+      target_link_options(rwn-viewer-probes PRIVATE -municode)
+    elseif(MSVC)
+      target_link_options(rwn-viewer-probes PRIVATE /DEPENDENTLOADFLAG:0x800)
+    endif()
+    target_link_libraries(rwn-viewer-probes PRIVATE
+      rwn::desktop rwn::host rwn::platform_windows
+      d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs rwn_project_options)
+    target_compile_definitions(rwn-viewer-probes PRIVATE LANPILOT_PROCESS_PROBES)
   endif()
 endif()

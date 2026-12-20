@@ -11,7 +11,7 @@ option(RWN_BUILD_TESTS "Build workflow unit and security tests" ON)
 option(RWN_BUILD_PACKAGING "Enable install rules and CPack release archives" ON)
 # Final fix wave M5: rwn-viewer probes that start other programs (a given
 # LanPilot.exe, cmd.exe). Off for release and packaging builds.
-option(RWN_VIEWER_PROCESS_PROBES "Build rwn-viewer probes that start other programs (test builds only)" OFF)
+option(RWN_VIEWER_PROCESS_PROBES "Also build rwn-viewer-probes, a test-only viewer with the probes that start other programs (never installed or packaged)" OFF)
 
 add_library(rwn_project_options INTERFACE)
 if(WIN32)
@@ -45,6 +45,17 @@ add_subdirectory(tools)
 if(RWN_BUILD_TESTS)
   include(CTest)
   add_subdirectory(tests)
+endif()
+
+# Final fix wave M5: the viewer that is installed and embedded in setup must
+# never carry the probes that start other programs (they are built only into
+# the test-only rwn-viewer-probes). Refuse to configure packaging otherwise.
+if(RWN_BUILD_PACKAGING AND TARGET rwn-viewer)
+  get_target_property(_rwn_viewer_definitions rwn-viewer COMPILE_DEFINITIONS)
+  if(_rwn_viewer_definitions MATCHES "LANPILOT_PROCESS_PROBES")
+    message(FATAL_ERROR "rwn-viewer is built with LANPILOT_PROCESS_PROBES and RWN_BUILD_PACKAGING is ON: "
+      "a packaged viewer must not start other programs on request. Build the probes into rwn-viewer-probes only.")
+  endif()
 endif()
 
 if(RWN_BUILD_PACKAGING)

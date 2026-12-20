@@ -247,8 +247,14 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-windows-lan-layout)
   set_tests_properties(lanpilot-windows-lan-layout PROPERTIES
     LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "windows_lan_layout=PASS")
+  # With the process probes, the layout probe also runs its cmd.exe exits.
+  if(RWN_VIEWER_PROCESS_PROBES)
+    set(_app_layout_viewer "$<TARGET_FILE:rwn-viewer-probes>")
+  else()
+    set(_app_layout_viewer "$<TARGET_FILE:rwn-viewer>")
+  endif()
   add_test(NAME lanpilot-app-layout
-    COMMAND "$<TARGET_FILE:rwn-viewer>" --check-app-layout)
+    COMMAND "${_app_layout_viewer}" --check-app-layout)
   set_tests_properties(lanpilot-app-layout PROPERTIES
     LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "app_layout=PASS")
   # Task 7 (R7.1): the documentation screenshots still draw (the files in
@@ -269,14 +275,21 @@ if(WIN32)
       LABELS "workflow" TIMEOUT 60 FIXTURES_REQUIRED lanpilot_render_screens
       PASS_REGULAR_EXPRESSION "render_screens=PASS files=45")
   endif()
+  # Final fix wave follow-up (M5): the shipped rwn-viewer.exe never answers
+  # the process-starting probes, in any configuration.
+  add_test(NAME lanpilot-viewer-without-probes
+    COMMAND "${CMAKE_COMMAND}" "-DVIEWER=$<TARGET_FILE:rwn-viewer>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/viewer_without_probes.cmake")
+  set_tests_properties(lanpilot-viewer-without-probes PROPERTIES
+    LABELS "packaging;security" TIMEOUT 90 PASS_REGULAR_EXPRESSION "viewer_without_probes=PASS")
   # Final fix wave M5: probes that start other programs exist only in a
-  # build with RWN_VIEWER_PROCESS_PROBES (off for release and packaging).
+  # build with RWN_VIEWER_PROCESS_PROBES, in the test-only rwn-viewer-probes.
   if(RWN_VIEWER_PROCESS_PROBES)
   # Task 6: the verified elevation of the installed runtime's agent, the
   # runtime lease, the quit request an update sends to the running app and
   # the preview windows_host slot cleanup (fixtures in temporary folders).
   add_test(NAME lanpilot-installed-runtime
-    COMMAND "$<TARGET_FILE:rwn-viewer>" --check-installed-runtime)
+    COMMAND "$<TARGET_FILE:rwn-viewer-probes>" --check-installed-runtime)
   set_tests_properties(lanpilot-installed-runtime PROPERTIES
     LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "installed_runtime=PASS")
   endif()
@@ -335,7 +348,7 @@ if(WIN32)
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/app_mac_connect_workflow.ps1"
       -Launcher "$<TARGET_FILE:LanPilot>"
-      -Viewer "$<TARGET_FILE:rwn-viewer>"
+      -Viewer "$<TARGET_FILE:rwn-viewer-probes>"
       -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
   set_tests_properties(lanpilot-app-mac-connect PROPERTIES
     LABELS "workflow;packaging;security" TIMEOUT 300 PASS_REGULAR_EXPRESSION "app_mac_connect=PASS")
