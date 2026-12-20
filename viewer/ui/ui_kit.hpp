@@ -67,6 +67,9 @@ void draw_status_dot(HDC dc, RECT rect, COLORREF color);
 // Single-line text, left aligned, vertically centred, trailing ellipsis.
 void draw_text(HDC dc, RECT rect, std::wstring_view text, HFONT font, COLORREF color);
 SIZE measure_text(HDC dc, HFONT font, std::wstring_view text);
+// Final fix wave M1: the lines `text` takes wrapped (DT_WORDBREAK) in a box
+// `width` px wide in `font` (measured with DT_CALCRECT); at least 1.
+int wrapped_lines(HFONT font, std::wstring_view text, int width);
 
 // G3: does `text` fit a box `width_dip` wide in at most `max_lines` lines (word/char wrap
 // when max_lines > 1) at this scale, font size and weight?

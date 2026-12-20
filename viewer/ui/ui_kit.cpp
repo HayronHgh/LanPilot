@@ -68,6 +68,22 @@ SIZE measure_text(HDC dc, HFONT font, std::wstring_view value) {
     return size;
 }
 
+int wrapped_lines(const HFONT font, const std::wstring_view value, const int width) {
+    if (value.empty() || width <= 0) return 1;
+    const HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return 1;
+    const auto old = SelectObject(dc, font);
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc, &metrics);
+    RECT box{0, 0, width, 0};
+    DrawTextW(dc, value.data(), static_cast<int>(value.size()), &box,
+              DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    const int line = std::max(1, static_cast<int>(metrics.tmHeight));
+    return std::max(1, (static_cast<int>(box.bottom - box.top) + line - 1) / line);
+}
+
 void draw_text(HDC dc, RECT rect, std::wstring_view value, HFONT font, COLORREF color) {
     const auto old_font = SelectObject(dc, font);
     const auto old_mode = SetBkMode(dc, TRANSPARENT);

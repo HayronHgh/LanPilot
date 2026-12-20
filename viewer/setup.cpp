@@ -79,8 +79,22 @@ struct Layout {
     return {s.px(left), s.px(top), s.px(right), s.px(bottom)};
 }
 
+[[nodiscard]] HFONT type_font(ui::Scale s, Type type);
+
+// Final fix wave M1: the host option card is as tall as its two texts wrap to
+// (measured, DT_CALCRECT|DT_WORDBREAK; at most 2 and 3 lines, G3); the
+// license and status move up with its bottom (the status keeps its bottom).
+constexpr int option_line_dip = 24, detail_line_dip = 20;
 [[nodiscard]] Layout layout_for(const ui::Scale s) {
     Layout l;
+    const int label_lines = std::clamp(
+        ui::wrapped_lines(type_font(s, Type::body), ui::text(Str::setup_host_option), s.px(472)), 1, 2);
+    const int detail_lines = std::clamp(
+        ui::wrapped_lines(type_font(s, Type::small), ui::text(Str::setup_host_detail), s.px(472)), 1, 3);
+    const int label_bottom = 276 + option_line_dip * label_lines;
+    const int detail_bottom = label_bottom + 8 + detail_line_dip * detail_lines;
+    const int card_bottom = detail_bottom + 20;
+    const int up = 412 - card_bottom;
     l.mark = dip_rect(s, 32, 32, 68, 68);
     l.edition = dip_rect(s, 84, 38, 400, 62);
     l.version = dip_rect(s, 408, 40, 568, 60);
@@ -88,15 +102,15 @@ struct Layout {
     l.intro = dip_rect(s, 32, 140, 568, 188);
     l.location_label = dip_rect(s, 32, 204, 568, 224);
     l.location = dip_rect(s, 32, 224, 568, 244);
-    l.card = dip_rect(s, 32, 260, 568, 412);
+    l.card = dip_rect(s, 32, 260, 568, card_bottom);
     // The checkbox row is one control (box and label), with room for its ring.
-    l.host = dip_rect(s, 48 - ring, 276 - ring, 552 + ring, 324 + ring);
+    l.host = dip_rect(s, 48 - ring, 276 - ring, 552 + ring, label_bottom + ring);
     l.host_box = dip_rect(s, 48, 278, 68, 298);
-    l.host_label = dip_rect(s, 80, 276, 552, 324);
-    l.host_detail = dip_rect(s, 80, 332, 552, 392);
-    l.license = dip_rect(s, 32, 424, 568, 444);
-    l.status_title = dip_rect(s, 32, 456, 568, 480);
-    l.status_detail = dip_rect(s, 32, 484, 568, 544);
+    l.host_label = dip_rect(s, 80, 276, 552, label_bottom);
+    l.host_detail = dip_rect(s, 80, label_bottom + 8, 552, detail_bottom);
+    l.license = dip_rect(s, 32, 424 - up, 568, 444 - up);
+    l.status_title = dip_rect(s, 32, 456 - up, 568, 480 - up);
+    l.status_detail = dip_rect(s, 32, 484 - up, 568, 544);
     l.progress = dip_rect(s, 32, 552, 568, 556);
     l.footer = dip_rect(s, 0, 568, client_width, client_height);
     l.open = dip_rect(s, 192, 584, 372, 624);
@@ -1094,8 +1108,28 @@ int check_setup_layout(const HINSTANCE instance) {
             };
             expect(l.heading.bottom - l.heading.top >= line_height(Type::heading), "heading height" + at);
             expect(l.intro.bottom - l.intro.top >= 2 * line_height(Type::body), "intro height" + at);
-            expect(l.host_label.bottom - l.host_label.top >= 2 * line_height(Type::body), "option height" + at);
-            expect(l.host_detail.bottom - l.host_detail.top >= 3 * line_height(Type::small), "detail height" + at);
+            // M1: the option card holds its texts' measured lines, and no empty one.
+            const auto calc = [&](const Type type, const std::wstring_view text, const RECT& box) {
+                const auto old = SelectObject(dc, type_font(s, type));
+                RECT r{0, 0, box.right - box.left, 0};
+                DrawTextW(dc, text.data(), static_cast<int>(text.size()), &r,
+                          DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT);
+                SelectObject(dc, old);
+                return static_cast<int>(r.bottom);
+            };
+            const int option_h = calc(Type::body, ui::text(Str::setup_host_option), l.host_label);
+            const int detail_h = calc(Type::small, ui::text(Str::setup_host_detail), l.host_detail);
+            expect(l.host_label.bottom - l.host_label.top >= option_h &&
+                       l.host_label.bottom - l.host_label.top - option_h < line_height(Type::body),
+                   "option height fits its lines, no empty one (M1)" + at);
+            expect(l.host_detail.bottom - l.host_detail.top >= detail_h &&
+                       l.host_detail.bottom - l.host_detail.top - detail_h < line_height(Type::small),
+                   "detail height fits its lines, no empty one (M1)" + at);
+            expect(l.card.bottom - l.host_detail.bottom == s.px(20) && l.card.bottom < l.license.top &&
+                       l.license.bottom < l.status_title.top && l.status_title.bottom <= l.status_detail.top &&
+                       l.status_detail.bottom - l.status_detail.top >= 3 * line_height(Type::small) &&
+                       l.status_detail.bottom <= l.progress.top,
+                   "the card ends at its text; the rest follows it (M1)" + at);
             expect(l.status_detail.bottom - l.status_detail.top >= 3 * line_height(Type::small), "status height" + at);
             expect(l.status_title.bottom - l.status_title.top >= line_height(Type::strong), "title height" + at);
             // The footer's buttons keep room for their focus rings (G5).
