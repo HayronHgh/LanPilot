@@ -555,6 +555,34 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
         Check ($refusal -ceq (Get-LanPilotUninstallText 'uninstall_app_running' $false)) ('An app that stays running is not named: '+$refusal)
         Check ((Test-Path -LiteralPath $fakeViewer) -and (Test-Path -LiteralPath $legacyProfile) -and (Lnk-Count $menu $legacyInstall) -eq 1) 'A refused uninstall removed something'
     } finally {if(-not $stubborn.HasExited){$stubborn.Kill();$stubborn.WaitForExit()};$stubborn.Dispose()}
+    # Follow-up: an uninstall that asked the app to quit and then stopped (the
+    # administrator prompt declined) starts it again in the notification
+    # area, so its consent client comes back. A recorder stands in for the
+    # start; nothing here starts the real app.
+    $relaunches=[Collections.Generic.List[string]]::new()
+    $record={param($Launcher) $relaunches.Add($Launcher)}
+    $decline={param($Program,$Arguments) $elevations.Add($Arguments);throw [ComponentModel.Win32Exception]::new(1223)}
+    $app=Start-FakeApp @()
+    try {
+        Reject {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $decline -Relaunch $record}
+        Check ($app.WaitForExit(5000) -and $app.ExitCode -eq 0) 'The declined uninstall did not ask the app to quit'
+    } finally {if(-not $app.HasExited){$app.Kill();$app.WaitForExit()};$app.Dispose()}
+    Check ($relaunches.Count -eq 1 -and $relaunches[0] -ieq (Join-Path $legacyInstall 'LanPilot.exe') -and
+           (Lnk-Count $menu $legacyInstall) -eq 1) ('A declined uninstall did not start the app it closed again: '+($relaunches -join ','))
+    # No app was running: nothing is started.
+    $relaunches.Clear()
+    Reject {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $decline -Relaunch $record}
+    Check ($relaunches.Count -eq 0) 'A declined uninstall started an app that was not running'
+    # A changed installation (setup must run again) never starts it.
+    [IO.File]::WriteAllText($agent,'tampered agent')
+    $app=Start-FakeApp @()
+    try {
+        $refusal=Refusal {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept -Relaunch $record}
+        Check ($app.WaitForExit(5000) -and $refusal.Contains('Run LanPilot setup again')) ('A changed agent''s uninstall: '+$refusal)
+    } finally {if(-not $app.HasExited){$app.Kill();$app.WaitForExit()};$app.Dispose()}
+    Check ($relaunches.Count -eq 0) 'A changed installation started the app again'
+    [IO.File]::WriteAllBytes($agent,$agentBytes)
+    $elevations.Clear()
     $app=Start-FakeApp @()
     try {
         $result=Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$false} -Elevate $accept -RemoveConfiguration

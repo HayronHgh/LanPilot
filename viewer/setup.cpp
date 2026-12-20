@@ -771,7 +771,9 @@ void relaunch_app() {
     app_was_running = false;
     const auto program = install_root / L"LanPilot.exe";
     auto command = quote(program.wstring()) + L" --tray";
-    if (ui_probe) {
+    // Every hidden probe (not only the UI one) records the command: no probe
+    // ever starts the installed app.
+    if (ui_probe || hidden) {
         relaunched = command;
         return;
     }
@@ -795,6 +797,7 @@ void begin_install(const HWND window) {
         cleanup();
         state.phase = Phase::failed;
         set_status(Str::setup_start_failed, Str::setup_start_failed_detail, true);
+        relaunch_app();  // follow-up: nothing changed; the closed app comes back
         if (ui_probe) {
             probe_result = 1;
             DestroyWindow(window);
@@ -846,6 +849,14 @@ void show_failure(const Failure failure) {
 void finish_install(const HWND window, const bool succeeded, const Failure failure) {
     if (!succeeded) {
         show_failure(failure);
+        // Follow-up: the update closed the app and then failed (the old
+        // programs stay): start it again so its consent client comes back.
+        // Not after a damaged installation, which never runs an unverified
+        // program.
+        if (failure == Failure::damaged)
+            app_was_running = false;
+        else
+            relaunch_app();
         return;
     }
     if (!state.host_option || ui_probe) {
@@ -1231,7 +1242,29 @@ int check_failure_reasons(const HINSTANCE instance) {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
     }
-    if (failures == 0) print("setup_failure=PASS reasons=4");
+    // Follow-up: an update that asked the app to quit and then failed starts
+    // it again in the notification area (its consent client comes back),
+    // except a damaged installation (no unverified program is run). Hidden
+    // probes only record the command.
+    for (const auto failure : {Failure::other, Failure::app_running, Failure::integrity, Failure::damaged}) {
+        if (!IsWindow(window)) window = create_window(instance);
+        relaunched.clear();
+        app_was_running = true;
+        finish_install(window, false, failure);
+        const auto expected = failure == Failure::damaged
+                                  ? std::wstring()
+                                  : quote((install_root / L"LanPilot.exe").wstring()) + L" --tray";
+        expect(state.phase == Phase::failed && relaunched == expected,
+               failure == Failure::damaged ? "a damaged installation never starts the app again"
+                                           : "a failed update starts the app it closed again");
+        relaunched.clear();
+        app_was_running = false;
+        finish_install(window, false, failure);
+        expect(relaunched.empty(), "a failed install never starts an app that was not running");
+    }
+    app_was_running = false;
+    if (IsWindow(window)) DestroyWindow(window);
+    if (failures == 0) print("setup_failure=PASS reasons=4 relaunch_after_failure=1");
     return failures == 0 ? 0 : 1;
 }
 

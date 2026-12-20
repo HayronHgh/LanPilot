@@ -897,6 +897,9 @@ function Invoke-LanPilotUninstall {
           [scriptblock]$ServiceExists={Test-LanPilotHostService},
           [scriptblock]$Elevate={param($Program,$Arguments) Invoke-LanPilotElevatedAgent $Program $Arguments},
           [int]$QuitSeconds=10,
+          # Follow-up: starts the app again after a failed uninstall that had
+          # asked it to quit (tests pass a recorder).
+          [scriptblock]$Relaunch={param($Launcher) Start-Process -FilePath $Launcher -ArgumentList '--tray' -WorkingDirectory ([IO.Path]::GetDirectoryName($Launcher))},
           [switch]$RemoveConfiguration,[switch]$CheckOnly)
     foreach($name in @('Desktop','StartMenu','RunKey','Registration','TaskName')){
         if(-not $Locations.ContainsKey($name) -or -not [string]$Locations[$name]){throw 'Incomplete uninstall locations.'}
@@ -911,6 +914,30 @@ function Invoke-LanPilotUninstall {
         $quit=Request-LanPilotAppQuit (Join-Path $install 'runtime\rwn-viewer.exe') $QuitSeconds
         if($quit -ceq 'still_running'){throw (Get-LanPilotUninstallText 'uninstall_app_running' $false)}
     }
+    try {
+        return (Invoke-LanPilotUninstallSteps -Install $install -Config $config -Locations $Locations -ServiceExists $ServiceExists `
+            -Elevate $Elevate -RemoveConfiguration:$RemoveConfiguration -CheckOnly:$CheckOnly)
+    } catch {
+        # Follow-up: the app was asked to quit and the uninstall then stopped
+        # (declined, refused or failed; the programs stay): start it again in
+        # the notification area, as sign-in would, so its consent client comes
+        # back. Not for a changed installation (setup must run first), and
+        # never when the app was not running. A failed start changes nothing.
+        $failure=[string]$_.Exception.Message
+        $launcher=Join-Path $install 'LanPilot.exe'
+        if(-not $CheckOnly -and $quit -ceq 'quit' -and $failure -cnotlike '*Run LanPilot setup again*' -and
+           (Test-Path -LiteralPath $launcher -PathType Leaf)){
+            try {$null=& $Relaunch $launcher} catch {}
+        }
+        throw
+    }
+}
+
+function Invoke-LanPilotUninstallSteps {
+    param([string]$Install,[string]$Config,[hashtable]$Locations,[scriptblock]$ServiceExists,[scriptblock]$Elevate,
+          [switch]$RemoveConfiguration,[switch]$CheckOnly)
+    $install=$Install
+    $config=$Config
     $launcher=Join-Path $install 'LanPilot.exe'
     $taskName=[string]$Locations.TaskName
     $registration=[string]$Locations.Registration

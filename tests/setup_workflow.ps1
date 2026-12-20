@@ -186,7 +186,7 @@ try {
     # ... and setup shows each with its own words; an integrity failure never
     # offers to try again.
     $result=Invoke-LanPilotBoundedProcess $Setup @('--check-failure-reasons') 30
-    Check ($result.ExitCode -eq 0 -and $result.Output.Contains('setup_failure=PASS reasons=4')) ('Setup failure texts: '+$result.Output)
+    Check ($result.ExitCode -eq 0 -and $result.Output.Contains('setup_failure=PASS reasons=4 relaunch_after_failure=1')) ('Setup failure texts: '+$result.Output)
     # Run the actual installer script across its transaction callback boundary.
     # The inert module performs no activation, file install, key access or UI.
     # Under StrictMode the receipt must not depend on callback-local variables.
