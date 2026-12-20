@@ -471,11 +471,19 @@ void check_startup_command() {
 int check_installed_runtime() {
     wchar_t temp[MAX_PATH + 1]{};
     GetTempPathW(MAX_PATH + 1, temp);
+    // The long form: a runner's TEMP may be an 8.3 path (C:\Users\RUNNER~1\...),
+    // which the pinned agent's final path (always long) would never match.
+    std::wstring base(temp);
+    if (const DWORD needed = GetLongPathNameW(temp, nullptr, 0); needed > 0) {
+        std::wstring expanded(needed, L'\0');
+        const DWORD written = GetLongPathNameW(temp, expanded.data(), needed);
+        if (written > 0 && written < needed) base.assign(expanded.data(), written);
+    }
     GUID guid{};
     CoCreateGuid(&guid);
     wchar_t unique[40]{};
     StringFromGUID2(guid, unique, 40);
-    const auto root = fs::path(temp) / (std::wstring(L"lanpilot-installed-runtime-") + unique);
+    const auto root = fs::path(base) / (std::wstring(L"lanpilot-installed-runtime-") + unique);
     fs::create_directories(root);
     try {
         check_inventory(root / L"inventory");

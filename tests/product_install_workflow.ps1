@@ -436,7 +436,9 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     foreach($sid in @($me,$system)){
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
     }
-    Set-Acl -LiteralPath $slot -AclObject $acl
+    # .NET rather than Set-Acl: under a pwsh-started ctest, Windows PowerShell
+    # inherits a PSModulePath whose Microsoft.PowerShell.Security it cannot load.
+    ([IO.DirectoryInfo]::new($slot)).SetAccessControl($acl)
     [IO.File]::WriteAllText((Join-Path $slot 'host.json'),'{"preview":"windows_host"}')
     $outside=Join-Path $root 'outside the slot'
     $null=New-Item -ItemType Directory -Path $outside
