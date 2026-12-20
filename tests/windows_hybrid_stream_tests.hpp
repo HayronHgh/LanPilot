@@ -17,6 +17,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace windows_hybrid_stream_tests {
@@ -546,9 +547,22 @@ inline void typical_activity_bandwidth() {
     struct Phases {
         double drag{}, drag_refresh{}, typing{}, typing_refresh{};
     };
-    const auto run = [&](const bool h264) {
+    enum class Encoder { none, software, preferred };
+    // The encoder the host prefers (the GPU's, else the software one).
+    std::optional<win::WindowsH264EncoderKind> preferred_kind;
+    std::string preferred_name;
+    const auto run = [&](const Encoder encoder) {
         Session session(false);
-        if (h264) session.stream.use_h264(software_encoder());
+        if (encoder == Encoder::software) session.stream.use_h264(software_encoder());
+        if (encoder == Encoder::preferred)
+            session.stream.use_h264([&](const rwn::desktop::VideoSettings& settings)
+                                        -> std::unique_ptr<rwn::desktop::VideoEncoder> {
+                auto made = std::make_unique<win::WindowsMediaFoundationH264Encoder>(
+                    settings, win::WindowsH264EncoderOptions{});
+                preferred_kind = made->kind();
+                preferred_name = made->name();
+                return made;
+            });
         session.at(0ms, desktop_frame(w, h, 100, 100, 0));
         session.idle_until(1000ms);
         Phases phases;
@@ -585,7 +599,10 @@ inline void typical_activity_bandwidth() {
         session.viewer.require_exact(opaque(last));
         phases.typing_refresh = take();
         const auto& counted = session.stream.counters();
-        std::cout << "  " << (h264 ? "hybrid (H.264 + exact)" : "exact pixels only     ")
+        std::cout << "  "
+                  << (encoder == Encoder::none       ? std::string("exact pixels only")
+                      : encoder == Encoder::software ? std::string("hybrid, software encoder")
+                                                     : "hybrid, " + preferred_name)
                   << ": drag " << static_cast<std::uint64_t>(phases.drag) << " B/s, refresh after drag "
                   << static_cast<std::uint64_t>(phases.drag_refresh) << " B, typing "
                   << static_cast<std::uint64_t>(phases.typing) << " B/s, refresh after typing "
@@ -595,11 +612,19 @@ inline void typical_activity_bandwidth() {
                   << ", host time for the drag " << drag_wall << " s)\n";
         return phases;
     };
-    const auto exact = run(false);
-    const auto video = run(true);
-    std::cout << "  drag: exact/hybrid = " << exact.drag / video.drag << "x\n";
+    const auto exact = run(Encoder::none);
+    const auto video = run(Encoder::software);
+    const auto preferred = run(Encoder::preferred);
+    std::cout << "  drag: exact/hybrid = " << exact.drag / video.drag << "x (software), "
+              << exact.drag / preferred.drag << "x (" << preferred_name << ")\n";
     rwn::test::require(video.drag * 5.0 < exact.drag, "H.264 sends far fewer bytes for moving content");
     rwn::test::require(video.typing <= exact.typing * 1.5, "typing stays exact and as small as before");
+    // A GPU encoder holds its bitrate (at most 8 Mbps at 1080p, starting at
+    // half of it): the drag stays well under 8 Mbps, the IDR included.
+    // Microsoft's software encoder overshoots for some frames after each IDR
+    // on this synthetic content, so it is not held to this.
+    if (preferred_kind == win::WindowsH264EncoderKind::hardware)
+        rwn::test::require(preferred.drag * 8.0 < 6'000'000.0, "the GPU encoder drags well under 8 Mbps");
 }
 
 }  // namespace windows_hybrid_stream_tests

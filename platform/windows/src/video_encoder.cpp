@@ -281,12 +281,15 @@ private:
         ComPtr<IMFSample> sample;
         require_hresult(MFCreateSample(&sample), "create NV12 sample");
         require_hresult(sample->AddBuffer(buffer.Get()), "add NV12 buffer");
-        // Strictly increasing 100 ns timestamps; the duration is one frame.
-        const auto time = std::max<LONGLONG>(static_cast<LONGLONG>(frame.captured_at_us) * 10, last_time_ + 1);
+        // Contiguous timestamps, one frame interval apart, whatever the
+        // capture times: video pauses while the picture is exact and resumes
+        // seconds later, and a CBR rate control that saw the pause would
+        // spend it as credit on the first frames after it.
+        const LONGLONG duration = 10'000'000LL / settings_.frames_per_second;
+        const auto time = last_time_ < 0 ? 0 : last_time_ + duration;
         last_time_ = time;
         require_hresult(sample->SetSampleTime(time), "set NV12 sample time");
-        require_hresult(sample->SetSampleDuration(10'000'000LL / settings_.frames_per_second),
-                        "set NV12 sample duration");
+        require_hresult(sample->SetSampleDuration(duration), "set NV12 sample duration");
         const bool keyframe_due = force_keyframe || first_frame_ ||
                                   frames_since_keyframe_ + 1U >= settings_.keyframe_interval;
         if (keyframe_due) {
