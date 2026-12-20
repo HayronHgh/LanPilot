@@ -479,12 +479,18 @@ inline void rate_controller_follows_the_link() {
     rwn::test::require(rate.bitrate_kbps() == 500U, "the floor holds");
 }
 
-// Bytes on the wire for one desktop scenario at 1080p, the hybrid stream
-// against exact pixels only, per phase: 1 s of window drag (captures at
-// 60 Hz), the quiet second after it (the exact refresh), 2 s of typing (a
-// glyph every 150 ms) and its quiet second.
+// Bytes on the wire for one desktop scenario at 1080p (540p in a Debug
+// build), the hybrid stream against exact pixels only, per phase: 1 s of
+// window drag (captures at 60 Hz), the quiet second after it (the exact
+// refresh), 2 s of typing (a glyph every 150 ms) and its quiet second.
 inline void typical_activity_bandwidth() {
+#if defined(NDEBUG)
     constexpr std::uint32_t w = 1920, h = 1080;
+#else
+    // A Debug build (unoptimized pixel loops) measures at a quarter of the
+    // pixels, to stay well inside the test timeout.
+    constexpr std::uint32_t w = 960, h = 540;
+#endif
     struct Phases {
         double drag{}, drag_refresh{}, typing{}, typing_refresh{};
     };
