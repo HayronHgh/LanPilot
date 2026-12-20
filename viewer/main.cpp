@@ -18,6 +18,7 @@
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/transport/pairing_selector.hpp"
 #include "host_directory.hpp"
+#include "video_epoch_gate.hpp"
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -484,6 +485,9 @@ struct DisplayFrame {
     std::uint64_t session_generation{};
     std::uint64_t representation_epoch{1};
     bool keyframe{};
+    // The decoder received the IDR that opened this frame's epoch (the
+    // render thread may skip the IDR frame itself).
+    bool epoch_opened_by_idr{};
 };
 
 enum class SnapshotCommandKind {
@@ -1672,7 +1676,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                 if ((previous_epoch != frame->representation_epoch ||
                      previous_representation !=
                          rwn::desktop::VisualRepresentation::video) &&
-                    !frame->keyframe) {
+                    !frame->epoch_opened_by_idr) {
                     throw std::runtime_error(
                         "video representation transition requires IDR");
                 }
@@ -1963,6 +1967,7 @@ void frame_reader_loop(
                 poisoned_raw_rect_epoch.value_or(0U), epoch);
             recover_snapshot(reason);
         };
+        rwn::viewer::VideoEpochGate video_epoch_gate;
         while (!state.stopping) {
             rwn::desktop::VideoFrame encoded;
             std::uint64_t frame_session_generation{};
@@ -2398,6 +2403,10 @@ void frame_reader_loop(
                         (header.flags & rwn::desktop::visual_flag_keyframe) != 0,
                     .encoded = std::move(access_unit.encoded),
                 };
+                if (!video_epoch_gate.submitted(frame_session_generation, encoded.representation_epoch,
+                                                encoded.keyframe)) {
+                    throw std::runtime_error("video representation transition requires IDR");
+                }
             } else {
                 if (!state.read_visual(wire)) break;
                 const auto header =
@@ -2451,6 +2460,9 @@ void frame_reader_loop(
                 .session_generation = frame_session_generation,
                 .representation_epoch = decoded->representation_epoch,
                 .keyframe = decoded->keyframe,
+                .epoch_opened_by_idr = visual_protocol
+                    ? video_epoch_gate.opened(frame_session_generation, decoded->representation_epoch)
+                    : decoded->keyframe,
             });
             const auto now = std::chrono::steady_clock::now();
             const auto local_us =

@@ -3,6 +3,7 @@
 #include "pairing_consent_tests.hpp"
 #include "host_service_tests.hpp"
 #include "hybrid_visual_tests.hpp"
+#include "video_epoch_gate_tests.hpp"
 #include "visual_negotiation_tests.hpp"
 #include "rwn/core/audit.hpp"
 #include "rwn/audio/audio.hpp"
@@ -8379,6 +8380,9 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("hybrid: a link that became fast gets exact pixels again", hybrid_visual_tests::a_link_that_became_fast_gets_exact_pixels_again);
     runner.run("hybrid: the CPU source judges like the tile analyzer", hybrid_visual_tests::the_cpu_source_judges_like_the_tile_analyzer);
     runner.run("hybrid: dirty tiles merge into rectangles", hybrid_visual_tests::dirty_tiles_merge_into_rectangles);
+    runner.run("viewer: a skipped IDR still opened the epoch", video_epoch_gate_tests::a_skipped_idr_still_opened_the_epoch);
+    runner.run("viewer: a P-frame cannot open an epoch", video_epoch_gate_tests::a_p_frame_cannot_open_an_epoch);
+    runner.run("viewer: a new generation needs its own IDR", video_epoch_gate_tests::a_new_generation_needs_its_own_idr);
     runner.run("visual capability answer round-trips", visual_negotiation_tests::viewer_answer_round_trips);
     runner.run("visual negotiation takes the intersection",
                visual_negotiation_tests::negotiation_takes_the_intersection);
