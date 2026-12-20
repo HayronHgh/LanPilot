@@ -153,6 +153,9 @@ enum class Str : std::uint16_t {
     setup_close,
     setup_open,
     setup_error_box,
+    // Task 7: installed files that fail a check (not the package).
+    setup_damaged_failed,
+    setup_damaged_failed_detail,
     count_
 };
 
@@ -361,6 +364,10 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::setup_open, L"開啟 LanPilot", L"Open LanPilot"},
     {Str::setup_error_box, L"LanPilot 安裝程式無法開始。請重新下載完整的安裝檔再試一次。",
      L"LanPilot setup could not start. Please download the complete setup file and try again."},
+    {Str::setup_damaged_failed, L"已安裝的檔案沒有通過安全檢查", L"Installed files did not pass the safety check"},
+    {Str::setup_damaged_failed_detail,
+     L"安裝已停止，沒有執行未經驗證的程式，你的設定和金鑰都沒有被重設。再執行一次這個安裝程式也無法修正：請先在 Windows 設定的「應用程式」解除安裝 LanPilot，再執行安裝程式。",
+     L"Installation stopped and no unverified program was run. Your settings and keys were not reset. Running this setup again will not fix it: uninstall LanPilot in Windows Settings > Apps first, then run setup."},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

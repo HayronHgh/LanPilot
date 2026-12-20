@@ -62,8 +62,13 @@ try {
     $message=[string]$_.Exception.Message
     Write-Output ('Setup could not finish: '+$message)
     # Task 6 fix M3: a path-free reason code setup reads to choose its words.
+    # Task 7: integrity is this setup package failing its own check above,
+    # before anything was changed. damaged is an installed or staged file (or
+    # install record) failing one, possibly after changes that were rolled
+    # back; running the same setup again cannot fix it.
     $reason=if($message -match 'Close LanPilot before'){'app_running'}
-        elseif($message -match 'integrity check failed|hash mismatch|Unexpected setup package member|Incomplete setup'){'integrity'}
+        elseif($message -match '^(Setup package integrity check failed|Unexpected setup package member|Incomplete setup (member|package))\.'){'integrity'}
+        elseif($message -match 'integrity check failed|hash mismatch|Incomplete bootstrap is from another package|Untrusted (runtime|program transaction|bootstrap upgrade) journal|Bootstrap contract is unsupported|Unexpected runtime hash inventory|Invalid runtime hash'){'damaged'}
         else{'other'}
     Write-Output ('setup_reason='+$reason)
     Write-Output 'Close an active LanPilot connection before retrying. Existing trust checks remain enabled.'

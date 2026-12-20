@@ -1,7 +1,8 @@
 # Task 6 fix I2(b): the programs that run elevated (rwn-desktop-agent.exe) or
-# start the elevated step (rwn-viewer.exe) load their imported DLLs from
-# System32 only, never from beside themselves (a user-writable runtime
-# folder). The PE load configuration directory carries DependentLoadFlags
+# start the elevated step (rwn-viewer.exe and, Task 7, LanPilot-Setup.exe)
+# load their imported DLLs from System32 only, never from beside themselves
+# (a user-writable runtime folder, a downloads folder). The PE load
+# configuration directory carries DependentLoadFlags
 # LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800); this reads it from each image file.
 param([Parameter(Mandatory)][string]$Images,[string]$Viewer)
 $Image=@($Images -split '\|')

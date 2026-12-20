@@ -19,6 +19,8 @@ $child=$null
 $cleanupKeys=[Collections.Generic.List[string]]::new()
 function Check([bool]$Value,[string]$Reason){if(-not $Value){throw $Reason}}
 function Reject([scriptblock]$Operation){$rejected=$false;try{& $Operation|Out-Null}catch{$rejected=$true};Check $rejected 'Unsafe update was accepted'}
+# Reject, returning the refusal's message.
+function Refusal([scriptblock]$Operation){$message=$null;try{& $Operation|Out-Null}catch{$message=[string]$_.Exception.Message};Check ($null -ne $message) 'Unsafe update was accepted';return $message}
 function Same-Hash([string]$Path,[string]$Expected){Check ((Get-LanPilotInstallFileHash $Path) -ceq $Expected) ('Unexpected file change: '+$Path)}
 function Launch([string[]]$Arguments,[bool]$Success=$true){
     $result=Invoke-LanPilotBoundedProcess (Join-Path $install 'LanPilot.exe') $Arguments 20
@@ -100,6 +102,23 @@ if(Test-Path -LiteralPath (Join-Path $DataRoot 'maintenance\hold')){
     Check ((Get-Item -LiteralPath $viewer).LastWriteTimeUtc -eq $firstTime) 'Binding repair rewrote runtime'
     Reject {Invoke-LanPilotProgramUpdate $source $install $data -Activate {throw 'Synthetic binding repair failure'}}
     Check ((Get-Item -LiteralPath $viewer).LastWriteTimeUtc -eq $firstTime) 'Failed binding repair rewrote runtime'
+    Same-Hash $profile $profileHash;Same-Hash $identity $identityHash
+    # Task 7 (Task 6 re-review minor 1): anything in runtime\ the inventory does
+    # not list (a planted DLL, a folder) makes it "not the same programs", so
+    # running setup again swaps the whole runtime folder. Otherwise the stray
+    # entry survives, setup reports setup_host_unverified ("run setup again")
+    # and uninstall refuses, and running setup again changes nothing.
+    foreach($plant in @('version.dll','nested')){
+        $planted=Join-Path $runtime $plant
+        if($plant -eq 'nested'){$null=New-Item -ItemType Directory -Path $planted}else{[IO.File]::WriteAllText($planted,'planted')}
+        $swapped=Invoke-LanPilotProgramUpdate $source $install $data
+        Check ($swapped.Status -eq 'updated') ('A runtime holding an unlisted '+$plant+' was reported as '+$swapped.Status)
+        Check (-not (Test-Path -LiteralPath $planted)) ('The unlisted '+$plant+' survived the reinstall')
+        $listed=@(Get-ChildItem -LiteralPath $runtime -Force|ForEach-Object Name)
+        Check (-not @(Compare-Object @(Get-LanPilotProgramFiles) $listed).Count) ('The reinstalled runtime holds other entries: '+($listed -join ','))
+        Same-Hash $viewer $firstHash
+        Check ((Invoke-LanPilotProgramUpdate $source $install $data).Status -eq 'unchanged') ('A clean runtime was swapped again after '+$plant)
+    }
     Same-Hash $profile $profileHash;Same-Hash $identity $identityHash
     # The default action now opens the app (launcher_app_route_workflow.ps1); the
     # bootstrap's normal launch and startup recovery stay reachable through --connection.
@@ -457,15 +476,19 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     # A changed agent is never elevated.
     $agentBytes=[IO.File]::ReadAllBytes($agent)
     [IO.File]::WriteAllText($agent,'tampered agent')
-    Reject {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept}
+    $refusal=Refusal {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept}
     Check ($elevations.Count -eq 1) 'A changed agent was elevated'
+    # Task 7: the refusal names its remedy (setup swaps a changed runtime).
+    Check ($refusal.Contains('Run LanPilot setup again')) ('A changed agent''s refusal gives no remedy: '+$refusal)
     [IO.File]::WriteAllBytes($agent,$agentBytes)
     # Task 6 fix I2(c): nor is one whose runtime folder holds a file the
     # inventory does not list (a DLL it would load beside itself).
     $planted=Join-Path $legacyInstall 'runtime\version.dll'
     [IO.File]::WriteAllText($planted,'planted')
-    Reject {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept}
+    $refusal=Refusal {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept}
     Check ($elevations.Count -eq 1 -and (Test-Path -LiteralPath $legacyInstall)) 'A runtime with an unlisted file was elevated'
+    # Task 7: ... and says what to do: setup now swaps such a runtime folder.
+    Check ($refusal.Contains('Run LanPilot setup again') -and -not $refusal.Contains($legacyInstall)) ('An unlisted file''s refusal gives no remedy: '+$refusal)
     Remove-Item -LiteralPath $planted
     # Task 6 fix M4: the pinned file is the one asked for: a handle whose final
     # path is another (here through a junction) is refused.

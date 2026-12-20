@@ -157,9 +157,18 @@ try {
     Check ($result.ExitCode -eq 0) ('Fixed installer dispatch failed: '+$result.Error)
     Check ([IO.File]::ReadAllText((Join-Path $dir 'payload\called.txt')) -ceq '0.1.0') 'Package version not passed to installer'
     # Task 6 fix M3: the driver names why an install failed with a path-free
-    # reason code setup reads (app still running, integrity, other).
+    # reason code setup reads (app still running, integrity, other). Task 7:
+    # integrity means the setup package itself failed its check, before
+    # anything was changed; damaged means installed or staged files did (after
+    # changes, possibly rolled back), where retrying the same setup won't help.
     foreach($case in @(@('running','Close LanPilot before updating. Its running connection was not stopped.','app_running'),
-                       @('integrity','Stable bootstrap integrity check failed.','integrity'),
+                       @('package','Setup package integrity check failed.','integrity'),
+                       @('member','Unexpected setup package member.','integrity'),
+                       @('stable','Stable bootstrap integrity check failed.','damaged'),
+                       @('staging','Bootstrap staging hash mismatch.','damaged'),
+                       @('runtime','Runtime integrity check failed. No unverified program was launched.','damaged'),
+                       @('foreign','Incomplete bootstrap is from another package. Explicit bootstrap repair is required.','damaged'),
+                       @('journal','Untrusted runtime journal.','damaged'),
                        @('other','Some other failure.','other'))){
         $failDir=Join-Path $root ('install-fails-'+$case[0]);$null=New-Item -ItemType Directory -Path $failDir
         $failing=[Text.Encoding]::UTF8.GetBytes(('param([string]$ProductVersion) throw '''+$case[1]+''''))
@@ -176,7 +185,7 @@ try {
     # ... and setup shows each with its own words; an integrity failure never
     # offers to try again.
     $result=Invoke-LanPilotBoundedProcess $Setup @('--check-failure-reasons') 30
-    Check ($result.ExitCode -eq 0 -and $result.Output.Contains('setup_failure=PASS reasons=3')) ('Setup failure texts: '+$result.Output)
+    Check ($result.ExitCode -eq 0 -and $result.Output.Contains('setup_failure=PASS reasons=4')) ('Setup failure texts: '+$result.Output)
     # Run the actual installer script across its transaction callback boundary.
     # The inert module performs no activation, file install, key access or UI.
     # Under StrictMode the receipt must not depend on callback-local variables.

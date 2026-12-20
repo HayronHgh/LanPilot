@@ -69,6 +69,19 @@ function Test-LanPilotSamePrograms($Left,$Right) {
     return $true
 }
 
+function Test-LanPilotOnlyListed([string]$Directory,[string[]]$Names) {
+    # Task 7: a runtime folder holding anything its inventory does not list (a
+    # folder, or a file such as a DLL a program would load beside itself) is
+    # not "the same programs", whatever the listed files hash to: the install
+    # then swaps the whole folder. Elevation and uninstall refuse such a
+    # folder (Task 6 fix I2(c)) and tell the user to run setup again.
+    $root=Assert-LanPilotMaintenancePath $Directory
+    foreach($entry in @(Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop)){
+        if($entry.PSIsContainer -or $Names -notcontains $entry.Name){return $false}
+    }
+    return $true
+}
+
 function Assert-LanPilotTransactionPath([string]$Path,[string]$Parent,[string]$Prefix) {
     $full=Assert-LanPilotMaintenancePath $Path
     if(-not [IO.Path]::GetDirectoryName($full).Equals($Parent,[StringComparison]::OrdinalIgnoreCase) -or
@@ -621,7 +634,8 @@ function Invoke-LanPilotProgramUpdate {
         Initialize-LanPilotBootstrap $source $paths
         if(Test-Path -LiteralPath $journal){$null=Repair-LanPilotRuntimeTransaction $paths}
         if(Test-Path -LiteralPath $paths.Runtime -PathType Container){
-            if(Test-LanPilotSamePrograms $expected (Get-LanPilotRuntimeHashes $paths.Runtime)){
+            if((Test-LanPilotOnlyListed $paths.Runtime @(Get-LanPilotMapNames $expected)) -and
+               (Test-LanPilotSamePrograms $expected (Get-LanPilotRuntimeHashes $paths.Runtime))){
                 # Program bytes stay unchanged, but a repeated installation must
                 # still reconcile the stable launch/maintenance bindings.
                 & $Activate $paths.Runtime
@@ -876,13 +890,13 @@ function Invoke-LanPilotUninstall {
             $listed=@($inventory.PSObject.Properties.Name)
             foreach($entry in @(Get-ChildItem -LiteralPath $paths.Runtime -Force -ErrorAction Stop)){
                 if($entry.PSIsContainer -or $listed -notcontains $entry.Name){
-                    throw 'The installed runtime holds files LanPilot did not install. The host service and LanPilot were not removed.'
+                    throw 'The installed runtime holds files LanPilot did not install. The host service and LanPilot were not removed. Run LanPilot setup again (it replaces the programs and keeps your settings and keys), then uninstall.'
                 }
             }
             $sha=[Security.Cryptography.SHA256]::Create()
             try {$actual=([BitConverter]::ToString($sha.ComputeHash($pin))).Replace('-','').ToLowerInvariant()}
             finally {$sha.Dispose()}
-            if($actual -cne $expected){throw 'The installed host agent changed. The host service and LanPilot were not removed.'}
+            if($actual -cne $expected){throw 'The installed host agent changed. The host service and LanPilot were not removed. Run LanPilot setup again (it replaces the programs and keeps your settings and keys), then uninstall.'}
             try {$code=& $Elevate $agent '--uninstall-service'}
             catch {throw 'The host service was not removed (administrator approval was not given). LanPilot was not uninstalled.'}
             if($code -ne 0){throw 'The host service could not be removed. LanPilot was not uninstalled.'}

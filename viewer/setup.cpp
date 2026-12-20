@@ -120,7 +120,13 @@ constexpr TextBox edition_box{316, Type::strong, 1}, version_box{160, Type::smal
 enum class Phase { ready, closing_app, installing, host, done, failed };
 enum class HostOutcome { off, installed, declined, failed, unverified };
 // Why an install failed (fix M3): the driver's path-free reason code.
-enum class Failure { other, app_running, integrity };
+// integrity: the setup package failed its own check (nothing changed); damaged:
+// installed or staged files failed one (Task 7); neither is retried.
+enum class Failure { other, app_running, integrity, damaged };
+// A failure that the same setup cannot fix by trying again: its button closes.
+[[nodiscard]] constexpr bool no_retry(const Failure failure) {
+    return failure == Failure::integrity || failure == Failure::damaged;
+}
 
 struct Setup {
     HWND window{}, action{}, open{}, host{};
@@ -313,7 +319,7 @@ void start(bool verify) {
 // ---- why an install failed (fix M3) ---------------------------------------------
 
 // The last "setup_reason=<code>" line the driver wrote (Setup-Driver.ps1):
-// app_running, integrity or anything else (other). The log holds no path
+// app_running, integrity, damaged or anything else (other). The log holds no path
 // setup shows; only this code is read from it.
 [[nodiscard]] Failure failure_from_log(const std::string_view log) {
     constexpr std::string_view key = "setup_reason=";
@@ -323,6 +329,7 @@ void start(bool verify) {
     code = code.substr(0, code.find_first_of("\r\n"));
     if (code == "app_running") return Failure::app_running;
     if (code == "integrity") return Failure::integrity;
+    if (code == "damaged") return Failure::damaged;
     return Failure::other;
 }
 
@@ -587,7 +594,7 @@ void annotate(const HWND window, const MSAAPROPID& property, const LONG value) {
     switch (state.phase) {
     case Phase::done: return Str::setup_finish;
     // An integrity failure is not retried (fix M3): 關閉.
-    case Phase::failed: return state.failure == Failure::integrity ? Str::setup_close : Str::setup_retry;
+    case Phase::failed: return no_retry(state.failure) ? Str::setup_close : Str::setup_retry;
     default: break;
     }
     return state.installed_before ? Str::setup_update_button : Str::setup_install_button;
@@ -756,7 +763,7 @@ void begin_install(const HWND window) {
 
 void on_action(const HWND window) {
     if (busy()) return;
-    if (state.phase == Phase::done || (state.phase == Phase::failed && state.failure == Failure::integrity)) {
+    if (state.phase == Phase::done || (state.phase == Phase::failed && no_retry(state.failure))) {
         DestroyWindow(window);
         return;
     }
@@ -785,6 +792,9 @@ void show_failure(const Failure failure) {
     case Failure::app_running: set_status(Str::setup_app_running, Str::setup_app_running_detail, true); return;
     case Failure::integrity:
         set_status(Str::setup_integrity_failed, Str::setup_integrity_failed_detail, true);
+        return;
+    case Failure::damaged:
+        set_status(Str::setup_damaged_failed, Str::setup_damaged_failed_detail, true);
         return;
     case Failure::other: break;
     }
@@ -1001,12 +1011,13 @@ int check_setup_layout(const HINSTANCE instance) {
     const Str titles[]{Str::setup_ready_install, Str::setup_ready_update, Str::setup_closing_app,
                        Str::setup_app_running,   Str::setup_installing,   Str::setup_host_installing,
                        Str::setup_done,          Str::setup_failed,       Str::setup_start_failed,
-                       Str::setup_integrity_failed};
+                       Str::setup_integrity_failed, Str::setup_damaged_failed};
     const Str details[]{Str::setup_ready_detail,          Str::setup_closing_app_detail, Str::setup_app_running_detail,
                         Str::setup_installing_detail,     Str::setup_host_installing_detail,
                         Str::setup_done_detail,           Str::setup_host_done,          Str::setup_host_declined,
                         Str::setup_host_failed,           Str::setup_host_unverified,    Str::setup_failed_detail,
-                        Str::setup_start_failed_detail,   Str::setup_close_blocked,      Str::setup_integrity_failed_detail};
+                        Str::setup_start_failed_detail,   Str::setup_close_blocked,      Str::setup_integrity_failed_detail,
+                        Str::setup_damaged_failed_detail};
     const Str buttons[]{Str::setup_install_button, Str::setup_update_button, Str::setup_retry, Str::setup_finish,
                         Str::setup_close, Str::setup_open};
     for (const std::uint16_t language : {std::uint16_t{0x0404}, std::uint16_t{0x0409}}) {
@@ -1087,8 +1098,11 @@ int check_setup_layout(const HINSTANCE instance) {
 }
 
 // --check-failure-reasons (fix M3): each driver reason code shows its own
-// words and button in both languages; an integrity failure never offers to
-// try again, and its button closes setup. A hidden window; nothing runs.
+// words and button in both languages; an integrity or damaged failure never
+// offers to try again, and its button closes setup. Task 7: only the package
+// check (integrity) says nothing was changed; a damaged installation (a check
+// that may fail after changes were made and rolled back) never claims that.
+// A hidden window; nothing runs.
 int check_failure_reasons(const HINSTANCE instance) {
     int failures = 0;
     const auto expect = [&](const bool ok, const std::string& what) {
@@ -1107,13 +1121,15 @@ int check_failure_reasons(const HINSTANCE instance) {
          Str::setup_app_running_detail, Str::setup_retry},
         {"Setup could not finish: x\r\nsetup_reason=integrity\r\n", Failure::integrity, Str::setup_integrity_failed,
          Str::setup_integrity_failed_detail, Str::setup_close},
+        {"Setup could not finish: x\r\nsetup_reason=damaged\r\n", Failure::damaged, Str::setup_damaged_failed,
+         Str::setup_damaged_failed_detail, Str::setup_close},
         {"Setup could not finish: x\r\nsetup_reason=other\r\n", Failure::other, Str::setup_failed,
          Str::setup_failed_detail, Str::setup_retry},
     };
     expect(failure_from_log("") == Failure::other && failure_from_log("no reason here\n") == Failure::other &&
                failure_from_log("xsetup_reason=integrity\n") == Failure::other,
            "a log without a reason line is another failure");
-    const auto window = create_window(instance);
+    auto window = create_window(instance);
     for (const auto& c : cases) {
         expect(failure_from_log(c.log) == c.failure, std::string("reason code read: ") + c.log);
         show_failure(failure_from_log(c.log));
@@ -1125,22 +1141,31 @@ int check_failure_reasons(const HINSTANCE instance) {
     }
     for (const std::uint16_t language : {std::uint16_t{0x0404}, std::uint16_t{0x0409}}) {
         ui::force_language(language);
-        for (const auto key : {Str::setup_integrity_failed, Str::setup_integrity_failed_detail, Str::setup_close}) {
+        for (const auto key : {Str::setup_integrity_failed, Str::setup_integrity_failed_detail, Str::setup_close,
+                               Str::setup_damaged_failed, Str::setup_damaged_failed_detail}) {
             const std::wstring text(ui::text(key));
             expect(text.find(L"再試") == std::wstring::npos && text.find(L"重試") == std::wstring::npos &&
                        text.find(L"try again") == std::wstring::npos && text.find(L"Retry") == std::wstring::npos,
-                   "an integrity failure never says try again");
+                   "an integrity or damaged failure never says try again");
+        }
+        for (const auto key : {Str::setup_damaged_failed, Str::setup_damaged_failed_detail}) {
+            const std::wstring text(ui::text(key));
+            expect(text.find(L"沒有變更") == std::wstring::npos && text.find(L"Nothing was changed") == std::wstring::npos,
+                   "a damaged installation never claims nothing was changed");
         }
     }
     ui::clear_forced_language();
     // Its button closes setup (no new install).
-    show_failure(Failure::integrity);
-    SendMessageW(window, WM_COMMAND, MAKEWPARAM(id_action, BN_CLICKED), reinterpret_cast<LPARAM>(state.action));
-    expect(!IsWindow(window) && !running, "an integrity failure's button closes setup");
-    if (IsWindow(window)) DestroyWindow(window);
-    MSG message{};
-    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
-    if (failures == 0) print("setup_failure=PASS reasons=3");
+    for (const auto failure : {Failure::integrity, Failure::damaged}) {
+        if (!IsWindow(window)) window = create_window(instance);
+        show_failure(failure);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(id_action, BN_CLICKED), reinterpret_cast<LPARAM>(state.action));
+        expect(!IsWindow(window) && !running, "an integrity or damaged failure's button closes setup");
+        if (IsWindow(window)) DestroyWindow(window);
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+    }
+    if (failures == 0) print("setup_failure=PASS reasons=4");
     return failures == 0 ? 0 : 1;
 }
 
