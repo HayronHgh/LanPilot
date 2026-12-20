@@ -493,13 +493,15 @@ private:
         if (!unit) return false;
         const auto payload = desktop::encode_visual_h264_access_unit({
             .width = unit->width, .height = unit->height, .encoded = std::move(unit->encoded)});
-        const auto started_at = VisualClock::now();
+        // Write time on the stream's clock (steady time in a session), so that
+        // a simulated link's back-pressure reaches the rate controller too.
+        const auto started_at_us = now_us_();
         counting_.write(video_message_,
                         static_cast<std::uint8_t>(desktop::visual_flag_frame_final |
                                                   (unit->keyframe ? desktop::visual_flag_keyframe : 0U)),
                         unit->representation_epoch, unit->frame_id, unit->captured_at_us, payload, true);
         video_.written(payload.size(),
-                       std::chrono::duration_cast<std::chrono::microseconds>(VisualClock::now() - started_at),
+                       std::chrono::microseconds{static_cast<std::int64_t>(now_us_() - started_at_us)},
                        unit->keyframe, clock);
         return true;
     }

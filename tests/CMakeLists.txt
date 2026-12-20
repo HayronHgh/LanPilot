@@ -433,6 +433,10 @@ if(WIN32)
   # skips itself where no hardware encoder can be configured.
   add_executable(rwn_windows_h264_tests windows_h264_tests.cpp)
   target_link_libraries(rwn_windows_h264_tests PRIVATE rwn::platform_windows rwn::desktop rwn_project_options)
+  # Local two-end benchmark (not a CTest): the host stream with real encoders
+  # over a simulated link to a model Viewer with real decoders.
+  add_executable(rwn_visual_bench visual_bench.cpp)
+  target_link_libraries(rwn_visual_bench PRIVATE rwn::platform_windows rwn::desktop gdi32 rwn_project_options)
   add_test(NAME windows-h264 COMMAND rwn_windows_h264_tests)
   # 77: no Media Foundation H.264 here (some Windows Server images); the
   # encoder tests were skipped, so CTest reports a skip, not a pass.

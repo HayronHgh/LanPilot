@@ -7,6 +7,7 @@
 // arrives half a round trip after its last byte left; the Viewer's ACK is
 // back half a round trip after that.
 #include "rwn/desktop/desktop.hpp"
+#include "rwn/desktop/hybrid_visual.hpp"
 
 #include <algorithm>
 #include <cstdint>

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -135,6 +136,7 @@ public:
                                        .encoded = std::move(unit.encoded)};
                 if (auto picture = decoder_->submit_nv12(frame)) {
                     ++decoded_frames;
+                    if (on_picture) on_picture(*picture);
                     rwn::test::require(picture->width == unit.width && picture->height == unit.height,
                                        "decoded video size");
                 }
@@ -163,6 +165,12 @@ public:
         rwn::test::require(exact_ == frame.bgra, "the Viewer's pixels equal the host's, bit for bit");
     }
 
+    // Whether the Viewer shows exact pixels equal to `frame`.
+    [[nodiscard]] bool shows_exact(const RawFrame& frame) const {
+        return !showing_video && width_ == frame.width && height_ == frame.height && exact_ == frame.bgra;
+    }
+    // Every decoded video picture (benchmarks measure quality from it).
+    std::function<void(const win::WindowsNv12Frame&)> on_picture;
     std::vector<VisualMessageType> messages;
     std::vector<FrameCommitAck> pending_acks;
     std::uint64_t bytes{};

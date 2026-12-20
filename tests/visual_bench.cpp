@@ -1,0 +1,437 @@
+// Local two-end benchmark: the Windows host's visual stream (shared hybrid
+// controller, real Media Foundation encoder) sends over a simulated link to
+// a model of the Viewer (real Media Foundation decoder, exact pixels applied
+// and acknowledged). Same scenes, same links, one codec against another.
+//
+// Time is a manual clock. What the host really computes (capture diff,
+// NV12 conversion, encoding) and what the Viewer really decodes are timed on
+// this machine and added to it, so a faster GPU makes faster numbers. The
+// link is a bottleneck with a send buffer and a round trip (simulated_link).
+//
+// Not a CTest: run rwn_visual_bench [codec...] and read the table.
+#include "simulated_link.hpp"
+#include "windows_hybrid_stream_tests.hpp"
+
+#include <Windows.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <numbers>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace win = rwn::platform::windows;
+using rwn::desktop::RawFrame;
+using rwn::desktop::VideoCodec;
+using rwn::desktop::VisualMessageType;
+using windows_hybrid_stream_tests::ModelViewer;
+
+constexpr std::uint32_t width = 1920;
+constexpr std::uint32_t height = 1080;
+
+// ---- Scenes ----------------------------------------------------------------
+
+// A desktop drawn with GDI: a photo-like wallpaper, a taskbar, and a window
+// of ClearType text (Latin and CJK) that can move, scroll and grow.
+class Desk {
+public:
+    Desk() {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = static_cast<LONG>(width);
+        info.bmiHeader.biHeight = -static_cast<LONG>(height);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        dc_ = CreateCompatibleDC(nullptr);
+        bitmap_ = CreateDIBSection(dc_, &info, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits_), nullptr, 0);
+        SelectObject(dc_, bitmap_);
+        font_ = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft JhengHei UI");
+        title_font_ = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                                  L"Segoe UI");
+        wallpaper_.resize(static_cast<std::size_t>(width) * height * 4U);
+        std::uint32_t seed = 12345;
+        for (std::uint32_t y = 0; y < height; ++y) {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                seed = seed * 1664525U + 1013904223U;
+                const int grain = static_cast<int>((seed >> 24) & 15U) - 8;
+                const double fx = x / static_cast<double>(width), fy = y / static_cast<double>(height);
+                const double hill = 0.5 + 0.5 * std::sin(fx * 7.0 + std::cos(fy * 5.0) * 2.0);
+                const auto clamp = [](const double v) { return static_cast<std::uint8_t>(std::clamp(v, 0.0, 255.0)); };
+                auto* p = wallpaper_.data() + (static_cast<std::size_t>(y) * width + x) * 4U;
+                p[0] = clamp(120 + 100 * fy + 30 * hill + grain);
+                p[1] = clamp(70 + 90 * hill + 40 * fx + grain);
+                p[2] = clamp(40 + 60 * (1 - fy) + 50 * hill * fx + grain);
+                p[3] = 255;
+            }
+        }
+        for (int i = 0; i < 400; ++i) {
+            wchar_t line[160];
+            std::swprintf(line, 160,
+                          L"%03d  LanPilot 遠端桌面測試：The quick brown fox jumps over the lazy dog. "
+                          L"畫面延遲、頻寬與畫質 %d ms / %d kbps",
+                          i, (i * 37) % 120 + 5, (i * 911) % 9000 + 500);
+            lines_.emplace_back(line);
+        }
+    }
+    ~Desk() {
+        DeleteObject(font_);
+        DeleteObject(title_font_);
+        DeleteObject(bitmap_);
+        DeleteDC(dc_);
+    }
+    Desk(const Desk&) = delete;
+    Desk& operator=(const Desk&) = delete;
+
+    // The window at (x, y), its text scrolled by `scroll` pixels, `typed`
+    // characters of a new line at the bottom.
+    RawFrame window(const int x, const int y, const int scroll, const int typed) {
+        std::memcpy(bits_, wallpaper_.data(), wallpaper_.size());
+        RECT taskbar{0, static_cast<LONG>(height) - 48, static_cast<LONG>(width), static_cast<LONG>(height)};
+        fill(taskbar, RGB(32, 32, 36));
+        const int w = 1100, h = 720;
+        RECT frame{x, y, x + w, y + h};
+        fill(frame, RGB(255, 255, 255));
+        RECT title{x, y, x + w, y + 34};
+        fill(title, RGB(230, 234, 240));
+        SetBkMode(dc_, TRANSPARENT);
+        SelectObject(dc_, title_font_);
+        SetTextColor(dc_, RGB(20, 20, 20));
+        TextOutW(dc_, x + 12, y + 8, L"notes.txt - LanPilot bench", 26);
+        SelectObject(dc_, font_);
+        RECT text{x + 10, y + 40, x + w - 10, y + h - 40};
+        const int line_height = 24;
+        const int first = scroll / line_height;
+        for (int i = 0; i < (h - 80) / line_height + 2; ++i) {
+            const auto& line = lines_[static_cast<std::size_t>(first + i) % lines_.size()];
+            ExtTextOutW(dc_, text.left, text.top + i * line_height - scroll % line_height, ETO_CLIPPED, &text,
+                        line.c_str(), static_cast<UINT>(line.size()), nullptr);
+        }
+        if (typed > 0) {
+            static const std::wstring sentence =
+                L"正在輸入新的一行文字 typing a new line of text, one character at a time...";
+            const auto count = static_cast<UINT>(std::min<std::size_t>(sentence.size(), static_cast<std::size_t>(typed)));
+            SetTextColor(dc_, RGB(0, 70, 160));
+            TextOutW(dc_, x + 10, y + h - 32, sentence.c_str(), count);
+        }
+        return take();
+    }
+
+    // Full-screen motion: every pixel changes every frame.
+    RawFrame plasma(const std::uint32_t t) {
+        static const auto table = [] {
+            std::array<int, 1024> values{};
+            for (int i = 0; i < 1024; ++i)
+                values[static_cast<std::size_t>(i)] =
+                    static_cast<int>(64.0 * std::sin(i * 2.0 * std::numbers::pi / 1024.0));
+            return values;
+        }();
+        for (std::uint32_t y = 0; y < height; ++y) {
+            auto* row = bits_ + static_cast<std::size_t>(y) * width * 4U;
+            const int a = table[(y * 3U + t * 11U) & 1023U];
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const int v = a + table[(x * 2U + t * 7U) & 1023U] + table[((x + y) + t * 5U) & 1023U];
+                row[x * 4U + 0] = static_cast<std::uint8_t>(128 + v / 2);
+                row[x * 4U + 1] = static_cast<std::uint8_t>(128 + table[(static_cast<unsigned>(v) + t * 3U) & 1023U]);
+                row[x * 4U + 2] = static_cast<std::uint8_t>(128 - v / 3);
+            }
+        }
+        return take();
+    }
+
+private:
+    void fill(const RECT& rect, const COLORREF color) {
+        const auto brush = CreateSolidBrush(color);
+        FillRect(dc_, &rect, brush);
+        DeleteObject(brush);
+    }
+    RawFrame take() {
+        GdiFlush();
+        RawFrame frame{.frame_id = 1, .captured_at_us = 1, .width = width, .height = height,
+                       .row_stride = width * 4U, .bgra = {}};
+        frame.bgra.resize(static_cast<std::size_t>(width) * height * 4U);
+        std::memcpy(frame.bgra.data(), bits_, frame.bgra.size());
+        for (std::size_t i = 3; i < frame.bgra.size(); i += 4) frame.bgra[i] = std::byte{255};
+        return frame;
+    }
+
+    HDC dc_{};
+    HBITMAP bitmap_{};
+    std::uint8_t* bits_{};
+    HFONT font_{};
+    HFONT title_font_{};
+    std::vector<std::uint8_t> wallpaper_;
+    std::vector<std::wstring> lines_;
+};
+
+struct Scene {
+    const char* name;
+    std::uint32_t capture_hz;
+    std::uint32_t motion_ms;
+    // The picture at motion step `i` (0 = the still picture before it).
+    std::function<RawFrame(Desk&, std::uint32_t)> picture;
+};
+
+std::vector<Scene> scenes() {
+    return {
+        {"drag", 60, 2000, [](Desk& d, const std::uint32_t i) {
+             return d.window(120 + static_cast<int>(i) * 5, 90 + static_cast<int>(i) * 2, 0, 0);
+         }},
+        {"scroll", 60, 2000, [](Desk& d, const std::uint32_t i) { return d.window(300, 140, static_cast<int>(i) * 6, 0); }},
+        {"typing", 8, 2500, [](Desk& d, const std::uint32_t i) { return d.window(300, 140, 0, static_cast<int>(i)); }},
+        {"animation", 60, 3000, [](Desk& d, const std::uint32_t i) { return d.plasma(i); }},
+    };
+}
+
+struct Link {
+    const char* name;
+    rwn::test::LinkShape shape;
+};
+
+std::vector<Link> links() {
+    return {
+        {"LAN 100M/1ms", {.bytes_per_second = 12'500'000, .round_trip_us = 1'000}},
+        {"direct 14M/16ms", {.bytes_per_second = 1'750'000, .round_trip_us = 16'000}},
+        {"relay 8M/85ms", {.bytes_per_second = 1'000'000, .round_trip_us = 85'000}},
+    };
+}
+
+// ---- One run ---------------------------------------------------------------
+
+struct Result {
+    double fresh_fps{};
+    double latency_p50_ms{};
+    double latency_p95_ms{};
+    double latency_max_ms{};
+    double psnr_mean{};
+    double psnr_min{};
+    std::optional<double> exact_after_ms;  // from the last motion capture
+    double megabytes{};
+    double video_megabytes{};
+    std::uint64_t snapshot_cancels{};
+    double host_ms_per_pass{};
+};
+
+double percentile(std::vector<double> values, const double p) {
+    if (values.empty()) return 0.0;
+    std::ranges::sort(values);
+    return values[std::min(values.size() - 1, static_cast<std::size_t>(p * static_cast<double>(values.size())))];
+}
+
+double luma_psnr(const std::vector<std::uint8_t>& expected, const win::WindowsNv12Frame& picture) {
+    double squared{};
+    for (std::uint32_t y = 0; y < picture.height; ++y) {
+        const auto* a = expected.data() + static_cast<std::size_t>(y) * picture.width;
+        const auto* b = reinterpret_cast<const std::uint8_t*>(picture.nv12.data()) +
+                        static_cast<std::size_t>(y) * picture.row_stride;
+        for (std::uint32_t x = 0; x < picture.width; ++x) {
+            const double d = static_cast<double>(a[x]) - b[x];
+            squared += d * d;
+        }
+    }
+    if (squared == 0.0) return 99.0;
+    return 10.0 * std::log10(255.0 * 255.0 * picture.width * picture.height / squared);
+}
+
+using Wall = std::chrono::steady_clock;
+std::uint64_t wall_us(const Wall::time_point since) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Wall::now() - since).count());
+}
+
+Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCodec codec) {
+    std::uint64_t clock = 1'000'000;
+    rwn::test::SimulatedLink link(link_shape.shape, clock);
+    ModelViewer viewer(true, codec);
+    rwn::preview::WindowsHybridVisualStream stream(link, 1, [&] { return clock; });
+    stream.use_video(
+        [codec](const rwn::desktop::VideoSettings& settings) -> std::unique_ptr<rwn::desktop::VideoEncoder> {
+            return std::make_unique<win::WindowsMediaFoundationH264Encoder>(
+                settings, win::WindowsH264EncoderOptions{.allow_hardware = true,
+                                                         .allow_software = codec == VideoCodec::h264,
+                                                         .codec = codec});
+        },
+        codec);
+
+    // Luma of every capture, by its capture time, for quality.
+    std::map<std::uint64_t, std::vector<std::uint8_t>> luma;
+    std::map<std::uint64_t, double> first_psnr;
+    viewer.on_picture = [&](const win::WindowsNv12Frame& picture) {
+        if (first_psnr.contains(picture.captured_at_us)) return;
+        if (const auto found = luma.find(picture.captured_at_us); found != luma.end())
+            first_psnr[picture.captured_at_us] = luma_psnr(found->second, picture);
+    };
+
+    const std::uint64_t settle_us = 1'500'000;  // the still picture first
+    const std::uint64_t quiet_us = 3'000'000;   // after the motion
+    const std::uint64_t interval_us = 1'000'000U / scene.capture_hz;
+    const std::uint64_t motion_start = clock + settle_us;
+    const std::uint64_t motion_end = motion_start + scene.motion_ms * 1000ULL;
+    const std::uint64_t end = motion_end + quiet_us;
+    const auto steps = static_cast<std::uint32_t>(scene.motion_ms * 1000ULL / interval_us);
+
+    std::uint32_t next_step = 0;  // 0: the still picture
+    std::uint64_t last_motion_capture_us{};
+    RawFrame final_picture;
+    std::vector<double> latencies;
+    std::map<std::uint64_t, bool> seen_capture;
+    std::uint64_t fresh_in_motion{};
+    std::uint64_t bytes_at_start{}, video_bytes_at_start{};
+    std::uint64_t host_us{}, passes{};
+    std::optional<double> exact_after_ms;
+    bool measuring = false;
+    std::uint64_t last_commit_arrival_us{};
+
+    while (clock < end) {
+        const auto tick = clock;
+        // What has arrived at the Viewer by now.
+        link.deliver([&](const rwn::test::LinkMessage& message) {
+            const auto started = Wall::now();
+            viewer.write(message.type, message.flags, message.epoch, message.frame_id, message.captured_at_us,
+                         message.payload, true);
+            const auto decode_us = wall_us(started);
+            if (auto ack = viewer.take_ack()) link.send_back(*ack, message);
+            const bool video = message.type == VisualMessageType::h264_access_unit ||
+                               message.type == VisualMessageType::h265_access_unit;
+            // A capture is on screen when its first video unit or its exact
+            // commit arrives (and is decoded).
+            const bool shows = video || message.type == VisualMessageType::frame_commit;
+            if (shows && measuring && message.captured_at_us >= motion_start && !seen_capture[message.captured_at_us]) {
+                seen_capture[message.captured_at_us] = true;
+                latencies.push_back(static_cast<double>(message.arrives_at_us + decode_us - message.captured_at_us) /
+                                    1000.0);
+                if (message.captured_at_us <= motion_end) ++fresh_in_motion;
+            }
+            if (message.type == VisualMessageType::frame_commit) last_commit_arrival_us = message.arrives_at_us;
+            if (message.type == VisualMessageType::frame_commit && !exact_after_ms && last_motion_capture_us != 0 &&
+                next_step > steps && viewer.shows_exact(final_picture))
+                exact_after_ms = static_cast<double>(message.arrives_at_us - last_motion_capture_us) / 1000.0;
+        });
+        // The latest capture that is due (a host that fell behind skips the
+        // ones in between, as DXGI hands over only the latest picture).
+        std::optional<RawFrame> capture;
+        if (next_step == 0 || (clock >= motion_start && next_step <= steps)) {
+            std::uint32_t step = next_step;
+            if (next_step > 0) {
+                const auto due = static_cast<std::uint32_t>((clock - motion_start) / interval_us) + 1U;
+                step = std::min(due, steps);
+                if (step < next_step) step = 0;
+            }
+            if (next_step == 0 || step >= next_step) {
+                if (next_step == 1 && !measuring) {
+                    measuring = true;
+                    bytes_at_start = link.bytes_written;
+                    video_bytes_at_start = stream.counters().video_bytes;
+                }
+                auto frame = scene.picture(desk, step);
+                frame.frame_id = clock;
+                frame.captured_at_us = clock;
+                const auto nv12 = win::convert_bgra_to_nv12_bt709(frame);
+                luma[clock].assign(reinterpret_cast<const std::uint8_t*>(nv12.data()),
+                                   reinterpret_cast<const std::uint8_t*>(nv12.data()) +
+                                       static_cast<std::size_t>(width) * height);
+                if (step > 0) last_motion_capture_us = clock;
+                final_picture = frame;
+                capture = std::move(frame);
+                next_step = step + 1;
+            }
+        }
+        // Old luma is not needed any more.
+        while (!luma.empty() && luma.begin()->first + 3'000'000 < clock) luma.erase(luma.begin());
+        const auto started = Wall::now();
+        stream.pass(std::move(capture), false, link.take_ack());
+        const auto computed = wall_us(started);
+        host_us += computed;
+        ++passes;
+        clock = std::max(clock, tick + computed);
+        clock = std::max(clock, tick + 1'000);
+    }
+
+    // The last capture may equal the one before it (a typed space): then the
+    // commit that made the picture exact came before it.
+    if (!exact_after_ms && viewer.shows_exact(final_picture) && last_commit_arrival_us != 0)
+        exact_after_ms = last_commit_arrival_us > last_motion_capture_us
+                             ? static_cast<double>(last_commit_arrival_us - last_motion_capture_us) / 1000.0
+                             : 0.0;
+    Result result;
+    const auto motion_seconds = scene.motion_ms / 1000.0;
+    result.fresh_fps = static_cast<double>(fresh_in_motion) / motion_seconds;
+    result.latency_p50_ms = percentile(latencies, 0.5);
+    result.latency_p95_ms = percentile(latencies, 0.95);
+    result.latency_max_ms = latencies.empty() ? 0.0 : *std::ranges::max_element(latencies);
+    double sum{}, minimum{99.0};
+    for (const auto& [at, value] : first_psnr) {
+        if (at < motion_start) continue;
+        sum += value;
+        minimum = std::min(minimum, value);
+    }
+    std::size_t counted{};
+    for (const auto& [at, value] : first_psnr) counted += at >= motion_start ? 1U : 0U;
+    result.psnr_mean = counted == 0 ? 0.0 : sum / static_cast<double>(counted);
+    result.psnr_min = counted == 0 ? 0.0 : minimum;
+    result.exact_after_ms = exact_after_ms;
+    result.megabytes = static_cast<double>(link.bytes_written - bytes_at_start) / 1e6;
+    result.video_megabytes = static_cast<double>(stream.counters().video_bytes - video_bytes_at_start) / 1e6;
+    result.snapshot_cancels = stream.controller().metrics().snapshot_cancels;
+    result.host_ms_per_pass = passes == 0 ? 0.0 : static_cast<double>(host_us) / 1000.0 / static_cast<double>(passes);
+    return result;
+}
+
+const char* codec_name(const VideoCodec codec) { return codec == VideoCodec::hevc ? "H.265" : "H.264"; }
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::vector<VideoCodec> codecs{VideoCodec::h264, VideoCodec::hevc};
+    std::string only_scene;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "h264") codecs = {VideoCodec::h264};
+        else if (arg == "h265") codecs = {VideoCodec::hevc};
+        else only_scene = arg;
+    }
+    if (std::ranges::find(codecs, VideoCodec::hevc) != codecs.end() &&
+        (!win::windows_hardware_video_encoder_available(VideoCodec::hevc) ||
+         !win::windows_video_decoder_available(VideoCodec::hevc))) {
+        std::cout << "no hardware H.265 encoder or no H.265 decoder here\n";
+        return 77;
+    }
+    Desk desk;
+    std::printf("%-10s %-16s %-6s %7s %22s %14s %10s %8s %8s %8s\n", "scene", "link", "codec", "fps",
+                "latency p50/p95/max ms", "PSNR mean/min", "exact ms", "MB", "videoMB", "cancels");
+    for (const auto& scene : scenes()) {
+        if (!only_scene.empty() && only_scene != scene.name) continue;
+        for (const auto& link : links()) {
+            for (const auto codec : codecs) {
+                try {
+                    const auto r = run(desk, scene, link, codec);
+                    char exact[16];
+                    if (r.exact_after_ms) std::snprintf(exact, sizeof exact, "%.0f", *r.exact_after_ms);
+                    else std::snprintf(exact, sizeof exact, "never");
+                    std::printf("%-10s %-16s %-6s %7.1f %8.0f/%5.0f/%6.0f %8.1f/%5.1f %10s %8.2f %8.2f %8llu\n",
+                                scene.name, link.name, codec_name(codec), r.fresh_fps, r.latency_p50_ms,
+                                r.latency_p95_ms, r.latency_max_ms, r.psnr_mean, r.psnr_min, exact, r.megabytes,
+                                r.video_megabytes, static_cast<unsigned long long>(r.snapshot_cancels));
+                    std::fflush(stdout);
+                } catch (const std::exception& error) {
+                    std::printf("%-10s %-16s %-6s FAILED: %s\n", scene.name, link.name, codec_name(codec),
+                                error.what());
+                }
+            }
+        }
+    }
+    return 0;
+}
