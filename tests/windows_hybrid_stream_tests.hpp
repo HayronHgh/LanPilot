@@ -545,7 +545,7 @@ inline void typical_activity_bandwidth() {
     constexpr std::uint32_t w = 960, h = 540;
 #endif
     struct Phases {
-        double drag{}, drag_refresh{}, typing{}, typing_refresh{};
+        double drag{}, drag_refresh{}, typing{}, typing_refresh{}, idle{};
     };
     enum class Encoder { none, software, preferred };
     // The encoder the host prefers (the GPU's, else the software one).
@@ -598,6 +598,9 @@ inline void typical_activity_bandwidth() {
         session.idle_until(t + 1000ms);
         session.viewer.require_exact(opaque(last));
         phases.typing_refresh = take();
+        // Idle: nothing changes for 3 s.
+        session.idle_until(t + 4000ms);
+        phases.idle = take() / 3.0;
         const auto& counted = session.stream.counters();
         std::cout << "  "
                   << (encoder == Encoder::none       ? std::string("exact pixels only")
@@ -606,7 +609,9 @@ inline void typical_activity_bandwidth() {
                   << ": drag " << static_cast<std::uint64_t>(phases.drag) << " B/s, refresh after drag "
                   << static_cast<std::uint64_t>(phases.drag_refresh) << " B, typing "
                   << static_cast<std::uint64_t>(phases.typing) << " B/s, refresh after typing "
-                  << static_cast<std::uint64_t>(phases.typing_refresh) << " B (video frames "
+                  << static_cast<std::uint64_t>(phases.typing_refresh) << " B, idle "
+                  << static_cast<std::uint64_t>(phases.idle) << " B/s"
+                  << " (video frames "
                   << counted.video_frames << ", keyframes " << counted.keyframes << ", video bytes " << counted.video_bytes << ", bitrate " << session.stream.bitrate_kbps() << ", tail repeats " << counted.tail_repeats << ", rect commits "
                   << session.viewer.rect_commits << ", snapshots " << session.viewer.snapshot_commits
                   << ", host time for the drag " << drag_wall << " s)\n";
@@ -619,6 +624,7 @@ inline void typical_activity_bandwidth() {
               << exact.drag / preferred.drag << "x (" << preferred_name << ")\n";
     rwn::test::require(video.drag * 5.0 < exact.drag, "H.264 sends far fewer bytes for moving content");
     rwn::test::require(video.typing <= exact.typing * 1.5, "typing stays exact and as small as before");
+    rwn::test::require(video.idle == 0.0 && preferred.idle == 0.0 && exact.idle == 0.0, "an idle screen sends nothing");
     // A GPU encoder holds its bitrate (at most 8 Mbps at 1080p, starting at
     // half of it): the drag stays well under 8 Mbps, the IDR included.
     // Microsoft's software encoder overshoots for some frames after each IDR
