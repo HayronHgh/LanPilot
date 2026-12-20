@@ -375,7 +375,9 @@ void HostServiceCore::on_consent(const transport::PairingTag& tag, const Consent
     if (outcome != ConsentOutcome::no_tray) policy_.on_consent(tag, accepted, now);
     std::string name;
     try {
-        if (const auto* device = load().find_by_tag(tag)) name = device->name;
+        // Named, not a temporary: find_by_tag points into it.
+        const auto registry = load();
+        if (const auto* device = registry.find_by_tag(tag)) name = device->name;
     } catch (const std::exception&) {
         // The decision is recorded; only the name is missing from the event.
     }
@@ -469,7 +471,9 @@ bool HostServiceCore::secure_attention(const time_point now) {
         now - *last_secure_attention_ < secure_attention_interval)
         return false;
     // The device's grant as it is now, not as it was at the session start.
-    const auto* device = load().find_by_tag(active_->tag);
+    // Named, not a temporary: find_by_tag points into it.
+    const auto registry = load();
+    const auto* device = registry.find_by_tag(active_->tag);
     if (!device || !device->allow_input) return false;
     hooks_.send_secure_attention();
     last_secure_attention_ = now;
