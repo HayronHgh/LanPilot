@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rwn/desktop/desktop.hpp"
+#include "rwn/desktop/hybrid_visual.hpp"
 #include "rwn/desktop/pointer_click_tracker.hpp"
 #include "rwn/desktop/visual_trace.hpp"
 
@@ -55,50 +56,12 @@ struct MacosEncoderQueueStats {
 class MacosVideoToolboxEncoder;
 class MacosMetalDirtyTileAnalyzer;
 
-struct MacosExactBaseState {
-    std::uint64_t frame_id{};
-    std::uint64_t content_frame_id{};
-    std::uint64_t captured_at_us{};
-    std::uint64_t updated_at_us{};
-    std::uint32_t width{};
-    std::uint32_t height{};
-};
-
-struct MacosExactSnapshot {
-    std::uint64_t frame_id{};
-    std::uint64_t content_frame_id{};
-    std::uint64_t captured_at_us{};
-    std::uint64_t source_updated_at_us{};
-    std::uint64_t readback_us{};
-    std::uint32_t width{};
-    std::uint32_t height{};
-    std::uint32_t row_stride{};
-    std::vector<std::byte> bgra;
-};
-
-enum class MacosExactRectDecision {
-    not_ready,
-    unchanged,
-    selected,
-    ratio_exceeded,
-    rectangle_count_exceeded,
-    byte_limit_exceeded,
-};
-
-struct MacosExactRectCandidate {
-    MacosExactRectDecision decision{MacosExactRectDecision::not_ready};
-    std::uint64_t base_frame_id{};
-    std::uint64_t target_frame_id{};
-    std::uint64_t content_frame_id{};
-    std::uint64_t captured_at_us{};
-    std::uint64_t compare_us{};
-    std::uint64_t readback_us{};
-    std::uint32_t dirty_tiles{};
-    std::uint32_t dirty_ratio_ppm{};
-    std::uint32_t merged_rectangles{};
-    std::size_t packed_bytes{};
-    std::vector<desktop::VisualRawRect> rectangles;
-};
+// The exact source's types are the shared hybrid controller's (same fields,
+// same order), so the Metal analyzer is a desktop::HybridExactSource.
+using MacosExactBaseState = desktop::HybridSourceState;
+using MacosExactSnapshot = desktop::HybridExactSnapshot;
+using MacosExactRectDecision = desktop::HybridRectDecision;
+using MacosExactRectCandidate = desktop::HybridRectCandidate;
 
 struct MacosDirtyTileStats {
     std::uint32_t tile_size{};
@@ -161,25 +124,25 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-class MacosMetalDirtyTileAnalyzer final {
+class MacosMetalDirtyTileAnalyzer final : public desktop::HybridExactSource {
 public:
     MacosMetalDirtyTileAnalyzer();
-    ~MacosMetalDirtyTileAnalyzer();
+    ~MacosMetalDirtyTileAnalyzer() override;
     MacosMetalDirtyTileAnalyzer(const MacosMetalDirtyTileAnalyzer&) = delete;
     MacosMetalDirtyTileAnalyzer& operator=(
         const MacosMetalDirtyTileAnalyzer&) = delete;
-    [[nodiscard]] std::optional<MacosExactBaseState> latest_source_state() const;
+    [[nodiscard]] std::optional<MacosExactBaseState> latest_source_state() const override;
     [[nodiscard]] std::optional<MacosExactBaseState> canonical_exact_state() const;
-    [[nodiscard]] MacosExactSnapshot snapshot_latest_source();
+    [[nodiscard]] MacosExactSnapshot snapshot_latest_source() override;
     [[nodiscard]] MacosExactRectCandidate evaluate_latest_rect(
         std::uint64_t base_frame_id,
         std::uint32_t maximum_dirty_ratio_ppm,
         std::uint32_t maximum_rectangles,
         std::size_t maximum_packed_bytes,
-        bool reserve_target);
-    [[nodiscard]] bool promote_pending_exact(std::uint64_t frame_id);
+        bool reserve_target) override;
+    [[nodiscard]] bool promote_pending_exact(std::uint64_t frame_id) override;
     void cancel_pending_exact() noexcept;
-    void invalidate_exact_base() noexcept;
+    void invalidate_exact_base() noexcept override;
 
 private:
     class Impl;

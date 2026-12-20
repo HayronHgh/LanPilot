@@ -809,12 +809,8 @@ std::uint32_t merged_rectangle_count(
     return rectangles;
 }
 
-struct DirtyPixelRect {
-    std::uint32_t x{};
-    std::uint32_t y{};
-    std::uint32_t width{};
-    std::uint32_t height{};
-};
+// The merge both hosts' exact sources use (rwn::desktop::merge_dirty_tiles).
+using DirtyPixelRect = desktop::DirtyTileRect;
 
 std::vector<DirtyPixelRect> merge_dirty_rectangles(
     const std::vector<std::uint8_t>& dirty,
@@ -822,55 +818,8 @@ std::vector<DirtyPixelRect> merge_dirty_rectangles(
     const std::uint32_t rows,
     const std::uint32_t surface_width,
     const std::uint32_t surface_height) {
-    struct ActiveRun {
-        std::uint32_t x{};
-        std::uint32_t width{};
-        std::size_t rectangle_index{};
-    };
-    std::vector<DirtyPixelRect> rectangles;
-    std::vector<ActiveRun> previous;
-    for (std::uint32_t tile_y = 0; tile_y < rows; ++tile_y) {
-        std::vector<ActiveRun> current;
-        for (std::uint32_t tile_x = 0; tile_x < columns;) {
-            if (dirty[static_cast<std::size_t>(tile_y) * columns + tile_x] == 0) {
-                ++tile_x;
-                continue;
-            }
-            const auto start = tile_x;
-            while (tile_x < columns &&
-                   dirty[static_cast<std::size_t>(tile_y) * columns + tile_x] != 0) {
-                ++tile_x;
-            }
-            const auto run_width = tile_x - start;
-            const auto continued = std::ranges::find_if(
-                previous, [&](const ActiveRun& run) {
-                    return run.x == start && run.width == run_width;
-                });
-            if (continued != previous.end()) {
-                auto& rectangle = rectangles[continued->rectangle_index];
-                rectangle.height = std::min(
-                    surface_height - rectangle.y,
-                    rectangle.height + 16U);
-                current.push_back(*continued);
-            } else {
-                const auto x = start * 16U;
-                const auto y = tile_y * 16U;
-                rectangles.push_back({
-                    .x = x,
-                    .y = y,
-                    .width = std::min(surface_width - x, run_width * 16U),
-                    .height = std::min(surface_height - y, 16U),
-                });
-                current.push_back({
-                    .x = start,
-                    .width = run_width,
-                    .rectangle_index = rectangles.size() - 1U,
-                });
-            }
-        }
-        previous = std::move(current);
-    }
-    return rectangles;
+    return desktop::merge_dirty_tiles(
+        dirty, columns, rows, surface_width, surface_height);
 }
 
 MacosDirtyTileStats aggregate_dirty_tiles(
