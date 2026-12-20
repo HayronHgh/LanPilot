@@ -3823,21 +3823,6 @@ int check_ui_kit() {
 
 }  // namespace
 
-// TEMPORARY CI DIAGNOSTIC (to be reverted): where the MSVC app layout probe throws.
-#if defined(_MSC_VER) && __has_include(<stacktrace>)
-#include <stacktrace>
-namespace {
-LONG CALLBACK trace_cpp_throw(EXCEPTION_POINTERS* info) {
-    if (info && info->ExceptionRecord && info->ExceptionRecord->ExceptionCode == 0xE06D7363UL)
-        std::cerr << "cpp_throw_trace:\n" << std::stacktrace::current() << '\n' << std::flush;
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-}  // namespace
-#define RWN_TRACE_THROWS() AddVectoredExceptionHandler(1, trace_cpp_throw)
-#else
-#define RWN_TRACE_THROWS() static_cast<void>(0)
-#endif
-
 int WINAPI wWinMain(
     HINSTANCE instance, HINSTANCE, PWSTR, const int show_command) {
     bool hidden_probe{},launcher_managed_errors{};
@@ -3858,7 +3843,7 @@ int WINAPI wWinMain(
             LocalFree(argv);return run_pairing_client_ui(L"127.0.0.1",true);
         }
         if(argc==2 && std::wstring_view(argv[1])==L"--check-app-layout"){
-            hidden_probe=true;LocalFree(argv);RWN_TRACE_THROWS();return rwn::app::check_app_layout();
+            hidden_probe=true;LocalFree(argv);return rwn::app::check_app_layout();
         }
         // Task 7 (R7.1): the documentation screenshots, drawn off screen.
         if(argc==3 && std::wstring_view(argv[1])==L"--render-screens"){
