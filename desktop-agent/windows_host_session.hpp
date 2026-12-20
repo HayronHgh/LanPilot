@@ -461,7 +461,7 @@ struct PairingPeer {
     std::array<std::byte, 4> local{};  // the address the controller reached
 };
 
-// TCP 45444. Peers outside the private and Tailscale ranges are reset before
+// TCP 45444. Peers that are not a unicast IPv4 (admissible_source_ipv4) are reset before
 // a byte is read.
 class PairingPortListener {
 public:

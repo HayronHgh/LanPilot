@@ -20,7 +20,7 @@ constexpr auto host_done = WM_APP + 111;
 // The adapter enumeration lives in local_addresses.cpp (shared with the
 // app's 這台電腦 tab).
 using rwn::app::LocalAddress;
-using rwn::app::local_lan_addresses;
+using rwn::app::local_ipv4_addresses;
 
 struct State {
     HWND window{}, local_address{}, remote_address{}, control{}, status{}, pair_host_button{}, pair_client_button{};
@@ -85,7 +85,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             if (state->stop) return 0;
             const auto selected = SendMessageW(state->local_address, CB_GETCURSEL, 0, 0);
             if (selected < 0 || static_cast<std::size_t>(selected) >= state->local_addresses.size()) {
-                SetWindowTextW(state->status, L"Choose the LAN or Tailscale address the Viewer can reach.");
+                SetWindowTextW(state->status, L"Choose the LAN or VPN address the Viewer can reach.");
                 SetFocus(state->local_address);
                 return 0;
             }
@@ -99,7 +99,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             if (state->stop) return 0;
             wchar_t text[16]{};
             if (!GetWindowTextW(state->remote_address, text, static_cast<int>(std::size(text)))) {
-                SetWindowTextW(state->status, L"Enter the Windows host's LAN or Tailscale IPv4 address.");
+                SetWindowTextW(state->status, L"Enter the Windows host's LAN or VPN IPv4 address.");
                 SetFocus(state->remote_address);
                 return 0;
             }
@@ -197,7 +197,7 @@ void open_panel(State& state, const bool check_only) {
         if (handle) SendMessageW(handle, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE);
         return handle;
     };
-    control(L"STATIC", L"This computer's LAN / Tailscale IP", 0, 24, 22, 276, 24);
+    control(L"STATIC", L"This computer's LAN / VPN IP", 0, 24, 22, 276, 24);
     control(L"STATIC", L"Host address (for the Viewer)", 0, 318, 22, 276, 24);
     state.local_address = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 24, 49, 276, 180);
     state.remote_address = control(L"EDIT", state.viewer_address.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 318, 49, 276, 26);
@@ -219,7 +219,7 @@ void open_panel(State& state, const bool check_only) {
     state.stop_button = control(L"BUTTON", L"Stop sharing", WS_TABSTOP, 220, 207, 175, 34, stop_host);
     state.connect_button = control(L"BUTTON", L"Connect to saved Windows host", BS_MULTILINE | WS_TABSTOP, 416, 207, 178, 54, connect);
     const auto guidance = state.address_lookup_failed ? L"Could not read this computer's LAN addresses. Reopen this panel to try again." :
-        state.local_addresses.empty() ? L"Connect to your LAN or Tailscale to find an address for sharing." :
+        state.local_addresses.empty() ? L"Connect to your LAN or a VPN to find an address for sharing." :
         L"Give the Viewer the selected address for first-time pairing.";
     state.status = control(L"STATIC", guidance, 0, 24, 277, 570, 42);
     host_controls(state, false);
@@ -249,7 +249,7 @@ WindowsLanChoice run_windows_lan_ui() {
         State state;
         state.host_address = host_address;
         state.viewer_address = viewer_address;
-        try { state.local_addresses = local_lan_addresses(); }
+        try { state.local_addresses = local_ipv4_addresses(); }
         catch (const std::system_error&) { state.address_lookup_failed = true; }
         open_panel(state, false);
         if (!state.pair_target) return state.choice;
@@ -261,7 +261,7 @@ WindowsLanChoice run_windows_lan_ui() {
 
 int check_windows_lan_layout(bool probe_local_adapters) {
     if (probe_local_adapters) {
-        const auto addresses = local_lan_addresses();
+        const auto addresses = local_ipv4_addresses();
         std::printf("windows_lan_adapter_lookup=PASS private_ipv4_count=%zu network=0\n", addresses.size());
     }
     State state;

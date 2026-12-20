@@ -241,16 +241,18 @@ helper and withdraws DNS-SD. The Viewer sees a drop and cannot reconnect
 until hosting is on again. At start the service forgets pairings that no
 trusted device refers to.
 
-**Firewall scope.** Two inbound allow rules for TCP 45443 and 45444, in
-the group `LanPilot`:
-
-- "LanPilot Host 45443/45444", on the Private profile only;
-- "LanPilot Host 45443/45444 (Tailscale)", on the Tailscale interface only.
-
-The Tailscale rule follows the adapter. It is refreshed when the service
-starts and removed when there is no Tailscale interface, because a rule
-without an interface would open every interface. Public networks are never
-opened.
+**Firewall scope.** One inbound allow rule for TCP 45443 and 45444, in the
+group `LanPilot`: "LanPilot Host 45443/45444", on every profile and
+interface. VPN adapters (Tailscale, Radmin VPN, Hamachi, ZeroTier) are often
+on the Public profile, and any unicast IPv4 may pair and connect. The
+firewall does not decide who connects: the host closes every peer that is not
+a unicast IPv4 before reading a byte, a pairing needs the signed-in user's
+consent with the 16-group code comparison (one at a time, with its cooldown),
+and a desktop session needs mTLS with the pinned certificates, the policy
+decision and the single session slot. The Tailscale-interface rule of older
+versions ("LanPilot Host 45443/45444 (Tailscale)") is removed at install,
+service start and uninstall. An installed service keeps its old Private-only
+rule until the service is installed again.
 
 **DNS-SD.** While hosting is on, the service registers
 `<computer name>._lanpilot._tcp.local` on each connected Private interface
@@ -298,11 +300,12 @@ credentials. The status endpoint advertises the credentials installed on the
 listener.
 
 Both devices save native keys and pairing state for subsequent connections.
-On Windows, this also works over an existing Tailscale network. Select the
-host's Tailscale IPv4 address in the Windows LAN panel and enter that address
+On Windows, this also works over an existing VPN (Tailscale, Radmin VPN,
+Hamachi, ZeroTier) or any other unicast IPv4 route. Select the
+host's VPN IPv4 address in the Windows LAN panel and enter that address
 on the Viewer. The pairing and TLS certificates bind to the selected host
 address. A pairing saved for a different address still uses its original
-address. The Tailscale policy and the host firewall must permit the Viewer to
+address. The VPN's policy and the host firewall must permit the Viewer to
 reach TCP 45444 for pairing and signed status, and TCP 45443 for the desktop.
 
 The host address is needed only for pairing. The CLI variants remain available:
@@ -320,15 +323,17 @@ state in `hosts\<pairing-id>\`. `--list-hosts` prints the records as JSON.
 `--connect-host <pairing-id> [view-only|interactive]` then reaches the host
 by any route: the address DNS-SD reports for its device id, then the
 record's stored addresses (the paired address, those added with
-`--add-host-route` and those that worked before), LAN before Tailscale.
-DNS-SD does not cross Tailscale, so to reach a host paired over the LAN
-through its Tailscale address, add that address once with
-`--add-host-route <pairing-id> <ipv4>` (`tailscale ip -4` on the host shows
-it). The command accepts only a private LAN or Tailscale (100.64/10) IPv4,
+`--add-host-route` and those that worked before), other addresses before
+Tailscale (100.64/10).
+DNS-SD does not cross Tailscale or another VPN, so to reach a host paired over the LAN
+through its VPN address, add that address once with
+`--add-host-route <pairing-id> <ipv4>` (for Tailscale, `tailscale ip -4` on the host shows
+it). The command accepts any unicast IPv4 (LAN, Tailscale, Radmin VPN 26.x,
+Hamachi 25.x, ZeroTier or public; not 0.x, 224.x-239.x or 240.x and above),
 for a pairing id that `--list-hosts` shows, and at most 8 addresses per
 host; it changes nothing but the record's address list. Every route is
 verified with the same pairing and the paired address as the certificate
-label, so pairing over the LAN and connecting over Tailscale needs no new
+label, so pairing over the LAN and connecting over a VPN needs no new
 pairing. An
 interactive session adds **傳送 Ctrl+Alt+Del** to the window menu.
 

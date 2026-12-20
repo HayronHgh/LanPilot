@@ -102,9 +102,11 @@ The pairing panel is in C's LanPilot window; the host's prompt appears on H.
 | Step | Action | Pass when | Result | Time |
 | --- | --- | --- | --- | --- |
 | 1 | On C, look at 連到其他電腦 (Connect to other computers) | H is listed under 附近的裝置 (Nearby devices) with 附近 (Nearby) and a 配對 (Pair) button (allow up to 30 s; record `skipped: <why>` if LAN discovery is blocked on this network) | | |
-| 2 | On C, choose ＋ 用位址新增（LAN 或 Tailscale） (+ Add by address (LAN or Tailscale)), type H's LAN IPv4 (`ipconfig` on H), continue | C shows 配對新的電腦 (Pair a new computer) with 16 groups of 4 characters; within 5 s H shows `<C's name>` 想要和這台電腦配對 (wants to pair with this computer), the same kind of code, and 取消 (Cancel) / 相符，配對 (Match, pair). H's prompt does not take the keyboard focus | | |
+| 2 | On C, choose ＋ 用位址新增（LAN 或 VPN） (+ Add by address (LAN or VPN)), type H's LAN IPv4 (`ipconfig` on H), continue | C shows 配對新的電腦 (Pair a new computer) with 16 groups of 4 characters; within 5 s H shows `<C's name>` 想要和這台電腦配對 (wants to pair with this computer), the same kind of code, and 取消 (Cancel) / 相符，配對 (Match, pair). H's prompt does not take the keyboard focus | | |
 | 3 | Compare the codes group by group | all 16 groups are identical, in the same order | | |
 | 4 | Choose 相符，配對 (Match, pair) on H, then on C | C lists H under 我的裝置 (My devices) as 線上 (Online) with 連線 (Connect); H's 這台電腦 (This computer) tab lists C under 信任的裝置 (Trusted devices), with 一律接受 (Always accept) off | | |
+| 5 | On H, look at 連到其他電腦 (Connect to other computers), also with a VPN adapter up (Tailscale, Radmin VPN, ZeroTier) | H never lists itself under 附近的裝置 (Nearby devices) | | |
+| 6 | Optional, with C and H in one VPN (Tailscale, Radmin VPN 26.x, Hamachi 25.x or ZeroTier) and C off H's LAN: pair by typing H's VPN IPv4 as in step 2, then watch H's row on C | the pairing works as on the LAN; H's row shows 線上 (Online) within 15 s although DNS-SD cannot see it over the VPN, and 離線 (Offline) within about 20 s after H's VPN is turned off | | |
 
 ## 5. Connect, the prompt and the keyboard route
 

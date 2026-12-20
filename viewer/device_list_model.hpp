@@ -97,7 +97,7 @@ struct PairAddress {
         accepted,        // `ipv4` is the address to pair with
         malformed,       // neither a dotted IPv4 nor a DNS name
         not_found,       // a name that resolves to no IPv4
-        not_admissible,  // only addresses outside the LAN / Tailscale ranges
+        not_admissible,  // only addresses that are not unicast (0.x, 224.x and above)
     } outcome{Outcome::malformed};
     Ipv4 ipv4{};
 };
@@ -108,8 +108,8 @@ struct PairAddress {
 
 // What the user typed (surrounding blanks ignored): a strict dotted IPv4, or
 // a DNS / MagicDNS name resolved through `resolve`. The result is accepted
-// only for an address that is both a route (private LAN, 100.64/10 or
-// loopback) and admissible_source_ipv4; for a name, the first such address
+// only for an address that is both a route (any unicast IPv4, VPN ranges
+// included, or loopback) and admissible_source_ipv4; for a name, the first such address
 // it resolves to. Nothing else is ever connected to.
 [[nodiscard]] PairAddress choose_pairing_address(std::wstring_view text, const NameResolver& resolve);
 

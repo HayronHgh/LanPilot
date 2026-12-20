@@ -20,9 +20,11 @@ Windows 上只有一個入口。開啟 **LanPilot**（桌面捷徑、開始功�
 </p>
 
 - **連到其他電腦：**「我的裝置」列出配對過的 Windows 電腦與 Mac，「附近的裝置」
-  列出區網上找到的電腦。用「＋ 用位址新增（LAN 或 Tailscale）」輸入 IPv4 位址
+  列出區網上找到的電腦。用「＋ 用位址新增（LAN 或 VPN）」輸入任何 IPv4 位址
   或 MagicDNS 名稱，並在兩台電腦上比對配對碼，都相符才按「相符，配對」。
-  「連線」以配對的裝置為單位：同一組配對可經由區網或 Tailscale 連到同一台電腦。
+  「連線」以配對的裝置為單位：同一組配對可經由區網或 VPN 連到同一台電腦。
+  經由 VPN 才連得到、區網探索看不到的已配對電腦，會每 15 秒檢查一次能否連上，
+  連得上就顯示「線上」。這台電腦自己不會出現在清單裡。
 - **這台電腦：**「允許遠端控制」決定 LanPilotHost 主機服務是否接受連線；未安裝時開啟它會
   安裝服務（Windows 會詢問一次系統管理員同意）。「信任的裝置」可逐台設定
   「一律接受」「鍵鼠」「聲音」，或重新命名、移除。所有讀取與變更都經過主機服務的
@@ -43,11 +45,13 @@ Windows 上只有一個入口。開啟 **LanPilot**（桌面捷徑、開始功�
 提升前先核對 `runtime\rwn-desktop-agent.exe` 與安裝紀錄的雜湊，資料夾裡也不能
 有清單以外的檔案。不要從建置資料夾以系統管理員身分執行 agent。
 
-**Tailscale。**可以直接用主機的 Tailscale 位址（`tailscale ip -4`）或 MagicDNS
-名稱配對。在區網配對、之後想經由 Tailscale 連線時，不需要重新配對：用
+**Tailscale 與其他 VPN。**任何單播 IPv4 都可以配對與連線（Radmin VPN 的 26.x、
+Hamachi 的 25.x、ZeroTier 等；只有 0.x、224.x 以上不行），配對碼比對與 mTLS
+仍然決定誰能連線。也可以直接用主機的 Tailscale 位址（`tailscale ip -4`）或 MagicDNS
+名稱配對。在區網配對、之後想經由 VPN 連線時，不需要重新配對：用
 `rwn-viewer.exe --list-hosts` 找到 pairing id，再執行一次
-`rwn-viewer.exe --add-host-route <pairing-id> <Tailscale IPv4>`（兩者都在安裝資料夾的
-`runtime\`）。之後「連線」會依序嘗試區網探索到的位址與記錄的位址，區網優先於
+`rwn-viewer.exe --add-host-route <pairing-id> <VPN IPv4>`（兩者都在安裝資料夾的
+`runtime\`）。之後「連線」會依序嘗試區網探索到的位址與記錄的位址，其他位址優先於
 Tailscale，每條路線都用同一組配對驗證。
 
 所有畫面見 [截圖索引](doc/assets/app-2026-12/README.md)；手動驗收見

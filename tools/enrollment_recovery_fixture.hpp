@@ -33,8 +33,8 @@ auto recover_pair(core::enrollment::FileEnrollmentJournal& host_file,core::enrol
     const core::enrollment::PairProofVerifier& verifier,std::array<std::byte,4> address,Random random,
     bool tamper=false,core::enrollment::Bytes replay={}){
     namespace e=core::enrollment;namespace tcp=platform::enrollment;
-    auto listener=tcp::listen(tcp::parse_private_ipv4("127.0.0.1"),0);std::atomic_bool stop{};
-    auto client=std::make_unique<RecoveryChannel>(tcp::connect(tcp::parse_private_ipv4("127.0.0.1"),listener->port(),std::chrono::seconds{1},stop));
+    auto listener=tcp::listen(tcp::parse_route_ipv4("127.0.0.1"),0);std::atomic_bool stop{};
+    auto client=std::make_unique<RecoveryChannel>(tcp::connect(tcp::parse_route_ipv4("127.0.0.1"),listener->port(),std::chrono::seconds{1},stop));
     auto host=std::make_unique<RecoveryChannel>(listener->accept(std::chrono::seconds{1}));listener.reset();
     if(!host->inner)throw std::runtime_error("recovery fixture accept failed");
     client->tamper=tamper;client->replay=std::move(replay);

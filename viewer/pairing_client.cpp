@@ -126,7 +126,7 @@ int run_pairing_enrollment(const std::array<std::byte,4> address,const PairingTa
 int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,PairingTarget target){
     try {
         const auto instance=GetModuleHandleW(nullptr);std::string ip;for(auto c:address_text){if(c>127)return ERROR_INVALID_PARAMETER;ip+=static_cast<char>(c);}
-        const auto address=rwn::platform::enrollment::parse_private_ipv4(ip);
+        const auto address=rwn::platform::enrollment::parse_route_ipv4(ip);
         if(target==PairingTarget::unattended_host && !rwn::platform::enrollment::admissible_source_ipv4(address))
             return ERROR_INVALID_PARAMETER;
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -199,5 +199,5 @@ int run_pairing_client_ui(std::wstring_view address_text,bool check_layout,Pairi
             }TranslateMessage(&message);DispatchMessageW(&message);
         }
         s.cancelled=true;if(s.worker.joinable())s.worker.join();if(s.font)DeleteObject(s.font);if(s.mono)DeleteObject(s.mono);return s.result;
-    }catch(...){MessageBoxW(nullptr,L"Enter the host computer's LAN or Tailscale IPv4 address and open pairing on both devices.",L"LanPilot pairing",MB_OK|MB_ICONERROR);return ERROR_INVALID_PARAMETER;}
+    }catch(...){MessageBoxW(nullptr,L"Enter the host computer's IPv4 address (LAN or VPN) and open pairing on both devices.",L"LanPilot pairing",MB_OK|MB_ICONERROR);return ERROR_INVALID_PARAMETER;}
 }

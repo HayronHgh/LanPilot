@@ -1,4 +1,4 @@
-// Moved unchanged from windows_lan_ui.cpp (local_lan_addresses).
+// Moved from windows_lan_ui.cpp (it was local_lan_addresses there).
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
@@ -18,7 +18,7 @@
 
 namespace rwn::app {
 
-std::vector<LocalAddress> local_lan_addresses() {
+std::vector<LocalAddress> local_ipv4_addresses() {
     PMIB_UNICASTIPADDRESS_TABLE raw{};
     const auto result = GetUnicastIpAddressTable(AF_INET, &raw);
     if (result == ERROR_NOT_FOUND) return {};

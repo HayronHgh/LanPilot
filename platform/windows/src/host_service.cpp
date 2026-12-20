@@ -170,26 +170,6 @@ void send_secure_attention_sequence() {
 
 // ---- Firewall -----------------------------------------------------------------
 
-std::vector<std::pair<std::wstring, std::wstring>> adapter_descriptions() {
-    ULONG size = 16U * 1024U;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        std::vector<std::byte> buffer(size);
-        auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-        const auto status = GetAdaptersAddresses(
-            AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, adapters,
-            &size);
-        if (status == ERROR_BUFFER_OVERFLOW) continue;
-        if (status == ERROR_NO_DATA) return {};
-        if (status != NO_ERROR) fail("network adapters unavailable", status);
-        std::vector<std::pair<std::wstring, std::wstring>> result;
-        for (auto* adapter = adapters; adapter; adapter = adapter->Next)
-            result.emplace_back(adapter->Description ? adapter->Description : L"",
-                                adapter->FriendlyName ? adapter->FriendlyName : L"");
-        return result;
-    }
-    throw std::runtime_error("network adapters unavailable");
-}
-
 class Firewall {
 public:
     Firewall() {
@@ -212,17 +192,19 @@ public:
         if (exists(name)) throw std::runtime_error("firewall rule could not be removed");
     }
 
-    // TCP 45443 and 45444 inbound, allowed: on the Private profile, or on the
-    // one named interface (any profile).
-    void add(const std::wstring& name, const std::optional<std::wstring>& interface_name) const {
+    // TCP 45443 and 45444 inbound, allowed on every profile and interface:
+    // a VPN adapter (Tailscale, Radmin VPN, Hamachi, ZeroTier) is often on
+    // the Public profile. Who may connect is decided by the host itself: a
+    // pairing needs the signed-in user's consent with the 16-group code
+    // comparison, and a desktop session mTLS with the pinned certificates.
+    void add(const std::wstring& name) const {
         remove(name);
         ComPtr<INetFwRule> rule;
         require(CoCreateInstance(firewall_rule_clsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwRule),
                                  reinterpret_cast<void**>(rule.GetAddressOf())),
                 "firewall rule unavailable");
         const Bstr bname(name);
-        const Bstr description(interface_name ? L"LanPilot remote control over Tailscale (TCP 45443, 45444)"
-                                              : L"LanPilot remote control on private networks (TCP 45443, 45444)");
+        const Bstr description(L"LanPilot remote control on every network (TCP 45443, 45444)");
         const Bstr group(firewall_group);
         const Bstr ports(detail::firewall_local_ports);
         require(rule->put_Name(bname.get()), "firewall rule name");
@@ -232,26 +214,7 @@ public:
         require(rule->put_LocalPorts(ports.get()), "firewall rule ports");
         require(rule->put_Direction(NET_FW_RULE_DIR_IN), "firewall rule direction");
         require(rule->put_Action(NET_FW_ACTION_ALLOW), "firewall rule action");
-        require(rule->put_Profiles(interface_name ? NET_FW_PROFILE2_ALL : NET_FW_PROFILE2_PRIVATE),
-                "firewall rule profile");
-        if (interface_name) {
-            SAFEARRAY* array = SafeArrayCreateVector(VT_VARIANT, 0, 1);
-            if (!array) throw std::bad_alloc();
-            VARIANT element;
-            VariantInit(&element);
-            element.vt = VT_BSTR;
-            element.bstrVal = SysAllocString(interface_name->c_str());
-            LONG index = 0;
-            const auto put = element.bstrVal ? SafeArrayPutElement(array, &index, &element) : E_OUTOFMEMORY;
-            VariantClear(&element);
-            VARIANT interfaces;
-            VariantInit(&interfaces);
-            interfaces.vt = VT_ARRAY | VT_VARIANT;
-            interfaces.parray = array;
-            const auto set = SUCCEEDED(put) ? rule->put_Interfaces(interfaces) : put;
-            VariantClear(&interfaces);
-            require(set, "firewall rule interface");
-        }
+        require(rule->put_Profiles(NET_FW_PROFILE2_ALL), "firewall rule profile");
         require(rule->put_Enabled(VARIANT_TRUE), "firewall rule enable");
         require(rules_->Add(rule.Get()), "firewall rule add");
     }
@@ -260,15 +223,6 @@ private:
     ComPtr<INetFwPolicy2> policy_;
     ComPtr<INetFwRules> rules_;
 };
-
-// The Tailscale rule follows the adapter: added or updated for the current
-// Tailscale interface, removed when there is none (an interface-less rule
-// would open every interface).
-void refresh_tailscale_rule(const Firewall& firewall, const detail::HostServiceNames& names) {
-    const auto tailscale = detail::tailscale_interface(adapter_descriptions());
-    if (tailscale) firewall.add(names.firewall_tailscale_rule, tailscale);
-    else firewall.remove(names.firewall_tailscale_rule);
-}
 
 // ---- Registry -----------------------------------------------------------------
 
@@ -543,7 +497,7 @@ public:
                 service.stop_helper();
             }
         } finish{*this};
-        if (names_.run_helper) refresh_firewall();
+        if (names_.run_helper) remove_legacy_firewall_rule();
         supervise();
     }
 
@@ -584,19 +538,14 @@ private:
         }
     }
 
-    void refresh_firewall() noexcept {
+    // The rule of older versions that opened only the Tailscale interface:
+    // the main rule now covers every profile and interface, so it goes.
+    void remove_legacy_firewall_rule() noexcept {
         try {
             ComScope com;
-            refresh_tailscale_rule(Firewall(), names_);
+            Firewall().remove(names_.firewall_legacy_tailscale_rule);
         } catch (const std::exception&) {
-            // Fail closed: a rule that may name a stale interface is removed;
-            // the Private rule still serves the LAN.
-            try {
-                ComScope com;
-                Firewall().remove(names_.firewall_tailscale_rule);
-            } catch (const std::exception&) {
-                // Nothing more can be done without the firewall service.
-            }
+            // Nothing more can be done without the firewall service.
         }
     }
 
@@ -954,7 +903,7 @@ HostServiceNames production_service_names() {
     return {.service = std::wstring(host_service_name),
             .display = L"LanPilot Host",
             .firewall_rule = L"LanPilot Host 45443/45444",
-            .firewall_tailscale_rule = L"LanPilot Host 45443/45444 (Tailscale)",
+            .firewall_legacy_tailscale_rule = L"LanPilot Host 45443/45444 (Tailscale)",
             .event_source = std::wstring(host_event_source),
             .service_argument = {},
             .management_pipe = std::wstring(host_management_pipe_name),
@@ -968,7 +917,7 @@ HostServiceNames test_service_names() {
     return {.service = L"LanPilotHostTest",
             .display = L"LanPilot Host (test)",
             .firewall_rule = L"LanPilot Host Test 45443/45444",
-            .firewall_tailscale_rule = L"LanPilot Host Test 45443/45444 (Tailscale)",
+            .firewall_legacy_tailscale_rule = L"LanPilot Host Test 45443/45444 (Tailscale)",
             .event_source = L"LanPilotTest",
             .service_argument = L"test",
             .management_pipe = L"\\\\.\\pipe\\LanPilot.HostTest",
@@ -1209,15 +1158,14 @@ void install_host_service(const std::filesystem::path& agent_exe, const HostServ
             ComScope com;
             const Firewall firewall;
             const bool had_rule = firewall.exists(names.firewall_rule);
-            const bool had_tailscale = firewall.exists(names.firewall_tailscale_rule);
-            rollback.add([names, had_rule, had_tailscale] {
+            rollback.add([names, had_rule] {
                 ComScope undo_com;
                 const Firewall undo;
                 if (!had_rule) undo.remove(names.firewall_rule);
-                if (!had_tailscale) undo.remove(names.firewall_tailscale_rule);
             });
-            firewall.add(names.firewall_rule, std::nullopt);
-            refresh_tailscale_rule(firewall, names);
+            firewall.add(names.firewall_rule);
+            // The Tailscale-only rule of older versions is redundant now.
+            firewall.remove(names.firewall_legacy_tailscale_rule);
         }
         step("firewall");
 
@@ -1249,7 +1197,7 @@ void uninstall_host_service(const HostServiceNames& names) {
         ComScope com;
         const Firewall firewall;
         firewall.remove(names.firewall_rule);
-        firewall.remove(names.firewall_tailscale_rule);
+        firewall.remove(names.firewall_legacy_tailscale_rule);
     }
     unregister_event_source(names);
     // The protected runtime copy (in use: deleted at the next restart, and

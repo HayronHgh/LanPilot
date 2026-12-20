@@ -24,10 +24,13 @@ area. There is one window per user session; closing it only hides it.
 
 - **Connect to other computers:** *My devices* lists the paired Windows
   computers and the Mac; *Nearby devices* lists computers found on the LAN.
-  *+ Add by address (LAN or Tailscale)* takes an IPv4 address or a MagicDNS
+  *+ Add by address (LAN or VPN)* takes any IPv4 address or a MagicDNS
   name; compare the pairing code on both computers and choose *Match, pair*
   only when every group matches. *Connect* works per paired device: one
-  pairing reaches the same computer over the LAN or Tailscale.
+  pairing reaches the same computer over the LAN or a VPN. A paired computer
+  that LAN discovery cannot see (it is reachable only over a VPN) is checked
+  every 15 s and shows *Online* when it answers. This computer never lists
+  itself.
 - **This computer:** *Allow remote control* decides whether the LanPilotHost
   service accepts connections; when the service is missing, turning it on
   installs it (Windows asks once for administrator approval). *Trusted
@@ -55,13 +58,16 @@ elevating, `runtime\rwn-desktop-agent.exe` is checked against the hashes the
 install recorded, and the folder may hold nothing that list does not name.
 Never run the agent elevated from a build folder.
 
-**Tailscale.** Pair directly with the host's Tailscale address
+**Tailscale and other VPNs.** Any unicast IPv4 pairs and connects (Radmin
+VPN's 26.x, Hamachi's 25.x, ZeroTier and others; only 0.x and 224.x and above
+are refused); the pairing code comparison and mTLS still decide who connects.
+You can also pair directly with the host's Tailscale address
 (`tailscale ip -4`) or MagicDNS name. To reach a computer paired on the LAN
-over Tailscale later, no new pairing is needed: find its pairing id with
+over a VPN later, no new pairing is needed: find its pairing id with
 `rwn-viewer.exe --list-hosts`, then run
-`rwn-viewer.exe --add-host-route <pairing-id> <Tailscale IPv4>` once (both in
+`rwn-viewer.exe --add-host-route <pairing-id> <VPN IPv4>` once (both in
 the install folder's `runtime\`). *Connect* then tries the address LAN
-discovery reports and the recorded addresses, LAN before Tailscale, each
+discovery reports and the recorded addresses, other addresses before Tailscale, each
 verified with the same pairing.
 
 See every screen in the [screenshot index](doc/assets/app-2026-12/README.md)

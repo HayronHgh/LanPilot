@@ -111,7 +111,7 @@ public:
 private:Owned socket_;std::uint16_t port_{};
 };
 }
-std::array<std::byte,4> parse_private_ipv4(std::string_view s){
+std::array<std::byte,4> parse_route_ipv4(std::string_view s){
     std::array<std::byte,4> result{};std::size_t start{};
     for(std::size_t i=0;i<4;++i){const auto end=s.find('.',start);require((i==3)==(end==std::string_view::npos));
         const auto part=s.substr(start,end==std::string_view::npos?end:end-start);unsigned n{};const auto parsed=std::from_chars(part.data(),part.data()+part.size(),n);

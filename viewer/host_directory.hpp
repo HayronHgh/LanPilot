@@ -54,8 +54,9 @@ struct PairedHost {
     friend bool operator==(const PairedHost&, const PairedHost&) = default;
 };
 
-// True for a route: private LAN, 100.64/10 or loopback (is_enrollment_ipv4,
-// what parse_private_ipv4 accepts; not 169.254/16) in strict dotted form
+// True for a route: any unicast IPv4 or loopback, whatever its prefix (not
+// 0.x, 224.x-239.x or 240.x and above: is_enrollment_ipv4, what
+// parse_route_ipv4 accepts) in strict dotted form
 // ("192.168.0.15": no leading zeros, no spaces, four parts).
 [[nodiscard]] bool valid_route_ipv4(std::string_view address) noexcept;
 [[nodiscard]] std::string ipv4_text(const std::array<std::byte, 4>& address);
@@ -96,7 +97,7 @@ public:
 
     // Final review C4 (--add-host-route): adds `address` as one more route
     // of `pairing_id`, after its stored routes (candidates() still tries
-    // private LAN before 100.64/10). Only the address list changes: never
+    // other addresses before 100.64/10). Only the address list changes: never
     // the label, name, device id or selector, and the pins live in the
     // journal. False (nothing changed) when the address is already listed.
     // Throws std::invalid_argument, with a message for the user, for an
@@ -105,7 +106,7 @@ public:
     bool add_route(const std::string& pairing_id, std::string address);
     // Addresses to try, in order, at most 8: ONE discovered address of this
     // host's device id (by stored address when the id is unknown), then the
-    // stored addresses with private LAN before 100.64/10 (each most recent
+    // stored addresses with other addresses before 100.64/10 (each most recent
     // first). Every stored address keeps its slot: a new discovered one is
     // left out of a record with 8. Discovered non-routes are ignored.
     // Throws std::invalid_argument for an unknown pairing.

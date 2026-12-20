@@ -22,7 +22,7 @@ SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackC
     auto check_stop=[&]{if(stop.stop_requested())throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,"credential refresh cancelled");};
     check_stop();std::atomic_bool cancelled{stop.stop_requested()};
     core::CancellationCallback cancellation(stop,[&]()noexcept{cancelled.store(true);});
-    const auto saved=e::DurablePairing::inspect(file,verifier);const auto address=tcp::parse_private_ipv4(endpoint.host);
+    const auto saved=e::DurablePairing::inspect(file,verifier);const auto address=tcp::parse_route_ipv4(endpoint.host);
     if(!saved || saved->transcript.host.desktop_ipv4!=address || saved->transcript.host.desktop_port!=endpoint.port || options.allowed_server_certificate_sha256.size()!=1)
         throw std::runtime_error("saved native connection does not match this endpoint");
     // Only where the status port is reached changes; the record above must

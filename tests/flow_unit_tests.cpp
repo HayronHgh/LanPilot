@@ -2299,26 +2299,46 @@ void consent_wire_round_trips_and_bounds() {
             static_cast<std::byte>(c), static_cast<std::byte>(d)};
 }
 
-void admissible_source_accepts_private_and_tailscale_only() {
+// Two-PC test, bug 3: any typed IPv4 must work (Radmin VPN 26.x, Hamachi
+// 25.x, ZeroTier, a public address). Every layer shares one predicate:
+// any unicast IPv4 and loopback; never 0.0.0.0/8, 224.0.0.0/4 or 240.0.0.0/4.
+void admissible_source_accepts_any_unicast_ipv4() {
     using rwn::platform::enrollment::admissible_source_ipv4;
+    using rwn::core::enrollment::is_enrollment_ipv4;
     for (const auto& address : {
              ipv4(10, 1, 2, 3), ipv4(172, 31, 0, 1), ipv4(192, 168, 0, 15),
              ipv4(169, 254, 9, 9), ipv4(100, 96, 8, 10), ipv4(127, 0, 0, 1),
-             // First and last address of every admissible range.
-             ipv4(10, 0, 0, 0), ipv4(10, 255, 255, 255), ipv4(172, 16, 0, 0),
-             ipv4(172, 31, 255, 255), ipv4(192, 168, 0, 0), ipv4(192, 168, 255, 255),
-             ipv4(169, 254, 0, 0), ipv4(169, 254, 255, 255), ipv4(100, 64, 0, 0),
-             ipv4(100, 127, 255, 255), ipv4(127, 0, 0, 0), ipv4(127, 255, 255, 255)})
+             // VPN and public ranges.
+             ipv4(26, 12, 34, 56), ipv4(25, 1, 2, 3), ipv4(8, 8, 8, 8), ipv4(172, 32, 0, 1),
+             ipv4(100, 128, 0, 1), ipv4(198, 18, 0, 1),
+             // The edges of what is refused.
+             ipv4(1, 0, 0, 0), ipv4(127, 255, 255, 255), ipv4(223, 255, 255, 255)}) {
         RWN_CHECK(admissible_source_ipv4(address));
+        RWN_CHECK(is_enrollment_ipv4(address));
+    }
     for (const auto& address : {
-             ipv4(172, 32, 0, 1), ipv4(100, 128, 0, 1), ipv4(8, 8, 8, 8), ipv4(0, 0, 0, 0),
-             // Just outside every range.
-             ipv4(172, 15, 255, 255), ipv4(172, 32, 0, 0), ipv4(100, 63, 255, 255),
-             ipv4(100, 128, 0, 0), ipv4(9, 255, 255, 255), ipv4(11, 0, 0, 0),
-             ipv4(126, 255, 255, 255), ipv4(128, 0, 0, 0), ipv4(169, 253, 255, 255),
-             ipv4(169, 255, 0, 0), ipv4(192, 167, 255, 255), ipv4(192, 169, 0, 0),
-             ipv4(224, 0, 0, 251), ipv4(255, 255, 255, 255)})
+             ipv4(0, 0, 0, 0), ipv4(0, 1, 2, 3), ipv4(0, 255, 255, 255),
+             ipv4(224, 0, 0, 0), ipv4(224, 0, 0, 251), ipv4(239, 255, 255, 255),
+             ipv4(240, 0, 0, 0), ipv4(250, 1, 2, 3), ipv4(255, 255, 255, 255)}) {
         RWN_CHECK(!admissible_source_ipv4(address));
+        RWN_CHECK(!is_enrollment_ipv4(address));
+    }
+    // The strict parser of every route takes the same addresses.
+    namespace tcp = rwn::platform::enrollment;
+    RWN_CHECK(tcp::parse_route_ipv4("26.12.34.56") == ipv4(26, 12, 34, 56));
+    RWN_CHECK(tcp::parse_route_ipv4("25.1.2.3") == ipv4(25, 1, 2, 3));
+    RWN_CHECK(tcp::parse_route_ipv4("8.8.8.8") == ipv4(8, 8, 8, 8));
+    RWN_CHECK(tcp::parse_route_ipv4("169.254.1.2") == ipv4(169, 254, 1, 2));
+    RWN_CHECK(tcp::parse_route_ipv4("223.255.255.255") == ipv4(223, 255, 255, 255));
+    for (const auto* bad : {"0.1.2.3", "224.0.0.1", "255.255.255.255", "240.0.0.1", "8.8.8", "08.8.8.8"}) {
+        bool refused = false;
+        try {
+            static_cast<void>(tcp::parse_route_ipv4(bad));
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        RWN_CHECK(refused);
+    }
 }
 
 // ---- Task 10: the controller's paired hosts and discovery ----
@@ -2357,7 +2377,7 @@ void host_directory_orders_candidates_discovered_then_lan_then_tailscale() {
     // Another device id, and an address that is not admissible, are ignored
     // (R10.2); a discovered address already stored is tried once.
     RWN_CHECK((directory.candidates(id, {discovered("ffeeddccbbaa99887766554433221100", ipv4(192, 168, 0, 99)),
-                                         discovered(paired_host_device, ipv4(8, 8, 8, 8)),
+                                         discovered(paired_host_device, ipv4(224, 0, 0, 251)),
                                          discovered(paired_host_device, ipv4(100, 96, 8, 10))}) ==
                std::vector<std::string>{"100.96.8.10", "192.168.0.15"}));
     // A host whose device id is unknown matches discovery by stored address.
@@ -2399,7 +2419,8 @@ void host_directory_caps_addresses_at_8_most_recent_first() {
     for (unsigned last = 1; last <= 20; ++last)
         many.push_back(discovered(paired_host_device, ipv4(192, 168, 1, last)));
     RWN_CHECK(directory.candidates(id, many) == directory.find(id)->addresses);
-    for (const auto* bad : {"8.8.8.8", "192.168.01.1", "localhost", "", "192.168.0.256", " 10.0.0.1"}) {
+    for (const auto* bad : {"0.0.0.0", "224.0.0.1", "255.255.255.255", "192.168.01.1", "localhost", "",
+                            "192.168.0.256", " 10.0.0.1"}) {
         bool rejected = false;
         try {
             directory.record_success(id, bad);
@@ -2471,7 +2492,7 @@ void host_directory_file_is_strict_and_round_trips() {
              hosts_document(host_json()) + "x",                                     // trailing data
              hosts_document(host_json(R"(["192.168.0.15"])", R"(,"name":"x")")),   // duplicate key
              hosts_document(host_json(R"(["192.168.0.15"])", R"(,"pin":"x")")),    // unknown key
-             hosts_document(host_json(R"(["8.8.8.8"])")),                          // not admissible
+             hosts_document(host_json(R"(["224.0.0.1"])")),                        // not admissible
              hosts_document(host_json(R"(["192.168.0.15","192.168.0.15"])")),      // duplicate address
              hosts_document(host_json(R"(["10.0.0.1","10.0.0.2","10.0.0.3","10.0.0.4","10.0.0.5",)"
                                       R"("10.0.0.6","10.0.0.7","10.0.0.8","10.0.0.9"])")),  // > 8
@@ -2519,29 +2540,36 @@ void host_directory_forged_discovery_keeps_every_stored_route() {
                                         "10.0.0.7", "100.96.8.10"}));
 }
 
-// Fix r1 M1: a route is an address the status and desktop connects accept
-// (parse_private_ipv4): private LAN, 100.64/10 or loopback. 169.254/16 is
-// admissible to a host listener but is never a route.
-void host_directory_routes_exclude_link_local() {
-    RWN_CHECK(!rwn::viewer::valid_route_ipv4("169.254.1.2"));
-    for (const auto* route : {"10.0.0.1", "172.16.0.1", "192.168.0.15", "100.96.8.10", "127.0.0.1"})
+// Fix r1 M1, two-PC test bug 3: a route is an address the status and
+// desktop connects accept (parse_route_ipv4): any unicast IPv4, VPN ranges
+// included (Radmin VPN 26.x, Hamachi 25.x), and loopback; never 0.x,
+// multicast or 240.x and above (with the broadcast address).
+void host_directory_routes_are_any_unicast_ipv4() {
+    for (const auto* route : {"10.0.0.1", "172.16.0.1", "192.168.0.15", "100.96.8.10", "127.0.0.1", "26.12.34.56",
+                              "25.1.2.3", "8.8.8.8", "169.254.1.2"})
         RWN_CHECK(rwn::viewer::valid_route_ipv4(route));
+    for (const auto* refused : {"0.0.0.0", "0.1.2.3", "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255"})
+        RWN_CHECK(!rwn::viewer::valid_route_ipv4(refused));
     const std::string id(paired_host_id);
     rwn::viewer::HostDirectory directory;
     directory.add(paired_host({"192.168.0.15"}));
-    RWN_CHECK((directory.candidates(id, {discovered(paired_host_device, ipv4(169, 254, 1, 2)),
-                                         discovered(paired_host_device, ipv4(192, 168, 0, 20))}) ==
-               std::vector<std::string>{"192.168.0.20", "192.168.0.15"}));
+    RWN_CHECK((directory.candidates(id, {discovered(paired_host_device, ipv4(224, 0, 0, 251)),
+                                         discovered(paired_host_device, ipv4(26, 12, 34, 56))}) ==
+               std::vector<std::string>{"26.12.34.56", "192.168.0.15"}));
+    directory.record_success(id, "26.12.34.56");
+    RWN_CHECK((directory.find(id)->addresses == std::vector<std::string>{"26.12.34.56", "192.168.0.15"}));
     bool rejected = false;
     try {
-        directory.record_success(id, "169.254.1.2");
+        directory.record_success(id, "224.0.0.1");
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
     RWN_CHECK(rejected);
-    const TrustRegistryDirectory files("hosts-link-local");
+    const TrustRegistryDirectory files("hosts-any-unicast");
     const auto path = files.root() / "hosts.json";
-    write_trust_file(path, hosts_document(host_json(R"(["169.254.1.2"])")));
+    write_trust_file(path, hosts_document(host_json(R"(["26.12.34.56","8.8.8.8"])")));
+    RWN_CHECK(!hosts_load_rejects(path));
+    write_trust_file(path, hosts_document(host_json(R"(["255.255.255.255"])")));
     RWN_CHECK(hosts_load_rejects(path));
 }
 
@@ -2785,7 +2813,7 @@ void tcp_reachability_probe_connects_and_closes() {
     std::stop_source never;
     std::uint16_t port{};
     {
-        const auto listener = tcp::listen(tcp::parse_private_ipv4("127.0.0.1"), 0);
+        const auto listener = tcp::listen(tcp::parse_route_ipv4("127.0.0.1"), 0);
         port = listener->port();
         RWN_CHECK(rwn::app::tcp_connects("127.0.0.1", port, 2000ms, never.get_token()));
         // The peer is accepted and sees end of stream: not one byte was sent.
@@ -3033,8 +3061,9 @@ void promote_paired_host_waits_for_the_hosts_file_lock() {
     std::filesystem::remove_all(staging, ignored);
 }
 
-// R3.3: only a LAN / Tailscale address is ever paired with; a literal is
-// never resolved, and a name is refused unless it resolves into range.
+// R3.3, two-PC test bug 3: any unicast IPv4 may be paired with (Radmin VPN
+// 26.x, Hamachi 25.x, a public address); a literal is
+// never resolved, and a name is refused unless it resolves to such an address.
 void pairing_address_refuses_outside_admissible_ranges() {
     using Outcome = rwn::app::PairAddress::Outcome;
     int resolver_calls = 0;
@@ -3043,23 +3072,25 @@ void pairing_address_refuses_outside_admissible_ranges() {
         ++resolver_calls;
         return answer;
     };
-    for (const auto* literal : {L"192.168.0.15", L" 10.0.0.7 ", L"172.16.4.4", L"100.96.8.10", L"127.0.0.1"}) {
+    for (const auto* literal : {L"192.168.0.15", L" 10.0.0.7 ", L"172.16.4.4", L"100.96.8.10", L"127.0.0.1",
+                                L"26.12.34.56", L"25.1.2.3", L"8.8.8.8", L"169.254.1.2", L"172.32.0.1"}) {
         const auto chosen = rwn::app::choose_pairing_address(literal, resolve);
         RWN_CHECK(chosen.outcome == Outcome::accepted);
     }
     RWN_CHECK(rwn::app::choose_pairing_address(L"100.96.8.10", resolve).ipv4 == ipv4(100, 96, 8, 10));
-    for (const auto* outside : {L"8.8.8.8", L"169.254.1.2", L"100.128.0.1", L"172.32.0.1", L"0.0.0.0",
+    RWN_CHECK(rwn::app::choose_pairing_address(L"26.12.34.56", resolve).ipv4 == ipv4(26, 12, 34, 56));
+    for (const auto* outside : {L"0.0.0.0", L"0.1.2.3", L"240.0.0.1",
                                 L"255.255.255.255", L"224.0.0.251"})
         RWN_CHECK(rwn::app::choose_pairing_address(outside, resolve).outcome == Outcome::not_admissible);
     for (const auto* bad : {L"", L"   ", L"192.168.0", L"192.168.0.015", L"192.168.0.256", L"1.2.3.4.5",
                             L"pc name", L"-pc", L"pc..ts.net", L"pc/1", L"pc:45444", L"\u9019\u53f0"})
         RWN_CHECK(rwn::app::choose_pairing_address(bad, resolve).outcome == Outcome::malformed);
     RWN_CHECK(resolver_calls == 0);
-    // A MagicDNS name: the first address in range wins.
-    answer = {ipv4(203, 0, 113, 5), ipv4(100, 101, 1, 2), ipv4(192, 168, 0, 9)};
+    // A MagicDNS name: the first unicast address wins.
+    answer = {ipv4(224, 0, 0, 5), ipv4(100, 101, 1, 2), ipv4(192, 168, 0, 9)};
     const auto magic = rwn::app::choose_pairing_address(L"office-pc.tail1234.ts.net", resolve);
     RWN_CHECK(magic.outcome == Outcome::accepted && magic.ipv4 == ipv4(100, 101, 1, 2) && resolver_calls == 1);
-    answer = {ipv4(203, 0, 113, 5), ipv4(169, 254, 3, 3)};
+    answer = {ipv4(0, 0, 0, 0), ipv4(239, 1, 2, 3), ipv4(255, 255, 255, 255)};
     RWN_CHECK(rwn::app::choose_pairing_address(L"evil.example", resolve).outcome == Outcome::not_admissible);
     answer = {};
     RWN_CHECK(rwn::app::choose_pairing_address(L"missing", resolve).outcome == Outcome::not_found);
@@ -3231,10 +3262,12 @@ void add_host_route_adds_only_an_admissible_address() {
     expected.addresses = {"192.168.0.15", "100.101.102.103"};
     RWN_CHECK(*after.find(id) == expected);
     RWN_CHECK(*after.find("abcdefabcdefabcdefabcdef") == *before.find("abcdefabcdefabcdefabcdef"));
-    // LAN before Tailscale when connecting, whatever order they were added in.
+    // Any unicast IPv4 (Radmin VPN 26.x here) is a route; other addresses
+    // before Tailscale when connecting, whatever order they were added in.
     RWN_CHECK(rwn::viewer::add_host_route(path, id, "10.0.0.9") == AddRouteResult::added);
+    RWN_CHECK(rwn::viewer::add_host_route(path, id, "26.12.34.56") == AddRouteResult::added);
     RWN_CHECK((rwn::viewer::paired_host_routes(path, id, {}) ==
-               std::vector<std::string>{"192.168.0.15", "10.0.0.9", "100.101.102.103"}));
+               std::vector<std::string>{"192.168.0.15", "10.0.0.9", "26.12.34.56", "100.101.102.103"}));
     // A duplicate is a no-op: the file is not rewritten.
     const auto written = std::filesystem::last_write_time(path);
     const auto text = read_file_text(path);
@@ -3252,9 +3285,9 @@ void add_host_route_adds_only_an_admissible_address() {
         RWN_CHECK(read_file_text(path) == text);  // nothing written
     };
     const std::string not_route =
-        "Not an address LanPilot connects to: use the host's private LAN (10.x, 172.16-31.x, 192.168.x) or "
-        "Tailscale (100.64.0.0/10) IPv4 address.";
-    for (const auto* bad : {"8.8.8.8", "169.254.10.20", "0.0.0.0", "255.255.255.255", "192.168.0.1x",
+        "Not an address LanPilot connects to: use the host's unicast IPv4 address (LAN or VPN; not 0.x, "
+        "multicast 224.x-239.x or 240.x and above).";
+    for (const auto* bad : {"0.0.0.0", "0.1.2.3", "224.0.0.1", "240.1.2.3", "255.255.255.255", "192.168.0.1x",
                             "192.168.00.1", "::1", "office-pc", ""})
         refused(id, bad, not_route);
     refused("ffffffffffffffffffffffff", "100.101.102.103",
@@ -3263,7 +3296,7 @@ void add_host_route_adds_only_an_admissible_address() {
             "No paired Windows host has this pairing id. Run --list-hosts to see them.");
 
     // The cap: 8 addresses. A ninth is refused; nothing is dropped.
-    for (unsigned last = 1; last <= 5; ++last)
+    for (unsigned last = 1; last <= 4; ++last)
         RWN_CHECK(rwn::viewer::add_host_route(path, id, "192.168.1." + std::to_string(last)) == AddRouteResult::added);
     RWN_CHECK(rwn::viewer::HostDirectory::load(path).find(id)->addresses.size() == rwn::viewer::maximum_host_addresses);
     const auto full = read_file_text(path);
@@ -3413,8 +3446,13 @@ void dns_sd_discovery_accepts_only_the_host_shape() {
     const auto found = discovered_host(L"Office-PC._lanpilot._tcp.local", service, &lan, 45443, txt);
     RWN_CHECK(found.has_value());
     RWN_CHECK(*found == discovered(paired_host_device, ipv4(192, 168, 0, 20)));
-    const auto public_address = address(8, 8, 8, 8);
-    RWN_CHECK(!discovered_host(L"Office-PC._lanpilot._tcp.local", service, &public_address, 45443, txt));
+    // Any unicast address is reported (a VPN one, here Radmin VPN 26.x);
+    // 0.x, multicast and 240.x and above are not.
+    const auto vpn = address(26, 12, 34, 56);
+    const auto vpn_found = discovered_host(L"Office-PC._lanpilot._tcp.local", service, &vpn, 45443, txt);
+    RWN_CHECK(vpn_found && *vpn_found == discovered(paired_host_device, ipv4(26, 12, 34, 56)));
+    for (const auto refused : {address(0, 0, 0, 0), address(224, 0, 0, 251), address(255, 255, 255, 255)})
+        RWN_CHECK(!discovered_host(L"Office-PC._lanpilot._tcp.local", service, &refused, 45443, txt));
     RWN_CHECK(!discovered_host(L"Office-PC._lanpilot._tcp.local", service, nullptr, 45443, txt));
     RWN_CHECK(!discovered_host(L"Office-PC._lanpilot._tcp.local", service, &lan, 0, txt));
     RWN_CHECK(!discovered_host(L"Office-PC._rwn._tcp.local", service, &lan, 45443, txt));
@@ -8180,7 +8218,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("Windows NV12 repack preserves padded chroma origin", windows_nv12_repack_preserves_padded_chroma_origin);
     runner.run("Windows Raw Input maps full standard keyboard", windows_raw_keyboard_maps_full_standard_layout);
     runner.run("Windows CNG verifies P-256 update signatures", windows_cng_verifies_rfc6979_p256_signature);
-    runner.run("admissible source accepts private and Tailscale only", admissible_source_accepts_private_and_tailscale_only);
+    runner.run("admissible source accepts any unicast IPv4", admissible_source_accepts_any_unicast_ipv4);
     runner.run("host directory orders candidates discovered then LAN then Tailscale",
                host_directory_orders_candidates_discovered_then_lan_then_tailscale);
     runner.run("host directory caps addresses at 8 most recent first",
@@ -8189,7 +8227,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("DNS-SD discovery accepts only the host shape", dns_sd_discovery_accepts_only_the_host_shape);
     runner.run("host directory forged discovery keeps every stored route",
                host_directory_forged_discovery_keeps_every_stored_route);
-    runner.run("host directory routes exclude link-local", host_directory_routes_exclude_link_local);
+    runner.run("host directory routes are any unicast IPv4", host_directory_routes_are_any_unicast_ipv4);
     runner.run("merge device lists deduplicates by device id", merge_device_lists_deduplicates_by_device_id);
     runner.run("merge device lists includes the Mac when its profile is present",
                merge_device_lists_includes_mac_when_profile_present);

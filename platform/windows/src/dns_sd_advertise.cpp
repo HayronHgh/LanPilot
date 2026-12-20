@@ -249,18 +249,6 @@ std::wstring dns_sd_instance_name(const std::wstring_view instance) {
     return std::wstring(instance) + L"." + std::wstring(host_dns_sd_service);
 }
 
-std::optional<std::wstring> tailscale_interface(const std::vector<std::pair<std::wstring, std::wstring>>& adapters) {
-    constexpr std::wstring_view needle = L"tailscale";
-    for (const auto& [description, friendly] : adapters) {
-        std::wstring lower(description);
-        std::transform(lower.begin(), lower.end(), lower.begin(),
-                       [](const wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-        if (lower.find(needle) != std::wstring::npos && !friendly.empty()) return friendly;
-    }
-    return std::nullopt;
-}
-
-
 DnsSdApi system_dns_sd_api() {
     DnsSdApi api;
     api.construct = [](const PCWSTR service, const PCWSTR host, IP4_ADDRESS address, const WORD port,

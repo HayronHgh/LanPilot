@@ -275,7 +275,7 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
     } host(Slot::windows_host,stream),client(Slot::windows_client,stream);
     // The CI pairing fixture binds to loopback while signing an overlay
     // endpoint; the stream probe binds all sockets to the supplied address.
-    const auto socket_ip = stream ? ip : tcp::parse_private_ipv4("127.0.0.1");
+    const auto socket_ip = stream ? ip : tcp::parse_route_ipv4("127.0.0.1");
     auto listener=tcp::listen(socket_ip,0);
     const auto desktop_port = stream ? tcp::listen(ip,0)->port() : static_cast<std::uint16_t>(45443);
     const auto time=std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
@@ -1059,7 +1059,7 @@ int host_session_loopback(const bool capture) {
         wait_served(0);
         ScriptedTray tray;
         tray.start(pipe_name);
-        const auto loopback = tcp::parse_private_ipv4("127.0.0.1");
+        const auto loopback = tcp::parse_route_ipv4("127.0.0.1");
 
         // Pairs `controller` from `source`; false when the host refused.
         const auto pair = [&](HostSessionController& controller, const char* source) {
@@ -1599,7 +1599,7 @@ int host_session_loopback(const bool capture) {
             const auto refresh = [&](const win::SchannelFallbackClientOptions& options,
                                      const rwn::transport::TransportEndpoint& route) {
                 routes.push_back(route.host);
-                const auto status = route.host == "localhost" ? loopback : tcp::parse_private_ipv4(route.host);
+                const auto status = route.host == "localhost" ? loopback : tcp::parse_route_ipv4(route.host);
                 a->ids = win::enrollment_identity_store();
                 return win::refresh_native_credentials(options, connection.endpoint, *a->file, *a->keys, *a->ids,
                                                        *a->verifier, pairing_port, session.token(), status);
@@ -1743,11 +1743,17 @@ int host_session_loopback(const bool capture) {
 }
 #endif
 int socket_test(){
-    for(const auto* bad:{"8.8.8.8","0.0.0.0","192.168.00.1","192.168.1.1x","::1","example.test","192.168.1",
-                        "100.63.255.255","100.128.0.0","100.096.8.10"})reject([&]{tcp::parse_private_ipv4(bad);});
+    // Any unicast IPv4 is a route (two-PC test bug 3); only 0.x, multicast,
+    // 240.x and above (the broadcast address included) and malformed text are not.
+    for(const auto* bad:{"0.0.0.0","0.1.2.3","224.0.0.1","239.255.255.255","240.0.0.1","255.255.255.255",
+                        "192.168.00.1","192.168.1.1x","::1","example.test","192.168.1",
+                        "100.096.8.10","26.012.34.56"})reject([&]{tcp::parse_route_ipv4(bad);});
+    for(const auto* good:{"26.12.34.56","25.1.2.3","8.8.8.8","100.63.255.255","100.128.0.0","169.254.1.2","1.0.0.0",
+                         "223.255.255.255","10.0.0.1","172.32.0.1"})
+        check(!e::is_shared_ipv4(tcp::parse_route_ipv4(good)));  // a route, not Tailscale
     for(const auto* good:{"100.64.0.0","100.96.8.10","100.127.255.255"})
-        check(e::is_shared_ipv4(tcp::parse_private_ipv4(good)));
-    const auto ip=tcp::parse_private_ipv4("127.0.0.1");auto listener=tcp::listen(ip,0);std::atomic_bool stop{};
+        check(e::is_shared_ipv4(tcp::parse_route_ipv4(good)));
+    const auto ip=tcp::parse_route_ipv4("127.0.0.1");auto listener=tcp::listen(ip,0);std::atomic_bool stop{};
     auto client=tcp::connect(ip,listener->port(),std::chrono::seconds{1},stop);auto server=listener->accept(std::chrono::seconds{1});check(server!=nullptr);
     const std::array data{std::byte{'L'},std::byte{'P'},std::byte{'P'},std::byte{'1'}};client->write(data,e::PairingSession::Clock::now()+std::chrono::seconds{1},stop);
     std::array<std::byte,16> received{};const auto read=server->read(received,std::chrono::seconds{1});check(read.bytes==data.size() && !read.eof && std::equal(data.begin(),data.end(),received.begin()));
@@ -1776,15 +1782,15 @@ int main(int argc,char** argv){try{
     if(argc==1)return socket_test();
 #if defined(_WIN32)
     if(argc==2 && std::string_view(argv[1])=="--windows-lan")
-        return windows_pairing_test(false,tcp::parse_private_ipv4("100.96.8.10"));
+        return windows_pairing_test(false,tcp::parse_route_ipv4("100.96.8.10"));
     if((argc==2 || argc==3) && std::string_view(argv[1])=="--windows-lan-stream")
-        return windows_pairing_test(true,tcp::parse_private_ipv4(argc==3 ? argv[2] : "127.0.0.1"));
+        return windows_pairing_test(true,tcp::parse_route_ipv4(argc==3 ? argv[2] : "127.0.0.1"));
     // --capture adds the sessions that capture the real desktop (manual).
     if((argc==2 || (argc==3 && std::string_view(argv[2])=="--capture")) &&
        std::string_view(argv[1])=="--host-session-loopback")
         return host_session_loopback(argc==3);
 #endif
-    check(argc>=4);const std::string mode(argv[1]);const auto ip=tcp::parse_private_ipv4(argv[2]);unsigned port{};const auto number=std::string_view(argv[3]);
+    check(argc>=4);const std::string mode(argv[1]);const auto ip=tcp::parse_route_ipv4(argv[2]);unsigned port{};const auto number=std::string_view(argv[3]);
     const auto parsed=std::from_chars(number.data(),number.data()+number.size(),port);check(parsed.ec==std::errc{} && parsed.ptr==number.data()+number.size() && port<=65535);
     rwn::fixture::JournalDirectory directory;NativeStores native;auto file=directory.open();auto keys=native.keys();auto identities=native.identities();auto verifier=native.verifier();
     struct Cleanup{const std::filesystem::path& root;e::KeyStore& keys;e::IdentityStore& ids;const e::PairProofVerifier& v;bool done{};~Cleanup(){if(!done)try{cleanup(root,keys,ids,v);}catch(...){}}} owned{directory.root,*keys,*identities,*verifier};
@@ -1815,7 +1821,7 @@ int main(int argc,char** argv){try{
         throw std::runtime_error("host fixture requires native Mac configuration backend");
 #else
         check(argc>=5 && argc<=7);auto bind_ip=ip;
-        if(argc>=6){bind_ip=tcp::parse_private_ipv4(argv[5]);check(bind_ip==tcp::parse_private_ipv4("127.0.0.1"));}
+        if(argc>=6){bind_ip=tcp::parse_route_ipv4(argv[5]);check(bind_ip==tcp::parse_route_ipv4("127.0.0.1"));}
         auto listener=tcp::listen(bind_ip,static_cast<std::uint16_t>(port));ready_file(argv[4],listener->port());
         auto accept=[&]{const auto deadline=e::PairingSession::Clock::now()+std::chrono::seconds{45};std::unique_ptr<e::EnrollmentChannel> accepted;
             while(e::PairingSession::Clock::now()<deadline){accepted=listener->accept(std::chrono::milliseconds{20});if(accepted)break;}check(accepted!=nullptr);return accepted;};
@@ -1873,7 +1879,7 @@ int main(int argc,char** argv){try{
         // correctness from native per-executable inbound network admission.
         // The expected, approved host address remains the original LAN IPv4.
         auto socket_ip=ip;
-        if(argc>=5){socket_ip=tcp::parse_private_ipv4(argv[4]);check(socket_ip==tcp::parse_private_ipv4("127.0.0.1"));}
+        if(argc>=5){socket_ip=tcp::parse_route_ipv4(argv[4]);check(socket_ip==tcp::parse_route_ipv4("127.0.0.1"));}
         auto channel=tcp::connect(socket_ip,static_cast<std::uint16_t>(port),std::chrono::seconds{5},stop);
         std::cout<<"fixture_socket=connected\n"<<std::flush;
         InterruptChannel controlled(*channel,fault=="client-committed"?4U:0U,false);

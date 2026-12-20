@@ -133,8 +133,10 @@ namespace detail {
 struct HostServiceNames {
     std::wstring service;
     std::wstring display;
-    std::wstring firewall_rule;            // Private profile
-    std::wstring firewall_tailscale_rule;  // the Tailscale interface only
+    std::wstring firewall_rule;            // every profile and interface
+    // The Tailscale-interface rule of older versions: removed at install,
+    // service start and uninstall (firewall_rule covers it now).
+    std::wstring firewall_legacy_tailscale_rule;
     std::wstring event_source;
     std::wstring service_argument;         // after --service; empty for production
     std::wstring management_pipe;
@@ -143,7 +145,7 @@ struct HostServiceNames {
     // Under %ProgramFiles%\LanPilot: the protected copy of the runtime the
     // service is registered from (host_program_directory).
     std::wstring program_directory;
-    // Production only: the helper, discovery and the Tailscale rule refresh.
+    // Production only: the helper, discovery and the legacy rule cleanup.
     // The test instance runs the pipes and the core, nothing on the network.
     bool run_helper{};
 };
@@ -184,10 +186,6 @@ void set_host_event_source(std::wstring_view source);
 // calls `created` (which registers the undo) before writing any value; if
 // that throws, it deletes the key and rethrows.
 void register_event_source_key(HKEY root, const std::wstring& path, const std::function<void()>& created);
-// The friendly name of the first adapter whose description contains
-// "Tailscale" (any case), from (description, friendly name) pairs.
-[[nodiscard]] std::optional<std::wstring> tailscale_interface(
-    const std::vector<std::pair<std::wstring, std::wstring>>& adapters);
 inline constexpr std::wstring_view firewall_local_ports = L"45443,45444";
 
 // SYSTEM, Administrators and INTERACTIVE: who may open the management pipe.

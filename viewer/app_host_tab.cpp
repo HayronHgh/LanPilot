@@ -802,7 +802,7 @@ HostTab::HostTab(Options options) : state_(std::make_unique<State>()) {
     std::function<std::vector<LocalAddress>()> addresses = s.options.addresses;
     if (!addresses) {
         if (s.options.probe) addresses = [] { return std::vector<LocalAddress>{}; };
-        else addresses = local_lan_addresses;
+        else addresses = local_ipv4_addresses;
     }
     std::function<std::wstring()> computer_name = s.options.computer_name;
     if (!computer_name) computer_name = this_computer_name;

@@ -139,8 +139,8 @@ Paste the whole output here.
 
 | Check | Pass when | Result | Time |
 | --- | --- | --- | --- |
-| LAN rule | `LanPilot Host 45443/45444`: Enabled Yes, Direction In, Profiles Private, Protocol TCP, LocalPort `45443,45444`, Action Allow | | |
-| Tailscale rule | if Tailscale is installed, also `LanPilot Host 45443/45444 (Tailscale)`: the same ports and protocol, with InterfaceTypes/Interfaces naming only the Tailscale adapter (record `skipped: no Tailscale` otherwise) | | |
+| Main rule | `LanPilot Host 45443/45444`: Enabled Yes, Direction In, Profiles Domain, Private, Public (Any), no interface restriction, Protocol TCP, LocalPort `45443,45444`, Action Allow | | |
+| No legacy rule | `LanPilot Host 45443/45444 (Tailscale)` (the Tailscale-only rule of older versions) is absent, also after installing over an older version | | |
 | Nothing else | no other LanPilot Host rule, and no rule for any other port | | |
 
 ## 10. Pairing (run before section 3)
@@ -332,7 +332,7 @@ wait.
 | 1 | Connect from the controller. Do not touch the Viewer, its keyboard or its mouse for 15 min (the host desktop may change) | after 15 min (record the minute it ends), the Viewer ends with `Disconnected after 15 minutes without activity.` and does not reconnect; the event log shows 111 with `no activity for 15 minutes` | | |
 | 2 | Connect again within 2 min | the session starts without a grace: for an always-accept device at once; set `always_accept 0` first to see the prompt (record which) | | |
 
-## 15. Networks: Tailscale, LAN discovery, Public
+## 15. Networks: Tailscale, other VPNs, LAN discovery, Public
 
 **Tailscale, no new pairing.** Both PCs on the same tailnet; the controller
 off the host's LAN (for example on a phone hotspot). The host's Tailscale
@@ -355,8 +355,19 @@ $LASTEXITCODE
 | 3 | `--list-hosts` | the record has both addresses; its `label_ipv4`, `name`, `host_device_id` and `selector` are as in section 10 | | |
 | 4 | `--connect-host` | the Viewer connects through Tailscale with no new pairing | | |
 | 5 | After the session, `.\rwn-viewer.exe --list-hosts \| Out-String` | the Tailscale address is now first in `addresses` (the address that worked last) | | |
-| 6 | `.\rwn-viewer.exe --add-host-route $id 8.8.8.8 \| Out-String`, then `$LASTEXITCODE` | prints `Not added: Not an address LanPilot connects to: use the host's private LAN (10.x, 172.16-31.x, 192.168.x) or Tailscale (100.64.0.0/10) IPv4 address.`; `$LASTEXITCODE` is `1`; `--list-hosts` is unchanged | | |
+| 6 | `.\rwn-viewer.exe --add-host-route $id 224.0.0.1 \| Out-String`, then `$LASTEXITCODE` (repeat with `0.1.2.3` and `255.255.255.255`) | prints `Not added: Not an address LanPilot connects to: use the host's unicast IPv4 address (LAN or VPN; not 0.x, multicast 224.x-239.x or 240.x and above).`; `$LASTEXITCODE` is `1`; `--list-hosts` is unchanged | | |
 | 7 | `.\rwn-viewer.exe --add-host-route ffffffffffffffffffffffff <host Tailscale IPv4> \| Out-String` | prints `Not added: No paired Windows host has this pairing id. Run --list-hosts to see them.` | | |
+
+**Other VPNs (Radmin VPN 26.x, Hamachi 25.x, ZeroTier).** Both PCs in the
+same VPN network, the controller off the host's LAN. In the LanPilot app on
+the controller, choose ＋ 用位址新增（LAN 或 VPN） and type the host's VPN
+IPv4 (shown by the VPN client on the host).
+
+| Step | Action | Pass when | Result | Time |
+| --- | --- | --- | --- | --- |
+| 7a | Type the host's VPN IPv4 and continue | the 16-group comparison appears on both PCs; after 相符，配對 on both the device is listed under 我的裝置 | | |
+| 7b | 連線 on that row | the session starts over the VPN (no DNS-SD needed); the row shows 線上 while the host is reachable | | |
+| 7c | Type `224.0.0.1`, then `0.1.2.3`, then `255.255.255.255` | each shows 這不是可以連線的 IPv4 位址，沒有連線。 and nothing connects | | |
 
 **LAN discovery.** Back on the host's LAN, with Tailscale off on the
 controller. There is no command that removes an address, so, only to
@@ -377,7 +388,9 @@ $record.addresses = @($record.addresses | Where-Object { $_ -ne '<host IP>' })
 | --- | --- | --- | --- | --- |
 | 8 | The commands above | the Viewer connects (the host's address came from DNS-SD); afterwards `--list-hosts` shows `<host IP>` in `addresses` again | | |
 
-**A Public network is refused.** On the host, in the administrator window:
+**A Public network is allowed.** The firewall rule covers every profile;
+pairing consent and mTLS decide who connects. On the host, in the
+administrator window:
 
 ```powershell
 Get-NetConnectionProfile | Format-Table InterfaceAlias, NetworkCategory
@@ -386,8 +399,8 @@ Set-NetConnectionProfile -InterfaceAlias '<the LAN adapter>' -NetworkCategory Pu
 
 | Step | Action | Pass when | Result | Time |
 | --- | --- | --- | --- | --- |
-| 9 | Connect from the controller on the LAN (Tailscale off) | the connection fails after the connect timeouts; record the Viewer's message; no prompt on the host | | |
-| 10 | Browse as in section 4 | within 30 s the host is no longer listed | | |
+| 9 | Connect from the controller on the LAN (Tailscale off) | the session starts as on a Private network (the prompt or always-accept as in section 3) | | |
+| 10 | Browse as in section 4 | within 30 s the host is no longer listed (DNS-SD advertises on Private interfaces only); in the LanPilot app on the controller its paired row still shows 線上 (the reachability check) | | |
 | 11 | `Set-NetConnectionProfile -InterfaceAlias '<the LAN adapter>' -NetworkCategory Private`; connect again | the session starts | | |
 
 ## 7. Event log (R9.8)

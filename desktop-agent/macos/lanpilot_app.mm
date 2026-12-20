@@ -34,7 +34,7 @@ std::string lan_address(){
         if(!entry->ifa_addr || entry->ifa_addr->sa_family!=AF_INET || !(entry->ifa_flags&IFF_UP) || (entry->ifa_flags&IFF_LOOPBACK))continue;
         char text[INET_ADDRSTRLEN]{};const auto* a=reinterpret_cast<const sockaddr_in*>(entry->ifa_addr);
         if(!inet_ntop(AF_INET,&a->sin_addr,text,sizeof(text)))continue;
-        try{(void)rwn::platform::enrollment::parse_private_ipv4(text);return text;}catch(...){}
+        try{(void)rwn::platform::enrollment::parse_route_ipv4(text);return text;}catch(...){}
     }return {};
 }
 struct ApplicationStatus {
@@ -264,7 +264,7 @@ bool render_own_view(NSView* view,const char* output){
     auto* importSettings=[NSButton buttonWithTitle:@"Import existing connection settings"
         target:self action:@selector(importConfiguration:)];
     self.pairingAddress=[NSTextField textFieldWithString:[NSString stringWithUTF8String:lan_address().c_str()]];
-    self.pairingAddress.placeholderString=@"This Mac's private LAN IPv4";
+    self.pairingAddress.placeholderString=@"This Mac's IPv4 (LAN or VPN)";
     self.pairingButton=[NSButton buttonWithTitle:@"Pair a Windows computer" target:self action:@selector(startPairing:)];
     auto* pairingRow=[NSStackView stackViewWithViews:@[self.pairingAddress,self.pairingButton]];
     pairingRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;pairingRow.spacing=12;
@@ -337,8 +337,8 @@ bool render_own_view(NSView* view,const char* output){
         self.pairingStatus.stringValue=@"LanPilot is already running. Retry pairing on Windows; the saved transaction can finish automatically.";return;
     }
     std::array<std::byte,4> address{};
-    try {address=rwn::platform::enrollment::parse_private_ipv4(self.pairingAddress.stringValue.UTF8String);}
-    catch(...){self.pairingStatus.stringValue=@"Enter this Mac's private LAN IPv4 address. No pairing listener was opened.";return;}
+    try {address=rwn::platform::enrollment::parse_route_ipv4(self.pairingAddress.stringValue.UTF8String);}
+    catch(...){self.pairingStatus.stringValue=@"Enter this Mac's IPv4 address (LAN or VPN). No pairing listener was opened.";return;}
     self.serviceOperation=YES;self.pairingOperation=YES;pairingCancellation_=std::make_shared<std::atomic_bool>(false);
     const auto cancellation=pairingCancellation_;const bool savedConfiguration=self.configurationReady;__weak LPApplicationDelegate* weakSelf=self;
     self.pairingStatus.stringValue=@"Opening a 120-second pairing window. Existing desktop service configuration is unchanged.";[self refresh:nil];

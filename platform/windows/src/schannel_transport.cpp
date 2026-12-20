@@ -1941,15 +1941,14 @@ public:
         require_winsock();
         if (bind_ipv4.find('\0') != std::string_view::npos ||
             InetPtonA(AF_INET, host.c_str(), &address.sin_addr) != 1)
-            throw std::invalid_argument("desktop TLS listener requires an explicit LAN IPv4 address");
+            throw std::invalid_argument("desktop TLS listener requires an explicit IPv4 address");
         const auto ip = std::bit_cast<std::array<std::byte, 4>>(address.sin_addr);
-        const bool link_local = ip[0] == std::byte{169} && ip[1] == std::byte{254};
         // The unattended host's listener alone may bind every interface (with
         // a fixed port): source admission in accept() still closes every peer
-        // outside the private and Tailscale ranges before reading a byte.
+        // that is not a unicast IPv4 before reading a byte.
         const bool wildcard = host_listener_ && ip == std::array<std::byte, 4>{} && port != 0;
-        if (!wildcard && !core::enrollment::is_enrollment_ipv4(ip) && !link_local)
-            throw std::invalid_argument("desktop TLS listener requires a private or loopback address");
+        if (!wildcard && !core::enrollment::is_enrollment_ipv4(ip))
+            throw std::invalid_argument("desktop TLS listener requires a unicast or loopback IPv4 address");
         if (port == 0 && ip[0] != std::byte{127})
             throw std::invalid_argument("automatic desktop TLS port is limited to loopback");
         listener_ = SocketHandle(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -1983,8 +1982,8 @@ public:
                 fail_winsock("desktop TLS accept");
             }
             // Source admission comes first, in selector and legacy mode
-            // alike: nothing is read from a peer outside the private and
-            // Tailscale ranges, and it gets the same reset as a bad selector.
+            // alike: nothing is read from a peer that is not a unicast IPv4
+            // (admissible_source_ipv4), and it gets the same reset as a bad selector.
             if (peer_length != static_cast<int>(sizeof(peer)) || peer.sin_family != AF_INET ||
                 !platform::enrollment::admissible_source_ipv4(
                     std::bit_cast<std::array<std::byte, 4>>(peer.sin_addr))) {

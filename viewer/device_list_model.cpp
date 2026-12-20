@@ -61,7 +61,7 @@ using rwn::viewer::PairedHost;
     return out;
 }
 
-// A route the desktop connect accepts (private LAN, 100.64/10, loopback)
+// A route the desktop connect accepts (any unicast IPv4, loopback)
 // that a host listener also admits.
 [[nodiscard]] bool pairable(const Ipv4& address) {
     return rwn::core::enrollment::is_enrollment_ipv4(address) &&

@@ -3451,7 +3451,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                                     [&](const win::SchannelFallbackClientOptions& attempt,const rwn::transport::TransportEndpoint& via){
                                         // The status port is reached through the same
                                         // address; the record checked is the label's.
-                                        const auto status=rwn::platform::enrollment::parse_private_ipv4(via.host);
+                                        const auto status=rwn::platform::enrollment::parse_route_ipv4(via.host);
                                         auto file=win::enrollment_journal_at(journal,win::EnrollmentScope::user);
                                         auto keys=win::enrollment_key_store();auto ids=win::enrollment_identity_store();
                                         auto verifier=win::enrollment_pairing_verifier();
@@ -3632,7 +3632,7 @@ int check_ui_kit() {
     force_language(0x0404);
     expect(text(Str::tab_connect) == L"連到其他電腦", "zh-TW tab_connect");
     expect(text(Str::tab_this) == L"這台電腦", "zh-TW tab_this");
-    expect(text(Str::add_by_address) == L"＋ 用位址新增（LAN 或 Tailscale）", "zh-TW add_by_address");
+    expect(text(Str::add_by_address) == L"＋ 用位址新增（LAN 或 VPN）", "zh-TW add_by_address");
     expect(format(Str::consent_title, L"小明") == L"小明 想要控制這台電腦", "zh-TW consent");
     expect(format(Str::controlled_bar, L"小明") == L"正在被 小明 控制", "zh-TW controlled");
     force_language(0x0409);

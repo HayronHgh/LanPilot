@@ -1,5 +1,5 @@
 #pragma once
-// This computer's LAN and Tailscale IPv4 addresses (the adapter enumeration
+// This computer's IPv4 addresses, VPN adapters included (the adapter enumeration
 // the Windows LAN panel had, shared with the app's 這台電腦 tab).
 #include <set>
 #include <string>
@@ -16,9 +16,9 @@ struct LocalAddress {
 };
 
 // Preferred unicast IPv4 addresses of interfaces that are up, inside the
-// enrollment ranges (RFC 1918 and Tailscale's 100.64.0.0/10), no loopback,
+// unicast range (is_enrollment_ipv4: any prefix, VPN ones included), no loopback,
 // each once. Throws std::system_error when the tables cannot be read.
-std::vector<LocalAddress> local_lan_addresses();
+std::vector<LocalAddress> local_ipv4_addresses();
 
 // Every IPv4 address of this computer's adapters, in any state and range
 // (VPN adapters such as Tailscale, Radmin VPN or ZeroTier included), dotted,

@@ -1,6 +1,6 @@
 #pragma once
 // The "連到其他電腦" tab of the LanPilot window: 我的裝置 (paired Windows
-// hosts and the Mac), 附近的裝置 (DNS-SD), "＋ 用位址新增（LAN 或 Tailscale）",
+// hosts and the Mac), 附近的裝置 (DNS-SD), "＋ 用位址新增（LAN 或 VPN）",
 // the in-window pairing panel and the connect actions.
 //
 // Trust boundary (G4): this tab never creates or changes trust. Pairing runs

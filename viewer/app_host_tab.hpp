@@ -108,7 +108,7 @@ public:
         std::optional<HostAdminTransport> transport;
         ServiceInstaller install;  // default launch_service_install (a probe: unavailable)
         std::wstring data_root;    // the app's settings root (empty: the default) for the install check
-        std::function<std::vector<LocalAddress>()> addresses;  // default local_lan_addresses
+        std::function<std::vector<LocalAddress>()> addresses;  // default local_ipv4_addresses
         std::function<std::wstring()> computer_name;           // default this_computer_name
         std::function<bool()> active;   // the tab shows (the timer re-reads only then)
         std::function<void()> changed;  // content changed: re-layout, redraw

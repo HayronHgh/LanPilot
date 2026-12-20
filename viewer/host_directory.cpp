@@ -167,9 +167,9 @@ void append_hosts(std::string& out, const std::vector<PairedHost>& hosts) {
 
 bool valid_route_ipv4(const std::string_view address) noexcept {
     const auto parsed = parse_ipv4(address);
-    // Exactly the addresses parse_private_ipv4 accepts for the status and
-    // desktop connects: private LAN, 100.64/10 and loopback. 169.254/16 is
-    // admissible to a host listener but never a route.
+    // Exactly the addresses parse_route_ipv4 accepts for the status and
+    // desktop connects: any unicast IPv4 (VPN ranges such as Tailscale,
+    // Radmin VPN, Hamachi or ZeroTier included) and loopback.
     return parsed && core::enrollment::is_enrollment_ipv4(*parsed);
 }
 
@@ -268,8 +268,8 @@ bool HostDirectory::add_route(const std::string& pairing_id, std::string address
         throw std::invalid_argument("No paired Windows host has this pairing id. Run --list-hosts to see them.");
     if (!valid_route_ipv4(address))
         throw std::invalid_argument(
-            "Not an address LanPilot connects to: use the host's private LAN (10.x, 172.16-31.x, 192.168.x) or "
-            "Tailscale (100.64.0.0/10) IPv4 address.");
+            "Not an address LanPilot connects to: use the host's unicast IPv4 address (LAN or VPN; not 0.x, "
+            "multicast 224.x-239.x or 240.x and above).");
     auto& addresses = found->addresses;
     if (std::ranges::find(addresses, address) != addresses.end()) return false;
     if (addresses.size() >= maximum_host_addresses)

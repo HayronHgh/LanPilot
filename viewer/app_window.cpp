@@ -1385,7 +1385,7 @@ PairingEngine fake_engine(const std::shared_ptr<FakeEnrollment>& fake) {
 NameResolver fake_resolver(const std::shared_ptr<FakeEnrollment>& fake) {
     return [fake](const std::wstring_view name) -> std::vector<Ipv4> {
         ++fake->resolves;
-        if (name == L"evil.example") return {Ipv4{std::byte{203}, std::byte{0}, std::byte{113}, std::byte{5}}};
+        if (name == L"evil.example") return {Ipv4{std::byte{239}, std::byte{0}, std::byte{113}, std::byte{5}}};
         return {Ipv4{std::byte{100}, std::byte{101}, std::byte{1}, std::byte{2}}};
     };
 }
@@ -1397,7 +1397,8 @@ NameResolver fake_resolver(const std::shared_ptr<FakeEnrollment>& fake) {
 constexpr std::string_view office_id = "0123456789abcdef01234567";
 
 // 我的裝置: Office-PC (online), the long name (offline), `extra` more, the
-// Mac; 附近的裝置: Sneaky-Name (192.168.0.77) and Link-Local (169.254.3.3).
+// Mac; 附近的裝置: Sneaky-Name (192.168.0.77) and Multicast (224.0.0.9, an
+// entry no route accepts).
 // The long-named paired device's host device id (its DNS-SD id).
 constexpr std::string_view repair_device_id = "0123456789abcdef0123456789abcdef";
 
@@ -1417,8 +1418,8 @@ std::vector<DeviceEntry> probe_entries(const std::wstring& long_name, const int 
     out.push_back({Kind::mac, std::string(mac_device_key), L"", true, false, std::nullopt});
     out.push_back({Kind::windows, "00112233445566778899aabbccddeeff", L"Sneaky-Name", false, true,
                    std::string("192.168.0.77")});
-    out.push_back({Kind::windows, "ffeeddccbbaa99887766554433221100", L"Link-Local", false, true,
-                   std::string("169.254.3.3")});
+    out.push_back({Kind::windows, "ffeeddccbbaa99887766554433221100", L"Multicast", false, true,
+                   std::string("224.0.0.9")});
     return out;
 }
 
@@ -1788,15 +1789,15 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
         SetWindowTextW(edit, typed);
         click(tab.control(ConnectTab::pair_id));
     };
-    submit(L"8.8.8.8");
+    submit(L"224.0.0.1");
     expect(tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_refused) && fake.calls == 0 &&
                fake.resolves == 0,
-           "a public address is refused before any lookup or connection");
+           "a multicast address is refused before any lookup or connection");
     submit(L"evil.example");
     pump_until(panel_is(Panel::address));
     expect(tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_refused) && fake.calls == 0 &&
                fake.resolves == 1,
-           "a name that resolves outside the ranges is refused and nothing connects");
+           "a name that resolves to no unicast address is refused and nothing connects");
     submit(L"no such name!");
     pump_until(panel_is(Panel::address));
     expect(tab.panel_message() == text(Str::pairing_malformed) && fake.calls == 0 && fake.resolves == 1,
@@ -1805,11 +1806,11 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     // M5: Enter in the address field submits it (the dialog keys reach it).
     // Each check starts from the other refusal, so only a submit changes it.
     submit(L"999.1.1.1");
-    SetWindowTextW(edit, L"8.8.8.8");
+    SetWindowTextW(edit, L"224.0.0.1");
     SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
     expect(tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_refused) && fake.calls == 0,
            "Enter in the address field submits the address");
-    submit(L"8.8.8.8");
+    submit(L"224.0.0.1");
     SetWindowTextW(edit, L"999.1.1.1");
     SetFocus(edit);
     MSG typed_enter{edit, WM_KEYDOWN, VK_RETURN, 0, 0, {}};
@@ -1884,7 +1885,7 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     expect(GetFocus() == tab.row_buttons()[3], "a closed panel gives the focus back to the row it came from");
     pump_until([&] { return !fake.running; });
 
-    // A link-local discovered address is admissible to a listener but never a route.
+    // An entry whose address no route accepts (here multicast) is refused.
     const int before = fake.calls;
     click(tab.row_buttons()[4]);
     expect(tab.panel() == Panel::address && tab.panel_message() == text(Str::pairing_refused) && fake.calls == before,

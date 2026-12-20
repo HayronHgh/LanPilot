@@ -151,11 +151,6 @@ void fixed_strings() {
     check(!error_of([] { static_cast<void>(win::detail::dns_sd_instance_name(L"")); }).empty());
     check(!error_of([] { static_cast<void>(win::detail::dns_sd_instance_name(std::wstring(64, L'x'))); }).empty());
 
-    check(win::detail::tailscale_interface({{L"Intel(R) Ethernet", L"Ethernet"},
-                                            {L"Tailscale Tunnel", L"Tailscale"}}) == L"Tailscale");
-    check(win::detail::tailscale_interface({{L"wintun TAILSCALE adapter", L"ts0"}}) == L"ts0");
-    check(!win::detail::tailscale_interface({{L"Intel(R) Ethernet", L"Ethernet"}}));
-
     // R9.8: the name and the detail only, never expandable.
     const auto text = win::detail::format_host_event(rwn::host::HostEvent::accepted, L"Pat's 100% PC", L"always accept");
     check(text == L"Connection accepted: \"Pat's 100\xFF05 PC\", always accept");
@@ -912,7 +907,7 @@ int elevated_checks(const std::filesystem::path& agent) {
         check(wait_gone(names.service, std::chrono::seconds{10}));
         check(!event_source_registered(names.event_source));
         check(!read_rule(names.firewall_rule).present);
-        check(!read_rule(names.firewall_tailscale_rule).present);
+        check(!read_rule(names.firewall_legacy_tailscale_rule).present);
         check(!std::filesystem::exists(program));
         check(sas_policy() == sas_before);
     }
@@ -943,12 +938,11 @@ int elevated_checks(const std::filesystem::path& agent) {
     check(sas_policy().has_value() && (*sas_policy() & 1U) == 1U);
     const auto rule = read_rule(names.firewall_rule);
     check(rule.present && rule.protocol == NET_FW_IP_PROTOCOL_TCP && rule.ports == L"45443,45444" &&
-          rule.profiles == NET_FW_PROFILE2_PRIVATE && rule.direction == NET_FW_RULE_DIR_IN &&
+          rule.profiles == NET_FW_PROFILE2_ALL && rule.direction == NET_FW_RULE_DIR_IN &&
           rule.action == NET_FW_ACTION_ALLOW && rule.enabled && rule.remote_ports == L"*");
-    const auto tailscale = read_rule(names.firewall_tailscale_rule);
-    if (tailscale.present)
-        check(tailscale.protocol == NET_FW_IP_PROTOCOL_TCP && tailscale.ports == L"45443,45444" &&
-              tailscale.direction == NET_FW_RULE_DIR_IN && tailscale.action == NET_FW_ACTION_ALLOW);
+    // Every profile and interface now: the Tailscale-only rule of older
+    // versions is never created (and is removed when found).
+    check(!read_rule(names.firewall_legacy_tailscale_rule).present);
 
     // The interactive administrator at the console may manage it.
     const auto listed = run(agent, L"--host-admin --test-instance list");
@@ -963,7 +957,7 @@ int elevated_checks(const std::filesystem::path& agent) {
     check(wait_gone(names.service, std::chrono::seconds{10}));
     check(!event_source_registered(names.event_source));
     check(!read_rule(names.firewall_rule).present);
-    check(!read_rule(names.firewall_tailscale_rule).present);
+    check(!read_rule(names.firewall_legacy_tailscale_rule).present);
     check(sas_policy() == sas_before);
     std::cout << "host_service_elevated=PASS rollback=5 install_idempotent=1 running_within_10s=1 "
                  "protected_program_folder=1 admin_list_empty=1 uninstall_idempotent=1 failed_upgrade_restarts=1\n";
