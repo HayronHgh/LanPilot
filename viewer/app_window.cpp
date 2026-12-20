@@ -2301,7 +2301,9 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
         return window_text(hosting) == text(Str::allow_remote) + separator + text(state);
     };
     const auto device = [&](const unsigned seed) {
-        const auto* found = fake.registry().find_by_tag(probe_tag(seed));
+        // Named, not a temporary: find_by_tag points into it.
+        const auto registry = fake.registry();
+        const auto* found = registry.find_by_tag(probe_tag(seed));
         return found ? std::optional<rwn::host::TrustedDevice>(*found) : std::nullopt;
     };
 
