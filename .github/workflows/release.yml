@@ -28,6 +28,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0  # to check the tag is on main
+      - name: Refuse a tag that is not on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "The tag is not on main; release only from main." }
       - name: Configure Release (tests off)
         run: cmake -S . -B build -DRWN_BUILD_TESTS=OFF -DRWN_VIEWER_PROCESS_PROBES=OFF
       # The tag reaches scripts only as an environment variable, never as

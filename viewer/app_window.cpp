@@ -98,6 +98,9 @@ constexpr UINT update_result_message = WM_APP + 62;
 constexpr UINT_PTR update_timer_id = 92;
 // A tick that finds a check in flight, or the next one nearly due, waits this long.
 constexpr auto update_retry = std::chrono::minutes(1);
+// A check that could not reach GitHub (no network yet at sign-in, a proxy,
+// a 403) is tried again this soon instead of a whole day later.
+constexpr auto update_failure_retry = std::chrono::hours(1);
 
 [[nodiscard]] std::wstring own_image() {
     std::wstring path(32768, L'\0');
@@ -468,6 +471,7 @@ struct UpdateJob {
     std::mutex mutex;
     HWND target{};
     std::optional<Version> latest;
+    bool fetched{};  // GitHub answered 200 within the caps
     bool finished{};
 };
 }  // namespace
@@ -507,6 +511,7 @@ struct AppWindow::State {
     UpdateFetch update_fetch;           // empty: never checks (a probe without one)
     std::optional<Version> update_current;
     std::optional<Version> update_latest;  // the newest release a check named
+    std::optional<std::chrono::system_clock::time_point> update_failed_at;  // the last check got no answer
     std::optional<Version> update_shown;   // the banner's version (unset: no banner)
     std::shared_ptr<UpdateJob> update_job;  // the check in flight
     std::optional<std::chrono::milliseconds> update_next;
@@ -549,13 +554,18 @@ struct AppWindow::State {
         try {
             std::thread([job, fetch = update_fetch] {
                 std::optional<Version> latest;
+                bool fetched = false;
                 try {
-                    if (const auto body = fetch()) latest = latest_release_version(*body);
+                    if (const auto body = fetch()) {
+                        fetched = true;
+                        latest = latest_release_version(*body);
+                    }
                 } catch (...) {
                     latest.reset();
                 }
                 const std::lock_guard lock(job->mutex);
                 job->latest = latest;
+                job->fetched = fetched;
                 job->finished = true;
                 if (job->target) PostMessageW(job->target, update_result_message, 0, 0);
             }).detach();
@@ -574,11 +584,17 @@ struct AppWindow::State {
     void finish_update_check() {
         if (!update_job) return;
         std::optional<Version> latest;
+        bool fetched = false;
         {
             const std::lock_guard lock(update_job->mutex);
             if (!update_job->finished) return;
             latest = update_job->latest;
+            fetched = update_job->fetched;
         }
+        if (fetched)
+            update_failed_at.reset();
+        else
+            update_failed_at = now();
         update_job.reset();
         if (!update_settings.enabled) return;  // turned off meanwhile: the answer is dropped
         if (latest) update_latest = latest;
@@ -604,7 +620,9 @@ struct AppWindow::State {
                 NotifyWinEvent(update_shown ? EVENT_OBJECT_SHOW : EVENT_OBJECT_HIDE, banner_text, OBJID_WINDOW,
                                CHILDID_SELF);
         }
-        if (worth && update_settings.notified != update_latest) {
+        // Recorded only once it can be shown: without a tray icon yet (no
+        // Explorer) the notice waits for a later check instead of being lost.
+        if (worth && update_settings.notified != update_latest && (options.probe || tray_added)) {
             update_settings.notified = update_latest;
             save_update_settings_now();
             notify_update(*update_latest);
@@ -1408,9 +1426,18 @@ void AppWindow::update_tick() {
         return;
     }
     const auto now = state.now();
-    if (update_check_due(state.update_settings.last_check, now)) state.start_update_check();
-    state.schedule_update(std::max<std::chrono::milliseconds>(update_check_wait(state.update_settings.last_check, now),
-                                                              update_retry));
+    const bool retry_due = state.update_failed_at && now - *state.update_failed_at >= update_failure_retry;
+    if (update_check_due(state.update_settings.last_check, now) || retry_due) {
+        state.update_failed_at.reset();
+        state.start_update_check();
+    }
+    auto wait = std::max<std::chrono::milliseconds>(update_check_wait(state.update_settings.last_check, now), update_retry);
+    if (state.update_failed_at) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            *state.update_failed_at + update_failure_retry - now);
+        wait = std::min(wait, std::max<std::chrono::milliseconds>(left, update_retry));
+    }
+    state.schedule_update(wait);
 }
 
 bool AppWindow::update_checks_enabled() const { return state_->update_settings.enabled; }
@@ -3442,6 +3469,31 @@ void probe_update(const Expect& expect) {
                "the last check time survives a restart");
     }
     fs::remove_all(root, ignored);
+
+    {   // No network at sign-in: tried again an hour later, not a day later.
+        fs::create_directories(root, ignored);
+        auto offline = std::make_shared<FakeReleases>();
+        offline->body = release_json(newer);
+        offline->none = true;
+        AppWindow app(options(offline, root.wstring()));
+        tick(app);
+        expect(offline->calls == 1 && !app.update_banner_version(), "a check without an answer shows nothing");
+        *at += 30min;
+        tick(app);
+        expect(offline->calls == 1, "no retry within the hour");
+        {
+            const std::lock_guard lock(offline->mutex);
+            offline->none = false;
+        }
+        *at += 31min;
+        tick(app);
+        expect(offline->calls == 2 && app.update_banner_version() == newer,
+               "an hour after a failed check it is tried again, and the banner shows");
+        *at += 2h;
+        tick(app);
+        expect(offline->calls == 2, "after an answer, the next check waits the full 24 h again");
+        fs::remove_all(root, ignored);
+    }
 
     // Review focus 1: odd answers (and none at all) show nothing.
     auto odd = std::make_shared<FakeReleases>();
