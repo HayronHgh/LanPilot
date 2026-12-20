@@ -8,7 +8,7 @@
 ## 產品安裝包
 
 先在目標平台完成 configure、build 與 CTest。Mac 使用 universal2；命令見
-[README](../README.md)。產品版本為 0.3.1；版本號不代表簽章或公開發布驗收已通過。
+[README](../README.md)。產品版本為 0.3.2；版本號不代表簽章或公開發布驗收已通過。
 
 ```sh
 # Windows：建置離線圖形安裝器
