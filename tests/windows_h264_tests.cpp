@@ -72,9 +72,19 @@ double psnr(const std::byte* expected, const std::byte* actual, const std::size_
 
 // Encodes `count` frames, decodes them with the Viewer's decoder and checks
 // every decoded picture against the encoder's own NV12 input.
-void round_trip(win::WindowsMediaFoundationH264Encoder& encoder, const VideoSettings& settings,
-                const std::uint32_t count, const std::uint32_t stride_padding) {
-    win::WindowsMediaFoundationH264Decoder decoder;
+struct RoundTripResult {
+    std::size_t bytes{};
+    double mean_y_psnr{};
+};
+
+bool idr_with_parameter_sets(const VideoFrame& frame);
+
+RoundTripResult round_trip(win::WindowsMediaFoundationH264Encoder& encoder, const VideoSettings& settings,
+                           const std::uint32_t count, const std::uint32_t stride_padding,
+                           const rwn::desktop::VideoCodec codec = rwn::desktop::VideoCodec::h264) {
+    win::WindowsMediaFoundationH264Decoder decoder(nullptr, codec);
+    RoundTripResult result;
+    double y_sum{};
     std::map<std::uint64_t, std::vector<std::byte>> expected;
     std::size_t decoded{};
     bool saw_key{};
@@ -89,6 +99,7 @@ void round_trip(win::WindowsMediaFoundationH264Encoder& encoder, const VideoSett
         const auto uv = psnr(found->second.data() + luma, picture.nv12.data() + luma, luma / 2U);
         std::cout << "  frame " << picture.frame_id << " Y PSNR " << y << " dB, UV PSNR " << uv << " dB\n";
         rwn::test::require(y > 32.0 && uv > 32.0, "decoded picture is close to the source");
+        y_sum += y;
         ++decoded;
     };
     for (std::uint32_t step = 0; step < count; ++step) {
@@ -97,13 +108,11 @@ void round_trip(win::WindowsMediaFoundationH264Encoder& encoder, const VideoSett
         const auto frame = encoder.encode(source, settings, step == 0);
         if (frame.encoded.empty()) continue;
         rwn::test::require(frame.width == settings.width && frame.height == settings.height, "access unit size");
-        rwn::test::require(frame.codec == rwn::desktop::VideoCodec::h264, "access unit codec");
+        rwn::test::require(frame.codec == codec, "access unit codec");
+        result.bytes += frame.encoded.size();
         if (!saw_key) {
             rwn::test::require(frame.keyframe, "the stream starts with an IDR");
-            rwn::test::require(win::h264_annex_b_has_nal(frame.encoded, 7) &&
-                                   win::h264_annex_b_has_nal(frame.encoded, 8) &&
-                                   win::h264_annex_b_has_nal(frame.encoded, 5),
-                               "the IDR carries SPS, PPS and an IDR slice");
+            rwn::test::require(idr_with_parameter_sets(frame), "the IDR carries its parameter sets and an IDR slice");
             saw_key = true;
         }
         if (auto picture = decoder.submit_nv12(frame)) check(*picture);
@@ -111,6 +120,8 @@ void round_trip(win::WindowsMediaFoundationH264Encoder& encoder, const VideoSett
     while (auto picture = decoder.poll_nv12()) check(*picture);
     rwn::test::require(saw_key, "the encoder produced output");
     rwn::test::require(decoded + 2U >= count, "nearly every frame decodes without delay");
+    result.mean_y_psnr = decoded == 0 ? 0.0 : y_sum / static_cast<double>(decoded);
+    return result;
 }
 
 void software_encoder_round_trips() {
@@ -239,6 +250,57 @@ bool hevc_idr_with_parameter_sets(const VideoFrame& frame) {
            (win::hevc_annex_b_has_nal(frame.encoded, 19) || win::hevc_annex_b_has_nal(frame.encoded, 20));
 }
 
+bool idr_with_parameter_sets(const VideoFrame& frame) {
+    if (frame.codec == rwn::desktop::VideoCodec::hevc) return hevc_idr_with_parameter_sets(frame);
+    return frame.keyframe && win::h264_annex_b_has_nal(frame.encoded, 7) &&
+           win::h264_annex_b_has_nal(frame.encoded, 8) && win::h264_annex_b_has_nal(frame.encoded, 5);
+}
+
+bool hevc_round_trip_possible() {
+    if (!win::windows_hardware_video_encoder_available(rwn::desktop::VideoCodec::hevc)) {
+        std::cout << "  [SKIP] no hardware H.265 encoder on this machine\n";
+        return false;
+    }
+    if (!win::windows_video_decoder_available(rwn::desktop::VideoCodec::hevc)) {
+        std::cout << "  [SKIP] no H.265 decoder (HEVC Video Extensions) on this machine\n";
+        return false;
+    }
+    return true;
+}
+
+// The Viewer's H.265 decoder takes what the host's H.265 encoder makes.
+void hevc_round_trips_through_the_viewer_decoder() {
+    if (!hevc_round_trip_possible()) return;
+    const VideoSettings settings{.width = 1280, .height = 720, .frames_per_second = 30,
+                                 .bitrate_kbps = 4000, .keyframe_interval = 600};
+    win::WindowsMediaFoundationH264Encoder encoder(
+        settings, {.allow_hardware = true, .allow_software = false, .codec = rwn::desktop::VideoCodec::hevc});
+    static_cast<void>(round_trip(encoder, settings, 12, 0, rwn::desktop::VideoCodec::hevc));
+    // A decoder refuses the other codec's access units.
+    win::WindowsMediaFoundationH264Decoder hevc_decoder(nullptr, rwn::desktop::VideoCodec::hevc);
+    const VideoFrame h264_unit{.frame_id = 1, .captured_at_us = 1, .width = 64, .height = 64,
+                               .codec = rwn::desktop::VideoCodec::h264, .keyframe = true,
+                               .encoded = std::vector<std::byte>(8, std::byte{1})};
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(hevc_decoder.submit_nv12(h264_unit)); }, "an H.264 unit at the H.265 decoder");
+}
+
+// Same frames, same bitrate, hardware H.264 against hardware H.265: printed
+// for the release note, not asserted (the ratio depends on the GPU).
+void h264_and_h265_sizes_compared() {
+    if (!hevc_round_trip_possible()) return;
+    const VideoSettings settings{.width = 1280, .height = 720, .frames_per_second = 30,
+                                 .bitrate_kbps = 2000, .keyframe_interval = 600};
+    win::WindowsMediaFoundationH264Encoder h264(settings, {.allow_hardware = true, .allow_software = true});
+    win::WindowsMediaFoundationH264Encoder h265(
+        settings, {.allow_hardware = true, .allow_software = false, .codec = rwn::desktop::VideoCodec::hevc});
+    const auto a = round_trip(h264, settings, 30, 0, rwn::desktop::VideoCodec::h264);
+    const auto b = round_trip(h265, settings, 30, 0, rwn::desktop::VideoCodec::hevc);
+    std::cout << "  30 frames at 2000 kbps: H.264 (" << h264.name() << ") " << a.bytes << " B, Y PSNR "
+              << a.mean_y_psnr << " dB; H.265 (" << h265.name() << ") " << b.bytes << " B, Y PSNR "
+              << b.mean_y_psnr << " dB\n";
+}
+
 // H.265 is hardware-only: every IDR (first and forced) carries VPS, SPS and
 // PPS, so a Viewer can start decoding at any IDR.
 void hardware_hevc_encoder_emits_parameter_sets() {
@@ -313,6 +375,8 @@ int main() {
         runner.run("padded capture rows round-trip", padded_capture_rows_round_trip);
         runner.run("keyframes on demand and a live bitrate change", keyframe_on_demand_and_bitrate_change);
         runner.run("hardware H.264 encoder round-trips when present", [] { static_cast<void>(hardware_encoder_round_trips()); });
+        runner.run("H.265 round-trips through the Viewer decoder", hevc_round_trips_through_the_viewer_decoder);
+        runner.run("H.264 and H.265 at the same bitrate", h264_and_h265_sizes_compared);
         namespace stream = windows_hybrid_stream_tests;
         runner.run("host: motion, then quiet, ends bit-exact", stream::motion_then_quiet_ends_bit_exact);
         runner.run("host: a snapshot gives way to new changes", stream::snapshot_gives_way_to_new_changes);

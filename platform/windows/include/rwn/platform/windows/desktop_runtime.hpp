@@ -281,6 +281,10 @@ class WindowsMediaFoundationH264Decoder final
 public:
     WindowsMediaFoundationH264Decoder();
     explicit WindowsMediaFoundationH264Decoder(ID3D11Device* device);
+    // hevc uses the H.265 decoder Media Foundation lists (the HEVC Video
+    // Extensions); throws std::runtime_error when there is none. A frame of
+    // the other codec is refused with std::invalid_argument.
+    WindowsMediaFoundationH264Decoder(ID3D11Device* device, desktop::VideoCodec codec);
     ~WindowsMediaFoundationH264Decoder() override;
     WindowsMediaFoundationH264Decoder(
         const WindowsMediaFoundationH264Decoder&) = delete;
@@ -349,5 +353,7 @@ struct WindowsH264Capabilities {
 };
 
 [[nodiscard]] WindowsH264Capabilities probe_h264_capabilities();
+// Whether Media Foundation lists a decoder for `codec` (NV12 out).
+[[nodiscard]] bool windows_video_decoder_available(desktop::VideoCodec codec) noexcept;
 
 }  // namespace rwn::platform::windows

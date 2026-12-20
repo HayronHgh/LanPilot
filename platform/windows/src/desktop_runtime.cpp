@@ -592,7 +592,7 @@ WindowsDesktopCaptureBackend::separate_pointer() const noexcept {
 
 class WindowsMediaFoundationH264Decoder::Impl {
 public:
-    explicit Impl(ID3D11Device* device) {
+    Impl(ID3D11Device* device, const desktop::VideoCodec codec) : codec_(codec) {
         const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (com == RPC_E_CHANGED_MODE) {
             throw std::runtime_error(
@@ -624,7 +624,7 @@ public:
 
     std::optional<WindowsNv12Frame> submit(
         const desktop::VideoFrame& frame) {
-        if (frame.codec != desktop::VideoCodec::h264 ||
+        if (frame.codec != codec_ ||
             frame.frame_id == 0 || frame.captured_at_us == 0 ||
             frame.width == 0 || frame.height == 0 ||
             frame.width > desktop::maximum_video_width ||
@@ -742,12 +742,48 @@ public:
     }
 
 private:
-    void create_transform() {
+    // The first synchronous H.265 decoder Media Foundation lists (Microsoft's
+    // HEVC Video Extensions); like the H.264 decoder, it uses the GPU through
+    // the Direct3D manager when it has one.
+    void create_listed_hevc_decoder() {
+        MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_HEVC};
+        MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_NV12};
+        IMFActivate** activations{};
+        UINT32 count{};
         require_hresult(
-            CoCreateInstance(
-                CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER,
-                IID_PPV_ARGS(&decoder_)),
-            "create Windows H.264 decoder");
+            MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                      MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                      &input, &output, &activations, &count),
+            "list H.265 decoders");
+        std::string errors;
+        for (UINT32 index = 0; index < count; ++index) {
+            ComPtr<IMFActivate> activation;
+            activation.Attach(activations[index]);
+            if (decoder_ != nullptr) continue;
+            const auto activated = activation->ActivateObject(IID_PPV_ARGS(&decoder_));
+            if (SUCCEEDED(activated)) {
+                activation_ = activation;
+            } else {
+                decoder_.Reset();
+                errors += " " + std::to_string(static_cast<unsigned long>(activated));
+            }
+        }
+        CoTaskMemFree(activations);
+        if (decoder_ == nullptr)
+            throw std::runtime_error(count == 0 ? "no H.265 decoder is installed (HEVC Video Extensions)"
+                                                : "no H.265 decoder could be started:" + errors);
+    }
+
+    void create_transform() {
+        if (codec_ == desktop::VideoCodec::hevc) {
+            create_listed_hevc_decoder();
+        } else {
+            require_hresult(
+                CoCreateInstance(
+                    CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER,
+                    IID_PPV_ARGS(&decoder_)),
+                "create Windows H.264 decoder");
+        }
         if (dxgi_manager_ != nullptr) {
             require_hresult(
                 decoder_->ProcessMessage(
@@ -756,22 +792,27 @@ private:
                 "set Media Foundation Direct3D manager");
         }
         ComPtr<ICodecAPI> codec_api;
-        require_hresult(
-            decoder_->QueryInterface(
-                IID_ICodecAPI,
-                reinterpret_cast<void**>(codec_api.GetAddressOf())),
-            "query Windows H.264 codec API");
-        VARIANT low_latency{};
-        low_latency.vt = VT_UI4;
-        low_latency.ulVal = 1;
-        require_hresult(
-            codec_api->SetValue(&CODECAPI_AVLowLatencyMode, &low_latency),
-            "enable Windows H.264 low latency");
+        const auto queried = decoder_->QueryInterface(
+            IID_ICodecAPI, reinterpret_cast<void**>(codec_api.GetAddressOf()));
+        // The H.265 decoder (HEVC Video Extensions) has no ICodecAPI: its
+        // low-latency switch is the MF_LOW_LATENCY attribute alone.
+        if (codec_ == desktop::VideoCodec::h264 || SUCCEEDED(queried)) {
+            require_hresult(queried, "query Windows video codec API");
+            VARIANT low_latency{};
+            low_latency.vt = VT_UI4;
+            low_latency.ulVal = 1;
+            require_hresult(
+                codec_api->SetValue(&CODECAPI_AVLowLatencyMode, &low_latency),
+                "enable Windows video decoder low latency");
+        }
         ComPtr<IMFAttributes> attributes;
-        if (SUCCEEDED(decoder_->GetAttributes(&attributes))) {
+        const bool has_attributes = SUCCEEDED(decoder_->GetAttributes(&attributes));
+        if (has_attributes) {
             require_hresult(
                 attributes->SetUINT32(MF_LOW_LATENCY, TRUE),
-                "set Windows H.264 low-latency attribute");
+                "set Windows video decoder low-latency attribute");
+        } else if (codec_ == desktop::VideoCodec::hevc) {
+            throw std::runtime_error("the H.265 decoder cannot be set to low latency");
         }
         low_latency_enabled_ = true;
     }
@@ -790,8 +831,9 @@ private:
             input_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video),
             "set H.264 major type");
         require_hresult(
-            input_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264),
-            "set H.264 subtype");
+            input_type->SetGUID(MF_MT_SUBTYPE, codec_ == desktop::VideoCodec::hevc
+                                                   ? MFVideoFormat_HEVC : MFVideoFormat_H264),
+            "set video subtype");
         require_hresult(
             MFSetAttributeSize(input_type.Get(), MF_MT_FRAME_SIZE, width, height),
             "set H.264 frame size");
@@ -1031,6 +1073,10 @@ private:
                 decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0));
             decoder_.Reset();
         }
+        if (activation_ != nullptr) {
+            static_cast<void>(activation_->ShutdownObject());
+            activation_.Reset();
+        }
         if (media_foundation_started_) {
             MFShutdown();
             media_foundation_started_ = false;
@@ -1041,7 +1087,10 @@ private:
         }
     }
 
+    desktop::VideoCodec codec_;
     ComPtr<IMFTransform> decoder_;
+    // The listed (H.265) decoder came from an activation object, shut down last.
+    ComPtr<IMFActivate> activation_;
     ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
     UINT dxgi_reset_token_{};
     std::uint32_t width_{};
@@ -1061,7 +1110,10 @@ WindowsMediaFoundationH264Decoder::WindowsMediaFoundationH264Decoder()
     : WindowsMediaFoundationH264Decoder(nullptr) {}
 WindowsMediaFoundationH264Decoder::WindowsMediaFoundationH264Decoder(
     ID3D11Device* device)
-    : impl_(std::make_unique<Impl>(device)) {}
+    : WindowsMediaFoundationH264Decoder(device, desktop::VideoCodec::h264) {}
+WindowsMediaFoundationH264Decoder::WindowsMediaFoundationH264Decoder(
+    ID3D11Device* device, const desktop::VideoCodec codec)
+    : impl_(std::make_unique<Impl>(device, codec)) {}
 WindowsMediaFoundationH264Decoder::~WindowsMediaFoundationH264Decoder() = default;
 desktop::RawFrame WindowsMediaFoundationH264Decoder::decode(
     const desktop::VideoFrame& frame) {
@@ -1347,4 +1399,24 @@ WindowsH264Capabilities probe_h264_capabilities() {
     return result;
 }
 
+
+bool windows_video_decoder_available(const desktop::VideoCodec codec) noexcept {
+    if (codec == desktop::VideoCodec::h264) return true;  // part of Windows
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninitialize = SUCCEEDED(com);
+    MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_HEVC};
+    MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_NV12};
+    IMFActivate** activations{};
+    UINT32 count{};
+    const bool listed =
+        SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                            &input, &output, &activations, &count));
+    if (listed) {
+        for (UINT32 index = 0; index < count; ++index) activations[index]->Release();
+        CoTaskMemFree(activations);
+    }
+    if (uninitialize) CoUninitialize();
+    return listed && count > 0;
+}
 }  // namespace rwn::platform::windows
