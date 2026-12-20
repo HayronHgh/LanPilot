@@ -38,6 +38,11 @@ struct HostState {
     // 分享系統聲音: trusted-devices.json "audio" (a device's allow_audio
     // applies only while it is on).
     bool audio{};
+    // Final fix wave M6: false when an older service does not know the
+    // `audio` or `code` command ("error: unknown command"): the tab hides
+    // that control and asks to update the service instead.
+    bool audio_supported{true};
+    bool code_supported{true};
     // "XXXX-XXXX" (the first 8 hex digits of the host device id, upper
     // case), or empty when the service did not give it.
     std::string device_code;

@@ -456,6 +456,7 @@ struct HostTab::State {
     };
     std::vector<DeviceControls> devices;
     HWND audio{};
+    HWND audio_update{};  // M6: 請更新主機服務 in place of the switch
     HWND heading{}, panel_text{}, label{}, edit{}, save{}, close{}, remove{}, cancel{}, confirm{};
     HWND pending_focus{};
 
@@ -543,7 +544,8 @@ struct HostTab::State {
         const auto v = view();
         return {.retry = v == View::missing || v == View::stopped || v == View::unreadable,
                 .notice = !notice.empty(),
-                .code = running() && !state->device_code.empty(),
+                // M6: an older service without `code` says 請更新主機服務 there.
+                .code = running() && (!state->device_code.empty() || !state->code_supported),
                 .addresses = address_lines().size(),
                 .devices = running() ? state->devices.size() : 0,
                 .audio = running()};
@@ -561,6 +563,7 @@ struct HostTab::State {
         set_text(name, std::wstring(ui::text(Str::info_name)) + L" " + computer_name);
         std::wstring code_value;
         if (running()) code_value.assign(state->device_code.begin(), state->device_code.end());
+        if (running() && !state->code_supported) code_value = ui::text(Str::host_update_service);
         set_text(code, std::wstring(ui::text(Str::info_code)) + L" " + code_value);
         const auto lines = address_lines();
         for (std::size_t i = 0; i < address.size(); ++i) {
@@ -582,6 +585,7 @@ struct HostTab::State {
             EnableWindow(controls.toggle[2], state->audio);
         }
         set_text(audio, switch_name(Str::share_system_audio, L"", running() && state->audio));
+        set_text(audio_update, std::wstring(ui::text(Str::host_update_service)));
         const auto* panel_for = panel == Panel::closed ? nullptr : device(panel_device);
         set_text(heading, panel_for ? device_name(*panel_for) : std::wstring());
         set_text(panel_text, panel_message);
@@ -797,6 +801,7 @@ HostTab::HostTab(Options options) : state_(std::make_unique<State>()) {
     for (std::size_t i = 0; i < s.address.size(); ++i)
         s.address[i] = s.text_control(address_first_id + static_cast<int>(i));
     s.audio = s.button(audio_id);
+    s.audio_update = s.text_control(audio_update_id);
     s.heading = s.text_control(panel_heading_id);
     s.panel_text = s.text_control(panel_message_id);
     const auto instance = GetModuleHandleW(nullptr);
@@ -891,7 +896,11 @@ int HostTab::layout(const Scale scale, const int width, const int scroll, const 
         for (std::size_t k = 0; k < 3; ++k)
             place(s.devices[i].toggle[k], row ? l.devices[i].toggle[k] : nowhere, main && row, room);
     }
-    place(s.audio, shape.audio ? l.audio_toggle : nowhere, main && shape.audio, room);
+    // M6: an older service without `audio`: no switch, 請更新主機服務 instead.
+    const bool audio_switch = shape.audio && s.state && s.state->audio_supported;
+    const bool audio_update = shape.audio && !audio_switch;
+    place(s.audio, audio_switch ? l.audio_toggle : nowhere, main && audio_switch, room);
+    place(s.audio_update, audio_update ? l.audio_detail : nowhere, main && audio_update, 0);
     const auto& p = s.panel_layout;
     const bool editing = visible && s.panel == Panel::edit;
     const bool confirming = visible && s.panel == Panel::confirm;
@@ -958,8 +967,9 @@ void HostTab::paint(const HDC dc, const Scale scale, const ui::Theme& theme, con
     if (shape.audio) {
         ui::draw_card(dc, at(l.audio_card), theme, scale);
         ui::draw_text(dc, at(l.audio_title), ui::text(Str::share_system_audio), name_font, theme.text);
-        draw_wrapped(dc, at(l.audio_detail), ui::text(s.state->audio ? Str::audio_on_detail : Str::audio_off_detail),
-                     ui::font(scale, ui::FontRole::small), theme.muted);
+        if (s.state->audio_supported)  // M6: else the 請更新主機服務 text control
+            draw_wrapped(dc, at(l.audio_detail), ui::text(s.state->audio ? Str::audio_on_detail : Str::audio_off_detail),
+                         ui::font(scale, ui::FontRole::small), theme.muted);
     }
 }
 
@@ -971,12 +981,14 @@ bool HostTab::draw_item(const DRAWITEMSTRUCT& item, const Scale scale, const ui:
         const bool address_line =
             id >= address_first_id && id < address_first_id + static_cast<int>(maximum_shown_addresses);
         const bool ours = id == message_id || id == notice_id || id == name_id || id == code_id || address_line ||
-                          id == panel_heading_id || id == panel_message_id;
+                          id == panel_heading_id || id == panel_message_id || id == audio_update_id;
         if (!ours) return false;
         fill(item.hDC, item.rcItem, theme.surface);
         const auto shown_text = window_text(item.hwndItem);
         const int width = item.rcItem.right - item.rcItem.left;
-        if (id == panel_heading_id) {
+        if (id == audio_update_id) {
+            draw_wrapped(item.hDC, item.rcItem, shown_text, ui::font(scale, ui::FontRole::small), theme.text);
+        } else if (id == panel_heading_id) {
             const auto font = ui::font(scale, 16, FW_SEMIBOLD);
             ui::draw_text(item.hDC, item.rcItem, ellipsize(item.hDC, font, shown_text, width), font, theme.text);
         } else if (id == message_id) {
@@ -1152,6 +1164,7 @@ void HostTab::retry() {
 
 void HostTab::toggle_audio() {
     auto& s = *state_;
+    if (s.state && !s.state->audio_supported) return;  // M6
     if (!s.running()) return;
     const bool next = !s.state->audio;
     s.change([next](HostAdminClient& client) { return client.audio(next); });
@@ -1233,6 +1246,7 @@ HWND HostTab::control(const int id) const {
     case name_id: return s.name;
     case code_id: return s.code;
     case audio_id: return s.audio;
+    case audio_update_id: return s.audio_update;
     case panel_heading_id: return s.heading;
     case panel_message_id: return s.panel_text;
     case panel_label_id: return s.label;
@@ -1264,7 +1278,8 @@ std::vector<HWND> HostTab::controls() const {
         out.insert(out.end(), controls.toggle.begin(), controls.toggle.end());
     }
     for (const auto handle :
-         {s.audio, s.heading, s.panel_text, s.label, s.edit, s.save, s.close, s.remove, s.cancel, s.confirm})
+         {s.audio, s.audio_update, s.heading, s.panel_text, s.label, s.edit, s.save, s.close, s.remove, s.cancel,
+          s.confirm})
         out.push_back(handle);
     return out;
 }

@@ -161,7 +161,9 @@ public:
                          name_id = 1004, code_id = 1005, address_first_id = 1006 /* ..1009 */,
                          audio_id = 1010, panel_heading_id = 1011, panel_message_id = 1012,
                          panel_label_id = 1013, edit_id = 1014, save_id = 1015, close_id = 1016,
-                         remove_id = 1017, cancel_id = 1018, confirm_id = 1019;
+                         remove_id = 1017, cancel_id = 1018, confirm_id = 1019,
+                         // Final fix wave M6: 請更新主機服務 in the 分享系統聲音 card.
+                         audio_update_id = 1020;
     // A device's controls: device_first_id + 4 * index + (0 ⋯, 1..3 the switches).
     static constexpr int device_first_id = 1100;
     // The worker's answers are waiting (posted to the viewport).

@@ -164,6 +164,8 @@ enum class Str : std::uint16_t {
     uninstall_title,
     uninstall_app_running,
     uninstall_failed,
+    // Final fix wave M6: an older host service without `audio` or `code`.
+    host_update_service,
     count_
 };
 
@@ -382,6 +384,7 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
      L"LanPilot 仍在執行，所以沒有解除安裝。請在通知區域的 LanPilot 圖示上選「結束 LanPilot」，然後再解除安裝一次。",
      L"LanPilot is still running, so it was not uninstalled. Choose Quit LanPilot from its icon in the notification area, then uninstall again."},
     {Str::uninstall_failed, L"LanPilot 沒有解除安裝。原因：", L"LanPilot was not uninstalled. Reason:"},
+    {Str::host_update_service, L"請更新主機服務", L"Update the host service"},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

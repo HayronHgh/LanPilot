@@ -1796,7 +1796,8 @@ struct FakeHost {
     std::filesystem::path root;
     std::unique_ptr<rwn::host::HostServiceCore> core;
     std::atomic<ServiceStatus> status{ServiceStatus::missing};
-    std::atomic_bool reachable{true}, refuse_changes{false}, oversize{false}, hold_install{false}, not_console{false};
+    std::atomic_bool reachable{true}, refuse_changes{false}, oversize{false}, hold_install{false}, not_console{false},
+        old_service{false};  // final fix wave M6: no `audio` or `code` command
     std::atomic_int installs{0};
     std::atomic<InstallResult> install_result{InstallResult::declined};
     std::mutex mutex;
@@ -1847,6 +1848,8 @@ HostAdminTransport fake_host_transport(const std::shared_ptr<FakeHost>& fake) {
             if (!fake->reachable) throw std::runtime_error("the LanPilot host service is not running");
             if (fake->oversize && command == "list") throw std::length_error("message over the cap");
             if (fake->not_console) return std::string(rwn::host::management_console_refusal);
+            if (fake->old_service && (command == "audio" || command == "code" || command.starts_with("audio ")))
+                return "error: unknown command";
             const bool change = command.starts_with("set ") || command.starts_with("rename ") ||
                                 command.starts_with("remove ") || command.find(' ') != std::string_view::npos;
             if (fake->refuse_changes && change) return "error: the trusted devices could not be read or written";
@@ -2143,6 +2146,27 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
     const auto code = window_text(tab.control(HostTab::code_id));
     expect(shows(tab.control(HostTab::code_id)) && code == text(Str::info_code) + L" 7F3A-91C2",
            "the device code is XXXX-XXXX");
+    // Final fix wave M6: an older service without `audio` or `code` is not
+    // unreadable: those two say 請更新主機服務, everything else stays.
+    expect(!shows(tab.control(HostTab::audio_update_id)), "a current service: no 請更新主機服務");
+    fake.old_service = true;
+    tab.refresh();
+    expect(settle() && tab.view() == View::on && tab.device_count() == 2, "an older service is still readable");
+    expect(!shows(audio) && shows(tab.control(HostTab::audio_update_id)) &&
+               window_text(tab.control(HostTab::audio_update_id)) == text(Str::host_update_service),
+           "no 分享系統聲音 switch: 請更新主機服務 in its card");
+    expect(shows(tab.control(HostTab::code_id)) &&
+               window_text(tab.control(HostTab::code_id)) ==
+                   text(Str::info_code) + L" " + text(Str::host_update_service),
+           "no device code: 請更新主機服務 in its place");
+    expect(rwn::ui::text(Str::host_update_service, Language::zh_tw) == L"請更新主機服務" &&
+               rwn::ui::text(Str::host_update_service, Language::en) == L"Update the host service",
+           "the agreed words in zh-TW and en");
+    expect(host_tab_draws(app), "an older service: the tab draws");
+    fake.old_service = false;
+    tab.refresh();
+    expect(settle() && shows(audio) && !shows(tab.control(HostTab::audio_update_id)),
+           "an updated service: the switch is back");
     std::vector<std::wstring> shown;
     for (const HWND control : tab.controls()) shown.push_back(window_text(control));
     shown.push_back(tab.status_message());

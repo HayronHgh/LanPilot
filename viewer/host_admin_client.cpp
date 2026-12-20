@@ -123,14 +123,20 @@ std::optional<HostState> HostAdminClient::list() {
     const auto devices = audio && !refused(audio) ? send("list") : std::nullopt;
     const auto code = devices && !refused(devices) ? send("code") : std::nullopt;
     if (state.refused || !audio || !devices || !code || refused(code)) return state;
+    // Final fix wave M6: an older service answers exactly this for a command
+    // it does not know (HostServiceCore::manage); only `audio` and `code` may
+    // be missing, and then only that control is unsupported.
+    constexpr std::string_view unknown_command = "error: unknown command";
     const auto hosting_flag = parse_host_flag(*hosting);
-    const auto audio_flag = parse_host_flag(*audio);
+    state.audio_supported = *audio != unknown_command;
+    const auto audio_flag = state.audio_supported ? parse_host_flag(*audio) : std::optional<bool>(false);
     auto parsed = parse_host_device_list(*devices);
     if (!hosting_flag || !audio_flag || !parsed) return std::nullopt;
     state.service_running = true;
     state.hosting = *hosting_flag;
     state.audio = *audio_flag;
     state.devices = std::move(*parsed);
+    state.code_supported = *code != unknown_command;
     // A service that cannot give its code still lists its devices.
     if (const auto shown = parse_device_code(*code)) state.device_code = *shown;
     return state;

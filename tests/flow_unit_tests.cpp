@@ -2711,6 +2711,28 @@ void host_admin_client_parses_list_and_rejects_oversize() {
         };
         RWN_CHECK(!client.list().has_value());
     }
+    // Final fix wave M6: an older service that does not know `audio` or
+    // `code` ("error: unknown command") is still readable: that one control
+    // is marked unsupported (the tab asks to update the service), nothing
+    // else changes. Any other error for them is still unreadable.
+    for (const std::string missing : {"audio", "code"}) {
+        override_reply = [&](const std::string_view command) -> std::optional<std::string> {
+            if (command == missing) return std::string("error: unknown command");
+            return std::nullopt;
+        };
+        state = client.list();
+        RWN_CHECK(state && state->service_running && state->devices.size() == 1U);
+        RWN_CHECK(state && state->audio_supported == (missing != "audio") && state->code_supported == (missing != "code"));
+        RWN_CHECK(state && (missing != "audio" || !state->audio) && (missing != "code" || state->device_code.empty()));
+    }
+    override_reply = [&](const std::string_view command) -> std::optional<std::string> {
+        if (command == "audio") return std::string("error: unknown");
+        return std::nullopt;
+    };
+    RWN_CHECK(!client.list().has_value());
+    override_reply = {};
+    state = client.list();
+    RWN_CHECK(state && state->audio_supported && state->code_supported);
     RWN_CHECK(rwn::app::parse_host_device_list("[]") && rwn::app::parse_host_device_list("[]")->empty());
     for (const auto* bad : {"", "2", "1 ", " 1", "true", "ok", "error: x"})
         RWN_CHECK(!rwn::app::parse_host_flag(bad));
