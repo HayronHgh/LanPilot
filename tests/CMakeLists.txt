@@ -106,10 +106,11 @@ if(WIN32)
   # headless unit tests here; the Viewer itself is Windows-only.
   # The connect tab's model (viewer/device_list_model.cpp) is tested with it.
   # The 這台電腦 tab's management client (viewer/host_admin_client.cpp) too,
-  # and the connect tab's reachability probe (viewer/host_reachability.cpp).
+  # the connect tab's reachability probe (viewer/host_reachability.cpp) and
+  # its cache of this computer's addresses (viewer/local_addresses.cpp).
   target_sources(rwn_flow_unit_tests PRIVATE ../viewer/host_directory.cpp ../viewer/device_list_model.cpp
-    ../viewer/host_admin_client.cpp ../viewer/host_reachability.cpp)
-  target_link_libraries(rwn_flow_unit_tests PRIVATE rwn::platform_windows ncrypt ws2_32)
+    ../viewer/host_admin_client.cpp ../viewer/host_reachability.cpp ../viewer/local_addresses.cpp)
+  target_link_libraries(rwn_flow_unit_tests PRIVATE rwn::platform_windows iphlpapi ncrypt ws2_32)
   target_compile_definitions(rwn_flow_unit_tests PRIVATE RWN_TEST_WINDOWS_PLATFORM=1)
   # Machine-scope CNG keys and the SYSTEM/Administrators DACL need an
   # administrator; an unelevated run exits 77 and is reported as skipped.

@@ -83,6 +83,7 @@
 #include "../viewer/device_list_model.hpp"
 #include "../viewer/host_admin_client.hpp"
 #include "../viewer/host_reachability.hpp"
+#include "../viewer/local_addresses.hpp"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -2824,6 +2825,57 @@ void reachability_monitor_rate_limits_and_stops_promptly() {
         RWN_CHECK(monitor.reachable().empty());  // still running: not known yet
     }
     RWN_CHECK(std::chrono::steady_clock::now() - begin < 3s);
+}
+
+// ---- Review: this computer's addresses are cached, not read every 2 s ----
+// Only Preferred addresses count (a tentative or duplicate address is not
+// this computer's yet). The connect tab reads them through a cache that
+// asks the adapter table again after 30 s or once an address changed.
+
+void local_address_cache_refreshes_on_age_and_change() {
+    using rwn::app::LocalAddressCache;
+    using rwn::app::UnicastEntry;
+    const std::vector<UnicastEntry> table{{{192, 168, 0, 30}, true},
+                                          {{26, 12, 34, 56}, true},
+                                          {{169, 254, 9, 9}, false},  // tentative or duplicate
+                                          {{192, 168, 0, 30}, true}};
+    RWN_CHECK((rwn::app::preferred_ipv4_text(table) == std::set<std::string>{"192.168.0.30", "26.12.34.56"}));
+
+    unsigned reads = 0;
+    bool failing = false;
+    LocalAddressCache cache([&] {
+        ++reads;
+        if (failing) throw std::runtime_error("table unavailable");
+        return std::set<std::string>{"10.0.0." + std::to_string(reads)};
+    });
+    const auto start = LocalAddressCache::Clock::time_point{} + std::chrono::hours{1};
+    RWN_CHECK((cache.get(start) == std::set<std::string>{"10.0.0.1"}) && reads == 1);
+    // Every 2 s refresh within 30 s reuses the answer.
+    for (int second = 2; second < 30; second += 2)
+        RWN_CHECK((cache.get(start + std::chrono::seconds{second}) == std::set<std::string>{"10.0.0.1"}));
+    RWN_CHECK(reads == 1);
+    // At 30 s it is read again.
+    RWN_CHECK((cache.get(start + LocalAddressCache::refresh) == std::set<std::string>{"10.0.0.2"}) && reads == 2);
+    // An address change (NotifyUnicastIpAddressChange) reads it at once.
+    cache.invalidate();
+    RWN_CHECK((cache.get(start + std::chrono::seconds{31}) == std::set<std::string>{"10.0.0.3"}) && reads == 3);
+    RWN_CHECK((cache.get(start + std::chrono::seconds{32}) == std::set<std::string>{"10.0.0.3"}) && reads == 3);
+    // A failed read throws and is retried on the next call, not cached.
+    cache.invalidate();
+    failing = true;
+    bool threw = false;
+    try {
+        (void)cache.get(start + std::chrono::seconds{33});
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    RWN_CHECK(threw && reads == 4);
+    failing = false;
+    RWN_CHECK((cache.get(start + std::chrono::seconds{34}) == std::set<std::string>{"10.0.0.5"}) && reads == 5);
+    // The process-wide cache answers what the table says (loopback is always
+    // a Preferred address of this computer).
+    RWN_CHECK(rwn::app::this_computer_ipv4().contains("127.0.0.1"));
+    RWN_CHECK(rwn::app::cached_this_computer_ipv4() == rwn::app::this_computer_ipv4());
 }
 
 // The real probe: a plain TCP connect on loopback, closed at once.
@@ -8256,6 +8308,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("reachability monitor rate limits and stops promptly",
                reachability_monitor_rate_limits_and_stops_promptly);
     runner.run("TCP reachability probe connects and closes", tcp_reachability_probe_connects_and_closes);
+    runner.run("local address cache refreshes on age and change", local_address_cache_refreshes_on_age_and_change);
     runner.run("merge device lists excludes this computer", merge_device_lists_excludes_this_computer);
     runner.run("pairing address refuses outside the admissible ranges",
                pairing_address_refuses_outside_admissible_ranges);

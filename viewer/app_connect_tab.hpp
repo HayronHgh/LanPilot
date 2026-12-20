@@ -133,7 +133,7 @@ public:
         std::function<bool()> visible;
         // This computer (its addresses and, when the 這台電腦 tab knows it, its
         // device code), so its own host service is never listed or offered.
-        // Default: this_computer_ipv4() only (nothing in a probe).
+        // Default: cached_this_computer_ipv4() only (nothing in a probe).
         std::function<LocalIdentity()> local_identity;
         std::function<void()> changed;  // content changed: re-layout, redraw
     };

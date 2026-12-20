@@ -48,7 +48,7 @@ inline constexpr std::string_view mac_device_key = "mac";
 // a target. Both parts are read-only facts the app already has.
 struct LocalIdentity {
     // Every IPv4 address of this computer's adapters, VPN adapters included
-    // (this_computer_ipv4()), dotted.
+    // (cached_this_computer_ipv4()), dotted.
     std::set<std::string> ipv4;
     // The first 8 lowercase hex digits of this computer's host device id (the
     // DNS-SD TXT id), from the 這台電腦 tab's management client; "" unknown.

@@ -691,7 +691,7 @@ ConnectTab::ConnectTab(Options options) : state_(std::make_unique<State>()) {
         s.options.local_identity = [] {
             LocalIdentity self;
             try {
-                self.ipv4 = this_computer_ipv4();
+                self.ipv4 = cached_this_computer_ipv4();
             } catch (const std::exception&) {
                 // Unknown: discovery's own entry may show; nothing else changes.
             }

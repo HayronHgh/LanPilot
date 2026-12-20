@@ -966,7 +966,7 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
                     LocalIdentity self;
                     if (state.options.probe) return self;
                     try {
-                        self.ipv4 = this_computer_ipv4();
+                        self.ipv4 = cached_this_computer_ipv4();
                     } catch (const std::exception&) {
                     }
                     if (state.host && state.host->state())
