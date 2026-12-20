@@ -129,6 +129,21 @@ void validate_nv12_source(const desktop::RawFrame& frame) {
         throw std::invalid_argument("BGRA frame cannot be converted to NV12");
 }
 
+// Annex B checks per codec: an IDR slice, and the first parameter set an IDR
+// must carry (H.264 SPS; H.265 VPS, which comes before SPS and PPS).
+bool annex_b_has_idr(const std::span<const std::byte> bytes, const desktop::VideoCodec codec) noexcept {
+    if (codec == desktop::VideoCodec::hevc) return hevc_annex_b_has_nal(bytes, 19) || hevc_annex_b_has_nal(bytes, 20);
+    return h264_annex_b_has_nal(bytes, 5);
+}
+
+bool annex_b_has_parameter_sets(const std::span<const std::byte> bytes, const desktop::VideoCodec codec) noexcept {
+    return codec == desktop::VideoCodec::hevc ? hevc_annex_b_has_nal(bytes, 32) : h264_annex_b_has_nal(bytes, 7);
+}
+
+const GUID& video_subtype(const desktop::VideoCodec codec) noexcept {
+    return codec == desktop::VideoCodec::hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+}
+
 // One encoded picture: what a single ProcessOutput gave.
 struct AccessUnit {
     std::vector<std::byte> bytes;
@@ -140,9 +155,10 @@ struct AccessUnit {
 class ConfiguredEncoder {
 public:
     ConfiguredEncoder(ComPtr<IMFTransform> transform, std::string name, const WindowsH264EncoderKind kind,
-                      const desktop::VideoSettings& settings, ComPtr<IMFActivate> activation = {})
+                      const desktop::VideoSettings& settings, const desktop::VideoCodec codec,
+                      ComPtr<IMFActivate> activation = {})
         : transform_(std::move(transform)), activation_(std::move(activation)), name_(std::move(name)), kind_(kind),
-          settings_(settings) {
+          video_codec_(codec), settings_(settings) {
         try {
             configure();
         } catch (...) {
@@ -203,10 +219,10 @@ public:
         if (ready_.empty()) return std::nullopt;
         auto unit = std::move(ready_.front());
         ready_.pop_front();
-        if (!unit.keyframe) unit.keyframe = h264_annex_b_has_nal(unit.bytes, 5);
+        if (!unit.keyframe) unit.keyframe = annex_b_has_idr(unit.bytes, video_codec_);
         if (unit.keyframe) {
             frames_since_keyframe_ = 0;
-            if (!h264_annex_b_has_nal(unit.bytes, 7)) prepend_sequence_header(unit.bytes);
+            if (!annex_b_has_parameter_sets(unit.bytes, video_codec_)) prepend_sequence_header(unit.bytes);
         } else {
             ++frames_since_keyframe_;
         }
@@ -312,7 +328,8 @@ private:
                                           settings_.bitrate_kbps * 1000U * 2U / settings_.frames_per_second));
         static_cast<void>(set_codec_value(api, CODECAPI_AVEncMPVDefaultBPictureCount, 0));
         static_cast<void>(set_codec_value(api, CODECAPI_AVEncMPVGOPSize, settings_.keyframe_interval));
-        static_cast<void>(set_codec_bool(api, CODECAPI_AVEncH264CABACEnable, true));
+        if (video_codec_ == desktop::VideoCodec::h264)
+            static_cast<void>(set_codec_bool(api, CODECAPI_AVEncH264CABACEnable, true));
         static_cast<void>(set_codec_value(api, CODECAPI_AVEncCommonQualityVsSpeed, 50));
     }
 
@@ -320,7 +337,7 @@ private:
         ComPtr<IMFMediaType> type;
         require_hresult(MFCreateMediaType(&type), "create H.264 output type");
         require_hresult(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video), "set H.264 major type");
-        require_hresult(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264), "set H.264 subtype");
+        require_hresult(type->SetGUID(MF_MT_SUBTYPE, video_subtype(video_codec_)), "set video subtype");
         require_hresult(type->SetUINT32(MF_MT_AVG_BITRATE, settings_.bitrate_kbps * 1000U), "set H.264 bitrate");
         require_hresult(MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, settings_.width, settings_.height),
                         "set H.264 frame size");
@@ -329,7 +346,11 @@ private:
         require_hresult(MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1), "set H.264 aspect");
         require_hresult(type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive),
                         "set H.264 progressive mode");
-        require_hresult(type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main), "set H.264 profile");
+        require_hresult(type->SetUINT32(MF_MT_MPEG2_PROFILE,
+                                        video_codec_ == desktop::VideoCodec::hevc
+                                            ? static_cast<UINT32>(eAVEncH265VProfile_Main_420_8)
+                                            : static_cast<UINT32>(eAVEncH264VProfile_Main)),
+                        "set video profile");
         static_cast<void>(type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709));
         static_cast<void>(type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235));
         static_cast<void>(type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709));
@@ -459,7 +480,7 @@ private:
         std::vector<std::byte> header(size);
         if (FAILED(type->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, reinterpret_cast<UINT8*>(header.data()), size, nullptr)))
             return;
-        if (!h264_annex_b_has_nal(header, 7)) return;
+        if (!annex_b_has_parameter_sets(header, video_codec_)) return;
         output.insert(output.begin(), header.begin(), header.end());
     }
 
@@ -491,6 +512,7 @@ private:
     std::deque<AccessUnit> ready_;
     std::string name_;
     WindowsH264EncoderKind kind_;
+    desktop::VideoCodec video_codec_;
     desktop::VideoSettings settings_;
     LONGLONG last_time_{-1};
     std::uint32_t frames_since_keyframe_{};
@@ -500,9 +522,10 @@ private:
     bool streaming_{};
 };
 
-std::unique_ptr<ConfiguredEncoder> open_hardware(const desktop::VideoSettings& settings, std::string& errors) {
+std::unique_ptr<ConfiguredEncoder> open_hardware(const desktop::VideoSettings& settings, const desktop::VideoCodec codec,
+                                                 std::string& errors) {
     MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
-    MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
+    MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, video_subtype(codec)};
     IMFActivate** activations{};
     UINT32 count{};
     if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
@@ -513,7 +536,7 @@ std::unique_ptr<ConfiguredEncoder> open_hardware(const desktop::VideoSettings& s
         ComPtr<IMFActivate> activation;
         activation.Attach(activations[index]);
         if (chosen) continue;
-        std::string name = "hardware H.264 encoder";
+        std::string name = codec == desktop::VideoCodec::hevc ? "hardware H.265 encoder" : "hardware H.264 encoder";
         WCHAR* friendly{};
         UINT32 length{};
         if (SUCCEEDED(activation->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendly, &length))) {
@@ -522,9 +545,9 @@ std::unique_ptr<ConfiguredEncoder> open_hardware(const desktop::VideoSettings& s
         }
         try {
             ComPtr<IMFTransform> transform;
-            require_hresult(activation->ActivateObject(IID_PPV_ARGS(&transform)), "activate hardware H.264 encoder");
+            require_hresult(activation->ActivateObject(IID_PPV_ARGS(&transform)), "activate hardware video encoder");
             chosen = std::make_unique<ConfiguredEncoder>(std::move(transform), name,
-                                                         WindowsH264EncoderKind::hardware, settings, activation);
+                                                         WindowsH264EncoderKind::hardware, settings, codec, activation);
         } catch (const std::exception& error) {
             static_cast<void>(activation->ShutdownObject());
             errors += name + ": " + error.what() + "; ";
@@ -541,7 +564,8 @@ std::unique_ptr<ConfiguredEncoder> open_software(const desktop::VideoSettings& s
                                          IID_PPV_ARGS(&transform)),
                         "create Microsoft H.264 encoder");
         return std::make_unique<ConfiguredEncoder>(std::move(transform), "Microsoft H.264 Video Encoder MFT",
-                                                   WindowsH264EncoderKind::software, settings);
+                                                   WindowsH264EncoderKind::software, settings,
+                                                   desktop::VideoCodec::h264);
     } catch (const std::exception& error) {
         errors += std::string("software: ") + error.what() + "; ";
         return nullptr;
@@ -581,6 +605,45 @@ bool h264_annex_b_has_nal(const std::span<const std::byte> stream, const unsigne
     return false;
 }
 
+
+bool hevc_annex_b_has_nal(const std::span<const std::byte> stream, const unsigned nal_type) noexcept {
+    for (std::size_t i = 0; i + 3 < stream.size(); ++i) {
+        if (stream[i] != std::byte{0} || stream[i + 1] != std::byte{0}) continue;
+        std::size_t header{};
+        if (stream[i + 2] == std::byte{1}) header = i + 3;
+        else if (stream[i + 2] == std::byte{0} && i + 4 < stream.size() && stream[i + 3] == std::byte{1})
+            header = i + 4;
+        else continue;
+        if (((std::to_integer<unsigned>(stream[header]) >> 1U) & 0x3fU) == nal_type) return true;
+        i = header;
+    }
+    return false;
+}
+
+bool windows_hardware_video_encoder_available(const desktop::VideoCodec codec) noexcept {
+    // Any COM apartment will do for an enumeration: a thread that already
+    // joined a single-threaded one keeps it.
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninitialize = SUCCEEDED(com);
+    const auto done = [&](const bool result) {
+        if (uninitialize) CoUninitialize();
+        return result;
+    };
+    try {
+        MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
+        MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, video_subtype(codec)};
+        IMFActivate** activations{};
+        UINT32 count{};
+        if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                             &input, &output, &activations, &count)))
+            return done(false);
+        for (UINT32 index = 0; index < count; ++index) activations[index]->Release();
+        CoTaskMemFree(activations);
+        return done(count > 0);
+    } catch (...) {
+        return done(false);
+    }
+}
 class WindowsMediaFoundationH264Encoder::Impl {
 public:
     Impl(const desktop::VideoSettings& settings, const WindowsH264EncoderOptions options) : options_(options) {
@@ -610,7 +673,7 @@ public:
             .captured_at_us = frame.captured_at_us,
             .width = frame.width,
             .height = frame.height,
-            .codec = desktop::VideoCodec::h264,
+            .codec = options_.codec,
             .keyframe = keyframe && !encoded.empty(),
             .encoded = std::move(encoded),
         };
@@ -622,9 +685,11 @@ public:
 private:
     void open(const desktop::VideoSettings& settings) {
         std::string errors;
-        if (options_.allow_hardware) encoder_ = open_hardware(settings, errors);
-        if (!encoder_ && options_.allow_software) encoder_ = open_software(settings, errors);
-        if (!encoder_) throw std::runtime_error("no H.264 encoder could be started: " + errors);
+        const bool hevc = options_.codec == desktop::VideoCodec::hevc;
+        if (options_.allow_hardware) encoder_ = open_hardware(settings, options_.codec, errors);
+        if (!encoder_ && options_.allow_software && !hevc) encoder_ = open_software(settings, errors);
+        if (!encoder_)
+            throw std::runtime_error(std::string(hevc ? "no H.265" : "no H.264") + " encoder could be started: " + errors);
     }
 
     MediaFoundationScope media_foundation_;

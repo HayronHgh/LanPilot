@@ -171,6 +171,13 @@ void invalid_settings_are_refused() {
                                                           {.allow_hardware = false, .allow_software = false});
         },
         "no encoder allowed");
+    rwn::test::require_throws<std::runtime_error>(
+        [] {
+            win::WindowsMediaFoundationH264Encoder encoder(
+                {.width = 640, .height = 360},
+                {.allow_hardware = false, .allow_software = true, .codec = rwn::desktop::VideoCodec::hevc});
+        },
+        "H.265 never falls back to a software encoder");
 }
 
 void nv12_conversion_matches_bt709_limited_range() {
@@ -225,6 +232,54 @@ int hardware_encoder_round_trips() {
 // Whether this machine has the Media Foundation H.264 software encoder and
 // decoder at all. Windows Server images without the Media Foundation feature
 // (some CI runners) have neither; the encoder tests are then skipped.
+bool hevc_idr_with_parameter_sets(const VideoFrame& frame) {
+    return frame.keyframe && frame.codec == rwn::desktop::VideoCodec::hevc &&
+           win::hevc_annex_b_has_nal(frame.encoded, 32) && win::hevc_annex_b_has_nal(frame.encoded, 33) &&
+           win::hevc_annex_b_has_nal(frame.encoded, 34) &&
+           (win::hevc_annex_b_has_nal(frame.encoded, 19) || win::hevc_annex_b_has_nal(frame.encoded, 20));
+}
+
+// H.265 is hardware-only: every IDR (first and forced) carries VPS, SPS and
+// PPS, so a Viewer can start decoding at any IDR.
+void hardware_hevc_encoder_emits_parameter_sets() {
+    if (!win::windows_hardware_video_encoder_available(rwn::desktop::VideoCodec::hevc)) {
+        std::cout << "  [SKIP] no hardware H.265 encoder on this machine\n";
+        return;
+    }
+    const VideoSettings settings{.width = 1280, .height = 720, .frames_per_second = 30,
+                                 .bitrate_kbps = 4000, .keyframe_interval = 600};
+    win::WindowsMediaFoundationH264Encoder encoder(
+        settings, {.allow_hardware = true, .allow_software = true, .codec = rwn::desktop::VideoCodec::hevc});
+    rwn::test::require(encoder.kind() == win::WindowsH264EncoderKind::hardware, "H.265 is hardware");
+    std::cout << "  encoder: " << encoder.name() << '\n';
+    std::size_t idrs{};
+    bool first{true};
+    for (std::uint32_t step = 0; step < 12; ++step) {
+        const auto frame = encoder.encode(synthetic_frame(1280, 720, step), settings, step == 0 || step == 5);
+        if (frame.encoded.empty()) continue;
+        rwn::test::require(frame.codec == rwn::desktop::VideoCodec::hevc, "H.265 access unit");
+        if (first) rwn::test::require(hevc_idr_with_parameter_sets(frame), "the stream starts with a full IDR");
+        first = false;
+        if (frame.keyframe) {
+            rwn::test::require(hevc_idr_with_parameter_sets(frame), "every IDR carries VPS, SPS and PPS");
+            ++idrs;
+        }
+    }
+    rwn::test::require(!first, "the H.265 encoder produced output");
+    rwn::test::require(idrs >= 2U, "the forced keyframe is an IDR too");
+}
+
+void hevc_nal_types_are_read_from_the_two_byte_header() {
+    // 00 00 01 | 0x40 0x01 = VPS (32); 00 00 00 01 | 0x26 0x01 = IDR_W_RADL (19).
+    const std::vector<std::byte> stream{std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x40}, std::byte{1},
+                                        std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x26},
+                                        std::byte{1}, std::byte{0xAF}};
+    rwn::test::require(win::hevc_annex_b_has_nal(stream, 32), "VPS");
+    rwn::test::require(win::hevc_annex_b_has_nal(stream, 19), "IDR_W_RADL");
+    rwn::test::require(!win::hevc_annex_b_has_nal(stream, 33), "no SPS");
+    rwn::test::require(!win::h264_annex_b_has_nal(stream, 7), "not read as H.264 SPS");
+}
+
 std::optional<std::string> media_foundation_h264_missing() {
     try {
         win::WindowsMediaFoundationH264Encoder encoder({.width = 64, .height = 64, .frames_per_second = 30,
@@ -243,6 +298,8 @@ int main() {
     rwn::test::Runner runner;
     runner.run("NV12 conversion is BT.709 limited range", nv12_conversion_matches_bt709_limited_range);
     runner.run("invalid H.264 settings are refused", invalid_settings_are_refused);
+    runner.run("H.265 NAL types come from the two-byte header", hevc_nal_types_are_read_from_the_two_byte_header);
+    runner.run("hardware H.265 encoder emits parameter sets with every IDR", hardware_hevc_encoder_emits_parameter_sets);
     // CTest's SKIP_RETURN_CODE: the run shows as skipped, not passed, when
     // the encoder tests could not run (and everything else passed).
     constexpr int skipped_exit_code = 77;

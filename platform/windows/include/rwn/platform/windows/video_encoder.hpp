@@ -16,6 +16,9 @@ namespace rwn::platform::windows {
 struct WindowsH264EncoderOptions {
     bool allow_hardware{true};
     bool allow_software{true};
+    // hevc: H.265 Main, hardware MFTs only (allow_software is ignored); the
+    // output is Annex B with VPS, SPS and PPS before every IDR.
+    desktop::VideoCodec codec{desktop::VideoCodec::h264};
 };
 
 enum class WindowsH264EncoderKind { hardware, software };
@@ -76,5 +79,13 @@ private:
 // (5 = IDR slice, 7 = SPS, 8 = PPS).
 [[nodiscard]] bool h264_annex_b_has_nal(
     std::span<const std::byte> stream, unsigned nal_type) noexcept;
+// The same for H.265 (two-byte NAL header; 32 = VPS, 33 = SPS, 34 = PPS,
+// 19 and 20 = IDR slices).
+[[nodiscard]] bool hevc_annex_b_has_nal(
+    std::span<const std::byte> stream, unsigned nal_type) noexcept;
+
+// Whether Media Foundation lists a hardware encoder for `codec` (NV12 in).
+// Nothing is activated, so this is cheap enough to ask per connection.
+[[nodiscard]] bool windows_hardware_video_encoder_available(desktop::VideoCodec codec) noexcept;
 
 }  // namespace rwn::platform::windows
