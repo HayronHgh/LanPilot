@@ -39,7 +39,8 @@ inline void offer_round_trips_and_is_strict() {
     unknown.at(8) = std::byte{0x80};
     const auto future = decode_visual_capability_offer(unknown);
     RWN_CHECK((future.capabilities & ~visual_capabilities_known) != 0U);
-    RWN_CHECK(negotiate_visual_capabilities(future, visual_capabilities_known) == visual_capabilities_known);
+    RWN_CHECK(negotiate_visual_capabilities(future, visual_capabilities_known) ==
+              (future.capabilities & visual_capabilities_known));
     auto nothing = wire;
     nothing.at(8) = nothing.at(9) = nothing.at(10) = nothing.at(11) = std::byte{0};
     rwn::test::require_throws<std::invalid_argument>(
@@ -117,6 +118,83 @@ inline void negotiation_takes_the_intersection() {
     RWN_CHECK(negotiate_visual_capabilities(std::nullopt, both) == 0U);
     // exact_restore means nothing without H.264.
     RWN_CHECK(negotiate_visual_capabilities(VisualCapabilityOffer{both}, visual_capability_exact_restore) == 0U);
+}
+
+// H.265 is preferred when both sides have it; H.264 is the fallback.
+inline void both_h265_negotiates_hevc() {
+    using namespace rwn::desktop;
+    const auto offer = visual_capability_h264 | visual_capability_h265 | visual_capability_exact_restore;
+    const auto negotiated = negotiate_visual_capabilities(VisualCapabilityOffer{offer}, visual_answer_for(true, true));
+    RWN_CHECK(negotiated == offer);
+    RWN_CHECK(negotiated_video_codec(negotiated) == VideoCodec::hevc);
+    RWN_CHECK(visual_video_message_type(VideoCodec::hevc) == VisualMessageType::h265_access_unit);
+    RWN_CHECK(visual_video_message_type(VideoCodec::h264) == VisualMessageType::h264_access_unit);
+}
+
+// A Viewer without the HEVC Video Extensions still gets video.
+inline void answer_without_h265_decoder_takes_h264() {
+    using namespace rwn::desktop;
+    const auto offer = visual_capability_h264 | visual_capability_h265 | visual_capability_exact_restore;
+    const auto answer = visual_answer_for(false, true);
+    RWN_CHECK(answer == (visual_capability_h264 | visual_capability_exact_restore));
+    const auto negotiated = negotiate_visual_capabilities(VisualCapabilityOffer{offer}, answer);
+    RWN_CHECK(negotiated_video_codec(negotiated) == VideoCodec::h264);
+    RWN_CHECK((negotiated & visual_capability_exact_restore) != 0);
+}
+
+// A 0.3.2 Viewer answers what it knows: H.264 and exact restore.
+inline void an_old_viewer_answer_negotiates_h264() {
+    using namespace rwn::desktop;
+    const auto offer = visual_capability_h264 | visual_capability_h265 | visual_capability_exact_restore;
+    const auto old_answer = visual_capability_h264 | visual_capability_exact_restore;
+    const auto negotiated = negotiate_visual_capabilities(VisualCapabilityOffer{offer}, old_answer);
+    RWN_CHECK(negotiated == old_answer);
+    RWN_CHECK(negotiated_video_codec(negotiated) == VideoCodec::h264);
+}
+
+inline void h265_only_is_a_valid_negotiation() {
+    using namespace rwn::desktop;
+    const auto offer = visual_capability_h265 | visual_capability_exact_restore;
+    const auto negotiated = negotiate_visual_capabilities(VisualCapabilityOffer{offer}, visual_answer_for(true, false));
+    RWN_CHECK(negotiated == offer);
+    RWN_CHECK(negotiated_video_codec(negotiated) == VideoCodec::hevc);
+}
+
+inline void no_decoder_answers_zero() {
+    using namespace rwn::desktop;
+    RWN_CHECK(visual_answer_for(false, false) == 0U);
+    RWN_CHECK(!negotiated_video_codec(0).has_value());
+    RWN_CHECK(!negotiated_video_codec(visual_capability_exact_restore).has_value());
+}
+
+// An H.265 access unit is framed and allowed exactly like an H.264 one.
+inline void h265_message_is_allowed_like_h264() {
+    using namespace rwn::desktop;
+    for (const auto mode : {VisualRuntimeMode::h264, VisualRuntimeMode::hybrid, VisualRuntimeMode::exact_only}) {
+        RWN_CHECK(visual_message_allowed(mode, VisualMessageType::h265_access_unit) ==
+                  visual_message_allowed(mode, VisualMessageType::h264_access_unit));
+    }
+    RWN_CHECK(static_cast<std::uint8_t>(VisualMessageType::h265_access_unit) == 11U);
+    const auto payload = encode_visual_h264_access_unit(
+        {.width = 64, .height = 32, .encoded = std::vector<std::byte>(16, std::byte{1})});
+    const VisualMessageHeader header{
+        .type = VisualMessageType::h265_access_unit,
+        .flags = visual_flag_frame_final | visual_flag_keyframe,
+        .payload_size = static_cast<std::uint32_t>(payload.size()),
+        .session_generation = 1,
+        .representation_epoch = 1,
+        .visual_sequence = 1,
+        .frame_id = 1,
+        .captured_at_us = 1,
+    };
+    const auto decoded = decode_visual_message_header(encode_visual_message_header(header));
+    RWN_CHECK(decoded == header);
+    validate_visual_message_payload(decoded, payload);
+    auto no_frame = header;
+    no_frame.frame_id = 0;
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(decode_visual_message_header(encode_visual_message_header(no_frame))); },
+        "an H.265 unit needs a frame id");
 }
 
 // The Viewer keeps its last exact framebuffer while it shows video. A

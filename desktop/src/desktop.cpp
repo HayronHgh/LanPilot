@@ -22,6 +22,7 @@ bool visual_message_allowed(
         case VisualMessageType::session_end:
             return true;
         case VisualMessageType::h264_access_unit:
+        case VisualMessageType::h265_access_unit:
             return mode != VisualRuntimeMode::exact_only;
         case VisualMessageType::full_snapshot:
         case VisualMessageType::raw_rect:
@@ -191,7 +192,7 @@ void validate_encoded_preview_header(
 void validate_visual_header(const VisualMessageHeader& header) {
     const auto type = static_cast<std::uint8_t>(header.type);
     if (type < static_cast<std::uint8_t>(VisualMessageType::h264_access_unit) ||
-        type > static_cast<std::uint8_t>(VisualMessageType::session_end) ||
+        type > static_cast<std::uint8_t>(VisualMessageType::h265_access_unit) ||
         header.session_generation == 0 || header.representation_epoch == 0 ||
         header.visual_sequence == 0 ||
         header.captured_at_us == 0) {
@@ -201,12 +202,13 @@ void validate_visual_header(const VisualMessageHeader& header) {
     if ((header.flags & ~known_flags) != 0) {
         throw std::invalid_argument("unknown visual message flags");
     }
-    if (header.type == VisualMessageType::h264_access_unit) {
+    if (header.type == VisualMessageType::h264_access_unit ||
+        header.type == VisualMessageType::h265_access_unit) {
         if (header.frame_id == 0 ||
             (header.flags & visual_flag_frame_final) == 0 ||
             header.payload_size < 9U ||
             header.payload_size > maximum_encoded_frame_size + 8U) {
-            throw std::invalid_argument("invalid H.264 visual message header");
+            throw std::invalid_argument("invalid video visual message header");
         }
     } else if (header.type == VisualMessageType::cursor_position) {
         if (header.flags != 0 || header.payload_size != 20U) {
@@ -634,7 +636,26 @@ std::uint32_t negotiate_visual_capabilities(
     if (!offer) return 0;
     const auto both = offer->capabilities & viewer_capabilities &
         visual_capabilities_known;
-    return (both & visual_capability_h264) != 0 ? both : 0U;
+    return (both & (visual_capability_h264 | visual_capability_h265)) != 0 ? both : 0U;
+}
+
+std::optional<VideoCodec> negotiated_video_codec(const std::uint32_t negotiated) noexcept {
+    if ((negotiated & visual_capability_h265) != 0) return VideoCodec::hevc;
+    if ((negotiated & visual_capability_h264) != 0) return VideoCodec::h264;
+    return std::nullopt;
+}
+
+VisualMessageType visual_video_message_type(const VideoCodec codec) noexcept {
+    return codec == VideoCodec::hevc ? VisualMessageType::h265_access_unit
+                                     : VisualMessageType::h264_access_unit;
+}
+
+std::uint32_t visual_answer_for(const bool h265_decoder, const bool h264_decoder) noexcept {
+    std::uint32_t answer{};
+    if (h265_decoder) answer |= visual_capability_h265;
+    if (h264_decoder) answer |= visual_capability_h264;
+    if (answer != 0) answer |= visual_capability_exact_restore;
+    return answer;
 }
 
 void validate_visual_message_payload(
@@ -646,6 +667,7 @@ void validate_visual_message_payload(
     }
     switch (header.type) {
         case VisualMessageType::h264_access_unit:
+        case VisualMessageType::h265_access_unit:
             static_cast<void>(decode_visual_h264_access_unit(payload));
             return;
         case VisualMessageType::cursor_position:

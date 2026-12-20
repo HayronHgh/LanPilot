@@ -8387,6 +8387,12 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("visual negotiation takes the intersection",
                visual_negotiation_tests::negotiation_takes_the_intersection);
     runner.run("exact framebuffer base survives video", visual_negotiation_tests::exact_base_survives_video);
+    runner.run("visual: both H.265 negotiates H.265", visual_negotiation_tests::both_h265_negotiates_hevc);
+    runner.run("visual: no H.265 decoder takes H.264", visual_negotiation_tests::answer_without_h265_decoder_takes_h264);
+    runner.run("visual: an old Viewer answer negotiates H.264", visual_negotiation_tests::an_old_viewer_answer_negotiates_h264);
+    runner.run("visual: H.265 alone is a valid negotiation", visual_negotiation_tests::h265_only_is_a_valid_negotiation);
+    runner.run("visual: no decoder answers zero", visual_negotiation_tests::no_decoder_answers_zero);
+    runner.run("visual: H.265 units are allowed like H.264", visual_negotiation_tests::h265_message_is_allowed_like_h264);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);

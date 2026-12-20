@@ -50,7 +50,8 @@ inline constexpr std::size_t maximum_preview_frame_size =
 inline constexpr std::uint32_t maximum_video_width = 3840;
 inline constexpr std::uint32_t maximum_video_height = 2160;
 
-enum class VideoCodec : std::uint8_t { h264 = 1 };
+// RWV1 preview frames are H.264 only; hevc travels in RWV2 visual messages.
+enum class VideoCodec : std::uint8_t { h264 = 1, hevc = 2 };
 
 struct VideoFrame {
     std::uint64_t frame_id{};
@@ -105,6 +106,9 @@ enum class VisualMessageType : std::uint8_t {
     frame_commit = 8,
     state_reset = 9,
     session_end = 10,
+    // Same payload as h264_access_unit (VisualH264AccessUnit); the Annex B
+    // bytes are H.265.
+    h265_access_unit = 11,
 };
 
 enum class VisualRuntimeMode : std::uint8_t {
@@ -441,8 +445,10 @@ inline constexpr std::uint32_t visual_capability_h264 = 1U << 0U;
 // RAW_RECT transaction whose base is that exact frame (after a STATE_RESET)
 // makes the picture exact again without a full snapshot.
 inline constexpr std::uint32_t visual_capability_exact_restore = 1U << 1U;
+// H.265 access units (VisualMessageType::h265_access_unit) may be sent.
+inline constexpr std::uint32_t visual_capability_h265 = 1U << 2U;
 inline constexpr std::uint32_t visual_capabilities_known =
-    visual_capability_h264 | visual_capability_exact_restore;
+    visual_capability_h264 | visual_capability_exact_restore | visual_capability_h265;
 
 struct VisualCapabilityOffer {
     std::uint32_t capabilities{};
@@ -468,10 +474,20 @@ encode_visual_capability_offer(const VisualCapabilityOffer& offer);
 [[nodiscard]] std::uint32_t decode_visual_capabilities(
     std::span<const std::byte> payload);
 // What both sides use: the bits both named. No offer (an older host) is an
-// offer of nothing, and exact_restore is dropped without H.264.
+// offer of nothing, and exact_restore is dropped without a video codec
+// (H.264 or H.265).
 [[nodiscard]] std::uint32_t negotiate_visual_capabilities(
     std::optional<VisualCapabilityOffer> offer,
     std::uint32_t viewer_capabilities) noexcept;
+// The video codec a negotiation leaves: H.265 when both named it, else H.264
+// when both named it, else none (exact pixels only).
+[[nodiscard]] std::optional<VideoCodec> negotiated_video_codec(
+    std::uint32_t negotiated) noexcept;
+// The message type that carries `codec`'s access units.
+[[nodiscard]] VisualMessageType visual_video_message_type(VideoCodec codec) noexcept;
+// What a Viewer answers given the decoders it could start: their codecs,
+// plus exact_restore when it has any decoder.
+[[nodiscard]] std::uint32_t visual_answer_for(bool h265_decoder, bool h264_decoder) noexcept;
 
 struct ReverseControlHeader {
     ReverseControlType type{ReverseControlType::ping};
