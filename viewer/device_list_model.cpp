@@ -101,7 +101,8 @@ std::vector<DeviceEntry> merge_device_lists(const std::vector<PairedHost>& paire
                           .name = wide(host.name),
                           .paired = true,
                           .online = false,
-                          .address = host.addresses.empty() ? host.label_ipv4 : host.addresses.front()};
+                          .address = host.addresses.empty() ? host.label_ipv4 : host.addresses.front(),
+                          .device_id = host.host_device_id};
         for (const auto& found : discovered) {
             if (!matches(host, found)) continue;
             claimed.insert(found.device_id);
@@ -119,7 +120,8 @@ std::vector<DeviceEntry> merge_device_lists(const std::vector<PairedHost>& paire
                         .name = {},
                         .paired = true,
                         .online = false,
-                        .address = std::nullopt});
+                        .address = std::nullopt,
+                        .device_id = {}});
     std::vector<DeviceEntry> nearby;
     for (const auto& found : discovered) {
         if (!claimed.insert(found.device_id).second) continue;
@@ -128,7 +130,8 @@ std::vector<DeviceEntry> merge_device_lists(const std::vector<PairedHost>& paire
                           .name = wide(found.instance),
                           .paired = false,
                           .online = true,
-                          .address = rwn::viewer::ipv4_text(found.ipv4)});
+                          .address = rwn::viewer::ipv4_text(found.ipv4),
+                          .device_id = found.device_id});
     }
     std::ranges::sort(nearby, [](const DeviceEntry& a, const DeviceEntry& b) {
         return std::tie(a.name, a.key) < std::tie(b.name, b.key);

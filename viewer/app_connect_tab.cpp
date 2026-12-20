@@ -433,6 +433,9 @@ struct ConnectTab::State {
     // that was not there before); `paired_before` is the ids at the start.
     std::optional<std::string> repair;
     std::set<std::string> paired_before;
+    // Follow-up: the re-paired record's host device id ("" while unknown); only
+    // a new pairing of that same device replaces the record.
+    std::string repair_device;
     // 移除's confirmation: this device (its record and pairing).
     std::optional<std::string> removing;
     std::wstring removing_name;
@@ -993,10 +996,14 @@ bool ConnectTab::handle(const UINT message, const WPARAM wparam, const LPARAM lp
             refresh();
             // I3: 重新配對 succeeded: a new pairing id is listed that was not
             // there before; only now does the old record (and its pairing) go.
-            if (replaced && s.options.forget_host &&
+            // Follow-up: only when that new pairing is the same device (the
+            // same, known host device id); any other new pairing (another
+            // device, or one whose id is unknown) leaves both records.
+            const auto device = s.repair_device;
+            if (replaced && s.options.forget_host && !device.empty() &&
                 std::ranges::any_of(s.entries, [&](const DeviceEntry& entry) {
                     return entry.paired && entry.kind == DeviceEntry::Kind::windows && entry.key != *replaced &&
-                           !before.contains(entry.key);
+                           !before.contains(entry.key) && entry.device_id == device;
                 })) {
                 try {
                     static_cast<void>(s.options.forget_host(*replaced));
@@ -1193,6 +1200,7 @@ void ConnectTab::row_command(const std::size_t row, const RowCommand command) {
             if (other.paired && other.kind == DeviceEntry::Kind::windows) s.paired_before.insert(other.key);
         s.set_panel(Panel::address, ui::format(Str::repair_message, name), false);
         s.repair = entry.key;  // after set_panel: the panel is the re-pair's
+        s.repair_device = entry.device_id;
         return;
     }
     case RowCommand::remove:

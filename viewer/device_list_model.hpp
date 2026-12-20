@@ -32,6 +32,11 @@ struct DeviceEntry {
     // Where it is: the discovered IPv4 while online, else the paired
     // device's most recent stored address. None for the Mac.
     std::optional<std::string> address;
+    // The host device id it is known by: a paired Windows device's record
+    // (host_device_id, "" while unknown), a nearby device's DNS-SD id (also
+    // its key). None for the Mac. 重新配對 replaces a record only with a new
+    // pairing of the same id.
+    std::string device_id{};
 
     friend bool operator==(const DeviceEntry&, const DeviceEntry&) = default;
 };

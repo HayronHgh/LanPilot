@@ -1384,11 +1384,15 @@ constexpr std::string_view office_id = "0123456789abcdef01234567";
 
 // 我的裝置: Office-PC (online), the long name (offline), `extra` more, the
 // Mac; 附近的裝置: Sneaky-Name (192.168.0.77) and Link-Local (169.254.3.3).
+// The long-named paired device's host device id (its DNS-SD id).
+constexpr std::string_view repair_device_id = "0123456789abcdef0123456789abcdef";
+
 std::vector<DeviceEntry> probe_entries(const std::wstring& long_name, const int extra) {
     using Kind = DeviceEntry::Kind;
     std::vector<DeviceEntry> out{
         {Kind::windows, std::string(office_id), L"Office-PC", true, true, std::string("192.168.0.15")},
-        {Kind::windows, "89abcdef0123456789abcdef", long_name, true, false, std::string("100.96.8.10")},
+        {Kind::windows, "89abcdef0123456789abcdef", long_name, true, false, std::string("100.96.8.10"),
+         std::string(repair_device_id)},
     };
     for (int i = 0; i < extra; ++i) {
         char key[32]{};
@@ -2207,10 +2211,42 @@ void probe_row_menus(AppWindow& app, FakeEnrollment& fake, const std::wstring& l
     expect(pump_until([&] { return tab.panel() == Panel::compare; }), "重新配對 pairs at that address");
     click(tab.control(ConnectTab::match_id));
     expect(fake.forgotten.empty(), "the old record stays while the new pairing runs");
-    // The new pairing is listed (hosts.json, as a refresh would read it).
+    // Follow-up: a new pairing of ANOTHER device (another host device id,
+    // e.g. paired meanwhile elsewhere) is listed first: both records stay.
     auto entries = probe_entries(long_name, 0);
+    entries.insert(entries.begin() + 2, DeviceEntry{DeviceEntry::Kind::windows, "0a0a0a0a0a0a0a0a0a0a0a0a", L"Other-PC",
+                                                    true, false, std::string("100.96.8.10"),
+                                                    "fedcba9876543210fedcba9876543210"});
+    app.set_devices(entries);
+    fake.release = true;
+    expect(pump_until([&] { return tab.panel() == Panel::closed && !fake.running; }),
+           "the re-pair completes while another device is listed");
+    expect(fake.forgotten.empty(), "a new pairing of another device never replaces the old record");
+    // The same with a new pairing whose device id is unknown: kept too.
+    app.set_devices(probe_entries(long_name, 0));
+    tab.row_command(1, RowCommand::repair);
+    click(tab.control(ConnectTab::pair_id));
+    expect(pump_until([&] { return tab.panel() == Panel::compare; }), "重新配對 pairs again");
+    click(tab.control(ConnectTab::match_id));
+    entries = probe_entries(long_name, 0);
+    entries.insert(entries.begin() + 2, DeviceEntry{DeviceEntry::Kind::windows, "0b0b0b0b0b0b0b0b0b0b0b0b", long_name,
+                                                    true, false, std::string("100.96.8.10"), ""});
+    app.set_devices(entries);
+    fake.release = true;
+    expect(pump_until([&] { return tab.panel() == Panel::closed && !fake.running; }),
+           "the re-pair completes with an unidentified new record");
+    expect(fake.forgotten.empty(), "a new pairing not known to be the same device never replaces the old record");
+    // The new pairing of the same device (same host device id) is listed
+    // (hosts.json, as a refresh would read it): it replaces the old record.
+    app.set_devices(probe_entries(long_name, 0));
+    tab.row_command(1, RowCommand::repair);
+    click(tab.control(ConnectTab::pair_id));
+    expect(pump_until([&] { return tab.panel() == Panel::compare; }), "重新配對 pairs a third time");
+    click(tab.control(ConnectTab::match_id));
+    entries = probe_entries(long_name, 0);
     entries.insert(entries.begin() + 2, DeviceEntry{DeviceEntry::Kind::windows, "fedcba9876543210fedcba98", long_name,
-                                                    true, false, std::string("100.96.8.10")});
+                                                    true, false, std::string("100.96.8.10"),
+                                                    std::string(repair_device_id)});
     app.set_devices(entries);
     fake.release = true;
     expect(pump_until([&] { return tab.panel() == Panel::closed && !fake.running; }),

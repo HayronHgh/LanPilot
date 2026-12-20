@@ -2569,15 +2569,16 @@ void merge_device_lists_deduplicates_by_device_id() {
     if (merged.size() != 3) return;
     // Once, under My devices, online, with its paired name and the discovered address.
     RWN_CHECK((merged[0] == DeviceEntry{DeviceEntry::Kind::windows, std::string(paired_host_id), L"Office-PC", true,
-                                        true, std::string("192.168.0.40")}));
+                                        true, std::string("192.168.0.40"),
+                                        std::string(paired_host_device)}));
     RWN_CHECK(std::ranges::count_if(merged, [](const DeviceEntry& entry) {
                   return entry.key == paired_host_device || entry.name == L"Renamed-PC";
               }) == 0);
     // Nearby devices: one entry per device id, sorted by name, never paired.
     RWN_CHECK((merged[1] == DeviceEntry{DeviceEntry::Kind::windows, std::string(third_device), L"Alpha", false, true,
-                                        std::string("192.168.0.77")}));
+                                        std::string("192.168.0.77"), std::string(third_device)}));
     RWN_CHECK((merged[2] == DeviceEntry{DeviceEntry::Kind::windows, std::string(other_device), L"Zeta", false, true,
-                                        std::string("10.0.0.9")}));
+                                        std::string("10.0.0.9"), std::string(other_device)}));
     // Not seen: offline at its most recent stored address.
     const auto offline = rwn::app::merge_device_lists(paired, false, {seen("Zeta", other_device, ipv4(10, 0, 0, 9))});
     RWN_CHECK(offline.size() == 2 && offline[0].paired && !offline[0].online &&
@@ -2589,6 +2590,9 @@ void merge_device_lists_deduplicates_by_device_id() {
                                                       seen("Office-PC", other_device, ipv4(10, 0, 0, 3))});
     RWN_CHECK(by_address.size() == 1 && by_address[0].paired && by_address[0].online &&
               by_address[0].address == std::optional<std::string>("192.168.0.16"));
+    // Follow-up (re-pair): each entry carries the device id it is known by;
+    // a record whose id is unknown carries none (an address match adds none).
+    RWN_CHECK(by_address.size() == 1 && by_address[0].device_id.empty());
     // Discovery never changes what the record says (R10.1, G4).
     RWN_CHECK(paired.front() == paired_host({"192.168.0.15"}));
 }
