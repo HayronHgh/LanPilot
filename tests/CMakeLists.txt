@@ -210,6 +210,14 @@ if(WIN32)
     LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "viewer_startup=PASS")
   add_test(NAME lanpilot-viewer-pointer-routing-workflow COMMAND "$<TARGET_FILE:rwn-input-queue-probe>" --check-pointer-routing)
   set_tests_properties(lanpilot-viewer-pointer-routing-workflow PROPERTIES LABELS "workflow;security" TIMEOUT 10)
+  # A full snapshot over a slow link (a Tailscale relay) commits, and the
+  # rest of one that stalled is dropped without ending the session.
+  add_test(NAME lanpilot-viewer-slow-snapshot COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" slow)
+  set_tests_properties(lanpilot-viewer-slow-snapshot PROPERTIES
+    LABELS "workflow" TIMEOUT 60 PASS_REGULAR_EXPRESSION "receiver_link=PASS case=slow")
+  add_test(NAME lanpilot-viewer-stalled-snapshot COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" resume)
+  set_tests_properties(lanpilot-viewer-stalled-snapshot PROPERTIES
+    LABELS "workflow" TIMEOUT 60 PASS_REGULAR_EXPRESSION "receiver_link=PASS case=resume")
   add_test(NAME lanpilot-schannel-label-address
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --label-mismatch)
   set_tests_properties(lanpilot-schannel-label-address PROPERTIES

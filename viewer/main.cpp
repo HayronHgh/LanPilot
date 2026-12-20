@@ -63,6 +63,10 @@ constexpr UINT text_clipboard_menu = 0x1fb0U;
 constexpr UINT secure_attention_menu = 0x1fc0U;
 constexpr UINT_PTR keyboard_state_timer = 0x4b53U;
 constexpr std::size_t snapshot_gpu_upload_batch_bytes = 1024U * 1024U;
+// A FULL_SNAPSHOT upload is abandoned (and a new one requested) after this
+// long with no chunk arriving. The host gives up on one 64 KiB chunk write
+// after 2 s, so a longer gap means the transfer stopped.
+constexpr std::uint64_t snapshot_stall_budget_us = 5'000'000U;
 
 std::wstring utf8_to_utf16(const std::string_view value) {
     if (value.empty()) return {};
@@ -750,6 +754,8 @@ struct ViewerState {
     std::atomic_bool trace_invalid{};
     rwn::desktop::CanonicalFramebufferState canonical_framebuffer;
     std::uint64_t snapshot_started_at_us{};
+    // When the reader last took a FULL_SNAPSHOT chunk off the wire.
+    std::atomic_uint64_t snapshot_progress_at_us{};
     std::atomic_uint64_t snapshot_commits{};
     std::atomic_uint64_t snapshot_cancels{};
     std::atomic_uint64_t snapshot_commit_to_ack_us{};
@@ -1180,9 +1186,17 @@ struct ViewerState {
     ~ViewerState() { stop(); }
 };
 
+using SnapshotIdentity = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
+SnapshotIdentity snapshot_identity(const SnapshotCommand& command) noexcept {
+    return {command.session_generation, command.representation_epoch, command.frame_id};
+}
+
 void compositor_loop(ViewerState& state, const std::stop_token stop) {
     std::uint64_t handled_revision{};
     std::uint64_t last_frame_id{};
+    // The snapshot the renderer is receiving, and the last one that expired.
+    std::optional<SnapshotIdentity> active_snapshot;
+    std::optional<SnapshotIdentity> expired_snapshot;
     while (!stop.stop_requested() && !state.stopping) {
         std::shared_ptr<const DisplayFrame> frame;
         std::optional<SnapshotCommand> snapshot_command;
@@ -1204,10 +1218,15 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                 revision = state.frame_revision;
             }
         }
+        // A snapshot expires only when its bytes stop arriving, never for
+        // taking long: 8 MB of 1080p BGRA needs seconds over a relay.
         if (state.snapshot_started_at_us != 0 &&
-            steady_timestamp_us() - state.snapshot_started_at_us > 1'000'000U) {
+            steady_timestamp_us() - std::max(state.snapshot_started_at_us,
+                                             state.snapshot_progress_at_us.load(std::memory_order_acquire)) >
+                snapshot_stall_budget_us) {
             state.renderer->cancel_full_snapshot();
             state.snapshot_started_at_us = 0;
+            expired_snapshot = active_snapshot;
             ++state.snapshot_cancels;
             // No future visual event is required to recover an expired upload.
             // Clearing the start time above makes this request one-shot.
@@ -1226,6 +1245,14 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
             state.set_status(
                 L"FULL_SNAPSHOT timed out; retained prior framebuffer");
         }
+        // The rest of an expired snapshot may still arrive: it is dropped
+        // here, since the renderer no longer holds that upload and would
+        // otherwise end the session with a non-retryable error.
+        if (snapshot_command && expired_snapshot &&
+            (snapshot_command->kind == SnapshotCommandKind::chunk ||
+             snapshot_command->kind == SnapshotCommandKind::commit) &&
+            snapshot_identity(*snapshot_command) == *expired_snapshot)
+            continue;
         if (snapshot_command) {
             try {
                 switch (snapshot_command->kind) {
@@ -1256,6 +1283,8 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                         state.renderer->begin_full_snapshot(
                             snapshot_command->width,
                             snapshot_command->height);
+                        active_snapshot = snapshot_identity(*snapshot_command);
+                        expired_snapshot.reset();
                         state.snapshot_started_at_us = steady_timestamp_us();
                         break;
                     case SnapshotCommandKind::chunk:
@@ -2099,6 +2128,8 @@ void frame_reader_loop(
                     }
                     incoming_snapshot->next_offset +=
                         static_cast<std::uint32_t>(chunk.chunk.size());
+                    state.snapshot_progress_at_us.store(
+                        steady_timestamp_us(), std::memory_order_release);
                     incoming_snapshot->canonical_hash.update(chunk.chunk);
                     const auto upload_limit = rwn::desktop::snapshot_upload_batch_size(
                         static_cast<std::size_t>(active.width) * 4U,

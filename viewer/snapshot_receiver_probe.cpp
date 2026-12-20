@@ -4,8 +4,151 @@
 #include "../desktop-agent/windows_lan_damage.hpp"
 #include <iostream>
 
+namespace {
+
+// `slow`: one 1920x1080 snapshot (8 MB) trickled over ~2.5 s with no pause,
+// as a Tailscale relay delivers it. It must commit, without a recovery
+// request: a slow link is not a stalled one.
+// `resume`: the same snapshot stalls past snapshot_stall_budget_us half-way,
+// then its rest arrives, then the full snapshot the recovery request asked
+// for. The expired leftovers are dropped, not treated as a fatal error, and
+// the new snapshot commits.
+int run_link_case(const bool resume) {
+    using namespace rwn::desktop;
+    HWND window{};
+    HANDLE write_pipe{};
+    HANDLE unused_control_read{};
+    try {
+        ViewerState state;
+        window = CreateWindowExW(0, L"STATIC", L"RWN receiver probe", WS_POPUP,
+            0, 0, 320, 180, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!window) throw std::runtime_error("hidden window failed");
+        state.window = window;
+        state.interactive = true; // ACK queue only; never install input hooks.
+        state.visual_protocol = true;
+        state.renderer = std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
+        state.renderer->initialize(window);
+        if (!CreatePipe(&state.output_read, &write_pipe, nullptr, 0) ||
+            !CreatePipe(&unused_control_read, &state.input_write, nullptr, 0))
+            throw std::runtime_error("probe pipe creation failed");
+        constexpr std::uint32_t width = 1920, height = 1080, stride = width * 4;
+        std::vector<std::byte> pixels(static_cast<std::size_t>(stride) * height);
+        for (std::size_t i = 0; i < pixels.size(); ++i)
+            pixels[i] = i % 4 == 3 ? std::byte{255} : static_cast<std::byte>((i * 23U + i / stride) % 256U);
+        std::vector<std::vector<std::byte>> messages;
+        std::uint64_t sequence{};
+        const auto message = [&](VisualMessageType type, std::uint64_t epoch, std::span<const std::byte> payload) {
+            const auto header = encode_visual_message_header({
+                .type = type, .payload_size = static_cast<std::uint32_t>(payload.size()),
+                .session_generation = 77, .representation_epoch = epoch,
+                .visual_sequence = ++sequence, .frame_id = epoch,
+                .captured_at_us = steady_timestamp_us()});
+            auto& wire = messages.emplace_back(header.begin(), header.end());
+            wire.insert(wire.end(), payload.begin(), payload.end());
+        };
+        const auto snapshot = [&](std::uint64_t epoch) {
+            message(VisualMessageType::state_reset, epoch, encode_visual_state_reset({}));
+            for (std::size_t offset = 0; offset < pixels.size(); offset += 65536U) {
+                const auto count = std::min<std::size_t>(65536U, pixels.size() - offset);
+                message(VisualMessageType::full_snapshot, epoch, encode_visual_full_snapshot_chunk({
+                    .surface_width = width, .surface_height = height, .row_stride = stride,
+                    .total_bytes = static_cast<std::uint32_t>(pixels.size()),
+                    .chunk_offset = static_cast<std::uint32_t>(offset),
+                    .chunk = {pixels.begin() + offset, pixels.begin() + offset + count}}));
+            }
+            message(VisualMessageType::frame_commit, epoch, encode_visual_frame_commit({.base_frame_id = 0}));
+        };
+        snapshot(1);
+        const auto first_digest = rwn::core::sha256(pixels);
+        const auto stall_at = messages.size() / 2;
+        const auto first_count = messages.size();
+        if (resume) {
+            for (std::size_t i = 0; i < pixels.size(); i += 4) pixels[i] ^= std::byte{127};
+            snapshot(2);
+        }
+        const auto final_digest = rwn::core::sha256(pixels);
+        state.compositor = std::jthread([&](std::stop_token stop) { compositor_loop(state, stop); });
+        std::exception_ptr writer_error;
+        // What the compositor showed before the pipe closes: EOF itself
+        // cancels and sets "Desktop stream ended".
+        std::wstring status;
+        std::uint64_t cancels{};
+        std::jthread writer([&] {
+            try {
+                // ~2.5 s for the first snapshot: 8 MB at ~26 Mbit/s.
+                const auto pace = std::chrono::microseconds(2'500'000 / first_count);
+                for (std::size_t index = 0; index < messages.size(); ++index) {
+                    if (resume && index == stall_at)
+                        std::this_thread::sleep_for(
+                            std::chrono::microseconds(snapshot_stall_budget_us) + std::chrono::seconds(1));
+                    if (index < first_count) std::this_thread::sleep_for(pace);
+                    write_exact(write_pipe, std::span<const std::byte>(messages[index]));
+                }
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (state.snapshot_commits.load() < 1 && std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                // Let any queued leftovers reach the compositor.
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                cancels = state.snapshot_cancels.load();
+                std::lock_guard lock(state.mutex);
+                status = state.status;
+            } catch (...) { writer_error = std::current_exception(); }
+            CloseHandle(write_pipe);
+            write_pipe = nullptr;
+        });
+        frame_reader_loop(state, true, true, true);
+        writer.join();
+        if (writer_error) std::rethrow_exception(writer_error);
+        state.compositor.request_stop();
+        state.compositor_ready.notify_all();
+        state.compositor.join();
+        std::vector<FrameCommitAck> acks;
+        std::size_t recovery_requests{};
+        for (const auto& control : state.reliable_control) {
+            if (control.type == ReverseControlType::frame_commit_ack)
+                acks.push_back(decode_frame_commit_ack(control.payload));
+            if (control.type == ReverseControlType::request_full_snapshot) ++recovery_requests;
+        }
+        const std::wstring expired_status = L"FULL_SNAPSHOT timed out; retained prior framebuffer";
+        if (state.snapshot_commits.load() != 1 || acks.size() != 1 ||
+            !frame_commit_ack_matches(acks[0], 77, resume ? 2 : 1, resume ? 2 : 1,
+                                      resume ? final_digest : first_digest) ||
+            state.renderer->committed_framebuffer_bgra() != pixels)
+            throw std::runtime_error("the snapshot over a slow link did not commit exactly (commits=" +
+                                     std::to_string(state.snapshot_commits.load()) + " cancels=" +
+                                     std::to_string(cancels) + " status=" +
+                                     std::string(status.begin(), status.end()) + ")");
+        // Every STATE_RESET cancels the previous upload once (one per snapshot);
+        // the expiry adds one. A leftover handled as an error would add more.
+        if (resume ? (recovery_requests != 1 || cancels != 3 || status != expired_status)
+                   : (recovery_requests != 0 || cancels != 1))
+            throw std::runtime_error(std::string(resume ? "a stalled snapshot's leftovers were treated as an error"
+                                                        : "a slow but moving snapshot was cancelled") +
+                                     " (cancels=" + std::to_string(cancels) +
+                                     " recovery_requests=" + std::to_string(recovery_requests) +
+                                     " status=" + std::string(status.begin(), status.end()) + ")");
+        std::cout << "receiver_link=PASS case=" << (resume ? "resume" : "slow")
+                  << " commits=" << state.snapshot_commits.load() << " cancels=" << cancels
+                  << " recovery_requests=" << recovery_requests << '\n';
+        state.stop();
+        CloseHandle(unused_control_read);
+        DestroyWindow(window);
+        return 0;
+    } catch (const std::exception& error) {
+        if (write_pipe) CloseHandle(write_pipe);
+        if (unused_control_read) CloseHandle(unused_control_read);
+        if (window) DestroyWindow(window);
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
     using namespace rwn::desktop;
+    if (argc == 2 && (std::string_view(argv[1]) == "slow" || std::string_view(argv[1]) == "resume"))
+        return run_link_case(std::string_view(argv[1]) == "resume");
     const bool timeout_case = argc == 2 && std::string_view(argv[1]) == "timeout";
     const bool malformed = argc == 2 && std::string_view(argv[1]) == "malformed";
     const bool uhd = argc == 2 && std::string_view(argv[1]) == "uhd";
@@ -120,7 +263,8 @@ int main(int argc, char** argv) {
             try {
                 if (timeout_case) {
                     write_exact(write_pipe, std::span<const std::byte>(wire).first(pause_offset));
-                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(snapshot_stall_budget_us) +
+                        std::chrono::seconds(3);
                     bool requested = false;
                     while (std::chrono::steady_clock::now() < until) {
                         {
