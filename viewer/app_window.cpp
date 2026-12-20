@@ -551,7 +551,9 @@ struct AppWindow::State {
     void layout_content() {
         if (!viewport) return;
         const auto s = scale();
-        const auto client = viewport_client();
+        // Follow-up (M2): not const. When the bar comes or goes the width
+        // changes, and the second pass below reads the new client first.
+        auto client = viewport_client();
         const auto lay_out = [&] {
             int height = 0;
             if (connect) {
@@ -583,9 +585,10 @@ struct AppWindow::State {
             SetScrollInfo(viewport, SB_VERT, &info, TRUE);
         };
         set_bar();
-        if (viewport_client().right != client.right) {
+        if (const auto now = viewport_client(); now.right != client.right) {
+            client = now;
             content = lay_out();
-            scroll = clamp_scroll(scroll, content, viewport_client().bottom);
+            scroll = clamp_scroll(scroll, content, client.bottom);
             static_cast<void>(lay_out());
             set_bar();
         }
@@ -1964,6 +1967,20 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
                "a long list shows the bar and lays out for the narrower width (M2)");
         app.set_devices(probe_entries(long_name, 0));
         expect(!bar_shown(), "the bar goes when the list fits again (M2)");
+        // Follow-up: one refresh alone (the tab's own change, without a
+        // second set_devices pass) lays out for the width the new bar leaves.
+        tab.set_entries(probe_entries(long_name, 16));
+        GetClientRect(viewport, &narrower);
+        GetWindowRect(tab.add_button(), &add);
+        MapWindowPoints(nullptr, viewport, reinterpret_cast<POINT*>(&add), 2);
+        expect(bar_shown() && narrower.right < pane.right && add.right - ring == narrower.right - scale.px(24),
+               "a single refresh that brings the bar lays out for the narrower width (M2)");
+        tab.set_entries(probe_entries(long_name, 0));
+        GetClientRect(viewport, &narrower);
+        GetWindowRect(tab.add_button(), &add);
+        MapWindowPoints(nullptr, viewport, reinterpret_cast<POINT*>(&add), 2);
+        expect(!bar_shown() && narrower.right == pane.right && add.right - ring == pane.right - scale.px(24),
+               "a single refresh that removes the bar lays out for the full width (M2)");
     }
     expect(clamp_scroll(-5, 100, 50) == 0 && clamp_scroll(80, 100, 50) == 50 && clamp_scroll(10, 40, 50) == 0 &&
                scroll_into_view(0, RECT{0, 120, 10, 160}, 100, 8) == 68 &&
