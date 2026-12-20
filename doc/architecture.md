@@ -115,46 +115,85 @@ development build outside an installed runtime elevates nothing, so never run
 the agent elevated from a build folder. `rwn-desktop-agent.exe`, `rwn-viewer.exe` and
 `LanPilot-Setup.exe` load their DLL imports from System32 only (PE DependentLoadFlags).
 
+## One hybrid visual algorithm for both hosts
+
+The Mac host and the Windows host choose the picture's representation with
+one shared implementation, `rwn::desktop::HybridVisualController`
+(`desktop/include/rwn/desktop/hybrid_visual.hpp`). A change to the policy is
+made there once and reaches both hosts. On the same RWV2 messages:
+
+- while the screen moves: H.264 video (STATE_RESET, IDR, then P-frames);
+- after 150 ms without a change: STATE_RESET, then a full exact snapshot,
+  drained in bursts that give way to video (STATE_RESET and IDR, never a
+  commit) when the screen changes again. The Viewer's ACK of its digest makes
+  the picture exact;
+- while exact: small changes are exact RAW_RECT transactions, each
+  acknowledged. Small means at most 1% of the 16 px tiles changed, at most 8
+  merged rectangles and 128 KiB;
+- anything larger, an ACK that does not match, a timeout or a recovery
+  request: back to video with STATE_RESET and an IDR, then a 500 ms
+  cooldown before the next snapshot;
+- exact-only: no video at all. Every change is a RAW_RECT transaction up to
+  the protocol's limits, every resync a new snapshot. This mode serves a
+  Mac in exact-only mode, a Viewer without H.264 and a Windows host whose
+  encoder failed.
+
+Each host supplies only small parts through interfaces:
+
+- the exact source (latest capture, its snapshot, the dirty-rectangle
+  candidate against the exact base). On the Mac this is the Metal tile
+  analyzer; on Windows it is `CpuHybridExactSource`, which uses the same
+  tiles, ratio, merge (`merge_dirty_tiles`) and limits on the CPU;
+- the video producer's controls: the Mac's VideoToolbox worker behind its
+  submission gate, or Windows' Media Foundation encoder, called on the
+  visual loop (`WindowsHybridVideo`);
+- the wire, the clock and the diagnostics sink.
+
+Platform differences are `HybridVisualPolicy` values, never a second code
+path. Today there is one: the Windows host's RAW_RECT ACK timeout is 1 s
+(the Mac's is 100 ms). A Windows host serves VPN links whose round trip can
+exceed 100 ms, and a timeout costs a full snapshot. The video producers keep
+their own encoder settings: the Mac uses a keyframe every second, Windows
+every 600 frames, plus the IDR at every transition. Both producers repeat
+the last frame up to 5 times after the last change (the tail refresh).
+
 ## Windows LAN host preview
 
 The Windows agent can share the logged-in user's unrotated primary display
 with the existing Windows Viewer. It uses the same visual and control TLS
-channels. An idle desktop receives an initial snapshot, and the host sends
-byte-exact rectangular updates for changes within the rectangle budget.
-Sparse changes that are far apart can share one commit as separate rectangles.
-Changes that exceed the rectangle budget use a fresh snapshot. Interactive
-control requires the host's explicit `interactive` setting and respects Windows
-session and input privileges.
+channels and the shared hybrid algorithm above
+(`desktop-agent/windows_lan_visual.hpp`). Interactive control requires the
+host's explicit `interactive` setting and respects Windows session and input
+privileges.
 
-A Windows host also offers H.264 with exact refresh. The 16-byte offer
-(`RWVO`, `VisualCapabilityOffer`) follows the 32-byte channel admission in the
-same TLS record; an older Viewer reads only the admission and keeps the exact
-stream above. A Viewer that reads the offer answers once with the
-`visual_capabilities` reverse-control message (an older Windows host never
-receives it, because it never offered): H.264 and exact restore when its Media
-Foundation decoder starts, zero otherwise. Until an answer arrives the host
-sends exact pixels. With H.264 negotiated, on the same RWV2 messages the Mac
-host uses (`desktop-agent/windows_lan_visual.hpp`):
+A Windows host offers H.264. The 16-byte offer (`RWVO`,
+`VisualCapabilityOffer`) follows the 32-byte channel admission in the same
+TLS record; an older Viewer reads only the admission. A Viewer that reads
+the offer answers once with the `visual_capabilities` reverse-control message
+(an older Windows host never receives it, because it never offered): H.264
+when its Media Foundation decoder starts, zero otherwise. Until an answer
+arrives, and for the whole session without one, the stream is exact-only.
+With H.264 negotiated it is the full hybrid policy:
 
-- while the picture is exact, a change within the rectangle budget stays an
-  exact RAW_RECT transaction;
-- a larger change starts video (STATE_RESET, IDR, then P-frames) at up to
-  30 fps and the capture size (RWV2 video goes up to 3840x2160). The bitrate
-  starts at half of 8 Mbps per 1080p of pixels, drops when writing a frame
-  blocks the socket for more than half a frame interval, and climbs back
-  after a calm second;
-- 400 ms after the last change, one exact refresh makes the picture
-  byte-exact again: RAW_RECT against the exact frame the Viewer kept from
-  before the video (exact restore), or a full snapshot when there is none.
-  The refresh goes out in pieces of at most 128 KiB and gives way to video
-  (a new STATE_RESET and IDR, never a commit) when the screen changes again;
+- video at up to 30 fps and the capture size (RWV2 video goes up to
+  3840x2160). The bitrate starts at half of 8 Mbps per 1080p of pixels,
+  drops when writing a frame blocks the socket for more than half a frame
+  interval, and climbs back after a calm second;
+- after an IDR request, P-frames that an asynchronous hardware encoder still
+  held are dropped until the IDR comes out;
+- a new desktop size resyncs and makes a new encoder;
 - an encoder that cannot start or fails (the GPU's Media Foundation encoder
-  first, then Microsoft's software encoder) leaves the session on exact
-  pixels; it never ends the session.
+  first, then Microsoft's software encoder), or an odd desktop size, switches
+  the session to exact-only; it never ends the session.
 
-Visual writes go out in 64 KiB pieces, each with its own 2 s deadline, so a
-large exact frame over a slow link is limited by progress, not by one total
-deadline.
+The host no longer offers exact restore. After video the shared policy always
+refreshes with a full snapshot, so the Viewer does not keep an exact frame.
+
+Each visual message has a deadline that grows with its size: at least 10 s,
+or the time to send it at 32 KiB/s. Each 64 KiB piece within it may block
+for at most 5 s. A large exact frame over a slow link is therefore limited
+by progress, not by one fixed deadline, and a Viewer that stops reading
+cannot hold the session.
 
 In a Windows control session, the Viewer shows a local hardware arrow when
 DXGI reports a separate visible pointer on the host display. When the pointer
@@ -473,10 +512,12 @@ achieve this cleanup.
   Stale callbacks and ACKs cannot restore a cancelled epoch.
 - Returning from exact to video cancels incompatible work and requires a fresh
   video epoch/IDR. A previous P-frame must not become an accidental recovery base.
-- With exact restore negotiated (Windows hosts), the Viewer keeps the last
-  exact frame's id, digest and texture while video is shown. A RAW_RECT
-  transaction after video, in a new epoch, may name that frame as its base;
-  its pixels are patched onto the kept texture, never onto video pixels.
+- With exact restore negotiated, the Viewer keeps the last exact frame's id,
+  digest and texture while video is shown. A RAW_RECT transaction after
+  video, in a new epoch, may name that frame as its base; its pixels are
+  patched onto the kept texture, never onto video pixels. No current host
+  offers it (the shared hybrid policy refreshes with a snapshot), but the
+  Viewer still supports it.
 - Latest wins during motion; the final valid state must drain without another
   input or capture event. Compressed reference-dependent frames cannot be dropped
   as if they were independent cursor positions.
