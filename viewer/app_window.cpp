@@ -84,6 +84,20 @@ constexpr UINT tray_icon_id = 1;
 constexpr UINT_PTR quit_timer_id = 91;
 constexpr UINT quit_poll_ms = 50;
 constexpr auto quit_end_wait = std::chrono::seconds(1);
+// The update reminder: its banner (a card under the tabs), the worker's
+// answer and the timer of the next check.
+constexpr int banner_text_id = 104;
+constexpr int banner_download_id = 105;
+constexpr int banner_skip_id = 106;
+constexpr int banner_height_dip = 56;
+constexpr int banner_gap_dip = 16;  // between the card and the content
+constexpr int banner_padding_dip = 16;
+constexpr int banner_download_dip = 96;
+constexpr int banner_skip_dip = 144;
+constexpr UINT update_result_message = WM_APP + 62;
+constexpr UINT_PTR update_timer_id = 92;
+// A tick that finds a check in flight, or the next one nearly due, waits this long.
+constexpr auto update_retry = std::chrono::minutes(1);
 
 [[nodiscard]] std::wstring own_image() {
     std::wstring path(32768, L'\0');
@@ -324,10 +338,31 @@ RECT layout_header_more(const Scale scale, const int client_width) {
     return {right - scale.px(header_more_dip), scale.px(tab_top_dip), right, scale.px(tab_top_dip + tab_height_dip)};
 }
 
-std::vector<AppCommand> app_menu_items() { return {AppCommand::version, AppCommand::open_logs}; }
+std::vector<AppCommand> app_menu_items() { return {AppCommand::version, AppCommand::open_logs, AppCommand::auto_update}; }
 
 Str app_command_label(const AppCommand command) {
-    return command == AppCommand::version ? Str::app_menu_version : Str::app_menu_logs;
+    switch (command) {
+    case AppCommand::version: return Str::app_menu_version;
+    case AppCommand::open_logs: return Str::app_menu_logs;
+    case AppCommand::auto_update: return Str::update_auto_check;
+    }
+    return Str::app_menu_version;
+}
+
+UpdateBannerLayout layout_update_banner(const Scale scale, const int client_width) {
+    UpdateBannerLayout out;
+    const int top = scale.px(viewport_top_dip);
+    out.card = {scale.px(margin_dip), top, std::max(scale.px(margin_dip), client_width - scale.px(margin_dip)),
+                top + scale.px(banner_height_dip)};
+    const int pad = scale.px(banner_padding_dip);
+    const int button_top = top + (scale.px(banner_height_dip) - scale.px(action_height_dip)) / 2;
+    const int button_bottom = button_top + scale.px(action_height_dip);
+    out.skip = {out.card.right - pad - scale.px(banner_skip_dip), button_top, out.card.right - pad, button_bottom};
+    out.download = {out.skip.left - scale.px(ui::grid_dip) - scale.px(banner_download_dip), button_top,
+                    out.skip.left - scale.px(ui::grid_dip), button_bottom};
+    out.text = {out.card.left + pad, top + scale.px(ui::grid_dip), out.download.left - pad,
+                out.card.bottom - scale.px(ui::grid_dip)};
+    return out;
 }
 
 TabLayout layout_tabs(const Scale scale) {
@@ -424,6 +459,19 @@ bool acquire_single_instance(const AppNames& names, const bool activate_existing
 
 // ---- the window ---------------------------------------------------------------
 
+namespace {
+// One update check, shared by the window and its worker thread. The worker
+// posts update_result_message to `target` only while it is set; the window
+// clears it (under the lock) before it is destroyed, so a check that
+// outlives the window touches nothing of it.
+struct UpdateJob {
+    std::mutex mutex;
+    HWND target{};
+    std::optional<Version> latest;
+    bool finished{};
+};
+}  // namespace
+
 struct AppWindow::State {
     Options options;
     HWND window{};
@@ -452,8 +500,162 @@ struct AppWindow::State {
     bool quitting{};
     bool ending{};  // the session's 中斷 was sent; its end notice is awaited
     std::chrono::steady_clock::time_point end_sent{};
+    // The update reminder (update_check.hpp).
+    HWND banner_text{}, banner_download{}, banner_skip{};
+    UpdateSettings update_settings;
+    std::filesystem::path update_file;  // empty: the settings stay in memory (a probe)
+    UpdateFetch update_fetch;           // empty: never checks (a probe without one)
+    std::optional<Version> update_current;
+    std::optional<Version> update_latest;  // the newest release a check named
+    std::optional<Version> update_shown;   // the banner's version (unset: no banner)
+    std::shared_ptr<UpdateJob> update_job;  // the check in flight
+    std::optional<std::chrono::milliseconds> update_next;
+    int update_notices{};
 
     [[nodiscard]] Scale scale() const { return Scale::for_window(window); }
+
+    [[nodiscard]] std::chrono::system_clock::time_point now() const {
+        return options.clock ? options.clock() : std::chrono::system_clock::now();
+    }
+
+    void save_update_settings_now() const {
+        if (!update_file.empty()) static_cast<void>(save_update_settings(update_file, update_settings));
+    }
+
+    // The next update_tick, `wait` from now; none while checks are off.
+    void schedule_update(const std::chrono::milliseconds wait) {
+        if (!window) return;
+        if (!update_settings.enabled || !update_fetch) {
+            KillTimer(window, update_timer_id);
+            update_next.reset();
+            return;
+        }
+        update_next = wait;
+        // A probe drives update_tick itself (its pumps never fire a check).
+        if (!options.probe)
+            SetTimer(window, update_timer_id, static_cast<UINT>(std::clamp<long long>(wait.count(), 1, 0x7FFFFFFF)),
+                     nullptr);
+    }
+
+    // On the worker: the fetch and the scan of what it returned. The window
+    // only hears of it through update_result_message, and only while it
+    // lives (the job's target is cleared, under its lock, before it goes).
+    void start_update_check() {
+        if (!window || !update_settings.enabled || !update_fetch || update_job) return;
+        update_settings.last_check = now();
+        save_update_settings_now();
+        auto job = std::make_shared<UpdateJob>();
+        job->target = window;
+        try {
+            std::thread([job, fetch = update_fetch] {
+                std::optional<Version> latest;
+                try {
+                    if (const auto body = fetch()) latest = latest_release_version(*body);
+                } catch (...) {
+                    latest.reset();
+                }
+                const std::lock_guard lock(job->mutex);
+                job->latest = latest;
+                job->finished = true;
+                if (job->target) PostMessageW(job->target, update_result_message, 0, 0);
+            }).detach();
+            update_job = std::move(job);
+        } catch (const std::exception&) {
+            update_job.reset();
+        }
+    }
+
+    void forget_update_job() {
+        if (!update_job) return;
+        const std::lock_guard lock(update_job->mutex);
+        update_job->target = nullptr;
+    }
+
+    void finish_update_check() {
+        if (!update_job) return;
+        std::optional<Version> latest;
+        {
+            const std::lock_guard lock(update_job->mutex);
+            if (!update_job->finished) return;
+            latest = update_job->latest;
+        }
+        update_job.reset();
+        if (!update_settings.enabled) return;  // turned off meanwhile: the answer is dropped
+        if (latest) update_latest = latest;
+        show_update();
+    }
+
+    // The banner for the newest release when it is worth showing, and the
+    // one tray notice for that version.
+    void show_update() {
+        const bool worth = update_current && update_worth_showing(update_latest, *update_current, update_settings);
+        const auto shown = worth ? update_latest : std::nullopt;
+        if (shown != update_shown) {
+            // The keyboard focus never stays on a banner control that goes away.
+            const HWND focused = GetFocus();
+            if (!shown && focused && (focused == banner_download || focused == banner_skip) && tabs[0])
+                SetFocus(tabs[tab == Tab::connect ? 0 : 1]);
+            update_shown = shown;
+            if (banner_text && update_shown)
+                SetWindowTextW(banner_text, ui::format(Str::update_available, version_text(*update_shown)).c_str());
+            layout_children();
+            redraw();
+            if (banner_text)
+                NotifyWinEvent(update_shown ? EVENT_OBJECT_SHOW : EVENT_OBJECT_HIDE, banner_text, OBJID_WINDOW,
+                               CHILDID_SELF);
+        }
+        if (worth && update_settings.notified != update_latest) {
+            update_settings.notified = update_latest;
+            save_update_settings_now();
+            notify_update(*update_latest);
+        }
+    }
+
+    void notify_update(const Version& release) {
+        ++update_notices;
+        if (options.probe || !window || !tray_added) return;
+        NOTIFYICONDATAW data{};
+        data.cbSize = sizeof(data);
+        data.hWnd = window;
+        data.uID = tray_icon_id;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        wcsncpy_s(data.szInfoTitle, std::size(data.szInfoTitle), std::wstring(ui::text(Str::app_title)).c_str(),
+                  _TRUNCATE);
+        wcsncpy_s(data.szInfo, std::size(data.szInfo), ui::format(Str::update_available, version_text(release)).c_str(),
+                  _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+
+    // 下載 opens the release page built from the validated version; 略過這個版本
+    // hides that version for good (a later one shows again).
+    void banner_command(const bool download) {
+        if (!update_shown) return;
+        if (download) {
+            const auto url = release_page_url(*update_shown);
+            if (options.open_url)
+                options.open_url(url);
+            else if (!options.probe)
+                ShellExecuteW(window, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        }
+        update_settings.skipped = update_shown;
+        save_update_settings_now();
+        show_update();
+    }
+
+    void name_banner() {
+        if (banner_download) SetWindowTextW(banner_download, std::wstring(ui::text(Str::update_download)).c_str());
+        if (banner_skip) SetWindowTextW(banner_skip, std::wstring(ui::text(Str::update_skip)).c_str());
+        if (banner_text && update_shown)
+            SetWindowTextW(banner_text, ui::format(Str::update_available, version_text(*update_shown)).c_str());
+    }
+
+    // The window's own surface: the background, and the banner's card.
+    void paint_frame(const HDC dc, const RECT& client) const {
+        fill(dc, client, theme.background);
+        if (update_shown) ui::draw_card(dc, layout_update_banner(scale(), client.right).card, theme, scale());
+    }
 
     void build_icons() {
         for (auto* icon : {&icon_normal, &icon_controlled, &icon_large})
@@ -532,7 +734,19 @@ struct AppWindow::State {
             SetWindowPos(more, nullptr, outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        const int top = s.px(viewport_top_dip);
+        // The update banner, when there is one, sits between the tabs and the content.
+        const auto banner = layout_update_banner(s, client.right);
+        const bool banner_shown = update_shown.has_value();
+        for (const auto& [handle, rect, ringed] :
+             {std::tuple{banner_text, banner.text, false}, std::tuple{banner_download, banner.download, true},
+              std::tuple{banner_skip, banner.skip, true}}) {
+            if (!handle) continue;
+            const auto outer = ringed ? grown(rect, room) : rect;
+            SetWindowPos(handle, nullptr, outer.left, outer.top, std::max(1L, outer.right - outer.left),
+                         std::max(1L, outer.bottom - outer.top), SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(handle, banner_shown ? SW_SHOWNA : SW_HIDE);
+        }
+        const int top = s.px(viewport_top_dip) + (banner_shown ? s.px(banner_height_dip + banner_gap_dip) : 0);
         const int footer = version_shown ? s.px(version_line_dip) : 0;
         if (version) {
             SetWindowPos(version, nullptr, s.px(margin_dip), client.bottom - footer, std::max(1L, client.right - 2 * s.px(margin_dip)),
@@ -620,6 +834,24 @@ struct AppWindow::State {
             ui::draw_text(item.hDC, item.rcItem, window_text_of(item.hwndItem), ui::font(s, ui::FontRole::caption), theme.muted);
             return;
         }
+        if (id == banner_text_id) {  // the update banner's 「有新版本 X.Y.Z」 (its window text)
+            fill(item.hDC, item.rcItem, theme.surface);
+            ui::draw_text(item.hDC, item.rcItem, window_text_of(item.hwndItem), ui::font(s, 14, FW_SEMIBOLD), theme.text);
+            return;
+        }
+        if (id == banner_download_id || id == banner_skip_id) {  // 下載 / 略過這個版本, on the card
+            fill(item.hDC, item.rcItem, theme.surface);
+            RECT visual = item.rcItem;
+            InflateRect(&visual, -s.px(focus_room_dip), -s.px(focus_room_dip));
+            ui::draw_button(item.hDC, visual, window_text_of(item.hwndItem),
+                            id == banner_download_id ? ui::ButtonKind::primary : ui::ButtonKind::secondary,
+                            {.hot = false,
+                             .pressed = (item.itemState & ODS_SELECTED) != 0,
+                             .disabled = (item.itemState & ODS_DISABLED) != 0,
+                             .focused = (item.itemState & ODS_FOCUS) != 0 && (item.itemState & ODS_NOFOCUSRECT) == 0},
+                            theme, s);
+            return;
+        }
         if (id == header_more_id) {  // I3: the window's ⋯
             fill(item.hDC, item.rcItem, theme.background);
             RECT visual = item.rcItem;
@@ -679,6 +911,10 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             self->quit();
             return 0;
         }
+        if (message == update_result_message) {
+            state.finish_update_check();
+            return 0;
+        }
         if (message == state.taskbar_created && state.taskbar_created != 0) {
             state.tray_added = false;
             state.tray_icon(NIM_ADD);
@@ -695,7 +931,7 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             const auto buffer_dc = CreateCompatibleDC(dc);
             const auto bitmap = CreateCompatibleBitmap(dc, std::max(1L, client.right), std::max(1L, client.bottom));
             const auto old = SelectObject(buffer_dc, bitmap);
-            fill(buffer_dc, client, state.theme.background);  // the tabs and content are children
+            state.paint_frame(buffer_dc, client);  // the tabs, banner controls and content are children
             BitBlt(dc, 0, 0, client.right, client.bottom, buffer_dc, 0, 0, SRCCOPY);
             SelectObject(buffer_dc, old);
             DeleteObject(bitmap);
@@ -706,7 +942,7 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
         case WM_PRINTCLIENT: {  // --render-screens (Task 7)
             RECT client{};
             GetClientRect(window, &client);
-            fill(reinterpret_cast<HDC>(wparam), client, state.theme.background);
+            state.paint_frame(reinterpret_cast<HDC>(wparam), client);
             return 0;
         }
         case WM_DRAWITEM:
@@ -747,6 +983,11 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             else if (id == header_more_id && HIWORD(wparam) == BN_CLICKED && reinterpret_cast<HWND>(lparam) == state.more &&
                      state.more)
                 self->show_app_menu();
+            // The update banner: only a click (or Space) on its own buttons acts.
+            else if (HIWORD(wparam) == BN_CLICKED && lparam != 0 &&
+                     ((id == banner_download_id && reinterpret_cast<HWND>(lparam) == state.banner_download) ||
+                      (id == banner_skip_id && reinterpret_cast<HWND>(lparam) == state.banner_skip)))
+                state.banner_command(id == banner_download_id);
             // Nothing else acts here: IDOK (Enter) included. The content's
             // controls report to the content window (ConnectTab::handle).
             return 0;
@@ -756,6 +997,7 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             case NIN_SELECT:
             case NIN_KEYSELECT:
             case WM_LBUTTONDBLCLK:
+            case NIN_BALLOONUSERCLICK:  // the update notice
                 self->activate();
                 break;
             case WM_CONTEXTMENU: {
@@ -799,8 +1041,16 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
                 self->quit();
                 return 0;
             }
+            if (wparam == update_timer_id) {
+                KillTimer(window, update_timer_id);
+                self->update_tick();
+                return 0;
+            }
             return DefWindowProcW(window, message, wparam, lparam);
         case WM_DESTROY:
+            // A check still in flight never posts to this window again.
+            state.forget_update_job();
+            KillTimer(window, update_timer_id);
             state.tray_icon(NIM_DELETE);
             if (!state.options.probe && !state.quiet_destroy) PostQuitMessage(0);
             return 0;
@@ -841,6 +1091,15 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(header_more_id)), instance, nullptr);
     state.version = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW | SS_NOPREFIX, 0, 0, 1, 1, window,
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(version_id)), instance, nullptr);
+    // The update banner (hidden until a newer release is found): its text,
+    // then 下載 and 略過這個版本, after the ⋯ and before the content in the tab order.
+    state.banner_text = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW | SS_NOPREFIX, 0, 0, 1, 1, window,
+                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(banner_text_id)), instance, nullptr);
+    for (const auto& [handle, id] : {std::pair{&state.banner_download, banner_download_id},
+                                     std::pair{&state.banner_skip, banner_skip_id}})
+        *handle = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1, window,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+    state.name_banner();
     WNDCLASSEXW content{};
     content.cbSize = sizeof(content);
     content.lpfnWndProc = [](const HWND pane, const UINT message, const WPARAM wparam, const LPARAM lparam) -> LRESULT {
@@ -1004,6 +1263,20 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
     state.layout_children();
     if (state.connect) state.connect->refresh();
     state.tray_icon(NIM_ADD);
+    // The update reminder: the settings of this app's data root (a probe
+    // without one keeps them in memory), GitHub unless a probe injects its
+    // own fetch (a probe without one never checks), first tick in 10 s.
+    if (!state.options.data_root.empty())
+        state.update_file = std::filesystem::path(state.options.data_root) / update_settings_file;
+    else if (!state.options.probe)
+        if (const auto root = default_data_root(); !root.empty()) state.update_file = root / update_settings_file;
+    if (!state.update_file.empty()) state.update_settings = load_update_settings(state.update_file);
+    state.update_current = parse_version(std::wstring_view(LANPILOT_APP_VERSION));
+    if (state.options.update_fetch)
+        state.update_fetch = state.options.update_fetch;
+    else if (!state.options.probe)
+        state.update_fetch = github_release_fetch(LANPILOT_APP_VERSION);
+    state.schedule_update(update_first_delay);
 }
 
 AppWindow::~AppWindow() {
@@ -1038,6 +1311,7 @@ void AppWindow::refresh() {
     state.tray_icon(NIM_MODIFY);
     apply_scroll_theme(state.viewport, state.theme.dark);  // M2
     if (state.more) SetWindowTextW(state.more, std::wstring(ui::text(Str::app_more_name)).c_str());
+    state.name_banner();
     if (state.connect) state.connect->refresh();
     state.layout_children();
     state.redraw();
@@ -1066,8 +1340,12 @@ void AppWindow::show_app_menu() {
     if (state.options.probe || !state.more) return;
     const auto menu = CreatePopupMenu();
     if (!menu) return;
-    for (const auto command : app_menu_items())
-        AppendMenuW(menu, MF_STRING, static_cast<UINT>(command), std::wstring(ui::text(app_command_label(command))).c_str());
+    for (const auto command : app_menu_items()) {
+        // 自動檢查更新 is a switch: checked while on.
+        const UINT checked = command == AppCommand::auto_update && state.update_settings.enabled ? MF_CHECKED : MF_UNCHECKED;
+        AppendMenuW(menu, MF_STRING | checked, static_cast<UINT>(command),
+                    std::wstring(ui::text(app_command_label(command))).c_str());
+    }
     RECT at{};
     GetWindowRect(state.more, &at);
     const auto choice = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, at.right,
@@ -1107,8 +1385,42 @@ void AppWindow::app_command(const AppCommand command) {
             ShellExecuteW(state.window, L"open", logs.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         break;
     }
+    case AppCommand::auto_update:
+        // Off: no request from now on (a check in flight is dropped) and no
+        // banner. On: the next tick in 10 s, which checks when one is due.
+        state.update_settings.enabled = !state.update_settings.enabled;
+        state.save_update_settings_now();
+        state.show_update();
+        state.schedule_update(update_first_delay);
+        break;
     }
 }
+
+void AppWindow::update_tick() {
+    auto& state = *state_;
+    if (!state.window) return;
+    if (!state.update_settings.enabled || !state.update_fetch) {
+        state.schedule_update(update_first_delay);  // clears the timer
+        return;
+    }
+    if (state.update_job) {  // still in flight: look again later
+        state.schedule_update(update_retry);
+        return;
+    }
+    const auto now = state.now();
+    if (update_check_due(state.update_settings.last_check, now)) state.start_update_check();
+    state.schedule_update(std::max<std::chrono::milliseconds>(update_check_wait(state.update_settings.last_check, now),
+                                                              update_retry));
+}
+
+bool AppWindow::update_checks_enabled() const { return state_->update_settings.enabled; }
+bool AppWindow::update_check_running() const { return state_->update_job != nullptr; }
+std::optional<std::chrono::milliseconds> AppWindow::next_update_check() const { return state_->update_next; }
+std::optional<Version> AppWindow::update_banner_version() const { return state_->update_shown; }
+HWND AppWindow::update_banner_text() const { return state_->banner_text; }
+HWND AppWindow::update_download_button() const { return state_->banner_download; }
+HWND AppWindow::update_skip_button() const { return state_->banner_skip; }
+int AppWindow::update_notice_count() const { return state_->update_notices; }
 
 void AppWindow::activate() {
     auto& state = *state_;
@@ -2272,10 +2584,11 @@ void probe_row_menus(AppWindow& app, FakeEnrollment& fake, const std::wstring& l
     app.set_devices(probe_entries(long_name, 0));
 
     // The window's ⋯: 版本 and 開啟記錄.
-    expect(app_menu_items() == std::vector{AppCommand::version, AppCommand::open_logs} &&
+    expect(app_menu_items() == std::vector{AppCommand::version, AppCommand::open_logs, AppCommand::auto_update} &&
                app_command_label(AppCommand::version) == Str::app_menu_version &&
-               app_command_label(AppCommand::open_logs) == Str::app_menu_logs,
-           "the window's ⋯ offers 版本 and 開啟記錄");
+               app_command_label(AppCommand::open_logs) == Str::app_menu_logs &&
+               app_command_label(AppCommand::auto_update) == Str::update_auto_check,
+           "the window's ⋯ offers 版本, 開啟記錄 and 自動檢查更新");
     RECT before{};
     GetWindowRect(viewport, &before);
     expect(!app.version_shown() && !shows(app.version_line()), "the version line waits for 版本");
@@ -2895,6 +3208,314 @@ void check_host_layout(const HDC dc, const Scale scale, const Language language,
                    "host panel button label fits");
     }
 }
+
+// ---- the update reminder ----
+
+// Stands in for GitHub: what each check gets back (a body, nothing, or a
+// throw), whether it is held (a slow server), how often it ran and on
+// which thread. Shared with the worker threads, so it outlives every window.
+struct FakeReleases {
+    std::mutex mutex;
+    std::string body;
+    bool none{};    // the network is down: no answer
+    bool throws{};  // the fetch fails outright
+    std::thread::id thread{};
+    std::atomic_int calls{0};
+    std::atomic_int in_flight{0};
+    std::atomic_bool hold{false};
+};
+
+UpdateFetch fake_release_fetch(const std::shared_ptr<FakeReleases>& fake) {
+    return [fake]() -> std::optional<std::string> {
+        ++fake->in_flight;
+        ++fake->calls;
+        while (fake->hold) Sleep(5);
+        std::optional<std::string> out;
+        bool fail{};
+        {
+            const std::lock_guard lock(fake->mutex);
+            fake->thread = std::this_thread::get_id();
+            if (!fake->none) out = fake->body;
+            fail = fake->throws;
+        }
+        --fake->in_flight;
+        if (fail) throw std::runtime_error("probe");
+        return out;
+    };
+}
+
+[[nodiscard]] std::string release_json(const Version& version, const bool draft = false, const bool prerelease = false) {
+    return R"({"url":"https://api.github.com/repos/HayronHgh/LanPilot/releases/1","html_url":"https://evil.example/",)"
+           R"("tag_name":"v)" +
+           version_string(version) + R"(","draft":)" + (draft ? "true" : "false") + R"(,"prerelease":)" +
+           (prerelease ? "true" : "false") +
+           R"(,"assets":[{"name":"LanPilot-Setup.exe","tag_name":"v999.0.0","uploader":{"id":1}}],"body":"notes"})";
+}
+
+// The banner's rectangles at every DPI, both languages, the minimum window
+// and a wide one: inside the window, below the tabs, rings apart, texts fit.
+void check_update_banner_layout(const HDC dc, const Expect& expect) {
+    for (const auto language : {Language::zh_tw, Language::en}) {
+        for (const UINT dpi : {96U, 144U, 192U}) {
+            const Scale scale{dpi};
+            const int ring = scale.px(focus_room_dip);
+            const auto ringed = [ring](RECT r) {
+                InflateRect(&r, ring, ring);
+                return r;
+            };
+            const HFONT font = rwn::ui::font(scale, 14, FW_SEMIBOLD);
+            const auto tabs = layout_tabs(scale);
+            for (const int width : {scale.px(rwn::ui::min_window_width_dip), scale.px(900)}) {
+                const auto b = layout_update_banner(scale, width);
+                expect(contains(RECT{0, 0, width, scale.px(rwn::ui::min_window_height_dip)}, b.card) &&
+                           b.card.top >= ringed(tabs.connect).bottom &&
+                           b.card.top >= ringed(layout_header_more(scale, width)).bottom,
+                       "update banner inside the window, below the tabs and the ⋯");
+                for (const auto part : {b.text, ringed(b.download), ringed(b.skip)})
+                    expect(contains(b.card, part), "update banner parts inside its card with focus-ring room");
+                expect(!overlaps(ringed(b.download), ringed(b.skip)) && b.download.right <= b.skip.left &&
+                           !overlaps(b.text, ringed(b.download)),
+                       "update banner: text, 下載 and 略過這個版本 never overlap");
+                for (const auto& [box, key] :
+                     {std::pair{b.download, Str::update_download}, std::pair{b.skip, Str::update_skip}})
+                    expect(rwn::ui::measure_text(dc, font, rwn::ui::text(key, language)).cx <=
+                               width_of(box) - 2 * scale.px(rwn::ui::grid_dip),
+                           "update banner button label fits");
+                expect(rwn::ui::measure_text(dc, font, fill_slot(Str::update_available, language, L"10.10.10")).cx <=
+                               width_of(b.text) &&
+                           line_height(dc, font) <= height_of(b.text),
+                       "update banner text fits at the minimum window");
+            }
+        }
+    }
+}
+
+// Review focus 1, 3 and 4 in the real (hidden) window with a fake GitHub:
+// the 10 s first check, the banner and its buttons, one tray notice per
+// version, 略過這個版本 and a newer release, the switch (off = no request),
+// the persisted last check, odd answers, and a quit or close while a check
+// is still in flight.
+void probe_update(const Expect& expect) {
+    namespace fs = std::filesystem;
+    using namespace std::chrono_literals;
+    using SystemClock = std::chrono::system_clock;
+    const auto current = parse_version(std::wstring_view(LANPILOT_APP_VERSION));
+    expect(current.has_value(), "the build's version parses");
+    if (!current) return;
+    const Version newer{current->major, current->minor, current->patch + 1};
+    const Version newest{current->major, current->minor + 1, 0};
+    const auto window_class = L"LanPilot.AppUpdateProbe." + std::to_wstring(GetCurrentProcessId());
+    std::error_code ignored;
+    const auto root = fs::temp_directory_path(ignored) / (L"LanPilotUpdateProbe." + std::to_wstring(GetCurrentProcessId()));
+    fs::remove_all(root, ignored);
+    fs::create_directories(root, ignored);
+    const auto file = root / update_settings_file;
+    auto fake = std::make_shared<FakeReleases>();
+    fake->body = release_json(newer);
+    // Whole seconds, as the settings file keeps the last check.
+    auto at = std::make_shared<SystemClock::time_point>(std::chrono::floor<std::chrono::seconds>(SystemClock::now()));
+    std::vector<std::wstring> opened;
+    const auto options = [&](const std::shared_ptr<FakeReleases>& source, const std::wstring& data_root) {
+        return AppWindow::Options{.window_class = window_class,
+                                  .probe = true,
+                                  .data_root = data_root,
+                                  .launcher = std::nullopt,
+                                  .pairing_engine = {},
+                                  .resolver = {},
+                                  .host_transport = {},
+                                  .host_install = {},
+                                  .host_addresses = {},
+                                  .computer_name = {},
+                                  .open_folder = {},
+                                  .forget_host = {},
+                                  .update_fetch = fake_release_fetch(source),
+                                  .clock = [at] { return *at; },
+                                  .open_url = [&opened](const std::wstring& url) { opened.push_back(url); }};
+    };
+    const auto settle = [](AppWindow& app) { return pump_until([&] { return !app.update_check_running(); }); };
+    const auto tick = [&](AppWindow& app) {
+        app.update_tick();
+        settle(app);
+    };
+    const auto click = [](AppWindow& app, const HWND button, const int id) {
+        SendMessageW(app.window(), WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(button));
+    };
+    const auto seconds = [](const SystemClock::time_point t) { return std::chrono::floor<std::chrono::seconds>(t); };
+    {
+        AppWindow app(options(fake, root.wstring()));
+        expect(app.next_update_check() == std::chrono::milliseconds(update_first_delay) && fake->calls == 0 &&
+                   !app.update_banner_version() && !shows(app.update_download_button()),
+               "the first update check waits 10 s after start, with no banner");
+        const auto asked = ProbeClock::now();
+        app.update_tick();
+        const auto returned = ProbeClock::now() - asked;
+        expect(returned < 200ms, "update_tick returns at once");
+        settle(app);
+        {
+            const std::lock_guard lock(fake->mutex);
+            expect(fake->calls == 1 && fake->thread != std::thread::id{} && fake->thread != std::this_thread::get_id(),
+                   "the check runs once, off the UI thread");
+        }
+        const auto expected_text = rwn::ui::format(Str::update_available, version_text(newer));
+        expect(app.update_banner_version() == newer && shows(app.update_banner_text()) &&
+                   shows(app.update_download_button()) && shows(app.update_skip_button()) &&
+                   window_text(app.update_banner_text()) == expected_text &&
+                   window_text(app.update_download_button()) == rwn::ui::text(Str::update_download) &&
+                   window_text(app.update_skip_button()) == rwn::ui::text(Str::update_skip),
+               "a newer release shows the banner 「有新版本 X.Y.Z」 [下載] [略過這個版本]");
+        expect(app.update_notice_count() == 1, "the tray announces the new version once");
+        RECT content{}, skip{}, download{};
+        GetWindowRect(app.viewport(), &content);
+        GetWindowRect(app.update_skip_button(), &skip);
+        GetWindowRect(app.update_download_button(), &download);
+        expect(content.top >= skip.bottom && download.right <= skip.left, "the banner sits above the content");
+        expect(GetNextDlgTabItem(app.window(), app.more_button(), FALSE) == app.update_download_button() &&
+                   GetNextDlgTabItem(app.window(), app.update_download_button(), FALSE) == app.update_skip_button(),
+               "下載 and 略過這個版本 follow the ⋯ in the tab order");
+        auto saved = load_update_settings(file);
+        expect(saved.enabled && saved.last_check == seconds(*at) && saved.notified == newer,
+               "the last check time and the announced version are saved");
+        expect(app.next_update_check() == std::chrono::milliseconds(update_check_interval), "the next check in 24 h");
+        tick(app);
+        *at += 23h;
+        tick(app);
+        expect(fake->calls == 1, "no second check within 24 h");
+        *at += 2h;
+        tick(app);
+        expect(fake->calls == 2 && app.update_banner_version() == newer && app.update_notice_count() == 1,
+               "24 h later it checks again; the same version is not announced twice");
+        click(app, nullptr, banner_download_id);  // not from the button itself
+        expect(opened.empty(), "only the 下載 button opens the release page");
+        click(app, app.update_download_button(), banner_download_id);
+        expect(opened == std::vector<std::wstring>{L"https://github.com/HayronHgh/LanPilot/releases/tag/v" +
+                                                   version_text(newer)} &&
+                   opened.front() == release_page_url(newer),
+               "下載 opens the release page built from the validated tag (never html_url)");
+        click(app, app.update_skip_button(), banner_skip_id);
+        saved = load_update_settings(file);
+        expect(!app.update_banner_version() && !shows(app.update_banner_text()) && !shows(app.update_skip_button()) &&
+                   saved.skipped == newer,
+               "略過這個版本 hides the banner and is saved");
+        *at += 25h;
+        tick(app);
+        expect(fake->calls == 3 && !app.update_banner_version() && app.update_notice_count() == 1,
+               "a skipped version stays hidden");
+        {
+            const std::lock_guard lock(fake->mutex);
+            fake->body = release_json(newest);
+        }
+        *at += 25h;
+        tick(app);
+        expect(fake->calls == 4 && app.update_banner_version() == newest && app.update_notice_count() == 2,
+               "a release newer than the skipped one shows (and is announced) again");
+        app.app_command(AppCommand::auto_update);
+        saved = load_update_settings(file);
+        expect(!app.update_checks_enabled() && !saved.enabled && !app.update_banner_version() &&
+                   !app.next_update_check(),
+               "自動檢查更新 off: saved, no banner, no timer");
+        for (int i = 0; i < 3; ++i) {
+            *at += 25h;
+            tick(app);
+        }
+        expect(fake->calls == 4, "with checks off, the fetch is never called");
+        app.app_command(AppCommand::auto_update);
+        expect(app.update_checks_enabled() && load_update_settings(file).enabled &&
+                   app.next_update_check() == std::chrono::milliseconds(update_first_delay),
+               "自動檢查更新 on again: the next check in 10 s");
+        app.app_command(AppCommand::auto_update);  // off, for the restart below
+    }
+    {   // A restart keeps the switch off: still no request.
+        AppWindow app(options(fake, root.wstring()));
+        *at += 25h;
+        tick(app);
+        expect(!app.update_checks_enabled() && !app.next_update_check() && fake->calls == 4,
+               "checks stay off across a restart");
+        app.app_command(AppCommand::auto_update);
+        tick(app);
+        expect(fake->calls == 5, "turned on again, a due check runs");
+    }
+    {   // A restart within 24 h of the last check does not check again.
+        AppWindow app(options(fake, root.wstring()));
+        *at += 1h;
+        tick(app);
+        expect(fake->calls == 5 && app.next_update_check() == std::chrono::milliseconds(23h),
+               "the last check time survives a restart");
+    }
+    fs::remove_all(root, ignored);
+
+    // Review focus 1: odd answers (and none at all) show nothing.
+    auto odd = std::make_shared<FakeReleases>();
+    std::string truncated = release_json(newer);
+    truncated.resize(truncated.size() / 2);
+    for (const auto& [body, none, throws] : std::vector<std::tuple<std::string, bool, bool>>{
+             {"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>", false, false},
+             {R"({"message":"API rate limit exceeded for 203.0.113.9.","documentation_url":"https://docs.github.com/rest"})",
+              false, false},
+             {truncated, false, false},
+             {R"({"draft":false,"prerelease":false,"assets":[{"tag_name":"v)" + version_string(newer) + R"("}]})",
+              false, false},
+             {release_json(newer, true), false, false},
+             {release_json(newer, false, true), false, false},
+             {R"({"tag_name":"v)" + version_string(newer) + R"(-beta","draft":false,"prerelease":false})", false, false},
+             {std::string(update_response_limit + 1, ' '), false, false},
+             {std::string(), true, false},
+             {release_json(newer), false, true}}) {
+        {
+            const std::lock_guard lock(odd->mutex);
+            odd->body = body;
+            odd->none = none;
+            odd->throws = throws;
+        }
+        AppWindow app(options(odd, {}));
+        tick(app);
+        expect(!app.update_check_running() && !app.update_banner_version() && app.update_notice_count() == 0,
+               "an unexpected answer, no answer or a failed fetch shows nothing");
+    }
+
+    // Review focus 3: a slow server never holds the window; quitting or
+    // closing while the check is in flight neither waits nor crashes.
+    auto slow = std::make_shared<FakeReleases>();
+    slow->body = release_json(newer);
+    for (const int how : {0, 1, 2}) {  // 結束 LanPilot, the window object going, 自動檢查更新 off
+        slow->hold = true;
+        auto app = std::make_unique<AppWindow>(options(slow, {}));
+        const HWND window = app->window();
+        app->update_tick();
+        pump_until([&] { return slow->in_flight == 1; });
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        expect(app->update_check_running() && slow->in_flight == 1, "a slow check stays in flight while the window works");
+        const auto asked = ProbeClock::now();
+        if (how == 0) {
+            app->tray_command(TrayCommand::quit);
+            expect(!IsWindow(window) && ProbeClock::now() - asked < 500ms,
+                   "結束 LanPilot does not wait for a check in flight");
+        } else if (how == 1) {
+            app.reset();
+            expect(!IsWindow(window) && ProbeClock::now() - asked < 500ms,
+                   "closing the window does not wait for a check in flight");
+        } else {
+            app->app_command(AppCommand::auto_update);
+        }
+        slow->hold = false;
+        pump_until([&] { return slow->in_flight == 0; });
+        Sleep(50);  // the worker posts (or, with the window gone, does not)
+        pump_until([] { return false; }, 100);
+        if (how == 2) {
+            settle(*app);
+            expect(!app->update_banner_version() && app->update_notice_count() == 0,
+                   "an answer that arrives after 自動檢查更新 is off is dropped");
+        }
+        app.reset();
+    }
+    expect(slow->calls == 3, "one fetch per check");
+
+    {   // A probe without a fetch never checks.
+        AppWindow app({.window_class = window_class, .probe = true, .data_root = {}});
+        app.update_tick();
+        expect(!app.next_update_check() && !app.update_check_running(), "a probe without a fetch never checks");
+    }
+}
 }  // namespace
 
 int check_app_layout() {
@@ -3152,6 +3773,7 @@ int check_app_layout() {
         }
     }
     expect(truncated_at_200 >= 2, "64-byte CJK name truncates in a narrow list at 200% (both languages)");
+    check_update_banner_layout(dc, expect);
     DeleteDC(dc);
 
     // The real window, never shown: accessible names, tab order, close = hide.
@@ -3248,6 +3870,7 @@ int check_app_layout() {
             expect(!app.controlled(), "normal icon after the session");
             probe_tray_menu(app, expect);
             probe_quit(expect);
+            probe_update(expect);
             SendMessageW(window, WM_CLOSE, 0, 0);
             expect(IsWindow(window) && !IsWindowVisible(window), "close hides, never quits");
 
@@ -3520,6 +4143,14 @@ struct MenuLine {
     return canvas.bitmap();
 }
 
+// The sample release the update banner's picture shows: one minor version
+// past this build.
+[[nodiscard]] std::string render_release_json() {
+    auto version = parse_version(std::wstring_view(LANPILOT_APP_VERSION)).value_or(Version{});
+    version = {version.major, version.minor + 1, 0};
+    return R"({"tag_name":"v)" + version_string(version) + R"(","draft":false,"prerelease":false})";
+}
+
 [[nodiscard]] std::vector<MenuLine> menu_labels(const std::vector<TrayMenuItem>& items) {
     std::vector<MenuLine> out;
     for (const auto& item : items)
@@ -3591,7 +4222,11 @@ int render_screens(const std::wstring& directory) {
                                        return std::vector<LocalAddress>{{L"192.168.0.15", L"Wi-Fi"},
                                                                         {L"100.96.8.10", L"Tailscale"}};
                                    },
-                               .computer_name = [] { return std::wstring(L"DESKTOP-HOME"); }});
+                               .computer_name = [] { return std::wstring(L"DESKTOP-HOME"); },
+                               .open_folder = {},
+                               .forget_host = {},
+                               // The update banner's sample release (only app-update-available ticks).
+                               .update_fetch = [release = render_release_json()] { return std::optional<std::string>(release); }});
                 if (!app.window()) {
                     ++failed;
                     return;
@@ -3731,6 +4366,14 @@ int render_screens(const std::wstring& directory) {
                 app.app_command(AppCommand::version);
             },
             L"app-version");
+        // The update reminder's banner (a newer release than this build).
+        with_app(
+            [](AppWindow& app, FakeEnrollment&, FakeHost&) {
+                app.set_devices(sample_devices());
+                app.update_tick();
+                pump_until([&] { return app.update_banner_version().has_value(); });
+            },
+            L"app-update-available");
         with_app(
             [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
                 host.status = ServiceStatus::stopped;

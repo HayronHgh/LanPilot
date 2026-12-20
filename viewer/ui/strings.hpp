@@ -184,6 +184,11 @@ enum class Str : std::uint16_t {
     kind_windows_lan,
     kind_windows_tailscale,
     kind_mac,
+    // The update reminder: the banner, its buttons and the ⋯ switch.
+    update_available,
+    update_download,
+    update_skip,
+    update_auto_check,
     count_
 };
 
@@ -423,6 +428,12 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::kind_windows_lan, L"Windows · LAN", L"Windows · LAN"},
     {Str::kind_windows_tailscale, L"Windows · Tailscale", L"Windows · Tailscale"},
     {Str::kind_mac, L"Mac", L"Mac"},
+    // The update reminder (update_check.hpp): the banner and tray notice, its
+    // two buttons, and the ⋯ menu's switch. update_available's slot is X.Y.Z.
+    {Str::update_available, L"有新版本 {0}", L"Version {0} is available"},
+    {Str::update_download, L"下載", L"Download"},
+    {Str::update_skip, L"略過這個版本", L"Skip this version"},
+    {Str::update_auto_check, L"自動檢查更新", L"Check for updates automatically"},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

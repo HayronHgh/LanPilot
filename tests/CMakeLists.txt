@@ -204,6 +204,13 @@ if(WIN32)
         -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
     set_tests_properties(lanpilot-setup-workflow PROPERTIES LABELS "workflow;packaging;security" TIMEOUT 180)
   endif()
+  # The update reminder's policy (tag grammar, response scan, due time,
+  # settings file); never touches the network.
+  add_executable(lanpilot_update_check_tests update_check_tests.cpp ../viewer/update_check.cpp)
+  target_link_libraries(lanpilot_update_check_tests PRIVATE rwn::host winhttp rwn_project_options)
+  add_test(NAME lanpilot-update-check COMMAND lanpilot_update_check_tests)
+  set_tests_properties(lanpilot-update-check PROPERTIES
+    LABELS "workflow;security" TIMEOUT 30 PASS_REGULAR_EXPRESSION "update_check=PASS")
   add_test(NAME lanpilot-viewer-reconnect-workflow COMMAND "$<TARGET_FILE:rwn-input-queue-probe>" --check-reconnect)
   set_tests_properties(lanpilot-viewer-reconnect-workflow PROPERTIES
     LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "viewer_reconnect=PASS")
@@ -277,7 +284,7 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --render-screens "${_render_screens_dir}")
   set_tests_properties(lanpilot-render-screens PROPERTIES
     LABELS "workflow" TIMEOUT 60 FIXTURES_REQUIRED lanpilot_render_screens
-    PASS_REGULAR_EXPRESSION "render_screens=PASS files=150")
+    PASS_REGULAR_EXPRESSION "render_screens=PASS files=155")
   if(RWN_BUILD_PACKAGING)
     add_test(NAME lanpilot-setup-render-screens
       COMMAND "$<TARGET_FILE:LanPilot-Setup>" --render-screens "${_render_screens_dir}")

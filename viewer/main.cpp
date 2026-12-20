@@ -3766,6 +3766,12 @@ int check_ui_kit() {
                     // M12: a row's second line, after its status.
                     case Str::kind_windows_lan: case Str::kind_windows_tailscale: case Str::kind_mac:
                         spec = {160, 13, FW_NORMAL, 1}; break;
+                    // The update reminder: the banner's text at the minimum window
+                    // (app_window.cpp layout_update_banner), its two buttons, the ⋯ switch.
+                    case Str::update_available: value = format(key, L"10.10.10"); spec = {216, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::update_download: spec = {80, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::update_skip: spec = {128, 14, FW_SEMIBOLD, 1}; break;
+                    case Str::update_auto_check: spec = {240, 14, FW_NORMAL, 1}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }
                 // The one runtime slot, in this language: a long Tailscale name, an

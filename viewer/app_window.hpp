@@ -11,10 +11,12 @@
 #include "local_addresses.hpp"
 #include "pairing_client.hpp"
 #include "ui/ui_kit.hpp"
+#include "update_check.hpp"
 
 #include <windows.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -66,10 +68,19 @@ struct TabLayout {
 TabLayout layout_tabs(rwn::ui::Scale scale);
 // Final fix wave I3: the window's ⋯, right of the tabs at the right margin.
 RECT layout_header_more(rwn::ui::Scale scale, int client_width);
-// Its menu, in order: 版本 (the version line), 開啟記錄 (the logs folder).
-enum class AppCommand { version = 1, open_logs = 2 };
+// Its menu, in order: 版本 (the version line), 開啟記錄 (the logs folder),
+// 自動檢查更新 (the update reminder's switch, checked while on).
+enum class AppCommand { version = 1, open_logs = 2, auto_update = 3 };
 std::vector<AppCommand> app_menu_items();
 rwn::ui::Str app_command_label(AppCommand command);
+
+// The update reminder's banner under the tabs, in pixels relative to the
+// client origin: a card with the text 「有新版本 X.Y.Z」 and, at its right,
+// 下載 (primary) and 略過這個版本, each with 4 DIP of focus-ring room.
+struct UpdateBannerLayout {
+    RECT card{}, text{}, download{}, skip{};
+};
+UpdateBannerLayout layout_update_banner(rwn::ui::Scale scale, int client_width);
 
 // The single-line text actually drawn in a box `width` pixels wide: `text`
 // itself when it fits, otherwise a prefix ending in U+2026.
@@ -146,6 +157,15 @@ public:
         // I3: the connect tab's 移除 and a re-pair's replacement (default:
         // rwn::viewer::forget_paired_host; a probe without it removes nothing).
         std::function<rwn::viewer::ForgetHostResult(const std::string&)> forget_host{};
+        // The update reminder. update_fetch: the check, run on a worker
+        // thread (default: GitHub over WinHTTP; a probe without one never
+        // checks). clock: now (default: the system clock). open_url: 下載
+        // (default: the browser through ShellExecuteW; a probe without it
+        // opens nothing). The settings live in <data root>\update-check.json
+        // (a probe without a data root keeps them in memory).
+        UpdateFetch update_fetch{};
+        std::function<std::chrono::system_clock::time_point()> clock{};
+        std::function<void(const std::wstring&)> open_url{};
     };
     explicit AppWindow(Options options);
     ~AppWindow();
@@ -195,6 +215,24 @@ public:
     // The settings root this app was started with (Task 3 passes it on to
     // LanPilot.exe --connection tls); empty = %LOCALAPPDATA%\LanPilot.
     [[nodiscard]] const std::wstring& data_root() const;
+
+    // The update reminder. update_tick is what its timer runs (10 s after
+    // start, then when the next check is due): with checks on and a check
+    // due, it starts one on a worker thread and returns at once; the
+    // answer comes back as a window message. With checks off it does
+    // nothing (no request). A quit never waits for a check in flight: the
+    // worker keeps what it needs and posts only while the window lives.
+    void update_tick();
+    [[nodiscard]] bool update_checks_enabled() const;
+    [[nodiscard]] bool update_check_running() const;
+    // When update_tick runs next (unset with checks off).
+    [[nodiscard]] std::optional<std::chrono::milliseconds> next_update_check() const;
+    // The banner, its version, its controls, and tray notices shown so far.
+    [[nodiscard]] std::optional<Version> update_banner_version() const;
+    [[nodiscard]] HWND update_banner_text() const;
+    [[nodiscard]] HWND update_download_button() const;
+    [[nodiscard]] HWND update_skip_button() const;
+    [[nodiscard]] int update_notice_count() const;
 
 private:
     struct State;

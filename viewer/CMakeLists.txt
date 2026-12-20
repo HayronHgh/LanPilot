@@ -12,10 +12,11 @@ if(WIN32)
   # app_host_tab.cpp and host_admin_client.cpp its 這台電腦 tab, which shares
   # local_addresses.cpp with windows_lan_ui.cpp. ui/render.cpp draws them
   # off screen for --render-screens (Task 7, WIC: windowscodecs).
+  # update_check.cpp is the update reminder (its one request: WinHTTP).
   set(_viewer_entry_sources app_window.cpp app_connect_tab.cpp app_host_tab.cpp device_list_model.cpp
     installed_runtime.cpp installed_runtime_check.cpp preview_host_cleanup.cpp
     host_admin_client.cpp host_directory.cpp host_reachability.cpp host_tray.cpp local_addresses.cpp pairing_client.cpp
-    windows_lan_ui.cpp ui/ui_kit.cpp ui/theme.cpp ui/render.cpp)
+    windows_lan_ui.cpp ui/ui_kit.cpp ui/theme.cpp ui/render.cpp update_check.cpp)
   # Final fix wave I3: the window's 版本 line shows the product version.
   set_source_files_properties(app_window.cpp PROPERTIES COMPILE_DEFINITIONS LANPILOT_APP_VERSION=L"${PROJECT_VERSION}")
   add_executable(LanPilot WIN32 product_launcher.cpp)
@@ -31,7 +32,7 @@ if(WIN32)
   add_executable(rwn-input-queue-probe input_queue_probe.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-input-queue-probe PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
-    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs rwn_project_options)
+    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs winhttp rwn_project_options)
   add_executable(rwn-color-gpu-probe color_gpu_probe.cpp d3d11_renderer.cpp)
   target_link_libraries(rwn-color-gpu-probe PRIVATE
     rwn::desktop rwn::platform_windows
@@ -39,11 +40,11 @@ if(WIN32)
   add_executable(rwn-decoder-epoch-probe decoder_epoch_probe.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-decoder-epoch-probe PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
-    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs rwn_project_options)
+    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs winhttp rwn_project_options)
   add_executable(rwn-snapshot-receiver-probe snapshot_receiver_probe.cpp d3d11_renderer.cpp ${_viewer_entry_sources})
   target_link_libraries(rwn-snapshot-receiver-probe PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
-    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs rwn_project_options)
+    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs winhttp rwn_project_options)
   add_executable(rwn-snapshot-gpu-probe snapshot_gpu_probe.cpp d3d11_renderer.cpp)
   target_link_libraries(rwn-snapshot-gpu-probe PRIVATE
     rwn::desktop rwn::platform_windows
@@ -57,7 +58,7 @@ if(WIN32)
   endif()
   target_link_libraries(rwn-viewer PRIVATE
     rwn::desktop rwn::host rwn::platform_windows
-    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs rwn_project_options)
+    d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs winhttp rwn_project_options)
   if(MINGW)
     target_link_options(rwn-viewer PRIVATE -municode)
   endif()
@@ -77,7 +78,7 @@ if(WIN32)
     endif()
     target_link_libraries(rwn-viewer-probes PRIVATE
       rwn::desktop rwn::host rwn::platform_windows
-      d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs rwn_project_options)
+      d3d11 dxgi gdi32 iphlpapi shell32 user32 advapi32 bcrypt windowscodecs winhttp rwn_project_options)
     target_compile_definitions(rwn-viewer-probes PRIVATE LANPILOT_PROCESS_PROBES)
   endif()
 endif()
