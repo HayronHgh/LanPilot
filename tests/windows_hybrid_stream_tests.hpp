@@ -532,7 +532,7 @@ inline void typical_activity_bandwidth() {
                   << static_cast<std::uint64_t>(phases.drag_refresh) << " B, typing "
                   << static_cast<std::uint64_t>(phases.typing) << " B/s, refresh after typing "
                   << static_cast<std::uint64_t>(phases.typing_refresh) << " B (video frames "
-                  << counted.video_frames << ", tail repeats " << counted.tail_repeats << ", rect commits "
+                  << counted.video_frames << ", keyframes " << counted.keyframes << ", video bytes " << counted.video_bytes << ", bitrate " << session.stream.bitrate_kbps() << ", tail repeats " << counted.tail_repeats << ", rect commits "
                   << session.viewer.rect_commits << ", snapshots " << session.viewer.snapshot_commits
                   << ", host time for the drag " << drag_wall << " s)\n";
         return phases;
