@@ -98,6 +98,19 @@ namespace {
     return host.addresses.empty() ? host.label_ipv4 : host.addresses.front();
 }
 
+// Every route a record stored: its addresses (most recent first), then the
+// address it was paired with; each once, routes only.
+[[nodiscard]] std::vector<std::string> stored_routes(const PairedHost& host) {
+    std::vector<std::string> routes;
+    const auto add = [&](const std::string& address) {
+        if (rwn::viewer::valid_route_ipv4(address) && std::ranges::find(routes, address) == routes.end())
+            routes.push_back(address);
+    };
+    for (const auto& address : host.addresses) add(address);
+    add(host.label_ipv4);
+    return routes;
+}
+
 [[nodiscard]] bool discovered_any(const PairedHost& host, const std::vector<DiscoveredHost>& discovered) {
     return std::ranges::any_of(discovered, [&](const DiscoveredHost& found) { return matches(host, found); });
 }
@@ -149,11 +162,10 @@ std::vector<std::string> reachability_targets(const std::vector<PairedHost>& pai
     std::vector<std::string> targets;
     for (const auto& host : paired) {
         if (own_record(host, self) || discovered_any(host, seen)) continue;
-        auto address = stored_address(host);
-        if (!rwn::viewer::valid_route_ipv4(address) || local_address(address, self) ||
-            std::ranges::find(targets, address) != targets.end())
-            continue;
-        targets.push_back(std::move(address));
+        for (auto& address : stored_routes(host)) {
+            if (local_address(address, self) || std::ranges::find(targets, address) != targets.end()) continue;
+            targets.push_back(std::move(address));
+        }
     }
     return targets;
 }
@@ -183,11 +195,16 @@ std::vector<DeviceEntry> merge_device_lists(const std::vector<PairedHost>& paire
                 entry.address = rwn::viewer::ipv4_text(found.ipv4);
             entry.online = true;
         }
-        // Not discovered (mDNS stops at a VPN): online when its stored
-        // address answered the reachability check (reachability_targets).
-        if (!entry.online && entry.address && rwn::viewer::valid_route_ipv4(*entry.address) &&
-            !local_address(*entry.address, self) && reachable.contains(*entry.address))
-            entry.online = true;
+        // Not discovered (mDNS stops at a VPN): online when any of its stored
+        // routes answered the reachability check (reachability_targets), and
+        // then shown at the first route that answered.
+        if (!entry.online)
+            for (const auto& route : stored_routes(host)) {
+                if (local_address(route, self) || !reachable.contains(route)) continue;
+                entry.online = true;
+                entry.address = route;
+                break;
+            }
         mine.push_back(std::move(entry));
     }
     if (mac_profile_present)

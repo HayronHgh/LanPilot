@@ -64,9 +64,10 @@ struct LocalIdentity {
 // by one of the record's stored addresses; a match marks the record online
 // and is never listed again under 附近的裝置.
 // mDNS never crosses Tailscale or another VPN: a paired Windows device that
-// no discovered host matches is also online when its shown address (its
-// most recent stored address) is in `reachable` (ReachabilityMonitor's
-// answer for reachability_targets()). Nothing else is ever marked online by it.
+// no discovered host matches is also online when any of its stored routes
+// (its addresses, then the address it was paired with) is in `reachable`
+// (ReachabilityMonitor's answer for reachability_targets()), and is then shown
+// at the first route that answered. Nothing else is ever marked online by it.
 // `self` is this computer: a discovered host at one of its addresses, on
 // loopback or with its device id is dropped first (never listed, never
 // marks a record online), and a paired record with its device id is not
@@ -77,9 +78,10 @@ struct LocalIdentity {
                                                           const std::set<std::string>& reachable = {},
                                                           const LocalIdentity& self = {});
 
-// The addresses to check for reachability: the shown address of each paired
-// Windows device that no discovered host matches, when it is a route
-// (valid_route_ipv4); each once, in hosts.json order. The Mac is never one,
+// The addresses to check for reachability: every stored route of each paired
+// Windows device that no discovered host matches (its addresses, then the
+// address it was paired with; valid_route_ipv4 ones only); each once, in
+// hosts.json order. The Mac is never one,
 // nor a record that is this computer, nor an address of this computer or
 // loopback (the probe would reach this computer's own host service).
 [[nodiscard]] std::vector<std::string> reachability_targets(const std::vector<rwn::viewer::PairedHost>& paired,

@@ -2650,6 +2650,7 @@ void merge_device_lists_uses_reachability_for_undiscovered_hosts() {
     constexpr std::string_view slab_id = "aaaaaaaaaaaaaaaaaaaaaaaa";
     constexpr std::string_view slab_device = "abababababababababababababababab";
     auto slab = paired_host({"100.104.76.3"}, std::string(slab_device), std::string(slab_id));
+    slab.label_ipv4 = "100.104.76.3";
     const std::vector<rwn::viewer::PairedHost> paired{paired_host({"192.168.0.15"}), slab};
     // Neither discovered: both are probe targets, at their stored routes.
     RWN_CHECK((rwn::app::reachability_targets(paired, {}) ==
@@ -2685,6 +2686,23 @@ void merge_device_lists_uses_reachability_for_undiscovered_hosts() {
     broken.label_ipv4 = "0.1.2.3";  // never a route
     RWN_CHECK((rwn::app::reachability_targets({paired[0], twin, broken}, {}) ==
                std::vector<std::string>{"192.168.0.15"}));
+    // Review: every stored route of a record is probed (its LAN address and
+    // its VPN one), not only the most recent; any answer marks it online and
+    // shows the route that answered. This computer's addresses never are.
+    auto roaming = paired_host({"192.168.0.15", "26.12.34.56", "192.168.0.30"}, "", "dddddddddddddddddddddddd");
+    roaming.label_ipv4 = "10.0.0.7";
+    const rwn::app::LocalIdentity here{.ipv4 = {"192.168.0.30"}, .device_code = {}};
+    RWN_CHECK((rwn::app::reachability_targets({roaming}, {}, here) ==
+               std::vector<std::string>{"192.168.0.15", "26.12.34.56", "10.0.0.7"}));
+    const auto by_vpn = rwn::app::merge_device_lists({roaming}, false, {}, {"26.12.34.56"}, here);
+    RWN_CHECK(by_vpn.size() == 1 && by_vpn[0].online &&
+              by_vpn[0].address == std::optional<std::string>("26.12.34.56"));
+    const auto by_label = rwn::app::merge_device_lists({roaming}, false, {}, {"10.0.0.7"}, here);
+    RWN_CHECK(by_label.size() == 1 && by_label[0].online &&
+              by_label[0].address == std::optional<std::string>("10.0.0.7"));
+    const auto by_self = rwn::app::merge_device_lists({roaming}, false, {}, {"192.168.0.30"}, here);
+    RWN_CHECK(by_self.size() == 1 && !by_self[0].online &&
+              by_self[0].address == std::optional<std::string>("192.168.0.15"));
 }
 
 // ---- Two-PC test, bug 2: a PC listed its own host service under 附近的電腦 ----
@@ -2724,8 +2742,10 @@ void merge_device_lists_excludes_this_computer() {
     RWN_CHECK((rwn::app::reachability_targets(paired, {}, self) == std::vector<std::string>{"192.168.0.15"}));
     // A record whose device id is unknown stays listed, but an address of this
     // computer (or loopback) is never probed nor shown online by discovery.
-    const auto unknown = paired_host({"26.12.34.56"}, "", "bbbbbbbbbbbbbbbbbbbbbbbb");
-    const auto local = paired_host({"127.0.0.1"}, "", "cccccccccccccccccccccccc");
+    auto unknown = paired_host({"26.12.34.56"}, "", "bbbbbbbbbbbbbbbbbbbbbbbb");
+    unknown.label_ipv4 = "26.12.34.56";
+    auto local = paired_host({"127.0.0.1"}, "", "cccccccccccccccccccccccc");
+    local.label_ipv4 = "127.0.0.1";
     RWN_CHECK(rwn::app::reachability_targets({unknown, local}, {}, self).empty());
     const auto listed = rwn::app::merge_device_lists({unknown}, false, {seen("This-PC", own_device, ipv4(26, 12, 34, 56))},
                                                      {"26.12.34.56"}, self);
