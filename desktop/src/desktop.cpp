@@ -51,6 +51,9 @@ constexpr std::array<std::byte, 4> visual_message_magic{
     std::byte{'R'}, std::byte{'W'}, std::byte{'V'}, std::byte{'2'}};
 constexpr std::array<std::byte, 4> reverse_control_magic{
     std::byte{'R'}, std::byte{'W'}, std::byte{'C'}, std::byte{'1'}};
+constexpr std::array<std::byte, 4> visual_offer_magic{
+    std::byte{'R'}, std::byte{'W'}, std::byte{'V'}, std::byte{'O'}};
+constexpr std::uint16_t visual_capability_offer_version = 1;
 constexpr std::size_t video_header_size = 42;
 constexpr std::size_t maximum_video_payload =
     maximum_media_datagram_size - video_header_size;
@@ -227,7 +230,7 @@ void validate_visual_header(const VisualMessageHeader& header) {
 void validate_reverse_control_header(const ReverseControlHeader& header) {
     const auto type = static_cast<std::uint8_t>(header.type);
     if (type < static_cast<std::uint8_t>(ReverseControlType::input_event) ||
-        type > static_cast<std::uint8_t>(ReverseControlType::secure_attention) ||
+        type > static_cast<std::uint8_t>(ReverseControlType::visual_capabilities) ||
         header.flags != 0 || header.input_epoch == 0 || header.sequence == 0 ||
         header.occurred_at_us == 0 ||
         header.payload_size > maximum_reverse_control_payload) {
@@ -548,8 +551,77 @@ void validate_reverse_control_payload(
         case ReverseControlType::keyboard_state:
             static_cast<void>(decode_keyboard_state(payload));
             return;
+        case ReverseControlType::visual_capabilities:
+            static_cast<void>(decode_visual_capabilities(payload));
+            return;
     }
     throw std::invalid_argument("unknown reverse control type");
+}
+
+std::array<std::byte, visual_capability_offer_bytes>
+encode_visual_capability_offer(const VisualCapabilityOffer& offer) {
+    if (offer.capabilities == 0 ||
+        (offer.capabilities & ~visual_capabilities_known) != 0) {
+        throw std::invalid_argument("invalid visual capability offer");
+    }
+    Writer writer;
+    writer.bytes(visual_offer_magic);
+    writer.u16(visual_capability_offer_version);
+    writer.u16(0);
+    writer.u32(offer.capabilities);
+    writer.u32(0);
+    const auto bytes = writer.finish();
+    std::array<std::byte, visual_capability_offer_bytes> result{};
+    std::ranges::copy(bytes, result.begin());
+    return result;
+}
+
+VisualCapabilityOffer decode_visual_capability_offer(
+    const std::span<const std::byte> bytes) {
+    if (bytes.size() != visual_capability_offer_bytes) {
+        throw std::invalid_argument("invalid visual capability offer size");
+    }
+    Reader reader(bytes);
+    require_magic(reader, visual_offer_magic);
+    if (reader.u16() != visual_capability_offer_version || reader.u16() != 0) {
+        throw std::invalid_argument("unsupported visual capability offer");
+    }
+    const VisualCapabilityOffer offer{.capabilities = reader.u32()};
+    if (reader.u32() != 0 || !reader.empty()) {
+        throw std::invalid_argument("unsupported visual capability offer layout");
+    }
+    static_cast<void>(encode_visual_capability_offer(offer));
+    return offer;
+}
+
+std::vector<std::byte> encode_visual_capabilities(
+    const std::uint32_t capabilities) {
+    if ((capabilities & ~visual_capabilities_known) != 0) {
+        throw std::invalid_argument("unknown visual capability");
+    }
+    Writer writer;
+    writer.u32(capabilities);
+    return writer.finish();
+}
+
+std::uint32_t decode_visual_capabilities(
+    const std::span<const std::byte> payload) {
+    if (payload.size() != visual_capabilities_payload_bytes) {
+        throw std::invalid_argument("invalid visual capabilities payload");
+    }
+    Reader reader(payload);
+    const auto capabilities = reader.u32();
+    static_cast<void>(encode_visual_capabilities(capabilities));
+    return capabilities;
+}
+
+std::uint32_t negotiate_visual_capabilities(
+    const std::optional<VisualCapabilityOffer> offer,
+    const std::uint32_t viewer_capabilities) noexcept {
+    if (!offer) return 0;
+    const auto both = offer->capabilities & viewer_capabilities &
+        visual_capabilities_known;
+    return (both & visual_capability_h264) != 0 ? both : 0U;
 }
 
 void validate_visual_message_payload(
@@ -1577,6 +1649,7 @@ bool CanonicalFramebufferState::enter_representation(
     representation_epoch_ = epoch;
     pending_rect_base_ = 0;
     pending_rect_target_ = 0;
+    restoring_retained_exact_ = false;
     ack_frame_id_.reset();
     return true;
 }
@@ -1592,6 +1665,7 @@ bool CanonicalFramebufferState::commit_video(
     quality_ = FramebufferQuality::lossy;
     pending_rect_base_ = 0;
     pending_rect_target_ = 0;
+    restoring_retained_exact_ = false;
     ack_frame_id_.reset();
     return true;
 }
@@ -1600,9 +1674,11 @@ bool CanonicalFramebufferState::commit_snapshot(
     const std::uint64_t epoch, const std::uint64_t frame_id) noexcept {
     if (!can_commit_snapshot(epoch, frame_id)) return false;
     committed_frame_id_ = frame_id;
+    retained_exact_frame_id_ = frame_id;
     quality_ = FramebufferQuality::exact;
     pending_rect_base_ = 0;
     pending_rect_target_ = 0;
+    restoring_retained_exact_ = false;
     ack_frame_id_ = frame_id;
     return true;
 }
@@ -1618,14 +1694,23 @@ bool CanonicalFramebufferState::begin_rect(
     const std::uint64_t epoch, const std::uint64_t base_frame_id,
     const std::uint64_t target_frame_id) noexcept {
     if (epoch != representation_epoch_ ||
-        representation_ != VisualRepresentation::rect ||
-        quality_ != FramebufferQuality::exact || base_frame_id == 0 ||
-        target_frame_id <= base_frame_id ||
-        committed_frame_id_ != base_frame_id || pending_rect_target_ != 0) {
+        representation_ != VisualRepresentation::rect || base_frame_id == 0 ||
+        target_frame_id <= base_frame_id || pending_rect_target_ != 0) {
+        return false;
+    }
+    // Restore: the committed picture is video, and the base is the exact
+    // frame kept from before it.
+    const bool restore = quality_ == FramebufferQuality::lossy &&
+        retained_exact_frame_id_ != 0 &&
+        base_frame_id == retained_exact_frame_id_ &&
+        target_frame_id > committed_frame_id_;
+    if (!restore && (quality_ != FramebufferQuality::exact ||
+                     committed_frame_id_ != base_frame_id)) {
         return false;
     }
     pending_rect_base_ = base_frame_id;
     pending_rect_target_ = target_frame_id;
+    restoring_retained_exact_ = restore;
     return true;
 }
 
@@ -1634,15 +1719,22 @@ bool CanonicalFramebufferState::commit_rect(
     const std::uint64_t target_frame_id) noexcept {
     if (epoch != representation_epoch_ ||
         representation_ != VisualRepresentation::rect ||
-        quality_ != FramebufferQuality::exact ||
-        pending_rect_base_ != base_frame_id ||
-        pending_rect_target_ != target_frame_id ||
-        committed_frame_id_ != base_frame_id) {
+        pending_rect_base_ != base_frame_id || pending_rect_target_ != target_frame_id) {
+        return false;
+    }
+    if (restoring_retained_exact_
+            ? quality_ != FramebufferQuality::lossy ||
+                  retained_exact_frame_id_ != base_frame_id
+            : quality_ != FramebufferQuality::exact ||
+                  committed_frame_id_ != base_frame_id) {
         return false;
     }
     committed_frame_id_ = target_frame_id;
+    retained_exact_frame_id_ = target_frame_id;
+    quality_ = FramebufferQuality::exact;
     pending_rect_base_ = 0;
     pending_rect_target_ = 0;
+    restoring_retained_exact_ = false;
     ack_frame_id_ = target_frame_id;
     return true;
 }
@@ -1651,6 +1743,7 @@ void CanonicalFramebufferState::cancel_rect(const std::uint64_t epoch) noexcept 
     if (epoch != representation_epoch_) return;
     pending_rect_base_ = 0;
     pending_rect_target_ = 0;
+    restoring_retained_exact_ = false;
     ack_frame_id_.reset();
 }
 

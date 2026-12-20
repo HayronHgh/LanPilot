@@ -2,6 +2,7 @@
 #include "text_clipboard_tests.hpp"
 #include "pairing_consent_tests.hpp"
 #include "host_service_tests.hpp"
+#include "visual_negotiation_tests.hpp"
 #include "rwn/core/audit.hpp"
 #include "rwn/audio/audio.hpp"
 #include "rwn/client/session_client.hpp"
@@ -1870,8 +1871,8 @@ void reverse_control_session_close_round_trips() {
     // It is not activity: it never extends a session.
     RWN_CHECK(!rwn::host::counts_as_activity(ReverseControlType::session_close));
     // The type byte follows the 4-byte magic and the 2-byte version. Type 9
-    // is now secure_attention (Task 9); the next unknown value, 10, is
-    // checked in host_service_tests.
+    // is now secure_attention (Task 9) and type 10 visual_capabilities; the
+    // next unknown value, 11, is checked in host_service_tests.
     RWN_CHECK(wire.at(6) == std::byte{8});
     auto forged = wire;
     forged.at(6) = std::byte{0};
@@ -8359,6 +8360,12 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("policy activity extends 15min", policy_activity_extends_15min);
     runner.run("keyboard state and acks are not activity", keyboard_state_and_acks_are_not_activity);
     runner.run("reverse control session_close round-trips", reverse_control_session_close_round_trips);
+    runner.run("visual capability offer round-trips and is strict",
+               visual_negotiation_tests::offer_round_trips_and_is_strict);
+    runner.run("visual capability answer round-trips", visual_negotiation_tests::viewer_answer_round_trips);
+    runner.run("visual negotiation takes the intersection",
+               visual_negotiation_tests::negotiation_takes_the_intersection);
+    runner.run("exact framebuffer base survives video", visual_negotiation_tests::exact_base_survives_video);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);

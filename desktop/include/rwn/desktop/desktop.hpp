@@ -413,7 +413,53 @@ enum class ReverseControlType : std::uint8_t {
     // to a Windows host chosen by selector, and served only in a session
     // that was granted input; the LanPilotHost service then calls SendSAS.
     secure_attention = 9,
+    // The Viewer's answer to a VisualCapabilityOffer: the capability bits it
+    // takes (4-byte payload, see encode_visual_capabilities). Sent only to a
+    // host that offered; every other host rejects the type.
+    visual_capabilities = 10,
 };
+
+// ---- Visual capability negotiation (Windows hosts) --------------------------
+// A Windows host that can send more than exact pixels appends this 16-byte
+// offer to its 32-byte channel admission, in the same write on the control
+// channel. A Viewer of a Windows host never reads that channel after the
+// admission unless it looks for the offer, so an older Viewer leaves the
+// bytes unread and keeps receiving exact pixels. A Viewer that reads the
+// offer answers once with ReverseControlType::visual_capabilities; the host
+// may use a capability only after the answer names it. An older host sends
+// no offer, so it never receives the answer and keeps sending exact pixels.
+inline constexpr std::size_t visual_capability_offer_bytes = 16;
+inline constexpr std::size_t visual_capabilities_payload_bytes = 4;
+// H.264 access units (VisualMessageType::h264_access_unit) may be sent.
+inline constexpr std::uint32_t visual_capability_h264 = 1U << 0U;
+// The Viewer keeps its last exact framebuffer while it shows video, and a
+// RAW_RECT transaction whose base is that exact frame (after a STATE_RESET)
+// makes the picture exact again without a full snapshot.
+inline constexpr std::uint32_t visual_capability_exact_restore = 1U << 1U;
+inline constexpr std::uint32_t visual_capabilities_known =
+    visual_capability_h264 | visual_capability_exact_restore;
+
+struct VisualCapabilityOffer {
+    std::uint32_t capabilities{};
+    [[nodiscard]] bool operator==(const VisualCapabilityOffer&) const = default;
+};
+
+// Throws std::invalid_argument for an empty offer or unknown bits.
+[[nodiscard]] std::array<std::byte, visual_capability_offer_bytes>
+encode_visual_capability_offer(const VisualCapabilityOffer& offer);
+// Throws std::invalid_argument unless `bytes` is exactly one valid offer.
+[[nodiscard]] VisualCapabilityOffer decode_visual_capability_offer(
+    std::span<const std::byte> bytes);
+// The answer's payload. Zero is a valid answer (exact pixels only).
+[[nodiscard]] std::vector<std::byte> encode_visual_capabilities(
+    std::uint32_t capabilities);
+[[nodiscard]] std::uint32_t decode_visual_capabilities(
+    std::span<const std::byte> payload);
+// What both sides use: the bits both named. No offer (an older host) is an
+// offer of nothing, and exact_restore is dropped without H.264.
+[[nodiscard]] std::uint32_t negotiate_visual_capabilities(
+    std::optional<VisualCapabilityOffer> offer,
+    std::uint32_t viewer_capabilities) noexcept;
 
 struct ReverseControlHeader {
     ReverseControlType type{ReverseControlType::ping};
@@ -612,6 +658,21 @@ public:
     [[nodiscard]] VisualRepresentation representation() const noexcept {
         return representation_;
     }
+    // The last exact frame (snapshot or rect commit), kept while video is
+    // shown; 0 when there is none. begin_rect accepts it as a base in a new
+    // rect representation (visual_capability_exact_restore).
+    [[nodiscard]] std::uint64_t retained_exact_frame_id() const noexcept {
+        return retained_exact_frame_id_;
+    }
+    // True between begin_rect and commit_rect/cancel_rect when the pending
+    // transaction starts from the retained exact frame, not from the
+    // committed (video) one.
+    [[nodiscard]] bool restoring_retained_exact() const noexcept {
+        return restoring_retained_exact_;
+    }
+    // The renderer no longer holds the retained exact pixels (a new
+    // surface size): nothing can be restored until the next exact commit.
+    void forget_retained_exact() noexcept { retained_exact_frame_id_ = 0; }
 
 private:
     VisualRepresentation representation_{VisualRepresentation::recovery};
@@ -621,6 +682,8 @@ private:
     std::uint64_t present_submitted_frame_id_{};
     std::uint64_t pending_rect_base_{};
     std::uint64_t pending_rect_target_{};
+    std::uint64_t retained_exact_frame_id_{};
+    bool restoring_retained_exact_{};
     std::optional<std::uint64_t> ack_frame_id_;
 };
 

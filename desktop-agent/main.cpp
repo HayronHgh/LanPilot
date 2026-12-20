@@ -357,13 +357,16 @@ int stream_h264_stdio(
                     if (!read_stdin_exact(wire, stop, !cancel_network)) break;
                     const auto header =
                         rwn::desktop::decode_reverse_control_header(wire);
-                    // session_close and secure_attention are for Windows
-                    // hosts only. This host rejects them as it rejected
-                    // every unknown type before.
+                    // session_close, secure_attention and
+                    // visual_capabilities are for Windows hosts only (this
+                    // host never offers capabilities). It rejects them as it
+                    // rejected every unknown type before.
                     if (header.type ==
                             rwn::desktop::ReverseControlType::session_close ||
                         header.type ==
-                            rwn::desktop::ReverseControlType::secure_attention) {
+                            rwn::desktop::ReverseControlType::secure_attention ||
+                        header.type ==
+                            rwn::desktop::ReverseControlType::visual_capabilities) {
                         throw std::invalid_argument(
                             "invalid reverse control header");
                     }
@@ -470,6 +473,7 @@ int stream_h264_stdio(
                             break;
                         case rwn::desktop::ReverseControlType::session_close:
                         case rwn::desktop::ReverseControlType::secure_attention:
+                        case rwn::desktop::ReverseControlType::visual_capabilities:
                             // Rejected right after decoding; never reached.
                             throw std::invalid_argument(
                                 "invalid reverse control header");
