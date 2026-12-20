@@ -490,6 +490,19 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     # Task 7: ... and says what to do: setup now swaps such a runtime folder.
     Check ($refusal.Contains('Run LanPilot setup again') -and -not $refusal.Contains($legacyInstall)) ('An unlisted file''s refusal gives no remedy: '+$refusal)
     Remove-Item -LiteralPath $planted
+    # Final fix wave M10: the journal is read as strictly as the app's
+    # runtime_inventory_hash reads it: a schema that is not the number 2 or an
+    # installRoot that is not a string is untrusted, and nothing is elevated.
+    $legacyJournal=Join-Path $legacyData 'maintenance\program-transaction.json'
+    $journalText=[IO.File]::ReadAllText($legacyJournal)
+    foreach($case in @(@{Name='schema';Value=$true},@{Name='schema';Value='2'},@{Name='installRoot';Value=@($legacyInstall)})){
+        $loose=$journalText|ConvertFrom-Json
+        $loose.($case.Name)=$case.Value
+        [IO.File]::WriteAllText($legacyJournal,($loose|ConvertTo-Json -Depth 6))
+        $refusal=Refusal {Invoke-LanPilotUninstall -InstallRoot $legacyInstall -ConfigRoot $legacyData -Locations $locations -ServiceExists {$true} -Elevate $accept}
+        Check ($elevations.Count -eq 1 -and (Test-Path -LiteralPath $legacyInstall)) ('A loosely typed journal was trusted: '+$case.Name)
+    }
+    [IO.File]::WriteAllText($legacyJournal,$journalText)
     # Task 6 fix M4: the pinned file is the one asked for: a handle whose final
     # path is another (here through a junction) is refused.
     $pinReal=Join-Path $root 'pin target';$null=New-Item -ItemType Directory -Path $pinReal

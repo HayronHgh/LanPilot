@@ -425,9 +425,15 @@ function Read-LanPilotRuntimeJournal($Paths) {
     if(-not (Test-Path -LiteralPath $journal -PathType Leaf)){throw 'LanPilot runtime has not completed installation.'}
     if((Get-Item -LiteralPath $journal).Length -gt 8192){throw 'Runtime journal exceeds bound.'}
     $state=Get-Content -LiteralPath $journal -Raw -Encoding UTF8|ConvertFrom-Json
-    if(@(Compare-Object @('schema','phase','installRoot','stage','previous','beforeHashes','afterHashes') @($state.PSObject.Properties.Name)).Count -or
-       $state.schema -ne 2 -or $state.phase -cnotin @('prepared','activated','committed','rolled_back') -or
-       -not ([string]$state.installRoot).Equals($Paths.Install,[StringComparison]::OrdinalIgnoreCase)){
+    # Final fix wave M10: as strict as the app's runtime_inventory_hash: the
+    # schema is the integer 2 (not "2" or true, which -ne would let through),
+    # the phase and installRoot are strings.
+    if($state -isnot [Management.Automation.PSCustomObject] -or
+       @(Compare-Object @('schema','phase','installRoot','stage','previous','beforeHashes','afterHashes') @($state.PSObject.Properties.Name)).Count -or
+       ($state.schema -isnot [int] -and $state.schema -isnot [long]) -or $state.schema -ne 2 -or
+       $state.phase -isnot [string] -or $state.phase -cnotin @('prepared','activated','committed','rolled_back') -or
+       $state.installRoot -isnot [string] -or
+       -not $state.installRoot.Equals($Paths.Install,[StringComparison]::OrdinalIgnoreCase)){
         throw 'Untrusted runtime journal.'
     }
     $null=Assert-LanPilotTransactionPath $state.stage $Paths.Install '.LanPilot-stage-'
