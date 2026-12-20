@@ -1,0 +1,216 @@
+// Windows H.264: the Media Foundation encoder against the Viewer's Media
+// Foundation decoder on this machine. Needs no particular GPU: the software
+// encoder must always work, and the hardware part is skipped cleanly where
+// no hardware encoder exists or it cannot be configured.
+#include "rwn/desktop/desktop.hpp"
+#include "rwn/platform/windows/desktop_runtime.hpp"
+#include "rwn/platform/windows/video_encoder.hpp"
+#include "test_support.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace win = rwn::platform::windows;
+using rwn::desktop::RawFrame;
+using rwn::desktop::VideoFrame;
+using rwn::desktop::VideoSettings;
+
+// A desktop-like picture: a gradient, a few hard-edged "windows" and a block
+// of text-like strokes that moves with `step`.
+RawFrame synthetic_frame(const std::uint32_t width, const std::uint32_t height, const std::uint32_t step,
+                         const std::uint32_t stride_padding = 0) {
+    RawFrame frame{
+        .frame_id = step + 1U,
+        .captured_at_us = 1000U + step * 33'333U,
+        .width = width,
+        .height = height,
+        .row_stride = width * 4U + stride_padding,
+        .bgra = {},
+    };
+    frame.bgra.assign(static_cast<std::size_t>(frame.row_stride) * height, std::byte{0});
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            auto* pixel = frame.bgra.data() + static_cast<std::size_t>(y) * frame.row_stride + x * 4U;
+            unsigned b = (x * 255U) / width, g = (y * 255U) / height, r = 128;
+            if (x > width / 8 && x < width / 2 && y > height / 6 && y < height / 2) {
+                r = 240; g = 240; b = 240;  // a light window
+                const auto tx = x + step * 4U;
+                if (((tx / 3U) % 5U) < 2U && ((y / 4U) % 3U) == 0U) r = g = b = 20;  // "text"
+            }
+            if (x > width / 2 + step * 2U && x < width / 2 + 60U + step * 2U && y > height / 2 && y < height / 2 + 40U) {
+                r = 200; g = 30; b = 30;  // a moving red block
+            }
+            pixel[0] = static_cast<std::byte>(b);
+            pixel[1] = static_cast<std::byte>(g);
+            pixel[2] = static_cast<std::byte>(r);
+            pixel[3] = std::byte{255};
+        }
+    }
+    return frame;
+}
+
+double psnr(const std::byte* expected, const std::byte* actual, const std::size_t count) {
+    double squared{};
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto d = static_cast<double>(std::to_integer<int>(expected[i])) - std::to_integer<int>(actual[i]);
+        squared += d * d;
+    }
+    if (squared == 0.0) return 99.0;
+    const auto mse = squared / static_cast<double>(count);
+    return 10.0 * std::log10(255.0 * 255.0 / mse);
+}
+
+// Encodes `count` frames, decodes them with the Viewer's decoder and checks
+// every decoded picture against the encoder's own NV12 input.
+void round_trip(win::WindowsMediaFoundationH264Encoder& encoder, const VideoSettings& settings,
+                const std::uint32_t count, const std::uint32_t stride_padding) {
+    win::WindowsMediaFoundationH264Decoder decoder;
+    std::map<std::uint64_t, std::vector<std::byte>> expected;
+    std::size_t decoded{};
+    bool saw_key{};
+    const auto check = [&](const win::WindowsNv12Frame& picture) {
+        rwn::test::require(picture.width == settings.width && picture.height == settings.height,
+                           "decoded dimensions match");
+        rwn::test::require(!picture.gpu_backed() && picture.row_stride == picture.width, "CPU NV12 output");
+        const auto found = expected.find(picture.frame_id);
+        rwn::test::require(found != expected.end(), "decoded frame has an input");
+        const auto luma = static_cast<std::size_t>(picture.width) * picture.height;
+        const auto y = psnr(found->second.data(), picture.nv12.data(), luma);
+        const auto uv = psnr(found->second.data() + luma, picture.nv12.data() + luma, luma / 2U);
+        std::cout << "  frame " << picture.frame_id << " Y PSNR " << y << " dB, UV PSNR " << uv << " dB\n";
+        rwn::test::require(y > 32.0 && uv > 32.0, "decoded picture is close to the source");
+        ++decoded;
+    };
+    for (std::uint32_t step = 0; step < count; ++step) {
+        const auto source = synthetic_frame(settings.width, settings.height, step, stride_padding);
+        expected[source.frame_id] = win::convert_bgra_to_nv12_bt709(source);
+        const auto frame = encoder.encode(source, settings, step == 0);
+        if (frame.encoded.empty()) continue;
+        rwn::test::require(frame.width == settings.width && frame.height == settings.height, "access unit size");
+        rwn::test::require(frame.codec == rwn::desktop::VideoCodec::h264, "access unit codec");
+        if (!saw_key) {
+            rwn::test::require(frame.keyframe, "the stream starts with an IDR");
+            rwn::test::require(win::h264_annex_b_has_nal(frame.encoded, 7) &&
+                                   win::h264_annex_b_has_nal(frame.encoded, 8) &&
+                                   win::h264_annex_b_has_nal(frame.encoded, 5),
+                               "the IDR carries SPS, PPS and an IDR slice");
+            saw_key = true;
+        }
+        if (auto picture = decoder.submit_nv12(frame)) check(*picture);
+    }
+    while (auto picture = decoder.poll_nv12()) check(*picture);
+    rwn::test::require(saw_key, "the encoder produced output");
+    rwn::test::require(decoded + 2U >= count, "nearly every frame decodes without delay");
+}
+
+void software_encoder_round_trips() {
+    const VideoSettings settings{.width = 640, .height = 360, .frames_per_second = 30,
+                                 .bitrate_kbps = 4000, .keyframe_interval = 600};
+    win::WindowsMediaFoundationH264Encoder encoder(settings, {.allow_hardware = false, .allow_software = true});
+    rwn::test::require(encoder.kind() == win::WindowsH264EncoderKind::software, "software encoder chosen");
+    std::cout << "  encoder: " << encoder.name() << '\n';
+    round_trip(encoder, settings, 8, 0);
+}
+
+void padded_capture_rows_round_trip() {
+    // The capture backend may hand over rows wider than width * 4.
+    const VideoSettings settings{.width = 320, .height = 240, .frames_per_second = 30,
+                                 .bitrate_kbps = 2000, .keyframe_interval = 600};
+    win::WindowsMediaFoundationH264Encoder encoder(settings, {.allow_hardware = false, .allow_software = true});
+    round_trip(encoder, settings, 4, 64);
+}
+
+void keyframe_on_demand_and_bitrate_change() {
+    VideoSettings settings{.width = 320, .height = 240, .frames_per_second = 30,
+                           .bitrate_kbps = 2000, .keyframe_interval = 600};
+    win::WindowsMediaFoundationH264Encoder encoder(settings, {.allow_hardware = false, .allow_software = true});
+    std::size_t keys{};
+    for (std::uint32_t step = 0; step < 12; ++step) {
+        if (step == 6) settings.bitrate_kbps = 600;  // applied while running
+        const auto frame = encoder.encode(synthetic_frame(320, 240, step), settings, step == 0 || step == 9);
+        if (frame.keyframe) {
+            ++keys;
+            rwn::test::require(win::h264_annex_b_has_nal(frame.encoded, 7), "every IDR carries SPS");
+        }
+        if (step == 9) rwn::test::require(frame.keyframe, "a forced keyframe comes out at once");
+        if (step > 0 && step != 9) rwn::test::require(!frame.keyframe, "no unrequested IDR");
+    }
+    rwn::test::require(keys == 2U, "two requested keyframes");
+}
+
+void invalid_settings_are_refused() {
+    rwn::test::require(!win::windows_h264_settings_supported({.width = 641, .height = 360}), "odd width");
+    rwn::test::require(!win::windows_h264_settings_supported({.width = 2560, .height = 1440}),
+                       "above the RWV2 video bound");
+    rwn::test::require(win::windows_h264_settings_supported({.width = 1920, .height = 1080}), "1080p");
+    rwn::test::require_throws<std::invalid_argument>(
+        [] { win::WindowsMediaFoundationH264Encoder encoder({.width = 641, .height = 360}); }, "odd encoder");
+    rwn::test::require_throws<std::runtime_error>(
+        [] {
+            win::WindowsMediaFoundationH264Encoder encoder({.width = 640, .height = 360},
+                                                          {.allow_hardware = false, .allow_software = false});
+        },
+        "no encoder allowed");
+}
+
+void nv12_conversion_matches_bt709_limited_range() {
+    RawFrame frame{.frame_id = 1, .captured_at_us = 1, .width = 2, .height = 2, .row_stride = 8, .bgra = {}};
+    // White, black, pure red, pure blue.
+    frame.bgra = {std::byte{255}, std::byte{255}, std::byte{255}, std::byte{255},
+                  std::byte{0},   std::byte{0},   std::byte{0},   std::byte{255},
+                  std::byte{0},   std::byte{0},   std::byte{255}, std::byte{255},
+                  std::byte{255}, std::byte{0},   std::byte{0},   std::byte{255}};
+    const auto nv12 = win::convert_bgra_to_nv12_bt709(frame);
+    rwn::test::require(nv12.size() == 6U, "NV12 size");
+    rwn::test::require(std::to_integer<int>(nv12[0]) == 235 && std::to_integer<int>(nv12[1]) == 16,
+                       "white and black luma");
+    rwn::test::require(std::abs(std::to_integer<int>(nv12[2]) - 63) <= 1, "BT.709 red luma");
+    rwn::test::require(std::abs(std::to_integer<int>(nv12[3]) - 32) <= 1, "BT.709 blue luma");
+    rwn::test::require_throws<std::invalid_argument>(
+        [] {
+            RawFrame odd{.frame_id = 1, .captured_at_us = 1, .width = 3, .height = 2, .row_stride = 12,
+                         .bgra = std::vector<std::byte>(24)};
+            static_cast<void>(win::convert_bgra_to_nv12_bt709(odd));
+        },
+        "odd width");
+}
+
+int hardware_encoder_round_trips() {
+    if (!win::probe_h264_capabilities().hardware_encoder) {
+        std::cout << "[SKIP] hardware H.264 encoder: none on this machine\n";
+        return 0;
+    }
+    const VideoSettings settings{.width = 640, .height = 360, .frames_per_second = 30,
+                                 .bitrate_kbps = 4000, .keyframe_interval = 600};
+    std::optional<win::WindowsMediaFoundationH264Encoder> encoder;
+    try {
+        encoder.emplace(settings, win::WindowsH264EncoderOptions{.allow_hardware = true, .allow_software = false});
+    } catch (const std::runtime_error& error) {
+        std::cout << "[SKIP] hardware H.264 encoder: cannot be configured here: " << error.what() << '\n';
+        return 0;
+    }
+    std::cout << "  encoder: " << encoder->name() << '\n';
+    round_trip(*encoder, settings, 8, 0);
+    return 1;
+}
+
+}  // namespace
+
+int main() {
+    rwn::test::Runner runner;
+    runner.run("NV12 conversion is BT.709 limited range", nv12_conversion_matches_bt709_limited_range);
+    runner.run("invalid H.264 settings are refused", invalid_settings_are_refused);
+    runner.run("software H.264 encoder round-trips through the Viewer decoder", software_encoder_round_trips);
+    runner.run("padded capture rows round-trip", padded_capture_rows_round_trip);
+    runner.run("keyframes on demand and a live bitrate change", keyframe_on_demand_and_bitrate_change);
+    runner.run("hardware H.264 encoder round-trips when present", [] { static_cast<void>(hardware_encoder_round_trips()); });
+    return runner.exit_code();
+}

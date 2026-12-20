@@ -407,3 +407,13 @@ if(WIN32)
   set_tests_properties(lanpilot-background-trust-workflow PROPERTIES
     LABELS "workflow;packaging;security")
 endif()
+
+if(WIN32)
+  # H.264 on Windows: the Media Foundation encoder against the Viewer's
+  # decoder. The software encoder must work everywhere; the hardware part
+  # skips itself where no hardware encoder can be configured.
+  add_executable(rwn_windows_h264_tests windows_h264_tests.cpp)
+  target_link_libraries(rwn_windows_h264_tests PRIVATE rwn::platform_windows rwn::desktop rwn_project_options)
+  add_test(NAME windows-h264 COMMAND rwn_windows_h264_tests)
+  set_tests_properties(windows-h264 PROPERTIES LABELS "unit" TIMEOUT 120)
+endif()

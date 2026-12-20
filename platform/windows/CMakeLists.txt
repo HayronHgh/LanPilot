@@ -20,6 +20,7 @@ add_library(rwn_platform_windows
   src/schannel_transport.cpp
   src/secure_pipe.cpp
   src/update_signature.cpp
+  src/video_encoder.cpp
 )
 
 target_include_directories(rwn_platform_windows PUBLIC include ../common/include)
