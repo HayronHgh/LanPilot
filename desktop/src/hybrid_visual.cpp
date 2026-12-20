@@ -1,0 +1,791 @@
+#include "rwn/desktop/hybrid_visual.hpp"
+
+#include "rwn/core/content_hash.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <iomanip>
+#include <limits>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+namespace rwn::desktop {
+
+HybridVisualPolicy HybridVisualPolicy::defaults(const bool exact_only, const bool raw_rect) noexcept {
+    HybridVisualPolicy policy;
+    policy.exact_only = exact_only;
+    policy.raw_rect = raw_rect;
+    policy.rect_ratio_ppm = exact_only ? 1'000'000U : default_raw_rect_selector_ratio_ppm;
+    policy.rect_count = exact_only ? static_cast<std::uint32_t>(maximum_raw_rect_transaction_count)
+                                   : default_raw_rect_selector_count;
+    policy.rect_bytes = exact_only ? maximum_raw_rect_protocol_bytes : default_raw_rect_selector_bytes;
+    return policy;
+}
+
+HybridVisualController::HybridVisualController(HybridVisualPolicy policy, const std::uint64_t session_generation,
+                                               const std::uint64_t initial_epoch, HybridVisualPorts ports)
+    : policy_(policy), session_generation_(session_generation), ports_(std::move(ports)), epoch_(initial_epoch) {
+    if (ports_.video == nullptr || ports_.wire == nullptr || !ports_.now_us || !ports_.report)
+        throw std::invalid_argument("hybrid visual controller needs its platform parts");
+    metrics_.metrics_started_at_us = now();
+}
+
+VisualRepresentationMode HybridVisualController::representation_mode() const noexcept {
+    switch (mode_) {
+        case HybridVisualMode::video:
+            return VisualRepresentationMode::video_lossy;
+        case HybridVisualMode::quiescing:
+        case HybridVisualMode::sending:
+        case HybridVisualMode::awaiting_ack:
+            return VisualRepresentationMode::snapshot;
+        case HybridVisualMode::exact:
+        case HybridVisualMode::awaiting_rect_ack:
+            return VisualRepresentationMode::rect_exact;
+    }
+    return VisualRepresentationMode::unknown;
+}
+
+VisualFallbackReason HybridVisualController::fallback_for_decision(const HybridRectDecision decision) noexcept {
+    switch (decision) {
+        case HybridRectDecision::ratio_exceeded:
+            return VisualFallbackReason::dirty_ratio;
+        case HybridRectDecision::rectangle_count_exceeded:
+            return VisualFallbackReason::rectangle_count;
+        case HybridRectDecision::byte_limit_exceeded:
+            return VisualFallbackReason::packed_bytes;
+        default:
+            return VisualFallbackReason::none;
+    }
+}
+
+void HybridVisualController::trace_state(const VisualFallbackReason fallback_reason, const std::uint64_t frame_id,
+                                         const std::uint64_t epoch, const std::uint64_t now_us) {
+    if (!ports_.lifecycle) return;
+    const auto observed_source = ports_.source ? ports_.source->latest_source_state() : std::nullopt;
+    const auto exact_us = metrics_.rect_residency_accumulated_us +
+        (metrics_.rect_residency_started_at_us == 0 ? 0U : now_us - metrics_.rect_residency_started_at_us);
+    const auto elapsed_us = now_us - metrics_.metrics_started_at_us;
+    const auto ratio_ppm = elapsed_us == 0 ? 0U :
+        static_cast<std::uint32_t>(std::min<long double>(
+            1'000'000.0L,
+            static_cast<long double>(exact_us) * 1'000'000.0L / static_cast<long double>(elapsed_us)));
+    ports_.lifecycle->record(
+        VisualLifecycleStage::representation_state, frame_id, now_us,
+        VisualTraceEvent{
+            .representation_epoch = epoch,
+            .representation_mode = representation_mode(),
+            .fallback_reason = fallback_reason,
+            .exact_residency_ratio_ppm = ratio_ppm,
+            .representation_switches = metrics_.representation_switches,
+            .rect_superseded_sources = metrics_.rect_superseded_sources,
+            .latest_source_frame_id = observed_source ? observed_source->frame_id : 0,
+            .latest_content_frame_id = observed_source ? observed_source->content_frame_id : 0,
+            .exact_base_frame_id = exact_frame_id_,
+            .exact_base_content_frame_id = exact_content_frame_id_,
+        });
+}
+
+void HybridVisualController::report_snapshot_event(const std::string_view event, const std::uint64_t epoch,
+                                                   const std::uint64_t frame_id, const double readback_ms,
+                                                   const double wire_ms, const double ack_ms,
+                                                   const double quiet_to_exact_ms, const std::uint32_t reason) {
+    std::ostringstream line;
+    line << std::fixed << std::setprecision(3)
+         << "RWN_SNAPSHOT event=" << event
+         << " epoch=" << epoch
+         << " frame=" << frame_id
+         << " readback_ms=" << readback_ms
+         << " wire_ms=" << wire_ms
+         << " ack_ms=" << ack_ms
+         << " quiet_exact_ms=" << quiet_to_exact_ms
+         << " reason=" << reason
+         << '\n';
+    ports_.report(HybridReportKind::snapshot_event, line.str());
+}
+
+void HybridVisualController::write(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
+                                   const std::uint64_t frame_id, const std::uint64_t captured_at_us,
+                                   const std::span<const std::byte> payload, const bool flush) {
+    ports_.wire->write(type, flags, epoch, frame_id, captured_at_us, payload, flush);
+}
+
+void HybridVisualController::set_epoch(const std::uint64_t epoch) {
+    epoch_ = epoch;
+    ports_.video->publish_epoch(epoch);
+}
+
+void HybridVisualController::reset_interval_metrics() noexcept {
+    metrics_.snapshot_bytes = 0;
+    metrics_.snapshot_chunks = 0;
+    metrics_.snapshot_readback_ms.clear();
+    metrics_.snapshot_wire_ms.clear();
+    metrics_.snapshot_ack_ms.clear();
+    metrics_.snapshot_quiet_to_exact_ms.clear();
+    metrics_.rect_compare_ms.clear();
+    metrics_.rect_readback_ms.clear();
+    metrics_.rect_wire_ms.clear();
+    metrics_.rect_ack_ms.clear();
+}
+
+void HybridVisualController::resync(const VisualStateResetReason reason,
+                                    const VisualFallbackReason fallback_reason) {
+    auto& video = *ports_.video;
+    std::lock_guard gate(video);
+    const auto transition_now_us = now();
+    video.set_submissions_enabled(false);
+    const auto old_epoch = epoch_;
+    if (old_epoch == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("visual representation epoch exhausted");
+    }
+    const auto new_epoch = old_epoch + 1U;
+    set_epoch(new_epoch);
+    const auto latest_source = ports_.source ? ports_.source->latest_source_state() : std::nullopt;
+    const auto reset_frame_id = latest_source ? latest_source->frame_id
+        : rect_target_frame_id_ != 0         ? rect_target_frame_id_
+        : snapshot_frame_id_ != 0            ? snapshot_frame_id_
+                                             : 1U;
+    const auto reset_captured_at_us = latest_source ? latest_source->captured_at_us : now();
+    if (ports_.source) ports_.source->invalidate_exact_base();
+    pending_snapshot_.reset();
+    snapshot_wire_drain_.cancel();
+    const auto reset = encode_visual_state_reset({.reason = reason});
+    write(VisualMessageType::state_reset, 0, new_epoch, reset_frame_id, reset_captured_at_us, reset);
+    ++metrics_.representation_switches;
+    report_snapshot_event(policy_.exact_only ? "exact_resync" : "forced_idr_video", new_epoch, snapshot_frame_id_,
+                          0.0, 0.0, 0.0, 0.0, static_cast<std::uint32_t>(reason));
+    snapshot_frame_id_ = 0;
+    snapshot_content_frame_id_ = 0;
+    snapshot_epoch_ = 0;
+    snapshot_sent_at_us_ = 0;
+    snapshot_wire_started_at_us_ = 0;
+    exact_frame_id_ = 0;
+    exact_content_frame_id_ = 0;
+    rect_epoch_ = 0;
+    rect_target_frame_id_ = 0;
+    rect_target_content_frame_id_ = 0;
+    rect_sent_at_us_ = 0;
+    rect_last_superseded_source_ = 0;
+    rect_last_superseded_content_frame_ = 0;
+    rect_last_evaluated_source_ = 0;
+    rect_last_evaluated_content_frame_ = 0;
+    if (metrics_.rect_residency_started_at_us != 0) {
+        metrics_.rect_residency_accumulated_us += transition_now_us - metrics_.rect_residency_started_at_us;
+        metrics_.rect_residency_started_at_us = 0;
+    }
+    if (policy_.exact_only) {
+        snapshot_epoch_ = new_epoch;
+        video.set_submissions_enabled(false);
+        video.set_liveness_enabled(false);
+        mode_ = HybridVisualMode::quiescing;
+        metrics_.snapshot_reentry_not_before_us = 0;
+    } else {
+        video.force_next_idr();
+        video.set_submissions_enabled(true);
+        video.set_liveness_enabled(true);
+        mode_ = HybridVisualMode::video;
+        ++metrics_.snapshot_cooldown_entries;
+        metrics_.snapshot_reentry_not_before_us =
+            transition_now_us > std::numeric_limits<std::uint64_t>::max() - policy_.reentry_cooldown_us
+                ? std::numeric_limits<std::uint64_t>::max()
+                : transition_now_us + policy_.reentry_cooldown_us;
+    }
+    trace_state(fallback_reason, reset_frame_id, new_epoch, transition_now_us);
+}
+
+bool HybridVisualController::step(const bool recovery_requested, const std::optional<FrameCommitAck>& received_ack) {
+    if (ports_.source == nullptr) throw std::logic_error("hybrid visual step without an exact source");
+    auto& source = *ports_.source;
+    auto* const lifecycle = ports_.lifecycle;
+    if (recovery_requested) {
+        ++metrics_.snapshot_cancels;
+        resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::recovery_request);
+    }
+    if (received_ack) {
+        const auto& ack = *received_ack;
+        if (mode_ == HybridVisualMode::awaiting_ack &&
+            frame_commit_ack_matches(ack, session_generation_, snapshot_epoch_, snapshot_frame_id_,
+                                     snapshot_sha256_)) {
+            const auto now_us = now();
+            if (!source.promote_pending_exact(snapshot_frame_id_)) {
+                ++metrics_.snapshot_cancels;
+                resync(VisualStateResetReason::base_mismatch, VisualFallbackReason::base_mismatch);
+                return false;
+            }
+            metrics_.snapshot_ack_ms.push_back(static_cast<double>(now_us - snapshot_sent_at_us_) / 1000.0);
+            metrics_.snapshot_quiet_to_exact_ms.push_back(
+                static_cast<double>(now_us - snapshot_source_updated_at_us_) / 1000.0);
+            exact_frame_id_ = snapshot_frame_id_;
+            exact_content_frame_id_ = snapshot_content_frame_id_;
+            exact_digest_ = snapshot_sha256_;
+            rect_epoch_ = snapshot_epoch_;
+            if (policy_.raw_rect) {
+                if (snapshot_epoch_ == std::numeric_limits<std::uint64_t>::max()) {
+                    throw std::overflow_error("visual representation epoch exhausted");
+                }
+                rect_epoch_ = snapshot_epoch_ + 1U;
+                set_epoch(rect_epoch_);
+                const auto reset = encode_visual_state_reset({
+                    .reason = VisualStateResetReason::representation_transition,
+                });
+                write(VisualMessageType::state_reset, 0, rect_epoch_, exact_frame_id_, now_us, reset);
+                ++metrics_.representation_switches;
+                metrics_.rect_residency_started_at_us = now_us;
+            }
+            mode_ = HybridVisualMode::exact;
+            trace_state(VisualFallbackReason::none, exact_frame_id_, rect_epoch_, now_us);
+            if (lifecycle) {
+                lifecycle->record(VisualLifecycleStage::ack_accepted, ack.frame_id, now_us,
+                                  VisualTraceEvent{.representation_epoch = ack.representation_epoch});
+            }
+            report_snapshot_event(
+                "exact", snapshot_epoch_, snapshot_frame_id_,
+                metrics_.snapshot_readback_ms.empty() ? 0.0 : metrics_.snapshot_readback_ms.back(),
+                metrics_.snapshot_wire_ms.empty() ? 0.0 : metrics_.snapshot_wire_ms.back(),
+                metrics_.snapshot_ack_ms.back(), metrics_.snapshot_quiet_to_exact_ms.back(), 0);
+        } else if (mode_ == HybridVisualMode::awaiting_rect_ack &&
+                   frame_commit_ack_matches(ack, session_generation_, rect_epoch_, rect_target_frame_id_,
+                                            pending_rect_digest_)) {
+            const auto now_us = now();
+            if (!source.promote_pending_exact(rect_target_frame_id_)) {
+                ++metrics_.rect_cancels;
+                resync(VisualStateResetReason::base_mismatch, VisualFallbackReason::base_mismatch);
+                return false;
+            }
+            metrics_.rect_ack_ms.push_back(static_cast<double>(now_us - rect_sent_at_us_) / 1000.0);
+            exact_frame_id_ = rect_target_frame_id_;
+            exact_content_frame_id_ = rect_target_content_frame_id_;
+            exact_digest_ = pending_rect_digest_;
+            rect_target_frame_id_ = 0;
+            rect_target_content_frame_id_ = 0;
+            rect_sent_at_us_ = 0;
+            rect_last_superseded_source_ = 0;
+            rect_last_superseded_content_frame_ = 0;
+            rect_last_evaluated_source_ = 0;
+            rect_last_evaluated_content_frame_ = 0;
+            mode_ = HybridVisualMode::exact;
+            if (lifecycle) {
+                lifecycle->record(VisualLifecycleStage::ack_accepted, ack.frame_id, now_us,
+                                  VisualTraceEvent{.representation_epoch = ack.representation_epoch});
+            }
+        } else {
+            ++metrics_.stale_snapshot_acks;
+            const auto active_ack_mismatch =
+                (mode_ == HybridVisualMode::awaiting_ack && ack.representation_epoch == snapshot_epoch_ &&
+                 ack.frame_id == snapshot_frame_id_) ||
+                (mode_ == HybridVisualMode::awaiting_rect_ack && ack.representation_epoch == rect_epoch_ &&
+                 ack.frame_id == rect_target_frame_id_);
+            if (active_ack_mismatch) {
+                ++metrics_.snapshot_cancels;
+                ++metrics_.rect_cancels;
+                resync(VisualStateResetReason::base_mismatch, VisualFallbackReason::base_mismatch);
+            }
+        }
+    }
+    const auto exact_state = source.latest_source_state();
+    const auto now_us = now();
+    if (now_us >= snapshot_status_report_at_us_) {
+        const auto queue_stats = ports_.video->queue();
+        trace_state(VisualFallbackReason::none, exact_state ? exact_state->frame_id : 0, epoch_, now_us);
+        std::ostringstream line;
+        line << "RWN_SNAPSHOT event=status mode=" << static_cast<unsigned>(mode_)
+             << " epoch=" << epoch_
+             << " reserved_epoch=" << snapshot_epoch_
+             << " source_frame=" << (exact_state ? exact_state->frame_id : 0)
+             << " quiet_us="
+             << (exact_state && now_us >= exact_state->updated_at_us ? now_us - exact_state->updated_at_us : 0)
+             << " snapshot_quiet_gate_us=" << policy_.quiet_interval_us
+             << " snapshot_cooldown_remaining_us="
+             << (now_us >= metrics_.snapshot_reentry_not_before_us
+                     ? 0U
+                     : metrics_.snapshot_reentry_not_before_us - now_us)
+             << " snapshot_attempts=" << metrics_.snapshot_attempts
+             << " vt_inflight=" << queue_stats.in_flight_current
+             << " encoded_queue=" << queue_stats.encoded_queue_current
+             << " stale_epoch_drops=" << queue_stats.stale_epoch_drops
+             << '\n';
+        ports_.report(HybridReportKind::status, line.str());
+        snapshot_status_report_at_us_ = now_us + policy_.status_interval_us;
+    }
+    if (mode_ == HybridVisualMode::awaiting_ack && now_us - snapshot_sent_at_us_ >= policy_.snapshot_ack_timeout_us) {
+        ++metrics_.snapshot_cancels;
+        resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::ack_timeout);
+    } else if (mode_ == HybridVisualMode::sending) {
+        if (!pending_snapshot_ || !snapshot_wire_drain_.active()) {
+            ++metrics_.snapshot_cancels;
+            resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::base_mismatch);
+            return false;
+        }
+        if (exact_state) snapshot_wire_drain_.observe_latest_source(exact_state->content_frame_id);
+        if (!policy_.exact_only && snapshot_wire_drain_.superseded()) {
+            if (lifecycle) {
+                lifecycle->record(VisualLifecycleStage::superseded, snapshot_frame_id_, now_us,
+                                  VisualTraceEvent{
+                                      .representation_epoch = snapshot_epoch_,
+                                      .superseded_by = snapshot_wire_drain_.latest_source_frame_id(),
+                                  });
+            }
+            ++metrics_.snapshot_cancels;
+            resync(VisualStateResetReason::representation_transition,
+                   VisualFallbackReason::newer_incompatible_source);
+            return false;
+        }
+        bool wrote_snapshot_chunk{};
+        for (const auto& range : snapshot_wire_drain_.take_burst()) {
+            const auto& snapshot = *pending_snapshot_;
+            const auto offset = static_cast<std::size_t>(range.offset);
+            const auto size = static_cast<std::size_t>(range.size);
+            const auto chunk = encode_visual_full_snapshot_chunk({
+                .surface_width = snapshot.width,
+                .surface_height = snapshot.height,
+                .row_stride = snapshot.row_stride,
+                .pixel_format = CanonicalPixelFormat::bgra8_premultiplied_srgb,
+                .total_bytes = static_cast<std::uint32_t>(snapshot.bgra.size()),
+                .chunk_offset = range.offset,
+                .chunk = std::vector<std::byte>(
+                    snapshot.bgra.begin() + static_cast<std::ptrdiff_t>(offset),
+                    snapshot.bgra.begin() + static_cast<std::ptrdiff_t>(offset + size)),
+            });
+            write(VisualMessageType::full_snapshot, range.final ? visual_flag_frame_final : 0, snapshot_epoch_,
+                  snapshot.frame_id, snapshot.captured_at_us, chunk, false);
+            wrote_snapshot_chunk = true;
+            ++metrics_.snapshot_chunks;
+            metrics_.snapshot_bytes += size;
+        }
+        if (wrote_snapshot_chunk) ports_.wire->flush();
+        if (snapshot_wire_drain_.complete()) {
+            const auto commit = encode_visual_frame_commit({.base_frame_id = 0});
+            write(VisualMessageType::frame_commit, visual_flag_frame_final, snapshot_epoch_, snapshot_frame_id_,
+                  pending_snapshot_->captured_at_us, commit);
+            snapshot_sent_at_us_ = now();
+            metrics_.snapshot_wire_ms.push_back(
+                static_cast<double>(snapshot_sent_at_us_ - snapshot_wire_started_at_us_) / 1000.0);
+            if (lifecycle) {
+                lifecycle->record(VisualLifecycleStage::snapshot_write_complete, snapshot_frame_id_,
+                                  snapshot_sent_at_us_,
+                                  VisualTraceEvent{
+                                      .representation_epoch = snapshot_epoch_,
+                                      .stage_duration_us = snapshot_sent_at_us_ - snapshot_wire_started_at_us_,
+                                      .payload_bytes = pending_snapshot_->bgra.size(),
+                                      .superseded_by = snapshot_wire_drain_.latest_source_frame_id(),
+                                  });
+                lifecycle->record(VisualLifecycleStage::frame_commit_write_complete, snapshot_frame_id_,
+                                  snapshot_sent_at_us_,
+                                  VisualTraceEvent{.representation_epoch = snapshot_epoch_});
+            }
+            pending_snapshot_.reset();
+            snapshot_wire_drain_.cancel();
+            mode_ = HybridVisualMode::awaiting_ack;
+            report_snapshot_event("awaiting_ack", snapshot_epoch_, snapshot_frame_id_,
+                                  metrics_.snapshot_readback_ms.back(), metrics_.snapshot_wire_ms.back(), 0.0, 0.0,
+                                  0);
+        }
+    } else if (mode_ == HybridVisualMode::awaiting_rect_ack &&
+               now_us - rect_sent_at_us_ >= policy_.rect_ack_timeout_us) {
+        ++metrics_.rect_cancels;
+        resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::ack_timeout);
+    } else if (mode_ == HybridVisualMode::awaiting_rect_ack && exact_state &&
+               exact_state->content_frame_id > rect_target_content_frame_id_ &&
+               exact_state->content_frame_id != rect_last_superseded_content_frame_) {
+        const auto latest = source.evaluate_latest_rect(exact_frame_id_, policy_.rect_ratio_ppm, policy_.rect_count,
+                                                        policy_.rect_bytes, false);
+        if (latest.target_frame_id != rect_last_superseded_source_) {
+            ++metrics_.rect_superseded_sources;
+            rect_last_superseded_source_ = latest.target_frame_id;
+            rect_last_superseded_content_frame_ = latest.content_frame_id;
+        }
+        if (latest.decision == HybridRectDecision::ratio_exceeded ||
+            latest.decision == HybridRectDecision::rectangle_count_exceeded ||
+            latest.decision == HybridRectDecision::byte_limit_exceeded) {
+            ++metrics_.rect_cancels;
+            resync(VisualStateResetReason::representation_transition, fallback_for_decision(latest.decision));
+        }
+    } else if (mode_ == HybridVisualMode::exact && exact_state &&
+               exact_state->content_frame_id > exact_content_frame_id_ &&
+               exact_state->content_frame_id != rect_last_evaluated_content_frame_) {
+        if (!policy_.raw_rect) {
+            resync(VisualStateResetReason::representation_transition, VisualFallbackReason::feature_disabled);
+        } else {
+            auto candidate = source.evaluate_latest_rect(exact_frame_id_, policy_.rect_ratio_ppm,
+                                                         policy_.rect_count, policy_.rect_bytes, true);
+            rect_last_evaluated_source_ = candidate.target_frame_id;
+            rect_last_evaluated_content_frame_ = candidate.content_frame_id;
+            metrics_.rect_compare_ms.push_back(static_cast<double>(candidate.compare_us) / 1000.0);
+            if (lifecycle) {
+                lifecycle->record(VisualLifecycleStage::metal_rect_decision, candidate.target_frame_id, now(),
+                                  VisualTraceEvent{
+                                      .representation_epoch = rect_epoch_,
+                                      .metal_dirty_tiles = candidate.dirty_tiles,
+                                      .metal_dirty_ratio_ppm = candidate.dirty_ratio_ppm,
+                                      .stage_duration_us = candidate.compare_us,
+                                      .payload_bytes = candidate.packed_bytes,
+                                      .rectangle_count = candidate.merged_rectangles,
+                                      .fallback_reason = fallback_for_decision(candidate.decision),
+                                  });
+            }
+            if (candidate.decision == HybridRectDecision::selected) {
+                if (lifecycle) {
+                    lifecycle->record(VisualLifecycleStage::rect_readback, candidate.target_frame_id, now(),
+                                      VisualTraceEvent{
+                                          .representation_epoch = rect_epoch_,
+                                          .stage_duration_us = candidate.readback_us,
+                                          .payload_bytes = candidate.packed_bytes,
+                                          .rectangle_count = candidate.merged_rectangles,
+                                      });
+                }
+                pending_rect_digest_ =
+                    advance_canonical_rect_digest(exact_digest_, candidate.target_frame_id, candidate.rectangles);
+                const auto wire_started = now();
+                for (const auto& rectangle : candidate.rectangles) {
+                    const auto payload = encode_visual_raw_rect(rectangle);
+                    write(VisualMessageType::raw_rect, 0, rect_epoch_, candidate.target_frame_id,
+                          candidate.captured_at_us, payload);
+                    metrics_.rect_bytes += rectangle.bgra.size();
+                }
+                const auto commit = encode_visual_frame_commit({.base_frame_id = exact_frame_id_});
+                write(VisualMessageType::frame_commit, visual_flag_frame_final, rect_epoch_,
+                      candidate.target_frame_id, candidate.captured_at_us, commit);
+                rect_sent_at_us_ = now();
+                metrics_.rect_wire_ms.push_back(static_cast<double>(rect_sent_at_us_ - wire_started) / 1000.0);
+                metrics_.rect_readback_ms.push_back(static_cast<double>(candidate.readback_us) / 1000.0);
+                rect_target_frame_id_ = candidate.target_frame_id;
+                rect_target_content_frame_id_ = candidate.content_frame_id;
+                rect_last_superseded_source_ = rect_target_frame_id_;
+                rect_last_superseded_content_frame_ = rect_target_content_frame_id_;
+                ++metrics_.rect_transactions;
+                mode_ = HybridVisualMode::awaiting_rect_ack;
+                if (lifecycle) {
+                    lifecycle->record(VisualLifecycleStage::raw_rect_write_complete, rect_target_frame_id_,
+                                      rect_sent_at_us_,
+                                      VisualTraceEvent{
+                                          .representation_epoch = rect_epoch_,
+                                          .stage_duration_us = rect_sent_at_us_ - wire_started,
+                                          .payload_bytes = candidate.packed_bytes,
+                                          .rectangle_count = candidate.merged_rectangles,
+                                      });
+                    lifecycle->record(VisualLifecycleStage::frame_commit_write_complete, rect_target_frame_id_,
+                                      rect_sent_at_us_,
+                                      VisualTraceEvent{
+                                          .representation_epoch = rect_epoch_,
+                                          .metal_dirty_tiles = candidate.dirty_tiles,
+                                          .metal_dirty_ratio_ppm = candidate.dirty_ratio_ppm,
+                                      });
+                }
+            } else if (candidate.decision != HybridRectDecision::unchanged &&
+                       candidate.decision != HybridRectDecision::not_ready) {
+                ++metrics_.rect_cancels;
+                resync(VisualStateResetReason::representation_transition, fallback_for_decision(candidate.decision));
+            }
+        }
+    } else if (mode_ == HybridVisualMode::video && exact_state &&
+               (policy_.exact_only ||
+                (now_us >= exact_state->updated_at_us &&
+                 now_us - exact_state->updated_at_us >= policy_.quiet_interval_us)) &&
+               now_us >= metrics_.snapshot_reentry_not_before_us) {
+        // Stop the producer from reacquiring the gate while it waits for a
+        // capture. Then drain any already-entered submission before changing
+        // epochs; mutex fairness is not guaranteed.
+        auto& video = *ports_.video;
+        video.set_submissions_enabled(false);
+        std::lock_guard gate(video);
+        video.set_liveness_enabled(false);
+        const auto old_epoch = epoch_;
+        if (old_epoch == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("visual representation epoch exhausted");
+        }
+        snapshot_epoch_ = old_epoch + 1U;
+        set_epoch(snapshot_epoch_);
+        const auto reset = encode_visual_state_reset({
+            .reason = VisualStateResetReason::representation_transition,
+        });
+        write(VisualMessageType::state_reset, 0, snapshot_epoch_, exact_state->frame_id,
+              exact_state->captured_at_us, reset);
+        ++metrics_.representation_switches;
+        ++metrics_.snapshot_attempts;
+        mode_ = HybridVisualMode::quiescing;
+        trace_state(VisualFallbackReason::none, exact_state->frame_id, snapshot_epoch_, now_us);
+        report_snapshot_event("quiescing", snapshot_epoch_, exact_state->frame_id, 0.0, 0.0, 0.0, 0.0, 0);
+    } else if (!policy_.exact_only && mode_ == HybridVisualMode::quiescing && exact_state &&
+               now_us - exact_state->updated_at_us < policy_.quiet_interval_us) {
+        ++metrics_.snapshot_cancels;
+        resync(VisualStateResetReason::representation_transition, VisualFallbackReason::newer_incompatible_source);
+    }
+    return true;
+}
+
+void HybridVisualController::video_idle() {
+    if (mode_ != HybridVisualMode::quiescing) return;
+    if (ports_.source == nullptr) throw std::logic_error("hybrid visual snapshot without an exact source");
+    const auto queue_stats = ports_.video->queue();
+    const auto obsolete_in_flight = snapshot_epoch_ != 0 && snapshot_epoch_ > epoch_;
+    if (queue_stats.encoded_queue_current == 0 && (queue_stats.in_flight_current == 0 || obsolete_in_flight)) {
+        auto snapshot = ports_.source->snapshot_latest_source();
+        if (snapshot_epoch_ == 0) {
+            throw std::logic_error("snapshot representation epoch was not reserved");
+        }
+        snapshot_frame_id_ = snapshot.frame_id;
+        snapshot_content_frame_id_ = snapshot.content_frame_id;
+        snapshot_sha256_ = core::sha256(snapshot.bgra);
+        snapshot_source_updated_at_us_ = snapshot.source_updated_at_us;
+        metrics_.snapshot_readback_ms.push_back(static_cast<double>(snapshot.readback_us) / 1000.0);
+        if (!snapshot_wire_drain_.begin(snapshot.content_frame_id, static_cast<std::uint32_t>(snapshot.bgra.size()),
+                                        snapshot.row_stride)) {
+            throw std::logic_error("snapshot wire drain rejected canonical surface");
+        }
+        snapshot_wire_started_at_us_ = now();
+        pending_snapshot_.emplace(std::move(snapshot));
+        mode_ = HybridVisualMode::sending;
+        report_snapshot_event("sending", snapshot_epoch_, snapshot_frame_id_, metrics_.snapshot_readback_ms.back(),
+                              0.0, 0.0, 0.0, 0);
+    }
+}
+
+std::vector<DirtyTileRect> merge_dirty_tiles(const std::vector<std::uint8_t>& dirty, const std::uint32_t columns,
+                                             const std::uint32_t rows, const std::uint32_t surface_width,
+                                             const std::uint32_t surface_height) {
+    struct ActiveRun {
+        std::uint32_t x{};
+        std::uint32_t width{};
+        std::size_t rectangle_index{};
+    };
+    std::vector<DirtyTileRect> rectangles;
+    std::vector<ActiveRun> previous;
+    for (std::uint32_t tile_y = 0; tile_y < rows; ++tile_y) {
+        std::vector<ActiveRun> current;
+        for (std::uint32_t tile_x = 0; tile_x < columns;) {
+            if (dirty[static_cast<std::size_t>(tile_y) * columns + tile_x] == 0) {
+                ++tile_x;
+                continue;
+            }
+            const auto start = tile_x;
+            while (tile_x < columns && dirty[static_cast<std::size_t>(tile_y) * columns + tile_x] != 0) {
+                ++tile_x;
+            }
+            const auto run_width = tile_x - start;
+            const auto continued = std::ranges::find_if(
+                previous, [&](const ActiveRun& run) { return run.x == start && run.width == run_width; });
+            if (continued != previous.end()) {
+                auto& rectangle = rectangles[continued->rectangle_index];
+                rectangle.height = std::min(surface_height - rectangle.y, rectangle.height + 16U);
+                current.push_back(*continued);
+            } else {
+                const auto x = start * 16U;
+                const auto y = tile_y * 16U;
+                rectangles.push_back({
+                    .x = x,
+                    .y = y,
+                    .width = std::min(surface_width - x, run_width * 16U),
+                    .height = std::min(surface_height - y, 16U),
+                });
+                current.push_back({
+                    .x = start,
+                    .width = run_width,
+                    .rectangle_index = rectangles.size() - 1U,
+                });
+            }
+        }
+        previous = std::move(current);
+    }
+    return rectangles;
+}
+
+}  // namespace rwn::desktop
+
+namespace rwn::desktop {
+namespace {
+
+std::uint64_t elapsed_us(const std::chrono::steady_clock::time_point started) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
+}
+
+bool same_pixels(const RawFrame& a, const RawFrame& b) {
+    if (a.width != b.width || a.height != b.height) return false;
+    const auto row = static_cast<std::size_t>(a.width) * 4U;
+    for (std::uint32_t y = 0; y < a.height; ++y) {
+        if (std::memcmp(a.bgra.data() + static_cast<std::size_t>(y) * a.row_stride,
+                        b.bgra.data() + static_cast<std::size_t>(y) * b.row_stride, row) != 0)
+            return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+CpuHybridExactSource::CpuHybridExactSource(std::function<std::uint64_t()> now_us) : now_us_(std::move(now_us)) {
+    if (!now_us_) throw std::invalid_argument("CPU exact source needs a clock");
+}
+
+bool CpuHybridExactSource::update(RawFrame frame) {
+    if (frame.width == 0 || frame.height == 0 || frame.row_stride < frame.width * 4U ||
+        frame.bgra.size() < static_cast<std::size_t>(frame.row_stride) * frame.height)
+        throw std::invalid_argument("CPU exact source needs BGRA8 frames");
+    const bool changed = !latest_ || !same_pixels(*latest_, frame);
+    latest_captured_at_us_ = frame.captured_at_us;
+    latest_ = std::make_shared<const RawFrame>(std::move(frame));
+    ++latest_frame_id_;
+    if (changed) {
+        latest_content_frame_id_ = latest_frame_id_;
+        latest_updated_at_us_ = now_us_();
+    }
+    return changed;
+}
+
+std::optional<HybridSourceState> CpuHybridExactSource::latest_source_state() const {
+    if (!latest_) return std::nullopt;
+    return HybridSourceState{
+        .frame_id = latest_frame_id_,
+        .content_frame_id = latest_content_frame_id_,
+        .captured_at_us = latest_captured_at_us_,
+        .updated_at_us = latest_updated_at_us_,
+        .width = latest_->width,
+        .height = latest_->height,
+    };
+}
+
+HybridExactSnapshot CpuHybridExactSource::snapshot_latest_source() {
+    if (!latest_ || pending_) throw std::logic_error("CPU latest source is unavailable");
+    const auto started = std::chrono::steady_clock::now();
+    const auto& frame = *latest_;
+    const auto packed = static_cast<std::size_t>(frame.width) * 4U;
+    HybridExactSnapshot result{
+        .frame_id = latest_frame_id_,
+        .content_frame_id = latest_content_frame_id_,
+        .captured_at_us = latest_captured_at_us_,
+        .source_updated_at_us = latest_updated_at_us_,
+        .readback_us = 0,
+        .width = frame.width,
+        .height = frame.height,
+        .row_stride = static_cast<std::uint32_t>(packed),
+        .bgra = std::vector<std::byte>(packed * frame.height),
+    };
+    for (std::uint32_t y = 0; y < frame.height; ++y) {
+        std::memcpy(result.bgra.data() + static_cast<std::size_t>(y) * packed,
+                    frame.bgra.data() + static_cast<std::size_t>(y) * frame.row_stride, packed);
+    }
+    result.readback_us = elapsed_us(started);
+    pending_ = Target{latest_, latest_frame_id_, latest_content_frame_id_, latest_captured_at_us_};
+    return result;
+}
+
+HybridRectCandidate CpuHybridExactSource::evaluate_latest_rect(const std::uint64_t base_frame_id,
+                                                               const std::uint32_t maximum_dirty_ratio_ppm,
+                                                               const std::uint32_t maximum_rectangles,
+                                                               const std::size_t maximum_packed_bytes,
+                                                               const bool reserve_target) {
+    HybridRectCandidate result{
+        .base_frame_id = base_frame_id,
+        .target_frame_id = latest_frame_id_,
+        .content_frame_id = latest_content_frame_id_,
+        .captured_at_us = latest_captured_at_us_,
+        .rectangles = {},
+    };
+    if (!base_ || base_->frame_id != base_frame_id || latest_frame_id_ <= base_frame_id || !latest_ ||
+        (reserve_target && pending_)) {
+        return result;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto& base = *base_->frame;
+    const auto& latest = *latest_;
+    constexpr std::uint32_t tile = 16;
+    const auto columns = (latest.width + tile - 1U) / tile;
+    const auto rows = (latest.height + tile - 1U) / tile;
+    const auto tile_count = static_cast<std::size_t>(columns) * rows;
+    if (base.width != latest.width || base.height != latest.height) {
+        // A new surface size: every tile is new.
+        result.dirty_tiles = static_cast<std::uint32_t>(tile_count);
+        result.dirty_ratio_ppm = 1'000'000U;
+        result.compare_us = elapsed_us(started);
+        result.decision = HybridRectDecision::ratio_exceeded;
+        return result;
+    }
+    std::vector<std::uint8_t> dirty(tile_count, 0);
+    for (std::uint32_t tile_y = 0; tile_y < rows; ++tile_y) {
+        const auto top = tile_y * tile;
+        const auto bottom = std::min(latest.height, top + tile);
+        for (std::uint32_t tile_x = 0; tile_x < columns; ++tile_x) {
+            const auto left = tile_x * tile;
+            const auto bytes = static_cast<std::size_t>(std::min(latest.width, left + tile) - left) * 4U;
+            for (auto y = top; y < bottom; ++y) {
+                if (std::memcmp(base.bgra.data() + static_cast<std::size_t>(y) * base.row_stride + left * 4U,
+                                latest.bgra.data() + static_cast<std::size_t>(y) * latest.row_stride + left * 4U,
+                                bytes) != 0) {
+                    dirty[static_cast<std::size_t>(tile_y) * columns + tile_x] = 1;
+                    ++result.dirty_tiles;
+                    break;
+                }
+            }
+        }
+    }
+    result.compare_us = elapsed_us(started);
+    result.dirty_ratio_ppm = tile_count == 0
+        ? 0U
+        : static_cast<std::uint32_t>(static_cast<std::uint64_t>(result.dirty_tiles) * 1'000'000U / tile_count);
+    if (result.dirty_tiles == 0) {
+        result.decision = HybridRectDecision::unchanged;
+        return result;
+    }
+    if (result.dirty_ratio_ppm > maximum_dirty_ratio_ppm) {
+        result.decision = HybridRectDecision::ratio_exceeded;
+        return result;
+    }
+    const auto merged = merge_dirty_tiles(dirty, columns, rows, latest.width, latest.height);
+    result.merged_rectangles = static_cast<std::uint32_t>(merged.size());
+    if (merged.empty() || merged.size() > maximum_rectangles) {
+        result.decision = HybridRectDecision::rectangle_count_exceeded;
+        return result;
+    }
+    for (const auto& rectangle : merged) {
+        const auto bytes = static_cast<std::size_t>(rectangle.width) * rectangle.height * 4U;
+        if (bytes > maximum_packed_bytes - result.packed_bytes) {
+            result.decision = HybridRectDecision::byte_limit_exceeded;
+            return result;
+        }
+        result.packed_bytes += bytes;
+    }
+    result.decision = HybridRectDecision::selected;
+    if (!reserve_target) return result;
+    const auto readback_started = std::chrono::steady_clock::now();
+    result.rectangles.reserve(merged.size());
+    for (const auto& rectangle : merged) {
+        const auto packed = static_cast<std::size_t>(rectangle.width) * 4U;
+        VisualRawRect raw{
+            .base_frame_id = base_frame_id,
+            .surface_width = latest.width,
+            .surface_height = latest.height,
+            .x = rectangle.x,
+            .y = rectangle.y,
+            .width = rectangle.width,
+            .height = rectangle.height,
+            .row_stride = static_cast<std::uint32_t>(packed),
+            .pixel_format = CanonicalPixelFormat::bgra8_premultiplied_srgb,
+            .bgra = std::vector<std::byte>(packed * rectangle.height),
+        };
+        for (std::uint32_t row = 0; row < rectangle.height; ++row) {
+            std::memcpy(raw.bgra.data() + static_cast<std::size_t>(row) * packed,
+                        latest.bgra.data() + static_cast<std::size_t>(rectangle.y + row) * latest.row_stride +
+                            static_cast<std::size_t>(rectangle.x) * 4U,
+                        packed);
+        }
+        result.rectangles.push_back(std::move(raw));
+    }
+    result.readback_us = elapsed_us(readback_started);
+    pending_ = Target{latest_, latest_frame_id_, latest_content_frame_id_, latest_captured_at_us_};
+    return result;
+}
+
+bool CpuHybridExactSource::promote_pending_exact(const std::uint64_t frame_id) {
+    if (frame_id == 0 || !pending_ || pending_->frame_id != frame_id) return false;
+    base_ = std::move(pending_);
+    pending_.reset();
+    return true;
+}
+
+void CpuHybridExactSource::invalidate_exact_base() noexcept {
+    base_.reset();
+    pending_.reset();
+}
+
+}  // namespace rwn::desktop

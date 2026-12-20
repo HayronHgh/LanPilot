@@ -2,6 +2,7 @@
 #include "text_clipboard_tests.hpp"
 #include "pairing_consent_tests.hpp"
 #include "host_service_tests.hpp"
+#include "hybrid_visual_tests.hpp"
 #include "visual_negotiation_tests.hpp"
 #include "rwn/core/audit.hpp"
 #include "rwn/audio/audio.hpp"
@@ -8363,6 +8364,14 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("visual capability offer round-trips and is strict",
                visual_negotiation_tests::offer_round_trips_and_is_strict);
     runner.run("an unreadable visual offer is no offer", visual_negotiation_tests::unreadable_offer_is_no_offer);
+    runner.run("hybrid: snapshot, exact, RAW_RECT and back to video", hybrid_visual_tests::moves_through_snapshot_exact_and_back_to_video);
+    runner.run("hybrid: a change while quiescing cancels the snapshot", hybrid_visual_tests::a_change_while_quiescing_cancels_the_snapshot);
+    runner.run("hybrid: the cooldown delays the next snapshot", hybrid_visual_tests::the_cooldown_delays_the_next_snapshot);
+    runner.run("hybrid: recovery and timeouts return to video", hybrid_visual_tests::recovery_and_timeouts_return_to_video);
+    runner.run("hybrid: a newer source supersedes the snapshot on the wire", hybrid_visual_tests::a_newer_source_supersedes_the_snapshot_on_the_wire);
+    runner.run("hybrid: exact-only never uses video", hybrid_visual_tests::exact_only_never_uses_video);
+    runner.run("hybrid: the CPU source judges like the tile analyzer", hybrid_visual_tests::the_cpu_source_judges_like_the_tile_analyzer);
+    runner.run("hybrid: dirty tiles merge into rectangles", hybrid_visual_tests::dirty_tiles_merge_into_rectangles);
     runner.run("visual capability answer round-trips", visual_negotiation_tests::viewer_answer_round_trips);
     runner.run("visual negotiation takes the intersection",
                visual_negotiation_tests::negotiation_takes_the_intersection);

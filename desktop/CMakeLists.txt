@@ -1,5 +1,6 @@
 add_library(rwn_desktop
   src/desktop.cpp
+  src/hybrid_visual.cpp
   src/visual_evidence.cpp
   src/visual_trace.cpp
 )
