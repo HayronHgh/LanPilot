@@ -3715,7 +3715,8 @@ int check_ui_kit() {
                     case Str::setup_error_box: spec = {400, 14, FW_NORMAL, 4}; break;  // a MessageBox
                     // Final fix wave I1: the uninstaller's message box (the system wraps it).
                     case Str::uninstall_title: spec = {400, 14, FW_NORMAL, 1}; break;
-                    case Str::uninstall_app_running: case Str::uninstall_failed: spec = {400, 14, FW_NORMAL, 6}; break;
+                    case Str::uninstall_app_running: case Str::uninstall_failed:
+                    case Str::uninstall_declined: case Str::uninstall_run_setup: spec = {400, 14, FW_NORMAL, 6}; break;
                     // M6: in the device code's value column and the 分享系統聲音 card.
                     case Str::host_update_service: spec = {320, 13, FW_NORMAL, 1}; break;
                     // I3: the window's ⋯ (an accessible name), the ⋯ menus, the

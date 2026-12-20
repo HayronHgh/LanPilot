@@ -43,20 +43,17 @@ try {
     Write-Host 'Native identity-store keys and SSH keys were not deleted. Pairing/settings remain unless configuration removal was explicitly requested.'
 } catch {
     if(-not $Interactive){throw}
-    # The refusal in the user's language (the module's copy of strings.hpp);
-    # the English reason stays under it. A module that cannot load still
-    # leaves the English text.
-    $reason=[string]$_.Exception.Message
+    # The refusal in the user's language (the module's copy of strings.hpp).
+    # Follow-up (G4): only fixed texts are shown, never the exception's own
+    # text (an I/O error names paths inside the user's profile). A module
+    # that cannot load still leaves the fixed English text.
+    $failure=[string]$_.Exception.Message
     $title='Uninstall LanPilot'
-    $text='LanPilot was not uninstalled. Reason:'+[Environment]::NewLine+$reason
+    $text="LanPilot was not uninstalled. Close any program that is using LanPilot's files, then uninstall again."
     try {
         $chinese=Test-LanPilotTraditionalChinese
         $title=Get-LanPilotUninstallText 'uninstall_title' $chinese
-        $text=if($reason -ceq (Get-LanPilotUninstallText 'uninstall_app_running' $false)){
-            Get-LanPilotUninstallText 'uninstall_app_running' $chinese
-        }else{
-            (Get-LanPilotUninstallText 'uninstall_failed' $chinese)+[Environment]::NewLine+$reason
-        }
+        $text=Get-LanPilotUninstallMessage $failure $chinese
     } catch {}
     Add-Type -AssemblyName System.Windows.Forms
     [Windows.Forms.MessageBox]::Show($text,$title,[Windows.Forms.MessageBoxButtons]::OK,

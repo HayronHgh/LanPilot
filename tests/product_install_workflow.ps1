@@ -564,7 +564,7 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     # Apps entry runs the uninstaller in its interactive (message box) mode.
     $stringsFile=[IO.Path]::GetFullPath((Join-Path $PackagingDirectory '..\..\viewer\ui\strings.hpp'))
     $stringsText=[IO.File]::ReadAllText($stringsFile,[Text.Encoding]::UTF8)
-    foreach($key in @('uninstall_title','uninstall_app_running','uninstall_failed')){
+    foreach($key in @('uninstall_title','uninstall_app_running','uninstall_failed','uninstall_declined','uninstall_run_setup')){
         $entry=[regex]::Match($stringsText,'\{Str::'+$key+',\s*L"((?:[^"\\]|\\.)*)",\s*L"((?:[^"\\]|\\.)*)"\}')
         Check $entry.Success ('strings.hpp has no '+$key)
         Check ((Get-LanPilotUninstallText $key $true) -ceq [regex]::Unescape($entry.Groups[1].Value) -and
@@ -573,6 +573,23 @@ Invoke-LanPilotProgramRemoval $Install $Data -Deactivate {
     Check ($installer.Contains('+$ConfigRoot+''" -Interactive'')')) 'The Apps entry runs the uninstaller without its message box'
     $uninstallScript=[IO.File]::ReadAllText((Join-Path $PackagingDirectory 'Uninstall-DesktopPreview.ps1'))
     Check ($uninstallScript.Contains('[Windows.Forms.MessageBox]::Show(') -and $uninstallScript.Contains('if(-not $Interactive){throw}')) 'The uninstaller''s refusals are silent'
+    # Follow-up (G4): the message box shows a fixed text for each kind of
+    # failure, never the exception's own text (an I/O error names a path
+    # inside the user's profile).
+    $private='C:\Users\private-user\AppData\Local\Programs\LanPilot\runtime\rwn-viewer.exe'
+    foreach($chinese in @($true,$false)){
+        $shown=Get-LanPilotUninstallMessage ("Access to the path '"+$private+"' is denied.") $chinese
+        Check ($shown -ceq (Get-LanPilotUninstallText 'uninstall_failed' $chinese) -and -not $shown.Contains('private-user') -and
+               -not $shown.Contains(':\')) ('A failure with a path is shown with it: '+$shown)
+        Check ((Get-LanPilotUninstallMessage 'The host service was not removed (administrator approval was not given). LanPilot was not uninstalled.' $chinese) -ceq
+               (Get-LanPilotUninstallText 'uninstall_declined' $chinese)) 'A declined administrator prompt is not named'
+        Check ((Get-LanPilotUninstallMessage 'The installed host agent changed. The host service and LanPilot were not removed. Run LanPilot setup again (it replaces the programs and keeps your settings and keys), then uninstall.' $chinese) -ceq
+               (Get-LanPilotUninstallText 'uninstall_run_setup' $chinese)) 'A changed installation does not say to run setup again'
+        Check ((Get-LanPilotUninstallMessage (Get-LanPilotUninstallText 'uninstall_app_running' $false) $chinese) -ceq
+               (Get-LanPilotUninstallText 'uninstall_app_running' $chinese)) 'The running app refusal is not shown'
+    }
+    Check ($uninstallScript.Contains('Get-LanPilotUninstallMessage') -and $uninstallScript -notmatch '\+\s*\$reason' -and
+           $uninstallScript -notmatch 'Exception\.Message\s*\+') 'The uninstaller still shows exception text'
     Check ($elevations.Count -eq 0 -and $result.ConfigurationRemoved -and -not (Test-Path -LiteralPath $legacyData)) 'Uninstall without a service elevated or kept requested data'
     Check ((Lnk-Count $menu $legacyInstall) -eq 0 -and (Lnk-Count $desk $legacyInstall) -eq 0) 'Uninstall without a service left a shortcut'
     Write-Output 'product_install_workflow=PASS first_install=1 identical_noop=1 upgrade=1 activation_rollback=1 killed_updater_normal_startup_recovery=1 damaged_candidate_recovery=1 first_install_quarantine=1 stable_bootstrap=1 runtime_lease=1 windowless_startup=1 windowless_maintenance=1 orphaned_maintenance_children=0 journal_path_guard=1 installation_owner=1 removal_serialized=1 removal_rollback=1 removal_recovery=1 default_state_preserved=1 retained_state_reinstall=1 explicit_fixture_state_removal=1 legacy_upgrade=1 one_start_menu_entry=1 run_key=1 preview_host_cleanup=1 uninstall_service=1 actual_install=0'

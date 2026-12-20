@@ -164,6 +164,10 @@ enum class Str : std::uint16_t {
     uninstall_title,
     uninstall_app_running,
     uninstall_failed,
+    // Follow-up (G4): fixed texts for a declined administrator prompt and a
+    // changed installation; no failure ever shows the exception's own text.
+    uninstall_declined,
+    uninstall_run_setup,
     // Final fix wave M6: an older host service without `audio` or `code`.
     host_update_service,
     // Final fix wave I3: the window's ⋯ menu (版本, 開啟記錄) and a Windows
@@ -397,7 +401,13 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::uninstall_app_running,
      L"LanPilot 仍在執行，所以沒有解除安裝。請在通知區域的 LanPilot 圖示上選「結束 LanPilot」，然後再解除安裝一次。",
      L"LanPilot is still running, so it was not uninstalled. Choose Quit LanPilot from its icon in the notification area, then uninstall again."},
-    {Str::uninstall_failed, L"LanPilot 沒有解除安裝。原因：", L"LanPilot was not uninstalled. Reason:"},
+    {Str::uninstall_failed, L"LanPilot 沒有完成解除安裝。請關閉正在使用 LanPilot 檔案的程式，然後再解除安裝一次。",
+     L"LanPilot was not uninstalled. Close any program that is using LanPilot's files, then uninstall again."},
+    {Str::uninstall_declined, L"沒有取得系統管理員同意，所以主機服務和 LanPilot 都沒有移除。",
+     L"Administrator approval was not given, so the host service and LanPilot were not removed."},
+    {Str::uninstall_run_setup,
+     L"LanPilot 的程式檔案和安裝時不同，所以沒有解除安裝。請重新執行 LanPilot 安裝程式（會保留你的設定與金鑰），然後再解除安裝。",
+     L"LanPilot's program files differ from what was installed, so it was not uninstalled. Run LanPilot setup again (it keeps your settings and keys), then uninstall."},
     {Str::host_update_service, L"請更新主機服務", L"Update the host service"},
     {Str::app_more_name, L"更多選項", L"More options"},
     {Str::app_menu_version, L"版本", L"Version"},

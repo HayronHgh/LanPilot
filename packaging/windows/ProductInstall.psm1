@@ -791,11 +791,28 @@ function Get-LanPilotUninstallText([string]$Key,[bool]$Chinese) {
         uninstall_title=@('\u89e3\u9664\u5b89\u88dd LanPilot','Uninstall LanPilot')
         uninstall_app_running=@('LanPilot \u4ecd\u5728\u57f7\u884c\uff0c\u6240\u4ee5\u6c92\u6709\u89e3\u9664\u5b89\u88dd\u3002\u8acb\u5728\u901a\u77e5\u5340\u57df\u7684 LanPilot \u5716\u793a\u4e0a\u9078\u300c\u7d50\u675f LanPilot\u300d\uff0c\u7136\u5f8c\u518d\u89e3\u9664\u5b89\u88dd\u4e00\u6b21\u3002',
             'LanPilot is still running, so it was not uninstalled. Choose Quit LanPilot from its icon in the notification area, then uninstall again.')
-        uninstall_failed=@('LanPilot \u6c92\u6709\u89e3\u9664\u5b89\u88dd\u3002\u539f\u56e0\uff1a','LanPilot was not uninstalled. Reason:')
+        uninstall_failed=@('LanPilot \u6c92\u6709\u5b8c\u6210\u89e3\u9664\u5b89\u88dd\u3002\u8acb\u95dc\u9589\u6b63\u5728\u4f7f\u7528 LanPilot \u6a94\u6848\u7684\u7a0b\u5f0f\uff0c\u7136\u5f8c\u518d\u89e3\u9664\u5b89\u88dd\u4e00\u6b21\u3002',
+            "LanPilot was not uninstalled. Close any program that is using LanPilot's files, then uninstall again.")
+        uninstall_declined=@('\u6c92\u6709\u53d6\u5f97\u7cfb\u7d71\u7ba1\u7406\u54e1\u540c\u610f\uff0c\u6240\u4ee5\u4e3b\u6a5f\u670d\u52d9\u548c LanPilot \u90fd\u6c92\u6709\u79fb\u9664\u3002',
+            'Administrator approval was not given, so the host service and LanPilot were not removed.')
+        uninstall_run_setup=@('LanPilot \u7684\u7a0b\u5f0f\u6a94\u6848\u548c\u5b89\u88dd\u6642\u4e0d\u540c\uff0c\u6240\u4ee5\u6c92\u6709\u89e3\u9664\u5b89\u88dd\u3002\u8acb\u91cd\u65b0\u57f7\u884c LanPilot \u5b89\u88dd\u7a0b\u5f0f\uff08\u6703\u4fdd\u7559\u4f60\u7684\u8a2d\u5b9a\u8207\u91d1\u9470\uff09\uff0c\u7136\u5f8c\u518d\u89e3\u9664\u5b89\u88dd\u3002',
+            "LanPilot's program files differ from what was installed, so it was not uninstalled. Run LanPilot setup again (it keeps your settings and keys), then uninstall.")
     }
     if(-not $texts.ContainsKey($Key)){throw 'Unknown uninstall text.'}
     if($Chinese){return [regex]::Unescape($texts[$Key][0])}
     return $texts[$Key][1]
+}
+
+function Get-LanPilotUninstallMessage([string]$Reason,[bool]$Chinese) {
+    # Follow-up (G4): the message box text for a failed uninstall. Each known
+    # refusal maps to its fixed text; anything else (an I/O error names a
+    # path inside the user's profile) is the fixed uninstall_failed text.
+    # The exception's own text is never shown.
+    if($Reason -ceq (Get-LanPilotUninstallText 'uninstall_app_running' $false)){$key='uninstall_app_running'}
+    elseif($Reason -clike '*(administrator approval was not given)*'){$key='uninstall_declined'}
+    elseif($Reason -clike '*Run LanPilot setup again*'){$key='uninstall_run_setup'}
+    else{$key='uninstall_failed'}
+    return (Get-LanPilotUninstallText $key $Chinese)
 }
 
 function Test-LanPilotTraditionalChinese {
@@ -1011,4 +1028,4 @@ function Invoke-LanPilotUninstall {
 
 Export-ModuleMember -Function Get-LanPilotProgramFiles,Get-LanPilotProgramHashes,Get-LanPilotInstallFileHash,Invoke-LanPilotProgramUpdate,Open-LanPilotInstalledRuntime,Invoke-LanPilotProgramRemoval,
     Set-LanPilotEntryPoints,Remove-LanPilotPreviewHost,Invoke-LanPilotUninstall,Request-LanPilotAppQuit,
-    Get-LanPilotUninstallText,Test-LanPilotTraditionalChinese
+    Get-LanPilotUninstallText,Get-LanPilotUninstallMessage,Test-LanPilotTraditionalChinese
