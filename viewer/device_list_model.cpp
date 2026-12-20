@@ -102,26 +102,71 @@ namespace {
     return std::ranges::any_of(discovered, [&](const DiscoveredHost& found) { return matches(host, found); });
 }
 
+// An address of this computer, or loopback.
+[[nodiscard]] bool local_address(const std::string& address, const LocalIdentity& self) {
+    return address.starts_with("127.") || self.ipv4.contains(address);
+}
+
+[[nodiscard]] bool own_device_id(const std::string_view device_id, const LocalIdentity& self) {
+    return !self.device_code.empty() && !device_id.empty() && device_id.starts_with(self.device_code);
+}
+
+// A paired record that is this computer (by its device id): never offered.
+[[nodiscard]] bool own_record(const PairedHost& host, const LocalIdentity& self) {
+    return own_device_id(host.host_device_id, self);
+}
+
+// The discovered hosts that are not this computer.
+[[nodiscard]] std::vector<DiscoveredHost> others(const std::vector<DiscoveredHost>& discovered,
+                                                 const LocalIdentity& self) {
+    std::vector<DiscoveredHost> out;
+    for (const auto& found : discovered)
+        if (!local_address(rwn::viewer::ipv4_text(found.ipv4), self) && !own_device_id(found.device_id, self))
+            out.push_back(found);
+    return out;
+}
+
+[[nodiscard]] bool lower_hex(const std::string_view text) {
+    return std::ranges::all_of(text, [](const char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
 }  // namespace
 
+std::string device_code_prefix(const std::string_view code) {
+    if (code.size() != 9 || code[4] != '-') return {};
+    std::string out;
+    for (const char c : code) {
+        if (c == '-') continue;
+        out += (c >= 'A' && c <= 'F') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    return out.size() == 8 && lower_hex(out) ? out : std::string{};
+}
+
 std::vector<std::string> reachability_targets(const std::vector<PairedHost>& paired,
-                                              const std::vector<DiscoveredHost>& discovered) {
+                                              const std::vector<DiscoveredHost>& discovered,
+                                              const LocalIdentity& self) {
+    const auto seen = others(discovered, self);
     std::vector<std::string> targets;
     for (const auto& host : paired) {
-        if (discovered_any(host, discovered)) continue;
+        if (own_record(host, self) || discovered_any(host, seen)) continue;
         auto address = stored_address(host);
-        if (!rwn::viewer::valid_route_ipv4(address) || std::ranges::find(targets, address) != targets.end()) continue;
+        if (!rwn::viewer::valid_route_ipv4(address) || local_address(address, self) ||
+            std::ranges::find(targets, address) != targets.end())
+            continue;
         targets.push_back(std::move(address));
     }
     return targets;
 }
 
 std::vector<DeviceEntry> merge_device_lists(const std::vector<PairedHost>& paired, const bool mac_profile_present,
-                                            const std::vector<DiscoveredHost>& discovered,
-                                            const std::set<std::string>& reachable) {
+                                            const std::vector<DiscoveredHost>& all_discovered,
+                                            const std::set<std::string>& reachable, const LocalIdentity& self) {
+    // This computer's own host service is never listed, nor a target.
+    const auto discovered = others(all_discovered, self);
     std::vector<DeviceEntry> mine;
     std::set<std::string> claimed;  // device ids shown under 我的裝置 (or already listed)
     for (const auto& host : paired) {
+        if (own_record(host, self)) continue;
         DeviceEntry entry{.kind = DeviceEntry::Kind::windows,
                           .key = host.pairing_id,
                           .name = wide(host.name),
@@ -141,7 +186,7 @@ std::vector<DeviceEntry> merge_device_lists(const std::vector<PairedHost>& paire
         // Not discovered (mDNS stops at a VPN): online when its stored
         // address answered the reachability check (reachability_targets).
         if (!entry.online && entry.address && rwn::viewer::valid_route_ipv4(*entry.address) &&
-            reachable.contains(*entry.address))
+            !local_address(*entry.address, self) && reachable.contains(*entry.address))
             entry.online = true;
         mine.push_back(std::move(entry));
     }

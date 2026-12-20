@@ -687,6 +687,16 @@ ConnectTab::ConnectTab(Options options) : state_(std::make_unique<State>()) {
             return run_pairing_enrollment(address, PairingTarget::unattended_host, events, cancelled);
         };
     if (!s.options.resolver) s.options.resolver = resolve_ipv4;
+    if (!s.options.local_identity && !s.options.probe)
+        s.options.local_identity = [] {
+            LocalIdentity self;
+            try {
+                self.ipv4 = this_computer_ipv4();
+            } catch (const std::exception&) {
+                // Unknown: discovery's own entry may show; nothing else changes.
+            }
+            return self;
+        };
     if (!s.options.launcher && !s.options.probe) s.options.launcher = installed_launcher();
     if (!s.options.forget_host && !s.options.probe)
         s.options.forget_host = [](const std::string& id) { return rwn::viewer::forget_paired_host(id); };
@@ -771,15 +781,17 @@ void ConnectTab::refresh() {
     }
     std::vector<rwn::viewer::DiscoveredHost> discovered;
     if (s.discovery) discovered = s.discovery->hosts();
+    // This computer'"'"'s own host service is never listed nor probed.
+    const auto self = s.options.local_identity ? s.options.local_identity() : LocalIdentity{};
     // mDNS never crosses Tailscale or another VPN: a paired host discovery
     // did not see is online when its stored address answers a TCP connect
     // (started here, run off this thread; the answer shows on a later turn).
     std::set<std::string> reachable;
     if (s.reachability) {
-        s.reachability->want(reachability_targets(paired, discovered));
+        s.reachability->want(reachability_targets(paired, discovered, self));
         reachable = s.reachability->reachable();
     }
-    set_entries(merge_device_lists(paired, mac_profile_present(s.options.data_root), discovered, reachable));
+    set_entries(merge_device_lists(paired, mac_profile_present(s.options.data_root), discovered, reachable, self));
 }
 
 const std::vector<DeviceEntry>& ConnectTab::entries() const { return state_->entries; }

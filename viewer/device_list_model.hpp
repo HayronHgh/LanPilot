@@ -44,6 +44,19 @@ struct DeviceEntry {
 
 inline constexpr std::string_view mac_device_key = "mac";
 
+// This computer, so that its own host service is never listed or offered as
+// a target. Both parts are read-only facts the app already has.
+struct LocalIdentity {
+    // Every IPv4 address of this computer's adapters, VPN adapters included
+    // (this_computer_ipv4()), dotted.
+    std::set<std::string> ipv4;
+    // The first 8 lowercase hex digits of this computer's host device id (the
+    // DNS-SD TXT id), from the 這台電腦 tab's management client; "" unknown.
+    std::string device_code;
+};
+// "XXXX-XXXX" (HostState::device_code) -> "xxxxxxxx"; "" for anything else.
+[[nodiscard]] std::string device_code_prefix(std::string_view code);
+
 // 我的裝置 = the paired Windows devices (hosts.json order), then the Mac when
 // its profile exists. 附近的裝置 = the discovered hosts that match no paired
 // device, one per device id, sorted by name. A discovered host matches a
@@ -54,16 +67,24 @@ inline constexpr std::string_view mac_device_key = "mac";
 // no discovered host matches is also online when its shown address (its
 // most recent stored address) is in `reachable` (ReachabilityMonitor's
 // answer for reachability_targets()). Nothing else is ever marked online by it.
+// `self` is this computer: a discovered host at one of its addresses, on
+// loopback or with its device id is dropped first (never listed, never
+// marks a record online), and a paired record with its device id is not
+// listed at all.
 [[nodiscard]] std::vector<DeviceEntry> merge_device_lists(const std::vector<rwn::viewer::PairedHost>& paired,
                                                           bool mac_profile_present,
                                                           const std::vector<rwn::viewer::DiscoveredHost>& discovered,
-                                                          const std::set<std::string>& reachable = {});
+                                                          const std::set<std::string>& reachable = {},
+                                                          const LocalIdentity& self = {});
 
 // The addresses to check for reachability: the shown address of each paired
 // Windows device that no discovered host matches, when it is a route
-// (valid_route_ipv4); each once, in hosts.json order. The Mac is never one.
+// (valid_route_ipv4); each once, in hosts.json order. The Mac is never one,
+// nor a record that is this computer, nor an address of this computer or
+// loopback (the probe would reach this computer's own host service).
 [[nodiscard]] std::vector<std::string> reachability_targets(const std::vector<rwn::viewer::PairedHost>& paired,
-                                                            const std::vector<rwn::viewer::DiscoveredHost>& discovered);
+                                                            const std::vector<rwn::viewer::DiscoveredHost>& discovered,
+                                                            const LocalIdentity& self = {});
 
 // ---- "＋ 用位址新增" ----
 

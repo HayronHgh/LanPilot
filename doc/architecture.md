@@ -65,6 +65,10 @@ through a registered message instead.
   connect that completes shows the host online; the real connect still runs
   the full mTLS. On the host, a connection that closes before its first four
   bytes is dropped without a log line, a policy decision or a prompt.
+  This computer's own host service is never listed, probed or offered: a
+  discovered entry at one of its adapter addresses (VPN adapters included),
+  on loopback, or whose TXT id starts with the device code the 這台電腦 tab
+  read, and a paired record with that device id, are left out.
   Pairing by address or MagicDNS name runs the
   existing enrollment in an in-window panel; only the local 相符，配對 click
   approves it. A connect starts fixed commands:

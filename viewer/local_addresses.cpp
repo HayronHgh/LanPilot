@@ -48,6 +48,22 @@ std::vector<LocalAddress> local_lan_addresses() {
     return addresses;
 }
 
+std::set<std::string> this_computer_ipv4() {
+    PMIB_UNICASTIPADDRESS_TABLE raw{};
+    const auto result = GetUnicastIpAddressTable(AF_INET, &raw);
+    if (result == ERROR_NOT_FOUND) return {};
+    if (result != NO_ERROR) throw std::system_error(static_cast<int>(result), std::system_category());
+    const std::unique_ptr<MIB_UNICASTIPADDRESS_TABLE, decltype(&FreeMibTable)> table(raw, FreeMibTable);
+    std::set<std::string> addresses;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        std::array<unsigned char, 4> ip{};
+        std::memcpy(ip.data(), &table->Table[i].Address.Ipv4.sin_addr, ip.size());
+        addresses.insert(std::to_string(ip[0]) + '.' + std::to_string(ip[1]) + '.' + std::to_string(ip[2]) + '.' +
+                         std::to_string(ip[3]));
+    }
+    return addresses;
+}
+
 bool is_tailscale_address(const std::wstring_view ip) {
     if (!ip.starts_with(L"100.")) return false;
     unsigned second = 0;

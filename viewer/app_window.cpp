@@ -959,6 +959,20 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             .hosts = {},    // hosts.json
             .forget_host = state.options.forget_host,  // default: rwn::viewer::forget_paired_host (I3)
             .visible = {},  // IsWindowVisible(viewport)
+            // This computer: its addresses, and the device code the 這台電腦
+            // tab read from the service (read-only), once it has.
+            .local_identity =
+                [&state] {
+                    LocalIdentity self;
+                    if (state.options.probe) return self;
+                    try {
+                        self.ipv4 = this_computer_ipv4();
+                    } catch (const std::exception&) {
+                    }
+                    if (state.host && state.host->state())
+                        self.device_code = device_code_prefix(state.host->state()->device_code);
+                    return self;
+                },
             .changed =
                 [&state] {
                     state.layout_content();
@@ -1621,6 +1635,7 @@ void probe_connect_refresh(const Expect& expect) {
                             },
                         .forget_host = {},
                         .visible = [&] { return shown; },
+                        .local_identity = {},
                         .changed = {}});
         const auto ticks = [&tab](const int count) {
             for (int i = 0; i < count; ++i) {

@@ -2659,6 +2659,51 @@ void merge_device_lists_uses_reachability_for_undiscovered_hosts() {
                std::vector<std::string>{"192.168.0.15"}));
 }
 
+// ---- Two-PC test, bug 2: a PC listed its own host service under 附近的電腦 ----
+// A discovered entry at one of this computer's interface addresses (VPN
+// adapters included), on loopback, or with this computer's own host device
+// id is this computer: never listed, never a target, never probed.
+
+void merge_device_lists_excludes_this_computer() {
+    using rwn::app::DeviceEntry;
+    using rwn::app::LocalIdentity;
+    constexpr std::string_view own_device = "7f3a91c2d4e5f60718293a4b5c6d7e8f";
+    constexpr std::string_view other_device = "ffeeddccbbaa99887766554433221100";
+    const LocalIdentity self{.ipv4 = {"192.168.0.30", "100.101.102.103", "26.12.34.56"},
+                             .device_code = rwn::app::device_code_prefix("7F3A-91C2")};
+    RWN_CHECK(self.device_code == "7f3a91c2");
+    RWN_CHECK(rwn::app::device_code_prefix("").empty() && rwn::app::device_code_prefix("7F3A91C2").empty() &&
+              rwn::app::device_code_prefix("7F3A-91G2").empty() && rwn::app::device_code_prefix("7F3A-91C").empty());
+    const std::vector<rwn::viewer::DiscoveredHost> found{
+        seen("This-PC", own_device, ipv4(192, 168, 0, 30)),             // by address and id
+        seen("This-PC (VPN)", "0123456789abcdef0123456789abcdef", ipv4(100, 101, 102, 103)),  // by address
+        seen("This-PC (loopback)", "1111111111111111111111111111111a", ipv4(127, 0, 0, 1)),  // loopback
+        seen("This-PC (id)", own_device, ipv4(192, 168, 0, 31)),        // by id only
+        seen("Other-PC", other_device, ipv4(192, 168, 0, 40)),
+    };
+    const auto merged = rwn::app::merge_device_lists({}, false, found, {}, self);
+    RWN_CHECK(merged.size() == 1);
+    if (merged.size() == 1)
+        RWN_CHECK((merged[0] == DeviceEntry{DeviceEntry::Kind::windows, std::string(other_device), L"Other-PC", false,
+                                            true, std::string("192.168.0.40"), std::string(other_device)}));
+    // Without an identity every discovered device id is listed but loopback.
+    RWN_CHECK(rwn::app::merge_device_lists({}, false, found).size() == 3);
+    // A paired record that is this computer (its device id) is never offered.
+    const auto own_record = paired_host({"192.168.0.30"}, std::string(own_device), "aaaaaaaaaaaaaaaaaaaaaaaa");
+    const std::vector<rwn::viewer::PairedHost> paired{paired_host({"192.168.0.15"}), own_record};
+    const auto mine = rwn::app::merge_device_lists(paired, false, {}, {"192.168.0.30"}, self);
+    RWN_CHECK(mine.size() == 1 && mine[0].key == paired_host_id);
+    RWN_CHECK((rwn::app::reachability_targets(paired, {}, self) == std::vector<std::string>{"192.168.0.15"}));
+    // A record whose device id is unknown stays listed, but an address of this
+    // computer (or loopback) is never probed nor shown online by discovery.
+    const auto unknown = paired_host({"26.12.34.56"}, "", "bbbbbbbbbbbbbbbbbbbbbbbb");
+    const auto local = paired_host({"127.0.0.1"}, "", "cccccccccccccccccccccccc");
+    RWN_CHECK(rwn::app::reachability_targets({unknown, local}, {}, self).empty());
+    const auto listed = rwn::app::merge_device_lists({unknown}, false, {seen("This-PC", own_device, ipv4(26, 12, 34, 56))},
+                                                     {"26.12.34.56"}, self);
+    RWN_CHECK(listed.size() == 1 && listed[0].paired && !listed[0].online);
+}
+
 // The monitor probes off the caller's thread, at most once per ~15 s per
 // address, reports only addresses still wanted, and stops at once.
 void reachability_monitor_rate_limits_and_stops_promptly() {
@@ -8153,6 +8198,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("reachability monitor rate limits and stops promptly",
                reachability_monitor_rate_limits_and_stops_promptly);
     runner.run("TCP reachability probe connects and closes", tcp_reachability_probe_connects_and_closes);
+    runner.run("merge device lists excludes this computer", merge_device_lists_excludes_this_computer);
     runner.run("pairing address refuses outside the admissible ranges",
                pairing_address_refuses_outside_admissible_ranges);
     runner.run("promote paired host waits for the hosts.json lock", promote_paired_host_waits_for_the_hosts_file_lock);
