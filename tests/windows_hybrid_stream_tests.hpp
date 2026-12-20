@@ -12,6 +12,7 @@
 #include "rwn/platform/windows/video_encoder.hpp"
 #include "test_support.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -33,8 +34,10 @@ using rwn::preview::WindowsHybridVisualStream;
 
 class ModelViewer final : public rwn::desktop::HybridVisualWire {
 public:
-    explicit ModelViewer(const bool decode_video) {
-        if (decode_video) decoder_ = std::make_unique<win::WindowsMediaFoundationH264Decoder>();
+    explicit ModelViewer(const bool decode_video,
+                         const rwn::desktop::VideoCodec codec = rwn::desktop::VideoCodec::h264)
+        : codec_(codec) {
+        if (decode_video) decoder_ = std::make_unique<win::WindowsMediaFoundationH264Decoder>(nullptr, codec);
     }
 
     void write(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
@@ -112,7 +115,9 @@ public:
             pending_acks.push_back(FrameCommitAck{1, epoch, frame_id, digest});
             return;
         }
-        case VisualMessageType::h264_access_unit: {
+        case VisualMessageType::h264_access_unit:
+        case VisualMessageType::h265_access_unit: {
+            rwn::test::require(type == visual_video_message_type(codec_), "video in the negotiated codec");
             const bool keyframe = (flags & visual_flag_keyframe) != 0;
             if (video_epoch_ != epoch) {
                 rwn::test::require(keyframe, "video in a new epoch begins with an IDR");
@@ -126,7 +131,7 @@ public:
                 auto unit = decode_visual_h264_access_unit(payload);
                 const VideoFrame frame{.frame_id = frame_id, .representation_epoch = epoch,
                                        .captured_at_us = captured_at_us, .width = unit.width,
-                                       .height = unit.height, .codec = VideoCodec::h264, .keyframe = keyframe,
+                                       .height = unit.height, .codec = codec_, .keyframe = keyframe,
                                        .encoded = std::move(unit.encoded)};
                 if (auto picture = decoder_->submit_nv12(frame)) {
                     ++decoded_frames;
@@ -170,6 +175,7 @@ public:
     bool showing_video{};
 
 private:
+    rwn::desktop::VideoCodec codec_;
     std::unique_ptr<win::WindowsMediaFoundationH264Decoder> decoder_;
     std::uint64_t sequence_{};
     std::uint64_t epoch_{};
@@ -236,7 +242,8 @@ struct Session {
     ModelViewer viewer;
     std::uint64_t clock_us{1'000'000};
     WindowsHybridVisualStream stream;
-    explicit Session(const bool decode) : viewer(decode), stream(viewer, 1, [this] { return clock_us; }) {}
+    explicit Session(const bool decode, const rwn::desktop::VideoCodec codec = rwn::desktop::VideoCodec::h264)
+        : viewer(decode, codec), stream(viewer, 1, [this] { return clock_us; }) {}
     void pass(std::optional<RawFrame> frame, const bool recover = false) {
         if (frame) frame->captured_at_us = clock_us;
         stream.pass(std::move(frame), recover, viewer.take_ack());
@@ -424,9 +431,9 @@ inline void recovery_request_resends_exactly() {
 
 // A desktop of another size while video plays: STATE_RESET, a new encoder
 // and an IDR of the new size, then exact at that size.
-inline void a_new_desktop_size_restarts_video() {
-    Session session(true);
-    session.stream.use_h264(software_encoder());
+inline void restart_at_a_new_size(const rwn::desktop::VideoCodec codec, rwn::preview::WindowsVideoEncoderFactory factory) {
+    Session session(true, codec);
+    session.stream.use_video(std::move(factory), codec);
     for (std::uint32_t i = 0; i < 4; ++i) {
         session.at(std::chrono::milliseconds{i * 34U}, desktop_frame(640, 360, 20U + i * 30U, 30, 0));
         session.idle_until(std::chrono::milliseconds{i * 34U + 30U});
@@ -450,11 +457,13 @@ inline void a_new_desktop_size_restarts_video() {
     session.idle_until(1240ms);
     rwn::test::require(session.viewer.resets == exact_resets + 1U, "one STATE_RESET for the new size");
     rwn::test::require(session.viewer.messages[first] == VisualMessageType::state_reset &&
-                           session.viewer.messages[first + 1U] == VisualMessageType::h264_access_unit,
+                           session.viewer.messages[first + 1U] == rwn::desktop::visual_video_message_type(codec),
                        "STATE_RESET, then the IDR");
     session.idle_until(2400ms);
     session.viewer.require_exact(opaque(back));
 }
+
+inline void a_new_desktop_size_restarts_video() { restart_at_a_new_size(rwn::desktop::VideoCodec::h264, software_encoder()); }
 
 // An asynchronous hardware MFT's pipeline: the IDR asked for comes out two
 // inputs later. Meanwhile it hands out either the P-frames still in flight
@@ -631,6 +640,76 @@ inline void typical_activity_bandwidth() {
     // on this synthetic content, so it is not held to this.
     if (preferred_kind == win::WindowsH264EncoderKind::hardware)
         rwn::test::require(preferred.drag * 8.0 < 6'000'000.0, "the GPU encoder drags well under 8 Mbps");
+}
+
+// ---- H.265 ---------------------------------------------------------------
+
+inline bool hevc_available() {
+    if (win::windows_hardware_video_encoder_available(rwn::desktop::VideoCodec::hevc) &&
+        win::windows_video_decoder_available(rwn::desktop::VideoCodec::hevc))
+        return true;
+    std::cout << "  [SKIP] no hardware H.265 encoder or no H.265 decoder here\n";
+    return false;
+}
+
+inline rwn::preview::WindowsVideoEncoderFactory hevc_encoder() {
+    return [](const rwn::desktop::VideoSettings& settings) -> std::unique_ptr<rwn::desktop::VideoEncoder> {
+        return std::make_unique<win::WindowsMediaFoundationH264Encoder>(
+            settings, win::WindowsH264EncoderOptions{.allow_hardware = true, .allow_software = false,
+                                                     .codec = rwn::desktop::VideoCodec::hevc});
+    };
+}
+
+// A host offers H.265 only when it has a hardware H.265 encoder; H.264 always.
+inline void host_without_hevc_offers_h264() {
+    using namespace rwn::desktop;
+    RWN_CHECK(rwn::preview::windows_host_visual_offer(false) == visual_capability_h264);
+    RWN_CHECK(rwn::preview::windows_host_visual_offer(true) == (visual_capability_h264 | visual_capability_h265));
+}
+
+// With H.265 negotiated every video message is an H.265 access unit, the
+// Viewer's H.265 decoder takes them, and the quiet picture ends bit-exact.
+inline void hevc_access_units_use_the_h265_type() {
+    if (!hevc_available()) return;
+    Session session(true, rwn::desktop::VideoCodec::hevc);
+    session.stream.use_video(hevc_encoder(), rwn::desktop::VideoCodec::hevc);
+    constexpr std::uint32_t w = 640, h = 360;
+    for (std::uint32_t i = 0; i < 12; ++i) {
+        session.at(std::chrono::milliseconds{i * 34U}, desktop_frame(w, h, 20U + i * 12U, 30U + i * 5U, 0));
+        session.idle_until(std::chrono::milliseconds{i * 34U + 30U});
+    }
+    const auto& sent = session.viewer.messages;
+    RWN_CHECK(std::ranges::count(sent, VisualMessageType::h264_access_unit) == 0);
+    RWN_CHECK(std::ranges::count(sent, VisualMessageType::h265_access_unit) >= 10);
+    rwn::test::require(session.viewer.decoded_frames + 3U >= session.viewer.video_frames,
+                       "the Viewer's H.265 decoder takes the stream");
+    session.idle_until(session.now() + 600ms);
+    session.viewer.require_exact(opaque(desktop_frame(w, h, 20U + 11U * 12U, 30U + 11U * 5U, 0)));
+    RWN_CHECK(session.stream.counters().video_bytes > 0U);
+}
+
+// An H.265 encoder that cannot start leaves the session on exact pixels.
+inline void a_failing_hevc_encoder_falls_back_to_exact_pixels() {
+    Session session(false, rwn::desktop::VideoCodec::hevc);
+    session.stream.use_video(
+        [](const rwn::desktop::VideoSettings&) -> std::unique_ptr<rwn::desktop::VideoEncoder> {
+            throw std::runtime_error("no H.265 encoder could be started");
+        },
+        rwn::desktop::VideoCodec::hevc);
+    RawFrame last;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        last = desktop_frame(320, 240, 10U + i * 9U, 10U + i * 7U, 0);
+        session.at(std::chrono::milliseconds{i * 300U}, last);
+        session.idle_until(std::chrono::milliseconds{i * 300U + 250U});
+        session.viewer.require_exact(opaque(last));
+    }
+    rwn::test::require(session.stream.counters().encoder_failed && session.viewer.video_frames == 0U,
+                       "exact pixels for the rest of the session");
+}
+
+inline void a_new_desktop_size_restarts_hevc() {
+    if (!hevc_available()) return;
+    restart_at_a_new_size(rwn::desktop::VideoCodec::hevc, hevc_encoder());
 }
 
 }  // namespace windows_hybrid_stream_tests

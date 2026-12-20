@@ -95,12 +95,13 @@ inline void send_windows_lan_session_end(transport::TlsStreamIo& visual_io,
     visual_io.write_all(payload, 2s);
 }
 
-// The H.264 encoder a Windows host session uses by default: the GPU's Media
+// The encoder a Windows host session uses by default. H.264: the GPU's Media
 // Foundation encoder when there is one, else Microsoft's software encoder.
+// H.265: the GPU's encoder only.
 inline std::unique_ptr<desktop::VideoEncoder> make_default_windows_video_encoder(
-    const desktop::VideoSettings& settings) {
+    const desktop::VideoSettings& settings, const desktop::VideoCodec codec = desktop::VideoCodec::h264) {
     return std::make_unique<platform::windows::WindowsMediaFoundationH264Encoder>(
-        settings, platform::windows::WindowsH264EncoderOptions{});
+        settings, platform::windows::WindowsH264EncoderOptions{.codec = codec});
 }
 
 // Where serve_windows_lan_connection takes one connection's channels from:
@@ -291,9 +292,11 @@ inline host::EndReason serve_windows_lan_connection(
     // grant to an older Viewer, say), that Viewer would read the offer as the
     // start of the message. Send the offer only to Viewers that will read it
     // before doing so.
-    // H.264 only: after video the shared policy always refreshes with a full
-    // snapshot, so the Viewer need not keep an exact frame (exact_restore).
-    constexpr std::uint32_t offered_visual = visual_capability_h264;
+    // An injected encoder (tests) is H.264, so H.265 is offered only with the
+    // default encoder and a hardware H.265 encoder on this machine.
+    const std::uint32_t offered_visual = windows_host_visual_offer(
+        !encoder_factory &&
+        platform::windows::windows_hardware_video_encoder_available(desktop::VideoCodec::hevc));
     {
         const auto admitted = transport::encode_channel_admission({id, generation, grants});
         const auto offer = encode_visual_capability_offer({offered_visual});
@@ -580,12 +583,18 @@ inline host::EndReason serve_windows_lan_connection(
             if (!visual_negotiated && answer) {
                 visual_negotiated = true;
                 const auto negotiated = negotiate_visual_capabilities(VisualCapabilityOffer{offered_visual}, *answer);
-                if ((negotiated & visual_capability_h264) != 0)
-                    stream.use_h264(encoder_factory ? encoder_factory
-                                                    : WindowsVideoEncoderFactory{make_default_windows_video_encoder});
+                const auto codec = negotiated_video_codec(negotiated);
+                if (codec)
+                    stream.use_video(encoder_factory ? encoder_factory
+                                                     : WindowsVideoEncoderFactory{[c = *codec](const desktop::VideoSettings& s) {
+                                                           return make_default_windows_video_encoder(s, c);
+                                                       }},
+                                     *codec);
                 std::cerr << "Windows desktop picture: "
-                          << ((negotiated & visual_capability_h264) != 0 ? "hybrid (H.264 and exact pixels)"
-                                                                          : "exact pixels") << '\n';
+                          << (!codec ? "exact pixels"
+                              : *codec == desktop::VideoCodec::hevc ? "hybrid (H.265 and exact pixels)"
+                                                                     : "hybrid (H.264 and exact pixels)")
+                          << '\n';
             }
             auto source = capture.capture(stream.capture_timeout());
             const bool first = !stream.started();

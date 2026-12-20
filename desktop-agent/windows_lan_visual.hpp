@@ -50,6 +50,13 @@ using VisualClock = std::chrono::steady_clock;
 using WindowsVideoEncoderFactory =
     std::function<std::unique_ptr<desktop::VideoEncoder>(const desktop::VideoSettings&)>;
 
+// What a Windows host offers the Viewer: H.264 always, H.265 when it has a
+// hardware H.265 encoder. exact_restore is not offered: after video the
+// shared policy refreshes with a full snapshot.
+[[nodiscard]] inline std::uint32_t windows_host_visual_offer(const bool hevc_encoder) noexcept {
+    return desktop::visual_capability_h264 | (hevc_encoder ? desktop::visual_capability_h265 : 0U);
+}
+
 // The shared policy with the Windows host's values. The Windows host serves
 // any IP link, VPNs (Radmin VPN and the like) and relays included, where the
 // Mac's LAN timeouts are too short, and every ACK timeout costs a full
@@ -316,12 +323,15 @@ public:
                                            : Report([](desktop::HybridReportKind, std::string_view) {}),
                       }) {}
 
-    // H.264 settled with the Viewer (negotiate_visual_capabilities): the
-    // shared policy with video from here on. Before anything was sent the
-    // stream starts on video, as the Mac's does; otherwise the next
-    // representation change goes to video.
-    void use_h264(WindowsVideoEncoderFactory factory) {
+    // A video codec settled with the Viewer (negotiated_video_codec): the
+    // shared policy with video from here on, its access units sent as that
+    // codec's message type. Before anything was sent the stream starts on
+    // video, as the Mac's does; otherwise the next representation change
+    // goes to video.
+    void use_h264(WindowsVideoEncoderFactory factory) { use_video(std::move(factory), desktop::VideoCodec::h264); }
+    void use_video(WindowsVideoEncoderFactory factory, const desktop::VideoCodec codec) {
         if (!factory) return;
+        video_message_ = desktop::visual_video_message_type(codec);
         video_.use_encoder(std::move(factory));
         controller_.set_policy(windows_hybrid_policy(true));
         if (!started() && controller_.mode() == desktop::HybridVisualMode::video) {
@@ -390,7 +400,9 @@ private:
                    const std::span<const std::byte> payload, const bool flush) override {
             out_.write(type, flags, epoch, frame_id, std::max<std::uint64_t>(captured_at_us, 1), payload, flush);
             const auto bytes = payload.size() + desktop::visual_message_header_size;
-            if (type == desktop::VisualMessageType::h264_access_unit) counters_.video_bytes += bytes;
+            if (type == desktop::VisualMessageType::h264_access_unit ||
+                type == desktop::VisualMessageType::h265_access_unit)
+                counters_.video_bytes += bytes;
             else counters_.exact_bytes += bytes;
             ++counters_.messages;
         }
@@ -422,7 +434,7 @@ private:
 
     // Session-long: from here on exact-only, as if the Viewer had no H.264.
     void fall_back(const std::string_view reason) {
-        std::cerr << "Windows H.264 unavailable, continuing with exact pixels: " << reason << '\n';
+        std::cerr << "Windows video encoder unavailable, continuing with exact pixels: " << reason << '\n';
         if (!video_.failure()) video_.fail(reason);
         controller_.set_policy(windows_hybrid_policy(false));
         controller_.resync(desktop::VisualStateResetReason::snapshot_required,
@@ -482,7 +494,7 @@ private:
         const auto payload = desktop::encode_visual_h264_access_unit({
             .width = unit->width, .height = unit->height, .encoded = std::move(unit->encoded)});
         const auto started_at = VisualClock::now();
-        counting_.write(desktop::VisualMessageType::h264_access_unit,
+        counting_.write(video_message_,
                         static_cast<std::uint8_t>(desktop::visual_flag_frame_final |
                                                   (unit->keyframe ? desktop::visual_flag_keyframe : 0U)),
                         unit->representation_epoch, unit->frame_id, unit->captured_at_us, payload, true);
@@ -492,6 +504,7 @@ private:
         return true;
     }
 
+    desktop::VisualMessageType video_message_{desktop::VisualMessageType::h264_access_unit};
     std::function<std::uint64_t()> now_us_;
     WindowsHybridVideo video_;
     CountingWire counting_;

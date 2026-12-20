@@ -384,6 +384,8 @@ int main() {
         runner.run("host: a new desktop size restarts video", stream::a_new_desktop_size_restarts_video);
         runner.run("host: an IDR is requested once per transition", stream::an_idr_is_requested_once_per_transition);
         runner.run("host: typical activity bandwidth at 1080p", stream::typical_activity_bandwidth);
+        runner.run("host: H.265 video goes out as H.265 units", stream::hevc_access_units_use_the_h265_type);
+        runner.run("host: a new desktop size restarts H.265", stream::a_new_desktop_size_restarts_hevc);
     }
     namespace session_io = windows_session_io_tests;
     runner.run("host: a message deadline scales with its size", session_io::message_deadline_scales_with_size);
@@ -396,6 +398,8 @@ int main() {
     runner.run("host: a Viewer without H.264 gets exact pixels", exact::viewer_without_h264_gets_exact_pixels);
     runner.run("host: interval metrics stay bounded", exact::interval_metrics_stay_bounded);
     runner.run("host: the bitrate follows the link", exact::rate_controller_follows_the_link);
+    runner.run("host: H.265 is offered only with a hardware encoder", exact::host_without_hevc_offers_h264);
+    runner.run("host: a failing H.265 encoder falls back to exact pixels", exact::a_failing_hevc_encoder_falls_back_to_exact_pixels);
     if (runner.exit_code() != 0) return runner.exit_code();
     return missing ? skipped_exit_code : 0;
 }
