@@ -43,6 +43,10 @@ struct HostTabShape {
     std::size_t addresses{};  // shown address lines (0 = "no address")
     std::size_t devices{};    // trusted device blocks (0 = the empty card)
     bool audio{};      // the 分享系統聲音 card (the service answers)
+    // Final fix wave M1: the lines the explanation and the notice take
+    // (measured, rwn::ui::wrapped_lines); the defaults are the most they take.
+    int message_lines{host_message_lines};
+    int notice_lines{host_notice_lines};
 };
 
 // One trusted device: its name and ⋯ on the first line, then 一律接受,
@@ -70,7 +74,10 @@ struct HostPanelLayout {
     RECT card{}, heading{}, message{}, label{}, edit{}, save{}, close{}, remove{};
     int height{};
 };
-HostPanelLayout layout_host_panel(rwn::ui::Scale scale, int width);
+// M1: the message box holds `message_lines` lines (at least 1).
+HostPanelLayout layout_host_panel(rwn::ui::Scale scale, int width, int message_lines = host_panel_message_lines);
+// The width the status card's and the panel's text wraps at.
+int host_text_width(rwn::ui::Scale scale, int width);
 
 // ---- the elevated install (R4.4, Task 6 ruling 1) ------------------------------
 

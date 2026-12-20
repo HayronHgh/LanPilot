@@ -190,11 +190,11 @@ HostTabLayout layout_host_tab(const HostTabShape& shape, const Scale scale, cons
     const int dot_top = y + (scale.px(status_line_dip) - scale.px(dot_dip)) / 2;
     out.status_dot = {inner_left, dot_top, inner_left + scale.px(dot_dip), dot_top + scale.px(dot_dip)};
     y = out.status_label.bottom + scale.px(4);
-    out.message = {inner_left, y, inner_right, y + scale.px(text_line_dip * host_message_lines)};
+    out.message = {inner_left, y, inner_right, y + scale.px(text_line_dip * std::max(1, shape.message_lines))};
     y = out.message.bottom;
     if (shape.notice) {
         y += scale.px(8);
-        out.notice = {inner_left, y, inner_right, y + scale.px(text_line_dip * host_notice_lines)};
+        out.notice = {inner_left, y, inner_right, y + scale.px(text_line_dip * std::max(1, shape.notice_lines))};
         y = out.notice.bottom;
     }
     if (shape.retry) {
@@ -266,7 +266,14 @@ HostTabLayout layout_host_tab(const HostTabShape& shape, const Scale scale, cons
     return out;
 }
 
-HostPanelLayout layout_host_panel(const Scale scale, const int width) {
+int host_text_width(const Scale scale, const int width) {
+    const int left = scale.px(margin_dip);
+    const int right = std::max(left + 1, width - scale.px(margin_dip));
+    const int inner_left = left + scale.px(card_padding_dip);
+    return std::max(1, right - scale.px(card_padding_dip) - inner_left);
+}
+
+HostPanelLayout layout_host_panel(const Scale scale, const int width, const int message_lines) {
     HostPanelLayout out;
     const int room = scale.px(focus_room_dip);
     const int left = scale.px(margin_dip);
@@ -277,7 +284,7 @@ HostPanelLayout layout_host_panel(const Scale scale, const int width) {
     int y = top + scale.px(card_padding_dip);
     out.heading = {inner_left, y, inner_right, y + scale.px(heading_height_dip)};
     y = out.heading.bottom + scale.px(heading_gap_dip);
-    out.message = {inner_left, y, inner_right, y + scale.px(text_line_dip * host_panel_message_lines)};
+    out.message = {inner_left, y, inner_right, y + scale.px(text_line_dip * std::max(1, message_lines))};
     y = out.message.bottom + scale.px(heading_gap_dip);
     out.label = {inner_left, y, inner_right, y + scale.px(label_height_dip)};
     y = out.label.bottom + scale.px(8);
@@ -540,15 +547,24 @@ struct HostTab::State {
         return out;
     }
 
-    [[nodiscard]] HostTabShape shape() const {
+    [[nodiscard]] HostTabShape shape(const Scale at_scale, const int width) const {
         const auto v = view();
+        // M1: the explanation and the notice take the lines they wrap to.
+        const auto body = ui::font(at_scale, 14, FW_NORMAL);
+        const int text_width = host_text_width(at_scale, width);
         return {.retry = v == View::missing || v == View::stopped || v == View::unreadable,
                 .notice = !notice.empty(),
                 // M6: an older service without `code` says 請更新主機服務 there.
                 .code = running() && (!state->device_code.empty() || !state->code_supported),
                 .addresses = address_lines().size(),
                 .devices = running() ? state->devices.size() : 0,
-                .audio = running()};
+                .audio = running(),
+                .message_lines = ui::wrapped_lines(body, ui::text(state_message(v)), text_width),
+                .notice_lines = notice.empty() ? 1 : ui::wrapped_lines(body, notice, text_width)};
+    }
+
+    [[nodiscard]] int panel_lines(const Scale at_scale, const int width) const {
+        return ui::wrapped_lines(ui::font(at_scale, 14, FW_NORMAL), panel_message, host_text_width(at_scale, width));
     }
 
     // Every control says what it shows (G5: a switch's state is in its name).
@@ -863,9 +879,9 @@ const std::optional<HostState>& HostTab::state() const { return state_->state; }
 int HostTab::layout(const Scale scale, const int width, const int scroll, const bool visible) {
     auto& s = *state_;
     s.scale = scale;
-    const auto shape = s.shape();
+    const auto shape = s.shape(scale, width);
     s.list = layout_host_tab(shape, scale, width);
-    s.panel_layout = layout_host_panel(scale, width);
+    s.panel_layout = layout_host_panel(scale, width, s.panel_lines(scale, width));
     const int room = scale.px(focus_room_dip);
     const auto place = [&](const HWND handle, const RECT content, const bool show, const int grow) {
         if (!handle) return;
@@ -925,10 +941,10 @@ void HostTab::paint(const HDC dc, const Scale scale, const ui::Theme& theme, con
     const auto at = [&](const RECT& r) { return shifted(r, 0, -scroll); };
     if (s.panel != Panel::closed) {
         // The card; its text is drawn by the panel's STATICs (draw_item).
-        ui::draw_card(dc, at(layout_host_panel(scale, width).card), theme, scale);
+        ui::draw_card(dc, at(layout_host_panel(scale, width, s.panel_lines(scale, width)).card), theme, scale);
         return;
     }
-    const auto shape = s.shape();
+    const auto shape = s.shape(scale, width);
     const auto l = layout_host_tab(shape, scale, width);
     const auto heading_font = ui::font(scale, 16, FW_SEMIBOLD);
     const auto body_font = ui::font(scale, 14, FW_NORMAL);

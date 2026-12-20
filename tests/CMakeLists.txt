@@ -261,13 +261,13 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --render-screens "${_render_screens_dir}")
   set_tests_properties(lanpilot-render-screens PROPERTIES
     LABELS "workflow" TIMEOUT 60 FIXTURES_REQUIRED lanpilot_render_screens
-    PASS_REGULAR_EXPRESSION "render_screens=PASS files=55")
+    PASS_REGULAR_EXPRESSION "render_screens=PASS files=150")
   if(RWN_BUILD_PACKAGING)
     add_test(NAME lanpilot-setup-render-screens
       COMMAND "$<TARGET_FILE:LanPilot-Setup>" --render-screens "${_render_screens_dir}")
     set_tests_properties(lanpilot-setup-render-screens PROPERTIES
       LABELS "workflow" TIMEOUT 60 FIXTURES_REQUIRED lanpilot_render_screens
-      PASS_REGULAR_EXPRESSION "render_screens=PASS files=20")
+      PASS_REGULAR_EXPRESSION "render_screens=PASS files=45")
   endif()
   # Final fix wave M5: probes that start other programs exist only in a
   # build with RWN_VIEWER_PROCESS_PROBES (off for release and packaging).

@@ -1283,7 +1283,8 @@ int check_host_option(const fs::path& root, const std::wstring& choice, const st
 // --render-screens <dir> (Task 7, R7.1): setup's screens for the
 // documentation, drawn off screen into PNG files in an existing absolute
 // folder: the first screen (the host option at its default), installing,
-// done (with the host option set up) and an integrity failure, in zh-TW
+// done (with the host option set up, declined, failed or unverified), the
+// app still running, an integrity failure and damaged files, in zh-TW
 // (light and dark, 96 and 192 DPI) and en (96 DPI, light). Hidden windows;
 // nothing is extracted, installed, elevated or asked of the SCM.
 int render_setup_screens(const HINSTANCE instance, const fs::path& folder) {
@@ -1347,6 +1348,20 @@ int render_setup_screens(const HINSTANCE instance, const fs::path& folder) {
             set_status(Str::setup_done, outcome_text(state.host_outcome), false, true);
         });
         screen(L"setup-integrity-failure", [] { show_failure(Failure::integrity); });
+        // Final fix wave M11: the host option's other outcomes (the install itself
+        // succeeded) and the other failures.
+        for (const auto& [outcome, name] : {std::pair{HostOutcome::declined, L"setup-host-declined"},
+                                            std::pair{HostOutcome::failed, L"setup-host-failed"},
+                                            std::pair{HostOutcome::unverified, L"setup-host-unverified"}}) {
+            screen(name, [outcome] {
+                state.host_option = true;
+                state.host_outcome = outcome;
+                state.phase = Phase::done;
+                set_status(Str::setup_done, outcome_text(state.host_outcome), false, false);
+            });
+        }
+        screen(L"setup-app-running", [] { show_failure(Failure::app_running); });
+        screen(L"setup-damaged-failure", [] { show_failure(Failure::damaged); });
     }
     ui::clear_forced_display();
     ui::clear_forced_language();

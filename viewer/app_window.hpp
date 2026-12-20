@@ -33,7 +33,13 @@ struct DeviceRow {
     // paired: a paired device whose presence is not discovered (the Mac).
     enum class State { online, offline, error, nearby, paired } state{State::offline};
     std::wstring action;
-    bool more{};  // a "⋯" button before the action (the failed Mac row's 診斷)
+    // A "⋯" button before the action: 診斷 for the Mac, 重新配對 and 移除 for
+    // a paired Windows device (final fix wave I3, M9).
+    bool more{};
+    // Final fix wave M12: the address is no longer on the row's second line
+    // (`detail` says "Windows · LAN", "Windows · Tailscale" or "Mac"); its
+    // controls' accessible names still carry it. Empty without one.
+    std::wstring address{};
 
     friend bool operator==(const DeviceRow&, const DeviceRow&) = default;
 };
@@ -58,6 +64,12 @@ struct TabLayout {
     RECT connect{}, this_pc{};
 };
 TabLayout layout_tabs(rwn::ui::Scale scale);
+// Final fix wave I3: the window's ⋯, right of the tabs at the right margin.
+RECT layout_header_more(rwn::ui::Scale scale, int client_width);
+// Its menu, in order: 版本 (the version line), 開啟記錄 (the logs folder).
+enum class AppCommand { version = 1, open_logs = 2 };
+std::vector<AppCommand> app_menu_items();
+rwn::ui::Str app_command_label(AppCommand command);
 
 // The single-line text actually drawn in a box `width` pixels wide: `text`
 // itself when it fits, otherwise a prefix ending in U+2026.
@@ -128,6 +140,12 @@ public:
         ServiceInstaller host_install{};
         std::function<std::vector<LocalAddress>()> host_addresses{};
         std::function<std::wstring()> computer_name{};
+        // I3: 開啟記錄 (default: Explorer through ShellExecuteW; a probe without
+        // it opens nothing).
+        std::function<void(const std::filesystem::path&)> open_folder{};
+        // I3: the connect tab's 移除 and a re-pair's replacement (default:
+        // rwn::viewer::forget_paired_host; a probe without it removes nothing).
+        std::function<rwn::viewer::ForgetHostResult(const std::string&)> forget_host{};
     };
     explicit AppWindow(Options options);
     ~AppWindow();
@@ -147,6 +165,13 @@ public:
     [[nodiscard]] int content_height() const;
     void scroll_to(int offset);
     [[nodiscard]] HWND tab_button(Tab tab) const;
+    // Final fix wave I3: the window's ⋯ and its menu (the button opens it;
+    // probes call app_command), and the version line it shows.
+    [[nodiscard]] HWND more_button() const;
+    [[nodiscard]] HWND version_line() const;
+    [[nodiscard]] bool version_shown() const;
+    void show_app_menu();
+    void app_command(AppCommand command);
     // Brings the window forward (or, in a probe, only counts the request).
     void activate();
     [[nodiscard]] Tab tab() const;

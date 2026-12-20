@@ -56,10 +56,14 @@ struct PairingPanelLayout {
     RECT card{}, heading{}, message{}, label{}, edit{}, code[2]{}, countdown{}, cancel{}, primary{};
     int height{};
 };
-PairingPanelLayout layout_pairing_panel(rwn::ui::Scale scale, int width);
+// Final fix wave M1: the message box holds `message_lines` lines (the
+// message's own wrapped line count, rwn::ui::wrapped_lines(); 0 without a
+// message), and the panel holds only the parts its mode shows: `band` the
+// address field or the comparison, `countdown` the comparison's countdown.
+PairingPanelLayout layout_pairing_panel(rwn::ui::Scale scale, int width, int message_lines = 1, bool band = true,
+                                        bool countdown = true);
 
-// Lines the message box holds, and the fonts the panel draws with.
-inline constexpr int pairing_message_lines = 3;
+// The fonts the panel draws with.
 HFONT pairing_message_font(rwn::ui::Scale scale);
 HFONT pairing_code_font(rwn::ui::Scale scale);  // monospace; cached until release_connect_fonts()
 void release_connect_fonts();
@@ -83,16 +87,21 @@ struct ConnectRows {
 // hints only.
 ConnectRows connect_rows(const std::vector<DeviceEntry>& entries, const std::set<std::string>& failed);
 
+// Final fix wave I3: a row's ⋯ menu, in order. The Mac: 診斷 (M9, it opens the
+// form without connecting). A paired Windows device: 重新配對, 移除.
+enum class RowCommand { diagnostics = 1, repair = 2, remove = 3 };
+std::vector<RowCommand> row_menu_items(DeviceEntry::Kind kind);
+rwn::ui::Str row_command_label(RowCommand command);
+
 // ---- programs the tab starts --------------------------------------------------
 
 // <install>\LanPilot.exe when this executable runs as
 // <install>\runtime\rwn-viewer.exe (no link on the way); nullopt otherwise.
 std::optional<std::filesystem::path> installed_launcher();
 // `"<launcher>" --connection tls [--data-root "<root>"]`: today's Mac connect
-// (Start-LanPilotTls.ps1 through the bootstrap). Task 6: the diagnostics
-// (`diagnostics`) take the same route: the WinForms window with its
-// Diagnostics is reachable only through -Connection tls, and opens when the
-// saved pairing is not ready or its trust renewal fails.
+// (Start-LanPilotTls.ps1 through the bootstrap), unchanged. Final fix wave M9:
+// `diagnostics` adds --diagnostics, which opens the same WinForms window
+// with its Diagnostics without connecting.
 std::wstring mac_command(const std::filesystem::path& launcher, const std::wstring& data_root, bool diagnostics);
 // `"<self>" --connect-host <pairing-id> interactive`.
 std::wstring windows_connect_command(const std::filesystem::path& self, const std::string& pairing_id);
@@ -115,12 +124,17 @@ public:
         // The paired records (default: hosts.json, read under
         // hosts_file_mutex(); a probe without it reads nothing).
         std::function<std::vector<rwn::viewer::PairedHost>()> hosts;
+        // Final fix wave I3: 移除 (and a re-pair's replacement of the old
+        // record): default rwn::viewer::forget_paired_host; a probe without it
+        // removes nothing.
+        std::function<rwn::viewer::ForgetHostResult(const std::string& pairing_id)> forget_host;
         // Whether the window shows (default: IsWindowVisible(viewport)); the
         // timer refreshes the lists only then.
         std::function<bool()> visible;
         std::function<void()> changed;  // content changed: re-layout, redraw
     };
-    enum class Panel { closed, address, connecting, compare, waiting, failed };
+    // remove: 移除's confirmation (final fix wave I3).
+    enum class Panel { closed, address, connecting, compare, waiting, failed, remove };
 
     explicit ConnectTab(Options options);
     ~ConnectTab();
@@ -152,6 +166,9 @@ public:
     void tick(std::chrono::steady_clock::time_point now);  // countdown; timeout = local_decision(false)
     void activate_row(std::size_t row);   // 連線 / 配對 of the visible row (mine, then nearby)
     void show_more(std::size_t row);      // ⋯ of the row
+    // Final fix wave I3: a ⋯ menu choice (the menu calls it; probes too).
+    void row_command(std::size_t row, RowCommand command);
+    void confirm_remove();  // 移除 in the confirmation: the record and its pairing go
     void run_diagnostics();
     void poll_processes();
 
@@ -172,7 +189,7 @@ public:
     // Control ids (children of the viewport).
     static constexpr int add_id = 300;
     static constexpr int label_id = 310, edit_id = 311, cancel_id = 312, pair_id = 313, match_id = 314,
-                         close_id = 315;
+                         close_id = 315, remove_id = 321;
     // The panel's text, as named (owner-drawn) STATIC children: what it draws
     // is what assistive technology reads.
     static constexpr int heading_id = 316, message_id = 317, code_first_id = 318 /* and 319 */, countdown_id = 320;

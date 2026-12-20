@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cwchar>
+#include <string>
 
 namespace rwn::ui {
 
@@ -41,6 +43,40 @@ namespace {
     return (GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != 0;
 }
 
+// Final fix wave M11: an EDIT control draws nothing for WM_PRINT/WM_PRINTCLIENT
+// off-screen, so its picture is drawn here the way it paints: its parent's
+// WM_CTLCOLOREDIT colours, a one-pixel frame and its text in its own font.
+[[nodiscard]] bool is_edit(const HWND window) {
+    wchar_t name[16]{};
+    return GetClassNameW(window, name, 16) > 0 && _wcsicmp(name, L"Edit") == 0;
+}
+
+void print_edit(const HWND window, const HDC dc, const RECT& box) {
+    const auto parent = GetParent(window);
+    const int saved = SaveDC(dc);
+    const auto brush = reinterpret_cast<HBRUSH>(
+        SendMessageW(parent, WM_CTLCOLOREDIT, reinterpret_cast<WPARAM>(dc), reinterpret_cast<LPARAM>(window)));
+    const COLORREF text = GetTextColor(dc);
+    FillRect(dc, &box, brush ? brush : static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    const auto pen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_GRAYTEXT));
+    const auto old_pen = SelectObject(dc, pen);
+    const auto old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, box.left, box.top, box.right, box.bottom);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+    std::wstring value(static_cast<std::size_t>(GetWindowTextLengthW(window)) + 1U, L'\0');
+    value.resize(static_cast<std::size_t>(GetWindowTextW(window, value.data(), static_cast<int>(value.size()))));
+    if (const auto font = reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0))) SelectObject(dc, font);
+    SetTextColor(dc, text);
+    SetBkMode(dc, TRANSPARENT);
+    RECT inner = box;
+    InflateRect(&inner, -4, -2);
+    DrawTextW(dc, value.c_str(), static_cast<int>(value.size()), &inner,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    RestoreDC(dc, saved);
+}
+
 // `window` and its shown children, inside `clip` (device pixels of the root).
 void print_tree(const HWND root, const HWND window, const HDC dc, const RECT clip) {
     // The window's frame and scroll bars at its window origin...
@@ -54,6 +90,15 @@ void print_tree(const HWND root, const HWND window, const HDC dc, const RECT cli
     RECT client_box{origin.x, origin.y, origin.x + client.right, origin.y + client.bottom};
     RECT frame_clip{};
     if (!IntersectRect(&frame_clip, &clip, &bounds)) return;
+    if (window != root && is_edit(window)) {
+        const int saved = SaveDC(dc);
+        const auto region = CreateRectRgnIndirect(&frame_clip);
+        SelectClipRgn(dc, region);
+        DeleteObject(region);
+        print_edit(window, dc, bounds);
+        RestoreDC(dc, saved);
+        return;
+    }
     if (window != root && !EqualRect(&bounds, &client_box)) {
         const int saved = SaveDC(dc);
         const auto region = CreateRectRgnIndirect(&frame_clip);

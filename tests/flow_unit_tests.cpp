@@ -3073,6 +3073,46 @@ void add_host_route_adds_only_an_admissible_address() {
     RWN_CHECK(rwn::viewer::HostDirectory::load(path).find(id)->label_ipv4 == "192.168.0.15");
 }
 
+// Final fix wave I3 (移除 on a Windows device row): the record and its
+// pairing go together. The pairing's certificates and keys are forgotten
+// first (an injected forget here); only when every one is gone do the record
+// and its journal directory go, so a failed forget leaves everything for a
+// later attempt. Unknown ids and other records are untouched.
+void forget_paired_host_removes_the_record_after_its_pairing() {
+    using rwn::viewer::ForgetHostResult;
+    const TrustRegistryDirectory files("hosts-forget");
+    const auto path = files.root() / "hosts.json";
+    const std::string id(paired_host_id), other("fedcba9876543210fedcba98");
+    const auto journal = files.root() / id;
+    std::filesystem::create_directories(journal);
+    std::ofstream(journal / "journal.json") << "{}";
+    {
+        rwn::viewer::HostDirectory hosts;
+        hosts.add(paired_host({"192.168.0.15"}));
+        hosts.add(paired_host({"192.168.0.16"}, "ffeeddccbbaa99887766554433221100", other));
+        hosts.save(path);
+    }
+    std::vector<std::filesystem::path> forgotten;
+    const auto forget = [&](const std::filesystem::path& directory) {
+        forgotten.push_back(directory);
+        return true;
+    };
+    RWN_CHECK(rwn::viewer::forget_paired_host(path, journal, "aaaaaaaaaaaaaaaaaaaaaaaa", forget) ==
+              ForgetHostResult::not_found);
+    RWN_CHECK(forgotten.empty() && rwn::viewer::HostDirectory::load(path).hosts().size() == 2U);
+    // A forget that fails (or throws) leaves the record and the journal.
+    RWN_CHECK(rwn::viewer::forget_paired_host(path, journal, id, [](const std::filesystem::path&) { return false; }) ==
+              ForgetHostResult::incomplete);
+    RWN_CHECK(rwn::viewer::forget_paired_host(path, journal, id, [](const std::filesystem::path&) -> bool {
+                  throw std::runtime_error("store");
+              }) == ForgetHostResult::incomplete);
+    RWN_CHECK(rwn::viewer::HostDirectory::load(path).find(id) && std::filesystem::exists(journal));
+    RWN_CHECK(rwn::viewer::forget_paired_host(path, journal, id, forget) == ForgetHostResult::removed);
+    const auto after = rwn::viewer::HostDirectory::load(path);
+    RWN_CHECK(!after.find(id) && after.find(other) && after.hosts().size() == 1U);
+    RWN_CHECK(forgotten.size() == 1U && forgotten[0] == journal && !std::filesystem::exists(journal));
+}
+
 // Final fix wave M4: hosts.json is changed by more than one process (the
 // app, a connect, --add-host-route). Every load-change-save holds the named
 // mutex Local\LanPilot.Hosts, so another process's change is never lost.
@@ -7956,6 +7996,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("host directory save errors name the hosts file", host_directory_save_errors_name_the_hosts_file);
     runner.run("add host route adds only an admissible address", add_host_route_adds_only_an_admissible_address);
     runner.run("hosts.json changes wait for the named mutex", hosts_file_changes_wait_for_the_named_mutex);
+    runner.run("forget paired host removes the record after its pairing",
+               forget_paired_host_removes_the_record_after_its_pairing);
     runner.run("host storage rejects wider access, foreign owner and reparse points",
                host_storage_rejects_wider_access_foreign_owner_and_reparse_points);
     runner.run("trust registry save survives a briefly open target",

@@ -15,6 +15,8 @@ if(WIN32)
     installed_runtime.cpp installed_runtime_check.cpp preview_host_cleanup.cpp
     host_admin_client.cpp host_directory.cpp host_tray.cpp local_addresses.cpp pairing_client.cpp
     windows_lan_ui.cpp ui/ui_kit.cpp ui/theme.cpp ui/render.cpp)
+  # Final fix wave I3: the window's 版本 line shows the product version.
+  set_source_files_properties(app_window.cpp PROPERTIES COMPILE_DEFINITIONS LANPILOT_APP_VERSION=L"${PROJECT_VERSION}")
   add_executable(LanPilot WIN32 product_launcher.cpp)
   target_link_libraries(LanPilot PRIVATE shell32 ole32 user32 uuid rwn_project_options)
   if(MINGW)

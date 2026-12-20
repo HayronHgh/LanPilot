@@ -3718,6 +3718,17 @@ int check_ui_kit() {
                     case Str::uninstall_app_running: case Str::uninstall_failed: spec = {400, 14, FW_NORMAL, 6}; break;
                     // M6: in the device code's value column and the 分享系統聲音 card.
                     case Str::host_update_service: spec = {320, 13, FW_NORMAL, 1}; break;
+                    // I3: the window's ⋯ (an accessible name), the ⋯ menus, the
+                    // version line, and the panel's re-pair and remove texts.
+                    case Str::app_more_name: spec = {400, 14, FW_NORMAL, 1}; break;
+                    case Str::app_menu_version: case Str::app_menu_logs: case Str::row_repair:
+                        spec = {240, 14, FW_NORMAL, 1}; break;
+                    case Str::app_version: value = format(key, L"0.3.0"); spec = {400, 13, FW_NORMAL, 1}; break;
+                    case Str::repair_message: case Str::row_remove_confirm: case Str::row_remove_failed:
+                        spec = {400, 14, FW_NORMAL, 3}; break;
+                    // M12: a row's second line, after its status.
+                    case Str::kind_windows_lan: case Str::kind_windows_tailscale: case Str::kind_mac:
+                        spec = {160, 13, FW_NORMAL, 1}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }
                 // The one runtime slot, in this language: a long Tailscale name, an

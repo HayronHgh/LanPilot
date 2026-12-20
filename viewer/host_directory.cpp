@@ -1,6 +1,7 @@
 #include "host_directory.hpp"
 
 #include "rwn/core/enrollment_commit.hpp"
+#include "rwn/core/enrollment_credentials.hpp"
 #include "rwn/core/enrollment_journal.hpp"
 #include "rwn/core/enrollment_pairing.hpp"
 #include "rwn/host/json_file.hpp"
@@ -236,6 +237,14 @@ void HostDirectory::add(PairedHost host) {
     hosts_.push_back(std::move(host));
 }
 
+bool HostDirectory::remove(const std::string_view pairing_id) {
+    const auto found = std::ranges::find(hosts_, pairing_id, &PairedHost::pairing_id);
+    if (found == hosts_.end()) return false;
+    if (legacy_pending_ == pairing_id) legacy_pending_.reset();
+    hosts_.erase(found);
+    return true;
+}
+
 const PairedHost* HostDirectory::find(const std::string_view pairing_id) const {
     const auto found = std::ranges::find(hosts_, pairing_id, &PairedHost::pairing_id);
     return found == hosts_.end() ? nullptr : &*found;
@@ -328,6 +337,42 @@ AddRouteResult add_host_route(const std::filesystem::path& hosts_file, const std
     if (!directory.add_route(pairing_id, address)) return AddRouteResult::already_present;
     directory.save(hosts_file);
     return AddRouteResult::added;
+}
+
+ForgetHostResult forget_paired_host(const std::filesystem::path& hosts_file,
+                                    const std::filesystem::path& journal_directory, const std::string& pairing_id,
+                                    const ForgetPairing& forget) {
+    if (!forget) throw std::invalid_argument("forget");
+    const HostsFileLock lock;
+    auto directory = HostDirectory::load(hosts_file);
+    if (!directory.find(pairing_id)) return ForgetHostResult::not_found;
+    // Nothing inside the journal directory may lead elsewhere: remove_all
+    // below must stay in it.
+    std::error_code walk;
+    if (std::filesystem::exists(journal_directory, walk)) {
+        const auto top = GetFileAttributesW(journal_directory.c_str());
+        if (top == INVALID_FILE_ATTRIBUTES || (top & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return ForgetHostResult::incomplete;
+        for (std::filesystem::recursive_directory_iterator it(journal_directory, walk), end; !walk && it != end;
+             it.increment(walk)) {
+            const auto inner = GetFileAttributesW(it->path().c_str());
+            if (inner == INVALID_FILE_ATTRIBUTES || (inner & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                return ForgetHostResult::incomplete;
+        }
+        if (walk) return ForgetHostResult::incomplete;
+    }
+    // The certificates and keys first; the record only once they are gone.
+    bool forgotten = false;
+    try {
+        forgotten = forget(journal_directory);
+    } catch (const std::exception&) {
+        forgotten = false;
+    }
+    if (!forgotten) return ForgetHostResult::incomplete;
+    directory.remove(pairing_id);
+    directory.save(hosts_file);
+    std::error_code removed;
+    std::filesystem::remove_all(journal_directory, removed);  // a leftover holds no key any more
+    return ForgetHostResult::removed;
 }
 
 // ---- the current user's directory ----
@@ -543,6 +588,23 @@ std::filesystem::path host_journal_directory(const HostDirectory& directory, con
     if (!directory.find(pairing_id)) throw std::invalid_argument("unknown paired host");
     if (directory.legacy_pending() == pairing_id && present(legacy_directory())) return legacy_directory();
     return hosts_root() / pairing_id;
+}
+
+ForgetHostResult forget_paired_host(const std::string& pairing_id) {
+    const HostsFileLock lock;  // the record and its journal directory stay put meanwhile
+    std::filesystem::path journal;
+    {
+        const auto directory = open_host_directory();
+        if (!directory.find(pairing_id)) return ForgetHostResult::not_found;
+        journal = host_journal_directory(directory, pairing_id);
+    }
+    return forget_paired_host(hosts_file(), journal, pairing_id, [](const std::filesystem::path& at) {
+        auto file = win::enrollment_journal_at(at, win::EnrollmentScope::user);
+        const auto keys = win::enrollment_key_store(win::EnrollmentScope::user);
+        const auto identities = win::enrollment_identity_store(win::EnrollmentScope::user);
+        const auto verifier = win::enrollment_pairing_verifier();
+        return e::CredentialInstaller::forget(*file, *keys, *identities, *verifier);
+    });
 }
 
 void remember_host_route(const std::string& pairing_id, const std::string& address) {

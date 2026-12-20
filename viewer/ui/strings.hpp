@@ -166,6 +166,20 @@ enum class Str : std::uint16_t {
     uninstall_failed,
     // Final fix wave M6: an older host service without `audio` or `code`.
     host_update_service,
+    // Final fix wave I3: the window's ⋯ menu (版本, 開啟記錄) and a Windows
+    // device row's ⋯ (重新配對, 移除).
+    app_more_name,
+    app_menu_version,
+    app_menu_logs,
+    app_version,
+    row_repair,
+    repair_message,
+    row_remove_confirm,
+    row_remove_failed,
+    // Final fix wave M12: a device row's second line.
+    kind_windows_lan,
+    kind_windows_tailscale,
+    kind_mac,
     count_
 };
 
@@ -385,6 +399,20 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
      L"LanPilot is still running, so it was not uninstalled. Choose Quit LanPilot from its icon in the notification area, then uninstall again."},
     {Str::uninstall_failed, L"LanPilot 沒有解除安裝。原因：", L"LanPilot was not uninstalled. Reason:"},
     {Str::host_update_service, L"請更新主機服務", L"Update the host service"},
+    {Str::app_more_name, L"更多選項", L"More options"},
+    {Str::app_menu_version, L"版本", L"Version"},
+    {Str::app_menu_logs, L"開啟記錄", L"Open logs"},
+    {Str::app_version, L"LanPilot 版本 {0}", L"LanPilot version {0}"},
+    {Str::row_repair, L"重新配對", L"Pair again"},
+    {Str::repair_message, L"重新配對 {0}：確認位址後選「配對」。新的配對成功後，才會取代舊的配對。",
+     L"Pair {0} again: check the address, then choose Pair. The old pairing is replaced only after the new one succeeds."},
+    {Str::row_remove_confirm, L"要移除 {0} 嗎？這台電腦會刪除和它的配對；之後要再連線，需要重新配對。",
+     L"Remove {0}? This computer deletes its pairing with it. To connect again, you will need to pair again."},
+    {Str::row_remove_failed, L"沒有移除 {0}：它的配對無法刪除。請再試一次。",
+     L"{0} was not removed: its pairing could not be deleted. Try again."},
+    {Str::kind_windows_lan, L"Windows · LAN", L"Windows · LAN"},
+    {Str::kind_windows_tailscale, L"Windows · Tailscale", L"Windows · Tailscale"},
+    {Str::kind_mac, L"Mac", L"Mac"},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

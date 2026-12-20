@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -81,6 +82,9 @@ public:
     // A new pairing. Throws std::invalid_argument for an invalid record and
     // when its pairing id is already listed, std::length_error past 64.
     void add(PairedHost host);
+    // Final fix wave I3 (移除): drops `pairing_id`'s record (and a pending
+    // import of it). False when it is not listed.
+    bool remove(std::string_view pairing_id);
     [[nodiscard]] const PairedHost* find(std::string_view pairing_id) const;
     [[nodiscard]] const std::vector<PairedHost>& hosts() const;
 
@@ -177,6 +181,17 @@ enum class AddRouteResult { added, already_present };
 AddRouteResult add_host_route(const std::filesystem::path& hosts_file, const std::string& pairing_id,
                               const std::string& address);
 
+// Final fix wave I3: 移除 on a Windows device row. Under HostsFileLock, the
+// pairing's certificates and keys are forgotten first (`forget`, given the
+// pairing's journal directory); only when that succeeds do the record leave
+// `hosts_file` and `journal_directory` (no link inside) get deleted. A
+// forget that fails or throws leaves everything for a later attempt.
+enum class ForgetHostResult { removed, not_found, incomplete };
+using ForgetPairing = std::function<bool(const std::filesystem::path& journal_directory)>;
+ForgetHostResult forget_paired_host(const std::filesystem::path& hosts_file,
+                                    const std::filesystem::path& journal_directory, const std::string& pairing_id,
+                                    const ForgetPairing& forget);
+
 // ---- the current user's directory (Windows) ----
 
 // %LOCALAPPDATA%\LanPilot\hosts, created on first use as a protected
@@ -190,6 +205,10 @@ AddRouteResult add_host_route(const std::filesystem::path& hosts_file, const std
 // Where `pairing_id`'s journal lives: hosts_root()/<id>, or the old slot
 // while its import is pending.
 [[nodiscard]] std::filesystem::path host_journal_directory(const HostDirectory&, const std::string& pairing_id);
+// forget_paired_host for the current user's hosts.json and the pairing's
+// journal (hosts_root()/<id>, or the old slot of a pending import), with the
+// user-scope key and identity stores (CredentialInstaller::forget).
+ForgetHostResult forget_paired_host(const std::string& pairing_id);
 // After a verified connect: remembers `address` for `pairing_id` and, for a
 // pending import, moves the old slot's journal under hosts\.
 void remember_host_route(const std::string& pairing_id, const std::string& address);

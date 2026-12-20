@@ -12,6 +12,7 @@
 #include "app_host_tab.hpp"
 #include "rwn/host/host_service_core.hpp"
 #include "host_tray.hpp"
+#include "installed_runtime.hpp"
 #include "rwn/host/consent_wire.hpp"
 #include "ui/render.hpp"
 
@@ -35,6 +36,10 @@
 #include <utility>
 #include <vector>
 
+#ifndef LANPILOT_APP_VERSION
+#define LANPILOT_APP_VERSION L"0.0.0"  // set by viewer/CMakeLists.txt from the project version
+#endif
+
 namespace rwn::app {
 
 namespace {
@@ -46,7 +51,11 @@ using ui::Str;
 // Layout grid (DIP). Tabs on top, then the scrolled content area below them.
 constexpr int margin_dip = 24;
 constexpr int tab_top_dip = 16;
-constexpr int tab_width_dip = 240;
+// Final fix wave I3: 216, so the two tabs and the window's ⋯ fit the minimum
+// window (24 + 216 + 8 + 216, a gap, 40 and 24 DIP).
+constexpr int tab_width_dip = 216;
+constexpr int header_more_dip = 40;
+constexpr int version_line_dip = 32;  // the 版本 line under the content
 constexpr int tab_height_dip = 40;
 constexpr int tab_gap_dip = 8;
 constexpr int viewport_top_dip = 72;  // tabs (16 + 40) and a 16 DIP gap
@@ -66,6 +75,8 @@ constexpr int initial_height_dip = 720;
 
 constexpr int tab_connect_id = 100;
 constexpr int tab_this_id = 101;
+constexpr int header_more_id = 102;  // I3: the window's ⋯ (版本, 開啟記錄)
+constexpr int version_id = 103;      // I3: the 版本 line
 constexpr UINT tray_callback = WM_APP + 61;
 constexpr UINT tray_icon_id = 1;
 // Final fix wave I2, M7: a quit waiting for a session's end notice (at most
@@ -247,6 +258,25 @@ void apply_title_bar(const HWND window, const bool dark) {
     FreeLibrary(dwm);
 }
 
+// Final fix wave M2: the content's scroll bar follows the theme
+// (DarkMode_Explorer in dark mode); SetWindowTheme from System32 uxtheme.
+void apply_scroll_theme(const HWND pane, const bool dark) {
+    if (!pane) return;
+    const auto uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!uxtheme) return;
+    using SetTheme = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+    const auto set = reinterpret_cast<SetTheme>(reinterpret_cast<void*>(GetProcAddress(uxtheme, "SetWindowTheme")));
+    if (set) static_cast<void>(set(pane, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr));
+    FreeLibrary(uxtheme);
+}
+
+[[nodiscard]] std::wstring window_text_of(const HWND control) {
+    if (!control) return {};
+    std::wstring out(static_cast<std::size_t>(GetWindowTextLengthW(control)) + 1U, L'\0');
+    out.resize(static_cast<std::size_t>(GetWindowTextW(control, out.data(), static_cast<int>(out.size()))));
+    return out;
+}
+
 }  // namespace
 
 // ---- pure layout ------------------------------------------------------------
@@ -287,6 +317,17 @@ LayoutResult layout_device_list(const std::vector<DeviceRow>& rows, const Scale 
     }
     result.height = top;
     return result;
+}
+
+RECT layout_header_more(const Scale scale, const int client_width) {
+    const int right = std::max(scale.px(margin_dip + header_more_dip), client_width - scale.px(margin_dip));
+    return {right - scale.px(header_more_dip), scale.px(tab_top_dip), right, scale.px(tab_top_dip + tab_height_dip)};
+}
+
+std::vector<AppCommand> app_menu_items() { return {AppCommand::version, AppCommand::open_logs}; }
+
+Str app_command_label(const AppCommand command) {
+    return command == AppCommand::version ? Str::app_menu_version : Str::app_menu_logs;
 }
 
 TabLayout layout_tabs(const Scale scale) {
@@ -387,6 +428,9 @@ struct AppWindow::State {
     Options options;
     HWND window{};
     HWND tabs[2]{};
+    HWND more{};     // I3: the window's ⋯, right of the tabs
+    HWND version{};  // I3: "LanPilot 版本 x.y.z", shown once 版本 is chosen
+    bool version_shown{};
     // Below the tabs: the scrolled content (WS_EX_CONTROLPARENT, so dialog
     // navigation walks into it after the tabs).
     HWND viewport{};
@@ -483,10 +527,21 @@ struct AppWindow::State {
         }
         RECT client{};
         GetClientRect(window, &client);
-        const int top = s.px(viewport_top_dip);
-        if (viewport)
-            SetWindowPos(viewport, nullptr, 0, top, client.right, std::max(0, static_cast<int>(client.bottom) - top),
+        if (more) {
+            const auto outer = grown(layout_header_more(s, client.right), room);
+            SetWindowPos(more, nullptr, outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        const int top = s.px(viewport_top_dip);
+        const int footer = version_shown ? s.px(version_line_dip) : 0;
+        if (version) {
+            SetWindowPos(version, nullptr, s.px(margin_dip), client.bottom - footer, std::max(1L, client.right - 2 * s.px(margin_dip)),
+                         std::max(1, footer), SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(version, version_shown ? SW_SHOWNA : SW_HIDE);
+        }
+        if (viewport)
+            SetWindowPos(viewport, nullptr, 0, top, client.right,
+                         std::max(0, static_cast<int>(client.bottom) - top - footer), SWP_NOZORDER | SWP_NOACTIVATE);
         layout_content();
     }
 
@@ -515,13 +570,25 @@ struct AppWindow::State {
             scroll = clamped;
             static_cast<void>(lay_out());
         }
-        SCROLLINFO info{};
-        info.cbSize = sizeof(info);
-        info.fMask = SIF_ALL | SIF_DISABLENOSCROLL;
-        info.nMax = std::max(0, content - 1);
-        info.nPage = static_cast<UINT>(std::max(0L, client.bottom));
-        info.nPos = scroll;
-        SetScrollInfo(viewport, SB_VERT, &info, TRUE);
+        // Final fix wave M2: the scroll bar shows only when the content is taller
+        // than the view; when it comes or goes the width changes, so the
+        // content is laid out again for the new width (once).
+        const auto set_bar = [&] {
+            SCROLLINFO info{};
+            info.cbSize = sizeof(info);
+            info.fMask = SIF_ALL;
+            info.nMax = std::max(0, content - 1);
+            info.nPage = static_cast<UINT>(std::max(0L, viewport_client().bottom));
+            info.nPos = scroll;
+            SetScrollInfo(viewport, SB_VERT, &info, TRUE);
+        };
+        set_bar();
+        if (viewport_client().right != client.right) {
+            content = lay_out();
+            scroll = clamp_scroll(scroll, content, viewport_client().bottom);
+            static_cast<void>(lay_out());
+            set_bar();
+        }
     }
 
     void scroll_to(const int offset) {
@@ -545,6 +612,23 @@ struct AppWindow::State {
     void draw_tab(const DRAWITEMSTRUCT& item) const {
         const auto s = scale();
         const auto id = static_cast<int>(item.CtlID);
+        if (id == version_id) {  // I3: the 版本 line (its window text)
+            fill(item.hDC, item.rcItem, theme.background);
+            ui::draw_text(item.hDC, item.rcItem, window_text_of(item.hwndItem), ui::font(s, ui::FontRole::small), theme.muted);
+            return;
+        }
+        if (id == header_more_id) {  // I3: the window's ⋯
+            fill(item.hDC, item.rcItem, theme.background);
+            RECT visual = item.rcItem;
+            InflateRect(&visual, -s.px(focus_room_dip), -s.px(focus_room_dip));
+            ui::draw_button(item.hDC, visual, ui::text(Str::row_more), ui::ButtonKind::secondary,
+                            {.hot = false,
+                             .pressed = (item.itemState & ODS_SELECTED) != 0,
+                             .disabled = (item.itemState & ODS_DISABLED) != 0,
+                             .focused = (item.itemState & ODS_FOCUS) != 0 && (item.itemState & ODS_NOFOCUSRECT) == 0},
+                            theme, s);
+            return;
+        }
         const auto label = ui::text(id == tab_connect_id ? Str::tab_connect : Str::tab_this);
         fill(item.hDC, item.rcItem, theme.background);
         RECT visual = item.rcItem;
@@ -656,6 +740,10 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             const int id = LOWORD(wparam);
             if (id == tab_connect_id) self->show_tab(Tab::connect);
             else if (id == tab_this_id) self->show_tab(Tab::this_pc);
+            // I3: only a click (or Space) on the ⋯ itself opens its menu.
+            else if (id == header_more_id && HIWORD(wparam) == BN_CLICKED && reinterpret_cast<HWND>(lparam) == state.more &&
+                     state.more)
+                self->show_app_menu();
             // Nothing else acts here: IDOK (Enter) included. The content's
             // controls report to the content window (ConnectTab::handle).
             return 0;
@@ -744,6 +832,12 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1, window,
                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
     }
+    // I3: the window's ⋯ (after the tabs in the tab order) and the 版本 line.
+    state.more = CreateWindowExW(0, L"BUTTON", std::wstring(ui::text(Str::app_more_name)).c_str(),
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1, window,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(header_more_id)), instance, nullptr);
+    state.version = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW | SS_NOPREFIX, 0, 0, 1, 1, window,
+                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(version_id)), instance, nullptr);
     WNDCLASSEXW content{};
     content.cbSize = sizeof(content);
     content.lpfnWndProc = [](const HWND pane, const UINT message, const WPARAM wparam, const LPARAM lparam) -> LRESULT {
@@ -860,6 +954,7 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
             .engine = state.options.pairing_engine,
             .resolver = state.options.resolver,
             .hosts = {},    // hosts.json
+            .forget_host = state.options.forget_host,  // default: rwn::viewer::forget_paired_host (I3)
             .visible = {},  // IsWindowVisible(viewport)
             .changed =
                 [&state] {
@@ -886,6 +981,7 @@ AppWindow::AppWindow(Options options) : state_(std::make_unique<State>()) {
                 },
         });
     apply_title_bar(window, state.theme.dark);
+    apply_scroll_theme(state.viewport, state.theme.dark);  // M2
     state.build_icons();
     state.name_tabs();
     state.layout_children();
@@ -923,6 +1019,8 @@ void AppWindow::refresh() {
     if (state.window) apply_title_bar(state.window, state.theme.dark);
     state.build_icons();
     state.tray_icon(NIM_MODIFY);
+    apply_scroll_theme(state.viewport, state.theme.dark);  // M2
+    if (state.more) SetWindowTextW(state.more, std::wstring(ui::text(Str::app_more_name)).c_str());
     if (state.connect) state.connect->refresh();
     state.layout_children();
     state.redraw();
@@ -942,6 +1040,58 @@ int AppWindow::scroll() const { return state_->scroll; }
 int AppWindow::content_height() const { return state_->content; }
 void AppWindow::scroll_to(const int offset) { state_->scroll_to(offset); }
 HWND AppWindow::tab_button(const Tab tab) const { return state_->tabs[tab == Tab::connect ? 0 : 1]; }
+HWND AppWindow::more_button() const { return state_->more; }
+HWND AppWindow::version_line() const { return state_->version; }
+bool AppWindow::version_shown() const { return state_->version_shown; }
+
+void AppWindow::show_app_menu() {
+    auto& state = *state_;
+    if (state.options.probe || !state.more) return;
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    for (const auto command : app_menu_items())
+        AppendMenuW(menu, MF_STRING, static_cast<UINT>(command), std::wstring(ui::text(app_command_label(command))).c_str());
+    RECT at{};
+    GetWindowRect(state.more, &at);
+    const auto choice = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, at.right,
+                                         at.bottom, state.window, nullptr);
+    DestroyMenu(menu);
+    if (choice > 0) app_command(static_cast<AppCommand>(choice));
+}
+
+void AppWindow::app_command(const AppCommand command) {
+    auto& state = *state_;
+    switch (command) {
+    case AppCommand::version:
+        // The version in a small line under the content (what is drawn is
+        // its window text, so assistive technology reads it too).
+        if (state.version) SetWindowTextW(state.version, ui::format(Str::app_version, LANPILOT_APP_VERSION).c_str());
+        state.version_shown = true;
+        state.layout_children();
+        if (state.version) {
+            InvalidateRect(state.version, nullptr, FALSE);
+            NotifyWinEvent(EVENT_OBJECT_SHOW, state.version, OBJID_WINDOW, CHILDID_SELF);
+        }
+        break;
+    case AppCommand::open_logs: {
+        // The logs folder of this app's data root, in Explorer; its path is
+        // never shown here.
+        // A probe never touches the real data root.
+        if (state.options.probe && state.options.data_root.empty()) break;
+        const auto root = state.options.data_root.empty() ? default_data_root()
+                                                          : std::filesystem::path(state.options.data_root);
+        if (root.empty()) break;
+        const auto logs = root / L"logs";
+        std::error_code ignored;
+        std::filesystem::create_directories(logs, ignored);
+        if (state.options.open_folder)
+            state.options.open_folder(logs);
+        else if (!state.options.probe)
+            ShellExecuteW(state.window, L"open", logs.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    }
+    }
+}
 
 void AppWindow::activate() {
     auto& state = *state_;
@@ -1165,6 +1315,7 @@ struct FakeEnrollment {
     std::atomic_int resolves{0};
     std::atomic_bool running{false};
     std::atomic_bool release{false};
+    std::atomic_bool fail{false};  // M11 screens: the pairing ends without a pairing
     std::mutex mutex;
     std::shared_ptr<rwn::core::PairingConsent> model;
     Ipv4 address{};
@@ -1181,6 +1332,11 @@ struct FakeEnrollment {
         const std::lock_guard lock(mutex);
         return address;
     }
+    // I3: what 移除 (and a re-pair) asked to forget, on the UI thread, and the
+    // answer the fake gives.
+    std::vector<std::string> forgotten;
+    rwn::viewer::ForgetHostResult forget_result{rwn::viewer::ForgetHostResult::removed};
+    std::vector<std::filesystem::path> opened;  // 開啟記錄
 };
 
 PairingEngine fake_engine(const std::shared_ptr<FakeEnrollment>& fake) {
@@ -1202,7 +1358,8 @@ PairingEngine fake_engine(const std::shared_ptr<FakeEnrollment>& fake) {
         // once the probe, done with the panel, releases it.
         while (!cancelled && !fake->release) Sleep(5);
         fake->release = false;
-        const int result = !cancelled && model->state(ProbeClock::now()) == State::ready_to_persist ? 0 : 1;
+        const int result =
+            !cancelled && !fake->fail && model->state(ProbeClock::now()) == State::ready_to_persist ? 0 : 1;
         fake->running = false;
         return result;
     };
@@ -1455,6 +1612,7 @@ void probe_connect_refresh(const Expect& expect) {
                                 ++reads;
                                 return std::vector<rwn::viewer::PairedHost>{};
                             },
+                        .forget_host = {},
                         .visible = [&] { return shown; },
                         .changed = {}});
         const auto ticks = [&tab](const int count) {
@@ -1511,11 +1669,29 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     const auto text = [](const Str key) { return std::wstring(rwn::ui::text(key)); };
     const auto panel_is = [&](const Panel panel) { return [&tab, panel] { return tab.panel() == panel; }; };
 
-    // R3.5 / Review Focus 4: the Mac row, its error state and its ⋯.
+    // R3.5 / final fix wave M9: the Mac row, its error state and its ⋯ 診斷
+    // (always there: the form opens without connecting).
     expect(tab.rows().mine.size() == 3 && tab.rows().mine[2].state == DeviceRow::State::paired &&
-               !tab.rows().mine[2].more && !tab.more_buttons()[2] &&
-               tab.rows().mine[2].name == text(Str::device_mac),
-           "the Mac row is paired and named; its ⋯ 診斷 waits for an error (fix M1)");
+               tab.rows().mine[2].more && tab.more_buttons().size() >= 3 && tab.more_buttons()[2] &&
+               shows(tab.more_buttons()[2]) && tab.rows().mine[2].name == text(Str::device_mac),
+           "the Mac row is paired and named, with its ⋯ 診斷 always (M9)");
+    // M12: the second line says the kind and route; the address left it.
+    expect(tab.rows().mine[0].detail == text(Str::kind_windows_lan) &&
+               tab.rows().mine[1].detail == text(Str::kind_windows_tailscale) &&
+               tab.rows().mine[2].detail == text(Str::kind_mac) &&
+               tab.rows().nearby[0].detail == text(Str::kind_windows_lan) &&
+               tab.rows().mine[0].address == L"192.168.0.15" && tab.rows().mine[1].address == L"100.96.8.10" &&
+               tab.rows().mine[2].address.empty(),
+           "a row's second line is Windows · LAN, Windows · Tailscale or Mac (M12)");
+    expect(tab.rows().mine[0].more && tab.rows().mine[1].more && tab.more_buttons()[0] && tab.more_buttons()[1] &&
+               shows(tab.more_buttons()[0]),
+           "a paired Windows row has its ⋯ (重新配對, 移除)");
+    expect(row_menu_items(DeviceEntry::Kind::mac) == std::vector{RowCommand::diagnostics} &&
+               row_menu_items(DeviceEntry::Kind::windows) == std::vector{RowCommand::repair, RowCommand::remove} &&
+               row_command_label(RowCommand::diagnostics) == Str::diagnostics &&
+               row_command_label(RowCommand::repair) == Str::row_repair &&
+               row_command_label(RowCommand::remove) == Str::remove_action,
+           "the row menus: the Mac 診斷; Windows 重新配對, 移除");
     auto buttons = tab.row_buttons();
     expect(buttons.size() == 5, "one action button per row");
     if (buttons.size() != 5) return;
@@ -1523,26 +1699,29 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     expect(tab.failed(std::string(mac_device_key)) && tab.rows().mine[2].state == DeviceRow::State::error,
            "a Mac connect that fails shows the error state on its row");
     expect(tab.rows().mine[2].more && tab.more_buttons()[2] && shows(tab.more_buttons()[2]),
-           "the failed Mac row shows its more button (diagnostics)");
-    // Its ⋯ joining the row rebuilt the row buttons (same order, focus kept).
+           "the failed Mac row keeps its more button (diagnostics)");
     buttons = tab.row_buttons();
     expect(buttons.size() == 5, "still one action button per row");
     if (buttons.size() != 5) return;
-    // I1: a row button's accessible name is its action, device and status.
-    const auto status_of = [](const DeviceRow::State state) {
-        return std::wstring(rwn::ui::text(Str::status_separator)) +
-               std::wstring(status_label(state, rwn::ui::current_language()));
+    // I1, M12: a row button's accessible name is its action, device, status
+    // and (when it has one) address.
+    const auto separator = std::wstring(rwn::ui::text(Str::status_separator));
+    const auto status_of = [&](const DeviceRow::State state) {
+        return separator + std::wstring(status_label(state, rwn::ui::current_language()));
     };
-    const auto row_name = [&](const Str action, const std::wstring& device, const DeviceRow::State state) {
-        return text(action) + L" " + device + status_of(state);
+    const auto row_name = [&](const Str action, const std::wstring& device, const DeviceRow::State state,
+                              const std::wstring& address) {
+        return text(action) + L" " + device + status_of(state) + (address.empty() ? L"" : separator + address);
     };
-    expect(window_text(buttons[0]) == row_name(Str::connect, L"Office-PC", DeviceRow::State::online) &&
-               window_text(buttons[1]) == row_name(Str::connect, long_name, DeviceRow::State::offline) &&
-               window_text(buttons[3]) == row_name(Str::pair, L"Sneaky-Name", DeviceRow::State::nearby),
-           "row buttons are named with their device and status");
-    expect(window_text(buttons[2]) == row_name(Str::connect, text(Str::device_mac), DeviceRow::State::error) &&
+    expect(window_text(buttons[0]) == row_name(Str::connect, L"Office-PC", DeviceRow::State::online, L"192.168.0.15") &&
+               window_text(buttons[1]) == row_name(Str::connect, long_name, DeviceRow::State::offline, L"100.96.8.10") &&
+               window_text(buttons[3]) == row_name(Str::pair, L"Sneaky-Name", DeviceRow::State::nearby, L"192.168.0.77") &&
+               window_text(tab.more_buttons()[0]) ==
+                   row_name(Str::row_more_name, L"Office-PC", DeviceRow::State::online, L"192.168.0.15"),
+           "row buttons are named with their device, status and address");
+    expect(window_text(buttons[2]) == row_name(Str::connect, text(Str::device_mac), DeviceRow::State::error, L"") &&
                window_text(tab.more_buttons()[2]) ==
-                   row_name(Str::row_more_name, text(Str::device_mac), DeviceRow::State::error),
+                   row_name(Str::row_more_name, text(Str::device_mac), DeviceRow::State::error, L""),
            "a row's names follow its status (the failed Mac)");
     // M7: a name that is missing or not UTF-8 reads as an unnamed device.
     {
@@ -1562,8 +1741,9 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     expect(mac_command(L"C:\\Program Files\\LanPilot\\LanPilot.exe", L"", false) ==
                    L"\"C:\\Program Files\\LanPilot\\LanPilot.exe\" --connection tls" &&
                mac_command(L"C:\\Program Files\\LanPilot\\LanPilot.exe", L"D:\\Lan Pilot", true) ==
-                   L"\"C:\\Program Files\\LanPilot\\LanPilot.exe\" --connection tls --data-root \"D:\\Lan Pilot\"",
-           "the Mac connect and its diagnostics are LanPilot.exe --connection tls (Task 6)");
+                   L"\"C:\\Program Files\\LanPilot\\LanPilot.exe\" --connection tls --data-root \"D:\\Lan Pilot\" "
+                   L"--diagnostics",
+           "the Mac connect is LanPilot.exe --connection tls; 診斷 adds --diagnostics (M9)");
     click(buttons[0]);  // Office-PC: a probe starts nothing, it only records the command
     expect(tab.last_command().ends_with(L" --connect-host 0123456789abcdef01234567 interactive") && !tab.busy() &&
                !tab.failed(std::string(office_id)),
@@ -1759,6 +1939,32 @@ void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring&
     app.set_devices(probe_entries(long_name, 0));
     expect(app.scroll() == std::max(0, app.content_height() - static_cast<int>(client.bottom)),
            "a shorter list clamps the scroll");
+    // Final fix wave M2: the bar shows only while the content is taller than
+    // the view; M3: ＋ 用位址新增 is as wide as the cards (its ring inside).
+    {
+        const auto bar_shown = [&] { return (GetWindowLongPtrW(viewport, GWL_STYLE) & WS_VSCROLL) != 0; };
+        RECT pane{};
+        GetClientRect(viewport, &pane);
+        expect(app.content_height() <= pane.bottom && !bar_shown(), "content that fits shows no scroll bar (M2)");
+        const Scale scale = Scale::for_window(window);
+        RECT add{};
+        GetWindowRect(tab.add_button(), &add);
+        MapWindowPoints(nullptr, viewport, reinterpret_cast<POINT*>(&add), 2);
+        const auto list = layout_connect_tab(tab.rows().mine, tab.rows().nearby, scale, pane.right);
+        const int ring = scale.px(4);  // the control is the button and its focus ring
+        expect(add.left + ring == list.my_card.left && add.right - ring == list.my_card.right &&
+                   add.left + ring == scale.px(24) && add.right - ring == pane.right - scale.px(24),
+               "＋ 用位址新增 spans the card width, aligned with the cards (M3)");
+        app.set_devices(probe_entries(long_name, 16));
+        RECT narrower{};
+        GetClientRect(viewport, &narrower);
+        GetWindowRect(tab.add_button(), &add);
+        MapWindowPoints(nullptr, viewport, reinterpret_cast<POINT*>(&add), 2);
+        expect(bar_shown() && narrower.right < pane.right && add.right - ring == narrower.right - scale.px(24),
+               "a long list shows the bar and lays out for the narrower width (M2)");
+        app.set_devices(probe_entries(long_name, 0));
+        expect(!bar_shown(), "the bar goes when the list fits again (M2)");
+    }
     expect(clamp_scroll(-5, 100, 50) == 0 && clamp_scroll(80, 100, 50) == 50 && clamp_scroll(10, 40, 50) == 0 &&
                scroll_into_view(0, RECT{0, 120, 10, 160}, 100, 8) == 68 &&
                scroll_into_view(100, RECT{0, 50, 10, 90}, 100, 8) == 42 &&
@@ -1906,6 +2112,116 @@ bool host_tab_draws(AppWindow& app) {
     DeleteObject(bitmap);
     DeleteDC(dc);
     return drawn;
+}
+
+// Final fix wave I3: a row's ⋯ (移除 after a confirmation whose focus is
+// 取消; 重新配對 replacing the old record only after the new pairing), and
+// the window's ⋯ (版本).
+void probe_row_menus(AppWindow& app, FakeEnrollment& fake, const std::wstring& long_name, const Expect& expect) {
+    using Panel = ConnectTab::Panel;
+    using rwn::viewer::ForgetHostResult;
+    auto& tab = app.connect_tab();
+    const HWND viewport = app.viewport();
+    const HWND window = app.window();
+    const auto click = [&](const HWND control) {
+        SendMessageW(viewport, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(control), BN_CLICKED),
+                     reinterpret_cast<LPARAM>(control));
+    };
+    const auto text = [](const Str key) { return std::wstring(rwn::ui::text(key)); };
+    app.set_devices(probe_entries(long_name, 0));
+    fake.forgotten.clear();
+    const HWND cancel = tab.control(ConnectTab::cancel_id);
+    const HWND remove = tab.control(ConnectTab::remove_id);
+    const HWND heading = tab.control(ConnectTab::heading_id);
+    const HWND message = tab.control(ConnectTab::message_id);
+
+    // 移除: a confirmation naming the device; the focus on 取消.
+    tab.row_command(0, RowCommand::remove);
+    expect(tab.panel() == Panel::remove && shows(remove) && shows(cancel) &&
+               !shows(tab.control(ConnectTab::edit_id)) && !shows(tab.add_button()) &&
+               window_text(heading) == L"Office-PC" &&
+               window_text(message) == rwn::ui::format(Str::row_remove_confirm, L"Office-PC") &&
+               window_text(remove) == text(Str::remove_action),
+           "移除 asks first, naming the device");
+    expect(GetFocus() == cancel, "the removal question puts the focus on 取消");
+    SendMessageW(window, WM_COMMAND, IDOK, 0);
+    SendMessageW(viewport, WM_COMMAND, IDOK, 0);
+    SendMessageW(viewport, WM_COMMAND, MAKEWPARAM(ConnectTab::remove_id, BN_CLICKED), 0);  // not from the button
+    MSG enter{cancel, WM_KEYDOWN, VK_RETURN, 0, 0, {}};
+    IsDialogMessageW(window, &enter);
+    SendMessageW(remove, WM_KEYDOWN, VK_RETURN, 0);
+    pump_until([] { return false; }, 50);
+    expect(fake.forgotten.empty() && tab.panel() == Panel::remove, "Enter and IDOK never remove a device");
+    click(cancel);
+    expect(tab.panel() == Panel::closed && fake.forgotten.empty() && tab.rows().mine.size() == 3,
+           "取消 keeps the device");
+    expect(GetFocus() == tab.row_buttons()[0], "取消 gives the focus back to the row");
+    // A removal that could not finish says so; nothing is claimed.
+    fake.forget_result = ForgetHostResult::incomplete;
+    tab.row_command(0, RowCommand::remove);
+    click(remove);
+    expect(tab.panel() == Panel::remove && fake.forgotten == std::vector<std::string>{std::string(office_id)} &&
+               window_text(message) == rwn::ui::format(Str::row_remove_failed, L"Office-PC") && GetFocus() == cancel,
+           "a removal that fails says so and keeps the focus on 取消");
+    click(cancel);
+    fake.forget_result = ForgetHostResult::removed;
+    fake.forgotten.clear();
+    tab.row_command(0, RowCommand::remove);
+    click(remove);
+    expect(tab.panel() == Panel::closed && fake.forgotten == std::vector<std::string>{std::string(office_id)},
+           "移除 after the confirmation forgets the record and its pairing");
+    // The Mac row offers no 移除; a nearby row has no menu.
+    fake.forgotten.clear();
+    tab.row_command(2, RowCommand::remove);
+    tab.row_command(3, RowCommand::remove);
+    expect(tab.panel() == Panel::closed && fake.forgotten.empty(), "no 移除 on the Mac or a nearby device");
+
+    // 重新配對: the pairing panel with the last address; the old record goes
+    // only once the new pairing is listed.
+    const HWND edit = tab.control(ConnectTab::edit_id);
+    tab.row_command(1, RowCommand::repair);
+    expect(tab.panel() == Panel::address && window_text(edit) == L"100.96.8.10" &&
+               tab.panel_message() == rwn::ui::format(Str::repair_message, long_name) && GetFocus() == edit,
+           "重新配對 opens the pairing panel with the device's address");
+    click(cancel);
+    expect(tab.panel() == Panel::closed && fake.forgotten.empty(), "a cancelled 重新配對 removes nothing");
+    tab.row_command(1, RowCommand::repair);
+    click(tab.control(ConnectTab::pair_id));
+    expect(pump_until([&] { return tab.panel() == Panel::compare; }), "重新配對 pairs at that address");
+    click(tab.control(ConnectTab::match_id));
+    expect(fake.forgotten.empty(), "the old record stays while the new pairing runs");
+    // The new pairing is listed (hosts.json, as a refresh would read it).
+    auto entries = probe_entries(long_name, 0);
+    entries.insert(entries.begin() + 2, DeviceEntry{DeviceEntry::Kind::windows, "fedcba9876543210fedcba98", long_name,
+                                                    true, false, std::string("100.96.8.10")});
+    app.set_devices(entries);
+    fake.release = true;
+    expect(pump_until([&] { return tab.panel() == Panel::closed && !fake.running; }),
+           "the new pairing completes");
+    expect(fake.forgotten == std::vector<std::string>{"89abcdef0123456789abcdef"},
+           "after the new pairing the old record is replaced");
+    app.set_devices(probe_entries(long_name, 0));
+
+    // The window's ⋯: 版本 and 開啟記錄.
+    expect(app_menu_items() == std::vector{AppCommand::version, AppCommand::open_logs} &&
+               app_command_label(AppCommand::version) == Str::app_menu_version &&
+               app_command_label(AppCommand::open_logs) == Str::app_menu_logs,
+           "the window's ⋯ offers 版本 and 開啟記錄");
+    RECT before{};
+    GetWindowRect(viewport, &before);
+    expect(!app.version_shown() && !shows(app.version_line()), "the version line waits for 版本");
+    app.app_command(AppCommand::open_logs);  // a probe without a data root opens nothing
+    expect(fake.opened.empty(), "開啟記錄 in a probe never touches the real data root");
+    app.app_command(AppCommand::version);
+    RECT after{}, line{};
+    GetWindowRect(viewport, &after);
+    GetWindowRect(app.version_line(), &line);
+    expect(app.version_shown() && shows(app.version_line()) &&
+               window_text(app.version_line()) == rwn::ui::format(Str::app_version, LANPILOT_APP_VERSION) &&
+               after.bottom < before.bottom && line.top >= after.bottom,
+           "版本 shows the version under the content");
+    const auto shown_version = std::wstring_view(LANPILOT_APP_VERSION);
+    expect(!shown_version.empty() && shown_version != L"0.0.0", "the version comes from the build");
 }
 
 void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_name, const Expect& expect) {
@@ -2266,8 +2582,9 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
         item = GetNextDlgTabItem(window, item, FALSE);
         if (item == first || stops > 40) break;
     }
-    // 2 tabs; 允許遠端控制; one device's ⋯ and 3 switches; 分享系統聲音.
-    expect(stops == 8 && named && ordered, "this tab's controls are named tab stops in visual order");
+    // 2 tabs and the window's ⋯ (I3); 允許遠端控制; one device's ⋯ and 3 switches;
+    // 分享系統聲音.
+    expect(stops == 9 && named && ordered, "this tab's controls are named tab stops in visual order");
 
     // A long list scrolls; a focused switch comes into view.
     static_cast<void>(fake.core->manage("hosting 1"));
@@ -2310,6 +2627,14 @@ void check_host_layout(const HDC dc, const Scale scale, const Language language,
     const auto text = [&](const Str key) { return std::wstring(rwn::ui::text(key, language)); };
     const auto line_fits = [&](const HFONT font, const std::wstring& value, const RECT box) {
         return rwn::ui::measure_text(dc, font, value).cx <= width_of(box) && line_height(dc, font) <= height_of(box);
+    };
+    const auto wrapped_height = [&](const HFONT font, const std::wstring_view value, const int box_width) {
+        const auto old = SelectObject(dc, font);
+        RECT box{0, 0, box_width, 0};
+        DrawTextW(dc, value.data(), static_cast<int>(value.size()), &box,
+                  DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT);
+        SelectObject(dc, old);
+        return std::pair{static_cast<int>(box.right), static_cast<int>(box.bottom)};
     };
     const auto wrapped_fits = [&](const HFONT font, const std::wstring& value, const RECT box, const int lines) {
         const auto old = SelectObject(dc, font);
@@ -2379,6 +2704,32 @@ void check_host_layout(const HDC dc, const Scale scale, const Language language,
                                                Str::install_unavailable, Str::change_refused})
                             expect(wrapped_fits(body_font, text(key), l.notice, host_notice_lines),
                                    "host: notice fits its lines");
+                    // Final fix wave M1: sized to the measured lines, the boxes hold
+                    // the text and leave no empty line under it.
+                    const int text_width = host_text_width(scale, width);
+                    const int line = line_height(dc, body_font);
+                    for (const auto key : {Str::host_checking, Str::host_missing, Str::host_stopped,
+                                           Str::host_unreadable, Str::host_off, Str::host_on}) {
+                        auto measured = shape;
+                        measured.message_lines = rwn::ui::wrapped_lines(body_font, text(key), text_width);
+                        const auto m = layout_host_tab(measured, scale, width);
+                        expect(width_of(m.message) == text_width &&
+                                   wrapped_fits(body_font, text(key), m.message, measured.message_lines) &&
+                                   height_of(m.message) - wrapped_height(body_font, text(key), text_width).second <
+                                       std::max(line, scale.px(20)) &&
+                                   contains(m.status_card, m.addresses.back()),
+                               "host: the explanation box is as tall as its wrapped lines (M1)");
+                    }
+                    if (shape.notice)
+                        for (const auto key : {Str::install_running, Str::install_failed, Str::change_refused}) {
+                            auto measured = shape;
+                            measured.notice_lines = rwn::ui::wrapped_lines(body_font, text(key), text_width);
+                            const auto m = layout_host_tab(measured, scale, width);
+                            expect(wrapped_fits(body_font, text(key), m.notice, measured.notice_lines) &&
+                                       height_of(m.notice) - wrapped_height(body_font, text(key), text_width).second <
+                                           std::max(line, scale.px(20)),
+                                   "host: the notice box is as tall as its wrapped lines (M1)");
+                        }
                     if (shape.retry)
                         expect(rwn::ui::measure_text(dc, button_font, text(Str::host_retry)).cx <=
                                    width_of(l.retry) - 2 * scale.px(rwn::ui::grid_dip),
@@ -2674,11 +3025,30 @@ int check_app_layout() {
                       std::wstring(rwn::ui::text(Str::pairing_refused, language)),
                       std::wstring(rwn::ui::text(Str::pairing_not_found, language)),
                       std::wstring(rwn::ui::text(Str::pairing_malformed, language)),
-                      fill_slot(Str::pairing_connecting, language, L"office-pc.tail1234.ts.net")}) {
-                    const auto [w, h] = wrapped_height(message_font, message, width_of(p.message));
-                    expect(w <= width_of(p.message) && h <= height_of(p.message) &&
-                               h <= line_height(dc, message_font) * pairing_message_lines,
-                           "panel message fits its lines");
+                      fill_slot(Str::pairing_connecting, language, L"office-pc.tail1234.ts.net"),
+                      // Final fix wave I3: 重新配對's prompt and 移除's question and failure.
+                      fill_slot(Str::repair_message, language, long_name),
+                      fill_slot(Str::row_remove_confirm, language, long_name),
+                      fill_slot(Str::row_remove_failed, language, long_name)}) {
+                    // M1: the box is as tall as this message wraps to, no taller.
+                    const int lines = rwn::ui::wrapped_lines(message_font, message, width_of(p.message));
+                    const auto sized = layout_pairing_panel(scale, width, lines);
+                    const auto [w, h] = wrapped_height(message_font, message, width_of(sized.message));
+                    expect(w <= width_of(sized.message) && h <= height_of(sized.message) &&
+                               height_of(sized.message) - h < scale.px(20),
+                           "panel message fits its own lines, without an empty one");
+                    expect(!overlaps(sized.message, sized.label) && !overlaps(sized.message, sized.code[0]) &&
+                               sized.card.bottom >= ringed(sized.primary).bottom,
+                           "a taller message moves the rest of the panel down");
+                    // M1: a mode without the field, codes or countdown (connecting,
+                    // failed, 移除) ends at its message and buttons.
+                    const auto bare = layout_pairing_panel(scale, width, lines, false, false);
+                    const auto entry = layout_pairing_panel(scale, width, lines, true, false);
+                    expect(bare.cancel.top > bare.message.bottom &&
+                               bare.cancel.top - bare.message.bottom <= scale.px(40) &&
+                               bare.card.bottom < sized.card.bottom && entry.cancel.top > entry.edit.bottom &&
+                               entry.card.bottom < sized.card.bottom && !overlaps(ringed(entry.cancel), entry.edit),
+                           "the panel holds only the parts its mode shows (M1)");
                 }
                 expect(rwn::ui::measure_text(dc, message_font, rwn::ui::text(Str::address_label, language)).cx <=
                                width_of(p.label) &&
@@ -2732,7 +3102,13 @@ int check_app_layout() {
                                return std::vector<LocalAddress>{{L"192.168.0.15", L"Wi-Fi"},
                                                                 {L"100.96.8.10", L"Tailscale"}};
                            },
-                       .computer_name = [] { return std::wstring(L"DESKTOP-PROBE"); }});
+                       .computer_name = [] { return std::wstring(L"DESKTOP-PROBE"); },
+                       .open_folder = [fake](const std::filesystem::path& folder) { fake->opened.push_back(folder); },
+                       .forget_host =
+                           [fake](const std::string& id) {
+                               fake->forgotten.push_back(id);
+                               return fake->forget_result;
+                           }});
         const HWND window = app.window();
         expect(window != nullptr && !IsWindowVisible(window), "probe window exists and stays hidden");
         expect(app.host_tab().view() == HostTab::View::checking && fake_host->count("") == 0,
@@ -2762,20 +3138,27 @@ int check_app_layout() {
                 item = GetNextDlgTabItem(window, item, FALSE);
                 if (item == first || stops > 32) break;
             }
-            // 2 tabs; 連線 ×2; the Mac's 連線 (its ⋯ only in an error, fix M1); 配對 ×2;
-            // ＋ 用位址新增.
-            expect(stops == 8, "tabs, row buttons and the add button are tab stops");
+            // 2 tabs and the window's ⋯ (I3); per paired row ⋯ and 連線 (×3: the Mac's
+            // ⋯ always, M9); 配對 ×2; ＋ 用位址新增.
+            expect(stops == 12, "tabs, the window's ⋯, row buttons and the add button are tab stops");
             const auto connect_name = std::wstring(rwn::ui::text(Str::tab_connect));
-            expect(stop_names.size() == 8 && stop_names[0] == rwn::ui::format(Str::tab_selected, connect_name) &&
+            expect(stop_names.size() == 12 && stop_names[0] == rwn::ui::format(Str::tab_selected, connect_name) &&
                        stop_names[1] == rwn::ui::text(Str::tab_this),
                    "the selected tab says so in its accessible name");
-            const auto mac_status = std::wstring(rwn::ui::text(Str::status_separator)) +
-                                    std::wstring(rwn::ui::text(Str::status_paired));
-            expect(stop_names.size() == 8 &&
-                       stop_names[4] == std::wstring(rwn::ui::text(Str::connect)) + L" " +
-                                       std::wstring(rwn::ui::text(Str::device_mac)) + mac_status &&
-                       stop_names[7] == rwn::ui::text(Str::add_by_address),
-                   "row buttons are named after their action, device and status");
+            expect(stop_names.size() == 12 && stop_names[2] == rwn::ui::text(Str::app_more_name) &&
+                       app.more_button() && window_text(app.more_button()) == rwn::ui::text(Str::app_more_name),
+                   "the window's ⋯ follows the tabs and is named 更多選項");
+            const auto separator = std::wstring(rwn::ui::text(Str::status_separator));
+            const auto mac_status = separator + std::wstring(rwn::ui::text(Str::status_paired));
+            // M12: the address left the row but stays in its controls' names.
+            expect(stop_names.size() == 12 &&
+                       stop_names[4] == std::wstring(rwn::ui::text(Str::connect)) + L" Office-PC" + separator +
+                                            std::wstring(rwn::ui::text(Str::status_online)) + separator +
+                                            L"192.168.0.15" &&
+                       stop_names[8] == std::wstring(rwn::ui::text(Str::connect)) + L" " +
+                                            std::wstring(rwn::ui::text(Str::device_mac)) + mac_status &&
+                       stop_names[11] == rwn::ui::text(Str::add_by_address),
+                   "row buttons are named after their action, device, status and address");
             app.show_tab(Tab::this_pc);
             expect(app.tab() == Tab::this_pc, "show_tab switches tabs");
             wchar_t tab_name[128]{};
@@ -2785,6 +3168,7 @@ int check_app_layout() {
                    "the selected state follows the tab");
             app.show_tab(Tab::connect);
             probe_connect_tab(app, *fake, long_name, expect);
+            probe_row_menus(app, *fake, long_name, expect);
             probe_host_tab(app, *fake_host, long_name, expect);
             probe_connect_refresh(expect);
             app.set_controlled(true, L"Office-PC");
@@ -2830,6 +3214,37 @@ int check_app_layout() {
             expect(!IsWindowVisible(window), "probe activation never shows UI");
             if (mutex) CloseHandle(mutex);
         }
+    }
+    {   // Final fix wave I3: 開啟記錄 opens <data root>\logs (made if missing),
+        // through the injected opener; its path is never shown in the window.
+        std::error_code ignored;
+        const auto root = std::filesystem::temp_directory_path(ignored) /
+                          (L"LanPilotLogsProbe." + std::to_wstring(GetCurrentProcessId()));
+        std::filesystem::remove_all(root, ignored);
+        std::filesystem::create_directories(root, ignored);
+        std::vector<std::filesystem::path> opened;
+        {
+            AppWindow logs_app({.window_class = probe_class + L".Logs",
+                                .probe = true,
+                                .data_root = root.wstring(),
+                                .launcher = std::nullopt,
+                                .pairing_engine = {},
+                                .resolver = {},
+                                .host_transport = {},
+                                .host_install = {},
+                                .host_addresses = {},
+                                .computer_name = {},
+                                .open_folder = [&opened](const std::filesystem::path& folder) { opened.push_back(folder); },
+                                .forget_host = {}});
+            logs_app.app_command(AppCommand::open_logs);
+            bool path_shown = false;
+            for (HWND child = GetWindow(logs_app.window(), GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+                path_shown = path_shown || window_text(child).find(root.wstring()) != std::wstring::npos;
+            expect(opened.size() == 1 && opened.front() == root / L"logs" &&
+                       std::filesystem::is_directory(root / L"logs", ignored) && !path_shown,
+                   "開啟記錄 opens the data root's logs folder without showing its path");
+        }
+        std::filesystem::remove_all(root, ignored);
     }
     {   // M3: the app's own command line (what LanPilot.exe forwards).
         const auto parse = [](std::initializer_list<std::wstring_view> words) {
@@ -2909,7 +3324,8 @@ int check_app_mac_connect(const std::wstring& launcher, const std::wstring& data
         auto& tab = app.connect_tab();
         app.set_devices(merge_device_lists({}, mac_profile_present(data_root), {}));
         const auto& mine = tab.rows().mine;
-        if (mine.size() != 1 || mine[0].more || tab.row_buttons().size() != 1) {
+        // M9: the Mac row always has its ⋯ 診斷.
+        if (mine.size() != 1 || !mine[0].more || tab.row_buttons().size() != 1) {
             std::printf("app_mac_connect=FAIL reason=no_mac_row\n");
         } else {
             const auto wait = [&tab] {
@@ -2931,8 +3347,8 @@ int check_app_mac_connect(const std::wstring& launcher, const std::wstring& data
                         state == DeviceRow::State::error    ? "error"
                         : state == DeviceRow::State::paired ? "paired"
                                                             : "other");
-            // ⋯ 診斷: the existing form with its Diagnostics.
-            tab.run_diagnostics();
+            // ⋯ 診斷 (M9): the existing form with its Diagnostics, without connecting.
+            tab.row_command(0, RowCommand::diagnostics);
             const bool diagnostics = tab.busy() && wait();
             std::printf("app_mac_connect diagnostics=%d more_button=%d\n", diagnostics ? 1 : 0,
                         tab.more_buttons()[0] ? 1 : 0);
@@ -2972,6 +3388,74 @@ namespace {
             {Kind::mac, std::string(mac_device_key), L"", true, false, std::nullopt},
             {Kind::windows, "00112233445566778899aabbccddeeff", L"Living-Room-PC", false, true,
              std::string("192.168.0.77")}};
+}
+
+
+// Final fix wave M11: a picture of one of the app's popup menus (the tray
+// menu, the window's ⋯, a row's ⋯). The system draws the real menus, which
+// cannot be printed off-screen; this draws the SAME item list (labels from
+// strings.hpp, separators where the menu has them) in the theme's colours.
+// An empty label is a separator; the default item is bold, as in the real menu.
+struct MenuLine {
+    std::wstring label;
+    bool is_default{};
+};
+[[nodiscard]] rwn::ui::Bitmap render_menu_picture(const std::vector<MenuLine>& labels, const UINT dpi,
+                                                  const bool dark) {
+    const Scale scale{dpi};
+    const auto theme = dark ? rwn::ui::Theme::dark_theme() : rwn::ui::Theme::light();
+    const auto font = rwn::ui::font(scale, 14, FW_NORMAL);
+    const auto bold = rwn::ui::font(scale, 14, FW_BOLD);
+    const int item_h = scale.px(32), separator_h = scale.px(9), pad = scale.px(4), text_left = scale.px(16);
+    int width = scale.px(160), height = 2 * pad;
+    {
+        rwn::ui::MemoryCanvas measure(1, 1);
+        for (const auto& [label, is_default] : labels) {
+            height += label.empty() ? separator_h : item_h;
+            if (!label.empty())
+                width = std::max(width, static_cast<int>(rwn::ui::measure_text(measure.dc(), is_default ? bold : font,
+                                                                               label).cx) +
+                                            text_left + scale.px(48));
+        }
+    }
+    // A margin of the window colour around the menu, as it floats.
+    const int margin = scale.px(12);
+    rwn::ui::MemoryCanvas canvas(width + 2 * margin, height + 2 * margin);
+    if (!canvas.ready()) return {};
+    const HDC dc = canvas.dc();
+    fill(dc, RECT{0, 0, width + 2 * margin, height + 2 * margin}, theme.background);
+    const RECT menu{margin, margin, margin + width, margin + height};
+    fill(dc, menu, theme.surface);
+    const auto pen = CreatePen(PS_SOLID, std::max(1, scale.px(1)), theme.border);
+    const auto old_pen = SelectObject(dc, pen);
+    const auto old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, menu.left, menu.top, menu.right, menu.bottom);
+    int y = menu.top + pad;
+    for (const auto& [label, is_default] : labels) {
+        if (label.empty()) {
+            const int mid = y + separator_h / 2;
+            MoveToEx(dc, menu.left + scale.px(8), mid, nullptr);
+            LineTo(dc, menu.right - scale.px(8), mid);
+            y += separator_h;
+            continue;
+        }
+        rwn::ui::draw_text(dc, RECT{menu.left + text_left, y, menu.right - scale.px(8), y + item_h}, label,
+                           is_default ? bold : font, theme.text);
+        y += item_h;
+    }
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+    return canvas.bitmap();
+}
+
+[[nodiscard]] std::vector<MenuLine> menu_labels(const std::vector<TrayMenuItem>& items) {
+    std::vector<MenuLine> out;
+    for (const auto& item : items)
+        out.push_back(item.command == TrayCommand::separator
+                          ? MenuLine{}
+                          : MenuLine{std::wstring(rwn::ui::text(item.label)), item.is_default});
+    return out;
 }
 
 }  // namespace
@@ -3018,7 +3502,8 @@ int render_screens(const std::wstring& directory) {
         // the user) with the probes' fakes: no discovery, hosts.json, pipe,
         // program start, elevation, Run value or data root.
         const auto with_app = [&](const std::function<void(AppWindow&, FakeEnrollment&, FakeHost&)>& prepare,
-                                  const std::wstring& name) {
+                                  const std::wstring& name,
+                                  const std::function<void(AppWindow&, FakeEnrollment&, FakeHost&)>& finish = {}) {
             auto fake = std::make_shared<FakeEnrollment>();
             auto host = std::make_shared<FakeHost>(L"Office-Laptop");
             {
@@ -3052,6 +3537,7 @@ int render_screens(const std::wstring& directory) {
                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                 prepare(app, *fake, *host);
                 save(name, rwn::ui::render_client(app.window()));
+                if (finish) finish(app, *fake, *host);
                 // A pairing still waiting ends before the window goes.
                 if (fake->running) {
                     app.connect_tab().cancel_pairing();
@@ -3114,6 +3600,139 @@ int render_screens(const std::wstring& directory) {
                 settle(app);
             },
             L"app-this-pc-refused");
+        // Final fix wave M11: the other states of both tabs.
+        const auto to_compare = [](AppWindow& app, const wchar_t* address) {
+            auto& tab = app.connect_tab();
+            tab.open_address_entry();
+            SetWindowTextW(tab.control(ConnectTab::edit_id), address);
+            tab.submit_address();
+            pump_until([&] { return tab.panel() == ConnectTab::Panel::compare; });
+        };
+        with_app(
+            [](AppWindow& app, FakeEnrollment&, FakeHost&) {
+                app.set_devices(sample_devices());
+                auto& tab = app.connect_tab();
+                tab.open_address_entry();
+                SetWindowTextW(tab.control(ConnectTab::edit_id), L"192.168.0.23");
+            },
+            L"app-connect-address-entry");
+        with_app(
+            [](AppWindow& app, FakeEnrollment&, FakeHost&) {
+                app.set_devices(sample_devices());
+                auto& tab = app.connect_tab();
+                tab.open_address_entry();
+                SetWindowTextW(tab.control(ConnectTab::edit_id), L"8.8.8.8");
+                tab.submit_address();  // outside the private ranges: refused before anything connects
+            },
+            L"app-connect-pairing-refused");
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost&) {
+                app.set_devices(sample_devices());
+                to_compare(app, L"192.168.0.23");
+                app.connect_tab().approve();
+            },
+            L"app-connect-pairing-waiting");
+        with_app(
+            [&](AppWindow& app, FakeEnrollment& fake, FakeHost&) {
+                app.set_devices(sample_devices());
+                to_compare(app, L"192.168.0.23");
+                app.connect_tab().approve();
+                fake.fail = true;
+                fake.release = true;
+                pump_until([&] { return app.connect_tab().panel() == ConnectTab::Panel::failed; });
+            },
+            L"app-connect-pairing-failed");
+        with_app(
+            [](AppWindow& app, FakeEnrollment&, FakeHost&) {
+                app.set_devices(sample_devices());
+                app.connect_tab().row_command(0, RowCommand::remove);
+            },
+            L"app-connect-remove-confirm");
+        with_app(
+            [](AppWindow& app, FakeEnrollment&, FakeHost&) {
+                app.set_devices(sample_devices());
+                app.connect_tab().row_command(1, RowCommand::repair);
+            },
+            L"app-connect-repair");
+        with_app(
+            [](AppWindow& app, FakeEnrollment&, FakeHost&) {
+                app.set_devices(sample_devices());
+                app.app_command(AppCommand::version);
+            },
+            L"app-version");
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.status = ServiceStatus::stopped;
+                app.show_tab(Tab::this_pc);
+                settle(app);
+            },
+            L"app-this-pc-service-stopped");
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.status = ServiceStatus::running;
+                host.oversize = true;  // a reply it cannot read
+                app.show_tab(Tab::this_pc);
+                settle(app);
+            },
+            L"app-this-pc-unreadable");
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.install_result = InstallResult::declined;
+                host.hold_install = true;  // the administrator prompt is open
+                app.show_tab(Tab::this_pc);
+                settle(app);
+                app.host_tab().toggle_hosting();
+                pump_until([&] { return app.host_tab().notice() == rwn::ui::text(Str::install_running); });
+            },
+            L"app-this-pc-install-running",
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.hold_install = false;
+                settle(app);
+            });
+        for (const auto& [result, name] : {std::pair{InstallResult::declined, L"app-this-pc-install-declined"},
+                                           std::pair{InstallResult::failed, L"app-this-pc-install-failed"}}) {
+            with_app(
+                [&, result](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                    host.install_result = result;
+                    app.show_tab(Tab::this_pc);
+                    settle(app);
+                    app.host_tab().toggle_hosting();
+                    settle(app);
+                },
+                name);
+        }
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.status = ServiceStatus::running;
+                app.show_tab(Tab::this_pc);
+                settle(app);
+                app.host_tab().open_device(0);
+            },
+            L"app-this-pc-rename");
+        with_app(
+            [&](AppWindow& app, FakeEnrollment&, FakeHost& host) {
+                host.status = ServiceStatus::running;
+                app.show_tab(Tab::this_pc);
+                settle(app);
+                app.host_tab().open_device(0);
+                app.host_tab().ask_remove();
+            },
+            L"app-this-pc-remove-confirm");
+        // The popup menus (drawn from their item lists; see render_menu_picture).
+        const auto labels_of = [](const auto& commands, const auto& label) {
+            std::vector<MenuLine> out;  // no default item (Enter never picks one, I3)
+            for (const auto command : commands) out.push_back({std::wstring(rwn::ui::text(label(command))), false});
+            return out;
+        };
+        save(L"menu-tray", render_menu_picture(menu_labels(tray_menu_items(false)), variant.dpi, variant.dark));
+        save(L"menu-tray-prompt", render_menu_picture(menu_labels(tray_menu_items(true)), variant.dpi, variant.dark));
+        save(L"menu-app-more",
+             render_menu_picture(labels_of(app_menu_items(), app_command_label), variant.dpi, variant.dark));
+        save(L"menu-row-windows",
+             render_menu_picture(labels_of(row_menu_items(DeviceEntry::Kind::windows), row_command_label), variant.dpi,
+                                 variant.dark));
+        save(L"menu-row-mac", render_menu_picture(labels_of(row_menu_items(DeviceEntry::Kind::mac), row_command_label),
+                                                  variant.dpi, variant.dark));
         // The consent prompt and the controlled bar.
         for (auto& picture : render_host_tray_screens(variant.dpi, variant.dark))
             save(picture.name, {.width = picture.width, .height = picture.height, .pixels = std::move(picture.pixels)});
