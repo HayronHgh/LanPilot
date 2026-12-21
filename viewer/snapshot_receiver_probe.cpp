@@ -581,6 +581,90 @@ int run_restore_after_resize_case() {
     }
 }
 
+// `windows-progressive-keeps-picture`: the first progressive patch after
+// another picture (video, here a snapshot) patches its block and leaves the
+// rest of what is shown alone, instead of blanking it until patched.
+int run_progressive_keeps_picture_case() {
+    if (!hardware_video_device_available()) {
+        std::cout << "[SKIP] windows-progressive-keeps-picture: no hardware Direct3D video device\n";
+        return 77;
+    }
+    HWND window{};
+    try {
+        window = CreateWindowExW(0, L"STATIC", L"RWN receiver probe", WS_POPUP, 0, 0, 320, 180, nullptr, nullptr,
+                                 GetModuleHandleW(nullptr), nullptr);
+        if (!window) throw std::runtime_error("hidden window failed");
+        rwn::viewer::D3D11Nv12Renderer renderer;
+        renderer.initialize(window);
+        constexpr std::uint32_t w = 256, h = 128;
+        std::vector<std::byte> shown(static_cast<std::size_t>(w) * h * 4U, std::byte{0x40});
+        renderer.begin_full_snapshot(w, h);
+        renderer.write_full_snapshot_chunk(0, shown);
+        static_cast<void>(renderer.commit_full_snapshot(window, 1));
+        if (!renderer.ensure_exact(w, h)) throw std::runtime_error("a new retained picture was not reported");
+        const std::vector<std::byte> block(64U * 64U * 4U, std::byte{0xC0});
+        renderer.patch_exact(64, 0, 64, 64, block);
+        static_cast<void>(renderer.present_progress(window, 2));
+        auto expected = shown;
+        for (std::uint32_t y = 0; y < 64; ++y)
+            std::fill_n(expected.begin() + static_cast<std::ptrdiff_t>((static_cast<std::size_t>(y) * w + 64U) * 4U),
+                        64U * 4U, std::byte{0xC0});
+        if (renderer.committed_framebuffer_bgra() != expected)
+            throw std::runtime_error("the shown picture outside the patched block changed");
+        std::cout << "receiver_progressive_keeps_picture=PASS\n";
+        DestroyWindow(window);
+        return 0;
+    } catch (const std::exception& error) {
+        if (window) DestroyWindow(window);
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
+// `windows-receipt-order`: a visual_receipt never overtakes what the Viewer
+// queued before it: the answer to the visual offer goes out first (a host
+// ends the session on a receipt before the answer).
+int run_receipt_order_case() {
+    using namespace rwn::desktop;
+    HANDLE control_read{};
+    try {
+        ViewerState state;
+        state.interactive = true;
+        if (!CreatePipe(&control_read, &state.input_write, nullptr, 0)) throw std::runtime_error("probe pipe failed");
+        state.enqueue_control({.type = ReverseControlType::visual_capabilities,
+                               .payload = encode_visual_capabilities(visual_capability_progressive),
+                               .occurred_at_us = steady_timestamp_us()}, false);
+        state.enqueue_control({.type = ReverseControlType::visual_receipt,
+                               .payload = encode_visual_receipt(4096),
+                               .occurred_at_us = steady_timestamp_us()}, false);
+        state.control_writer = std::jthread([&] { control_writer_loop(state); });
+        std::vector<ReverseControlType> order;
+        for (int i = 0; i < 2; ++i) {
+            std::array<std::byte, reverse_control_header_size> header{};
+            read_exact(control_read, header);
+            const auto decoded = decode_reverse_control_header(header);
+            std::vector<std::byte> payload(decoded.payload_size);
+            if (!payload.empty()) read_exact(control_read, payload);
+            order.push_back(decoded.type);
+        }
+        {
+            std::lock_guard lock(state.control_mutex);
+            state.control_closing = true;
+        }
+        state.control_ready.notify_all();
+        state.control_writer.join();
+        CloseHandle(control_read);
+        if (order != std::vector{ReverseControlType::visual_capabilities, ReverseControlType::visual_receipt})
+            throw std::runtime_error("a receipt overtook the answer to the visual offer");
+        std::cout << "receiver_receipt_order=PASS\n";
+        return 0;
+    } catch (const std::exception& error) {
+        if (control_read) CloseHandle(control_read);
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -610,6 +694,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "windows-h264") return run_windows_h264_case(true);
     if (argc == 2 && std::string_view(argv[1]) == "windows-old-host") return run_windows_h264_case(false);
     if (argc == 2 && std::string_view(argv[1]) == "windows-progressive") return run_windows_h264_case(true, false, true);
+    if (argc == 2 && std::string_view(argv[1]) == "windows-progressive-keeps-picture") return run_progressive_keeps_picture_case();
+    if (argc == 2 && std::string_view(argv[1]) == "windows-receipt-order") return run_receipt_order_case();
     if (argc == 2 && std::string_view(argv[1]) == "windows-restore-resize") return run_restore_after_resize_case();
     const bool timeout_case = argc == 2 && std::string_view(argv[1]) == "timeout";
     const bool malformed = argc == 2 && std::string_view(argv[1]) == "malformed";

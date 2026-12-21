@@ -482,12 +482,17 @@ public:
             throw std::logic_error("progressive patches require an initialized device");
         if (framebuffer_initialized_ && exact_retained_ && width == surface_width_ && height == surface_height_)
             return false;
+        const bool new_surface = width != surface_width_ || height != surface_height_ || working_bgra_ == nullptr ||
+                                 !framebuffer_initialized_;
         if (width != surface_width_ || height != surface_height_ || working_bgra_ == nullptr)
             ensure_persistent_pipeline(width, height, output_width_, output_height_);
-        // Black, shown and retained alike, until patched.
+        // The retained picture starts black. What is shown stays (the video
+        // picture until patched), unless the surface itself is new.
         const std::vector<std::byte> black(static_cast<std::size_t>(width) * height * 4U);
-        for (auto* texture : {committed_bgra_.Get(), working_bgra_.Get(), exact_bgra_.Get()})
-            context_->UpdateSubresource(texture, 0, nullptr, black.data(), width * 4U, 0);
+        context_->UpdateSubresource(exact_bgra_.Get(), 0, nullptr, black.data(), width * 4U, 0);
+        if (new_surface)
+            for (auto* texture : {committed_bgra_.Get(), working_bgra_.Get()})
+                context_->UpdateSubresource(texture, 0, nullptr, black.data(), width * 4U, 0);
         framebuffer_initialized_ = true;
         framebuffer_update_active_ = false;
         exact_retained_ = true;

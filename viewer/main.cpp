@@ -1842,7 +1842,11 @@ void control_writer_loop(ViewerState& state) {
                 if (pointer_first) {
                     message = std::move(*state.pointer_control);
                     state.pointer_control.reset();
-                } else if (state.receipt_control) {
+                } else if (state.receipt_control &&
+                           (state.reliable_control.empty() ||
+                            state.receipt_control->order < state.reliable_control.front().order)) {
+                    // Never ahead of what was queued before it (the answer to
+                    // the visual offer, which a host needs before any receipt).
                     message = std::move(*state.receipt_control);
                     message.input_epoch = state.input_epoch;
                     state.receipt_control.reset();

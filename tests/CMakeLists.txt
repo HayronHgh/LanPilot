@@ -266,6 +266,14 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-progressive)
   set_tests_properties(lanpilot-viewer-windows-progressive PROPERTIES
     LABELS "workflow" TIMEOUT 120 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_progressive=PASS")
+  add_test(NAME lanpilot-viewer-windows-progressive-keeps-picture
+    COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-progressive-keeps-picture)
+  set_tests_properties(lanpilot-viewer-windows-progressive-keeps-picture PROPERTIES
+    LABELS "workflow" TIMEOUT 60 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_progressive_keeps_picture=PASS")
+  add_test(NAME lanpilot-viewer-windows-receipt-order
+    COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-receipt-order)
+  set_tests_properties(lanpilot-viewer-windows-receipt-order PROPERTIES
+    LABELS "workflow" TIMEOUT 30 PASS_REGULAR_EXPRESSION "receiver_receipt_order=PASS")
   # Video that changes the surface size drops the exact frame the Viewer
   # kept; a restore against it is refused with a recovery request.
   add_test(NAME lanpilot-viewer-windows-restore-resize

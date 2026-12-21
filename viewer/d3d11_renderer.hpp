@@ -98,8 +98,8 @@ public:
     // Progressive exact patches. The retained exact texture is the Viewer's
     // exact picture the host mirrors; patches go into it and into what is
     // shown, restores copy from it into what is shown.
-    // A retained exact texture of that size: a new size starts black (the
-    // shown picture too) and true is returned.
+    // A retained exact texture of that size; a new one starts black and true
+    // is returned (what is shown stays, unless the surface is new too).
     bool ensure_exact(std::uint32_t width, std::uint32_t height);
     void patch_exact(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height,
                      std::span<const std::byte> bgra);
