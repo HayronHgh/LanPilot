@@ -28,4 +28,9 @@ struct MoveHint {
 [[nodiscard]] std::optional<VisualSurfaceCopy> find_move(std::span<const std::byte> mirror, const RawFrame& latest,
                                                          std::span<const MoveHint> hints);
 
+// The pixels of `latest` that differ from `before` outside where `copy`
+// lands: what the move does not explain (new rows, other changes).
+[[nodiscard]] std::uint64_t pixels_not_moved(std::span<const std::byte> before, const RawFrame& latest,
+                                             const VisualSurfaceCopy& copy);
+
 }  // namespace rwn::desktop

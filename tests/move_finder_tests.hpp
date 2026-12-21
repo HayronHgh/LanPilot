@@ -108,6 +108,48 @@ inline void no_move_when_nothing_changed() {
     RWN_CHECK(!find_move(frame.bgra, frame, hint));
 }
 
+
+// The region starts off the 8 px cells (x = 100): its edges are found to
+// the pixel, not to the cell.
+inline void edges_are_found_to_the_pixel() {
+    const auto [before, after] = scrolled(0, -6);
+    const auto copy = find_move(before.bgra, after, {});
+    RWN_CHECK(copy.has_value());
+    RWN_CHECK(copy->dst_x == 100U && copy->dst_y == 60U && copy->width == 400U && copy->height == 294U);
+    RWN_CHECK(copy->src_x == 100U && copy->src_y == 66U);
+    const auto [b2, a2] = scrolled(-3, 0);
+    const auto across = find_move(b2.bgra, a2, {});
+    RWN_CHECK(across.has_value());
+    RWN_CHECK(across->dst_x == 100U && across->dst_y == 60U && across->width == 397U && across->height == 300U);
+}
+
+// What a move does not explain: the pixels that changed outside where the
+// copy lands (the scroll's new rows).
+inline void pixels_not_moved_are_the_new_rows() {
+    const auto [before, after] = scrolled(0, -6);
+    const auto copy = find_move(before.bgra, after, {});
+    RWN_CHECK(copy.has_value());
+    RWN_CHECK(pixels_not_moved(before.bgra, after, *copy) == 400U * 6U);
+    const VisualSurfaceCopy nowhere{.src_x = 0, .src_y = 0, .dst_x = 0, .dst_y = 0, .width = 1, .height = 1};
+    RWN_CHECK(pixels_not_moved(before.bgra, after, nowhere) >= 400U * 290U);
+}
+
+// One line of text on a white page moved 6 px left; the hint (the last
+// move, 3 px) matches the white around the line but not the line: the move
+// that explains the line wins.
+inline void a_hint_matching_only_white_loses() {
+    RawFrame before{.width = 640, .height = 480, .row_stride = 640U * 4U,
+                    .bgra = std::vector<std::byte>(640U * 480U * 4U, std::byte{0xFF})};
+    const auto text = noise_frame(300, 10, 9);
+    auto after = before;
+    paste(text, 0, 0, before, 100, 200, 300, 10);
+    paste(text, 0, 0, after, 94, 200, 300, 10);
+    const std::array hints{MoveHint{-3, 0}};
+    const auto copy = find_move(before.bgra, after, hints);
+    RWN_CHECK(copy.has_value());
+    RWN_CHECK(copy->src_x == copy->dst_x + 6U && copy->src_y == copy->dst_y);
+    RWN_CHECK(pixels_not_moved(before.bgra, after, *copy) <= 6U * 10U);
+}
 inline void a_wrong_hint_is_never_taken() {
     const auto [before, after] = scrolled(0, -6);
     const std::array hint{MoveHint{7, 7}};

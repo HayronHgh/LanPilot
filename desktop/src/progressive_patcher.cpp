@@ -216,11 +216,26 @@ void ProgressivePatcher::apply_copy(const VisualSurfaceCopy& copy) {
     bool source_known = true;
     for (const auto& block : blocks_)
         if (!block.known && overlaps(block.rect, copy.src_x, copy.src_y, copy.width, copy.height)) source_known = false;
+    // Deferred blocks: the Viewer's exact pixels there are stale, so are the
+    // ones copied from them; the blocks they land in wait for quiet too.
+    std::vector<DirtyTileRect> stale;
+    for (const auto& block : blocks_)
+        if (block.deferred && block.differs && overlaps(block.rect, copy.src_x, copy.src_y, copy.width, copy.height))
+            stale.push_back(block.rect);
+    // Whether the pixels copied into `rect` came from a stale block.
+    const auto from_stale = [&](const DirtyTileRect& rect) {
+        const auto x0 = std::max(rect.x, copy.dst_x), y0 = std::max(rect.y, copy.dst_y);
+        const auto x1 = std::min(rect.x + rect.width, copy.dst_x + copy.width);
+        const auto y1 = std::min(rect.y + rect.height, copy.dst_y + copy.height);
+        const auto sx = x0 - copy.dst_x + copy.src_x, sy = y0 - copy.dst_y + copy.src_y;
+        return std::ranges::any_of(stale, [&](const DirtyTileRect& s) { return overlaps(s, sx, sy, x1 - x0, y1 - y0); });
+    };
     for (auto& block : blocks_) {
         if (!overlaps(block.rect, copy.dst_x, copy.dst_y, copy.width, copy.height)) continue;
         // Its mirror changed: the patch is worked out again when needed.
         block.lz4.clear();
         if (!source_known) block.known = false;
+        if (!stale.empty() && from_stale(block.rect)) block.deferred = true;
         if (block.rect.x >= copy.dst_x && block.rect.y >= copy.dst_y &&
             block.rect.x + block.rect.width <= copy.dst_x + copy.width &&
             block.rect.y + block.rect.height <= copy.dst_y + copy.height)
@@ -232,6 +247,8 @@ ProgressivePatcher::Residual ProgressivePatcher::residual() const {
     Residual result;
     for (const auto& block : blocks_) {
         if (!block.differs || !block.urgent) continue;
+        // Left by an earlier move, shown coarse: waits for quiet, not this change.
+        if (block.deferred) continue;
         result.pixels += static_cast<std::uint64_t>(block.patch.width) * block.patch.height;
         result.bytes += block.lz4.size();
     }
@@ -249,8 +266,10 @@ std::optional<VisualLz4CoarseRect> ProgressivePatcher::take_coarse() {
         if (!block.differs || !block.deferred || block.coarse_sent) continue;
         const auto& frame = *planned_;
         if (block.lz4.empty()) refresh(block, frame);
-        // Drawn over the patch only; the block differs until its patch.
+        // Drawn over the whole patch rectangle, right pixels included: the
+        // block is not shown exactly until it is patched whole or restored.
         block.coarse_sent = true;
+        block.shown = false;
         const auto& patch = block.patch;
         return VisualLz4CoarseRect{
             .surface_width = width_, .surface_height = height_, .x = patch.x, .y = patch.y, .width = patch.width,

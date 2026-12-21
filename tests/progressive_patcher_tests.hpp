@@ -252,6 +252,92 @@ inline void copy_then_plan_leaves_the_edge() {
     RWN_CHECK(patcher.complete() && patcher.mirror() == next.bgra);
 }
 
+
+// Blocks shown coarse wait for quiet: the next move's residual is only
+// what that move left.
+inline void coarse_blocks_leave_the_residual() {
+    ProgressivePatcher patcher;
+    const auto frame = noise_frame(320, 240);
+    patcher.plan(shared(frame), 1);
+    static_cast<void>(drain(patcher));
+    const auto next = scrolled_up(frame, 6, 43);
+    patcher.apply_copy({.src_x = 0, .src_y = 6, .dst_x = 0, .dst_y = 0, .width = 320, .height = 234});
+    patcher.plan(shared(next), 2);
+    RWN_CHECK(patcher.residual().pixels == 320U * 6U);
+    patcher.defer_urgent();
+    while (patcher.take_coarse()) {
+    }
+    RWN_CHECK(patcher.residual().pixels == 0U && patcher.residual().bytes == 0U);
+    // Another 6 rows: those rows only (the coarse rows moved up are shown
+    // coarse where they went).
+    const auto again = scrolled_up(next, 6, 44);
+    patcher.apply_copy({.src_x = 0, .src_y = 6, .dst_x = 0, .dst_y = 0, .width = 320, .height = 234});
+    patcher.plan(shared(again), 3);
+    RWN_CHECK(patcher.residual().pixels <= 320U * 64U);
+    patcher.release_deferred();
+    static_cast<void>(drain(patcher));
+    static_cast<void>(patcher.take_restores());
+    RWN_CHECK(patcher.complete() && patcher.mirror() == again.bgra);
+}
+
+// A copy whose source touches a block waiting for quiet defers only the
+// blocks its stale pixels land in.
+inline void copies_defer_only_where_stale_pixels_land() {
+    ProgressivePatcher patcher;
+    const auto frame = noise_frame(320, 240);
+    patcher.plan(shared(frame), 1);
+    static_cast<void>(drain(patcher));
+    // Rows 234..240 new, shown coarse: their block row (192..240) waits.
+    const auto next = scrolled_up(frame, 6, 43);
+    patcher.apply_copy({.src_x = 0, .src_y = 6, .dst_x = 0, .dst_y = 0, .width = 320, .height = 234});
+    patcher.plan(shared(next), 2);
+    patcher.defer_urgent();
+    while (patcher.take_coarse()) {
+    }
+    // The lower part (rows 100..240) moves left 3 px; 3 new columns.
+    auto again = next;
+    const auto fresh = noise_frame(3, 140, 45);
+    for (std::uint32_t y = 100; y < 240; ++y) {
+        std::copy_n(next.bgra.begin() + y * next.row_stride + 3U * 4U, 317U * 4U,
+                    again.bgra.begin() + y * again.row_stride);
+        std::copy_n(fresh.bgra.begin() + (y - 100U) * fresh.row_stride, 3U * 4U,
+                    again.bgra.begin() + y * again.row_stride + 317U * 4U);
+    }
+    patcher.apply_copy({.src_x = 3, .src_y = 100, .dst_x = 0, .dst_y = 100, .width = 317, .height = 140});
+    patcher.plan(shared(again), 3);
+    // The new columns above row 192 are this move's: they are its residual.
+    RWN_CHECK(patcher.residual().pixels == 3U * 92U);
+    patcher.release_deferred();
+    static_cast<void>(drain(patcher));
+    static_cast<void>(patcher.take_restores());
+    RWN_CHECK(patcher.complete() && patcher.mirror() == again.bgra);
+}
+
+// A coarse picture covers its whole rectangle, right pixels included: the
+// block is not shown exactly until restored or patched, even once it no
+// longer differs.
+inline void coarse_blocks_are_not_shown() {
+    ProgressivePatcher patcher;
+    const auto frame = noise_frame(320, 240);
+    patcher.plan(shared(frame), 1);
+    static_cast<void>(drain(patcher));
+    static_cast<void>(patcher.take_restores());
+    RWN_CHECK(patcher.complete());
+    auto changed = frame;
+    for (const auto& [x, y] : {std::pair{2U, 2U}, std::pair{40U, 40U}})
+        changed.bgra[(y * changed.row_stride) + x * 4U] ^= std::byte{0x55};
+    patcher.plan(shared(changed), 2);
+    patcher.defer_urgent();
+    std::size_t coarse{};
+    while (patcher.take_coarse()) ++coarse;
+    RWN_CHECK(coarse == 1U);
+    // Back as it was: nothing differs, but the coarse picture is on screen.
+    patcher.plan(shared(frame), 3);
+    RWN_CHECK(!patcher.complete());
+    const auto restores = patcher.take_restores();
+    static_cast<void>(drain(patcher));
+    RWN_CHECK(!restores.empty() && patcher.complete());
+}
 inline void deferred_blocks_go_coarse_then_exact() {
     ProgressivePatcher patcher;
     const auto frame = noise_frame(320, 240);

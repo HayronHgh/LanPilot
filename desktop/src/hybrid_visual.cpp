@@ -740,7 +740,10 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
                                decision == HybridRectDecision::rectangle_count_exceeded ||
                                decision == HybridRectDecision::byte_limit_exceeded;
         bool moved{};
-        if (too_large) {
+        // Objects with every commit still waiting: the next pass judges again
+        // once ACKs make room (a move may be found then), rather than video.
+        const bool wait = too_large && !may_plan && policy_.objects && object_detection_;
+        if (too_large && !wait) {
             moved = may_plan && copy_moved_block(*latest, exact_state->frame_id);
             if (!moved) {
                 ++metrics_.rect_cancels;
@@ -755,20 +758,23 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
                 patcher_->plan(std::move(latest), exact_state->frame_id);
                 note_plan_pointer();
                 if (moved) {
-                    // What the move left must still be a small change: at most
-                    // 10% of the surface and the selector's bytes.
-                    const auto residual = patcher_->residual();
-                    if (residual.pixels * 10U > surface_pixels || residual.bytes > policy_.rect_bytes) {
+                    // The link: its learned capacity (the flow's rate is what was
+                    // sent, small while only copies go), else the flow's rate.
+                    const auto rate = link_capacity_ != 0 ? link_capacity_ : flow_->rate_bytes_per_second();
+                    // What the move does not explain (new rows, other changes) must
+                    // be a small change: at most 10% of the surface (and the
+                    // selector's bytes while the link is not known). What waits from
+                    // earlier moves does not count: it is sent in turn.
+                    const auto fresh_bytes = moved_new_pixels_ * 4U;
+                    if (moved_new_pixels_ * 10U > surface_pixels || (rate == 0 && fresh_bytes > policy_.rect_bytes)) {
                         ++metrics_.rect_cancels;
                         resync(VisualStateResetReason::representation_transition,
                                VisualFallbackReason::dirty_ratio);
                         return false;
                     }
-                    // While things move, a link that cannot carry the new
-                    // pixels within a frame (1/30 s) gets their 1/4 picture.
-                    auto rate = flow_->rate_bytes_per_second();
-                    if (rate == 0) rate = link_capacity_;
-                    if (rate != 0 && residual.bytes * 30U > rate) patcher_->defer_urgent();
+                    // New pixels the link needs over 100 ms for are shown as their
+                    // 1/4 picture first (a jump); exact once things are quiet.
+                    if (rate != 0 && fresh_bytes * 10U > rate) patcher_->defer_urgent();
                 }
                 if (mode_ == HybridVisualMode::exact || mode_ == HybridVisualMode::awaiting_patch_ack) {
                     mode_ = HybridVisualMode::patching;
@@ -795,21 +801,41 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
 void HybridVisualController::hint_pointer(const std::int32_t x, const std::int32_t y, const bool dragging) noexcept {
     pointer_ = std::pair{x, y};
     dragging_ = dragging;
+    if (dragging) dragged_since_plan_ = true;
 }
 
-void HybridVisualController::note_plan_pointer() noexcept { plan_pointer_ = pointer_; }
+void HybridVisualController::note_plan_pointer() noexcept {
+    plan_pointer_ = pointer_;
+    dragged_since_plan_ = dragging_;
+}
 
 bool HybridVisualController::copy_moved_block(const RawFrame& latest, const std::uint64_t frame_id) {
     if (!policy_.objects || !object_detection_ || !patcher_->mirror_known() || patcher_->width() != latest.width ||
         patcher_->height() != latest.height)
         return false;
     std::vector<MoveHint> hints;
-    if (dragging_ && pointer_ && plan_pointer_ && *pointer_ != *plan_pointer_)
+    // A button held at any time since the last plan: the drag's last move
+    // comes with the button going up.
+    if (dragged_since_plan_ && pointer_ && plan_pointer_ && *pointer_ != *plan_pointer_)
         hints.push_back({pointer_->first - plan_pointer_->first, pointer_->second - plan_pointer_->second});
     const auto now_us = now();
-    if (last_move_ && now_us - last_move_at_us_ <= 200'000U) hints.push_back({last_move_->first, last_move_->second});
-    const auto copy = find_move(patcher_->mirror(), latest, hints);
+    if (last_move_ && now_us - last_move_at_us_ <= 200'000U) {
+        hints.push_back({last_move_->first, last_move_->second});
+        // A frame skipped since: the same move twice.
+        hints.push_back({last_move_->first * 2, last_move_->second * 2});
+    }
+    // The move is found against the picture last planned (what the screen
+    // was): the mirror is stale where blocks wait for quiet, and the copy is
+    // applied to the mirror whatever it holds (plan finds what then differs).
+    std::span<const std::byte> before = patcher_->mirror();
+    if (const auto& planned = patcher_->planned_frame();
+        planned && planned->width == latest.width && planned->height == latest.height &&
+        planned->row_stride == latest.width * 4U &&
+        planned->bgra.size() == static_cast<std::size_t>(latest.width) * latest.height * 4U)
+        before = planned->bgra;
+    const auto copy = find_move(before, latest, hints);
     if (!copy) return false;
+    moved_new_pixels_ = pixels_not_moved(before, latest, *copy);
     write(VisualMessageType::surface_copy, 0, patch_epoch_, frame_id, std::max<std::uint64_t>(1U, latest.captured_at_us),
           encode_visual_surface_copy(*copy), false);
     patcher_->apply_copy(*copy);

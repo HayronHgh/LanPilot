@@ -185,6 +185,44 @@ struct Match {
     return best;
 }
 
+
+// Grows `match` a pixel column or row at a time while new = mirror moved by
+// (dx, dy) there: verify works in 8 px cells, a window is not aligned to them.
+[[nodiscard]] Match grow(const View& view, Match match, const MoveHint move) {
+    const auto& frame = view.latest;
+    const auto source_inside = [&](const std::int64_t x, const std::int64_t y, const std::int64_t w,
+                                   const std::int64_t h) {
+        return x - move.dx >= 0 && y - move.dy >= 0 && x - move.dx + w <= frame.width &&
+               y - move.dy + h <= frame.height;
+    };
+    const auto column_same = [&](const std::uint32_t x) {
+        if (!source_inside(x, match.y, 1, match.height)) return false;
+        for (std::uint32_t y = match.y; y < match.y + match.height; ++y)
+            if (std::memcmp(view.new_at(x, y),
+                            view.old_at(static_cast<std::uint32_t>(x - move.dx), static_cast<std::uint32_t>(y - move.dy)),
+                            4U) != 0)
+                return false;
+        return true;
+    };
+    const auto row_same = [&](const std::uint32_t y) {
+        if (!source_inside(match.x, y, match.width, 1)) return false;
+        return std::memcmp(view.new_at(match.x, y),
+                           view.old_at(static_cast<std::uint32_t>(match.x - move.dx),
+                                       static_cast<std::uint32_t>(y - move.dy)),
+                           static_cast<std::size_t>(match.width) * 4U) == 0;
+    };
+    while (match.x > 0 && column_same(match.x - 1U)) {
+        --match.x;
+        ++match.width;
+    }
+    while (match.x + match.width < frame.width && column_same(match.x + match.width)) ++match.width;
+    while (match.y > 0 && row_same(match.y - 1U)) {
+        --match.y;
+        ++match.height;
+    }
+    while (match.y + match.height < frame.height && row_same(match.y + match.height)) ++match.height;
+    return match;
+}
 }  // namespace
 
 std::optional<VisualSurfaceCopy> find_move(const std::span<const std::byte> mirror, const RawFrame& latest,
@@ -196,31 +234,66 @@ std::optional<VisualSurfaceCopy> find_move(const std::span<const std::byte> mirr
     const View view{mirror.data(), static_cast<std::size_t>(latest.width) * 4U, latest};
     const auto box = changed_box(view);
     if (!box) return std::nullopt;
-    std::vector<MoveHint> guesses(hints.begin(), hints.end());
-    if (const auto dy = vote_rows(view, *box)) guesses.push_back({0, *dy});
-    if (const auto dx = vote_columns(view, *box)) guesses.push_back({*dx, 0});
-    Match best;
-    MoveHint chosen;
+    const auto box_area = static_cast<std::uint64_t>(box->width()) * box->height();
+    // Candidates are judged by the changed pixels they leave unexplained (a
+    // wrong shift matches plain areas as well as the right one), then by area.
+    std::optional<VisualSurfaceCopy> best;
+    std::uint64_t best_left{};
     std::vector<MoveHint> tried;
-    for (const auto guess : guesses) {
-        if ((guess.dx == 0 && guess.dy == 0) || std::ranges::find(tried, guess) != tried.end()) continue;
+    const auto attempt = [&](const MoveHint guess) {
+        if ((guess.dx == 0 && guess.dy == 0) || std::ranges::find(tried, guess) != tried.end()) return;
         tried.push_back(guess);
-        const auto match = verify(view, *box, guess);
-        if (match.area() > best.area()) {
-            best = match;
-            chosen = guess;
+        auto match = verify(view, *box, guess);
+        if (match.area() == 0) return;
+        match = grow(view, match, guess);
+        if (match.area() * 4U < box_area) return;
+        const VisualSurfaceCopy copy{
+            .src_x = static_cast<std::uint32_t>(static_cast<std::int64_t>(match.x) - guess.dx),
+            .src_y = static_cast<std::uint32_t>(static_cast<std::int64_t>(match.y) - guess.dy),
+            .dst_x = match.x,
+            .dst_y = match.y,
+            .width = match.width,
+            .height = match.height,
+        };
+        const auto left = pixels_not_moved(mirror, latest, copy);
+        if (!best || left < best_left ||
+            (left == best_left && match.area() > static_cast<std::uint64_t>(best->width) * best->height)) {
+            best = copy;
+            best_left = left;
+        }
+    };
+    for (const auto hint : hints) attempt(hint);
+    // A hint that leaves at most 2% of the box unexplained is taken: the
+    // votes (hashing the whole box) are for moves nothing hinted at.
+    if (!best || best_left * 50U > box_area) {
+        if (const auto dy = vote_rows(view, *box)) attempt({0, *dy});
+        if (const auto dx = vote_columns(view, *box)) attempt({*dx, 0});
+    }
+    return best;
+}
+
+std::uint64_t pixels_not_moved(const std::span<const std::byte> before, const RawFrame& latest,
+                               const VisualSurfaceCopy& copy) {
+    if (latest.row_stride < latest.width * 4U ||
+        latest.bgra.size() < static_cast<std::size_t>(latest.row_stride) * latest.height ||
+        before.size() != static_cast<std::size_t>(latest.width) * latest.height * 4U)
+        throw std::invalid_argument("pixel count on mismatched pictures");
+    const auto stride = static_cast<std::size_t>(latest.width) * 4U;
+    std::uint64_t count{};
+    for (std::uint32_t y = 0; y < latest.height; ++y) {
+        const auto* a = before.data() + y * stride;
+        const auto* b = latest.bgra.data() + static_cast<std::size_t>(y) * latest.row_stride;
+        if (std::memcmp(a, b, stride) == 0) continue;
+        const bool in_rows = y >= copy.dst_y && y < copy.dst_y + copy.height;
+        for (std::uint32_t x = 0; x < latest.width; ++x) {
+            if (in_rows && x >= copy.dst_x && x < copy.dst_x + copy.width) {
+                x = copy.dst_x + copy.width - 1U;
+                continue;
+            }
+            if (std::memcmp(a + x * 4U, b + x * 4U, 4U) != 0) ++count;
         }
     }
-    const auto box_area = static_cast<std::uint64_t>(box->width()) * box->height();
-    if (best.area() == 0 || best.area() * 4U < box_area) return std::nullopt;
-    return VisualSurfaceCopy{
-        .src_x = static_cast<std::uint32_t>(static_cast<std::int64_t>(best.x) - chosen.dx),
-        .src_y = static_cast<std::uint32_t>(static_cast<std::int64_t>(best.y) - chosen.dy),
-        .dst_x = best.x,
-        .dst_y = best.y,
-        .width = best.width,
-        .height = best.height,
-    };
+    return count;
 }
 
 }  // namespace rwn::desktop

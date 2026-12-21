@@ -1209,6 +1209,25 @@ inline void a_drag_uses_the_pointer_hint() {
     RWN_CHECK(model.shows(next));
 }
 
+
+// The button goes up with the drag's last move: that move is still a drag.
+inline void a_drag_released_with_its_last_move_is_copied() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    rig->hint_pointer(250, 110, false);
+    settle(rig, model, drag_frame(100, 100));
+    rig->hint_pointer(250, 110, true);
+    rig->hint_pointer(255, 112, true);
+    rig->hint_pointer(255, 112, false);
+    const auto first = rig.wire.messages.size();
+    const auto next = drag_frame(105, 102);
+    rig.source.update(next);
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(wrote_any(rig.wire, first, VisualMessageType::surface_copy));
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(next));
+}
 inline void no_moves_without_objects() {
     Rig rig(progressive_policy());
     ProgressiveModel model;
@@ -1312,8 +1331,8 @@ inline void slow_links_get_coarse_then_exact() {
     };
     run_slowly(5'000);
     RWN_CHECK(rig->mode() == HybridVisualMode::exact);
-    // A 30-row scroll: 48 KB of new rows, over 1/30 s of the link.
-    const auto next = scroll_frame(30);
+    // A 70-row jump: 112 KB of new rows, over 100 ms of the link.
+    const auto next = scroll_frame(70);
     rig.source.update(next);
     rig.clock += 16'000;
     static_cast<void>(rig.step());
@@ -1322,5 +1341,103 @@ inline void slow_links_get_coarse_then_exact() {
     // Quiet: the coarse blocks are patched exactly.
     run_slowly(5'000);
     RWN_CHECK(rig->mode() == HybridVisualMode::exact && model.shows(next));
+}
+
+inline void a_full_pipeline_waits_instead_of_video() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    settle(rig, model, scroll_frame(0));
+    const auto idrs = rig.video.idrs;
+    // Eight scroll steps within the ACK timeout and no ACK: more commits
+    // than may wait.
+    for (std::uint32_t step = 1; step <= 8; ++step) {
+        rig.source.update(scroll_frame(step * 2U));
+        rig.clock += 10'000;
+        static_cast<void>(rig.step());
+        RWN_CHECK(rig->mode() != HybridVisualMode::video);
+    }
+    RWN_CHECK(rig.video.idrs == idrs);
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(scroll_frame(16)));
+}
+
+inline void a_busy_link_stays_a_scroll() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    rig.source.update(scroll_frame(0));
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    static_cast<void>(model.apply(rig.wire));
+    // A 1 MB/s link: receipts never run ahead of 1 byte a microsecond.
+    const auto start = rig.clock;
+    const auto received_at_start = model.received;
+    const auto pass = [&] {
+        const auto ack = model.apply(rig.wire);
+        rig->receipt(std::min<std::uint64_t>(model.received, received_at_start + (rig.clock - start)));
+        rig.clock += 1'000;
+        static_cast<void>(rig.step(false, ack));
+    };
+    for (int i = 0; i < 5'000 && rig->mode() != HybridVisualMode::exact; ++i) pass();
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact);
+    // 12-row steps every 16 ms: each fits in the link, together they are
+    // more than it carries. What waits is sent exactly, in turn: no video,
+    // no coarse pictures (they would be sent exactly again later).
+    const auto idrs = rig.video.idrs;
+    for (std::uint32_t step = 1; step <= 20; ++step) {
+        rig.source.update(scroll_frame(step * 12U));
+        for (int i = 0; i < 16; ++i) pass();
+    }
+    RWN_CHECK(rig->metrics().surface_copies >= 10U && rig->metrics().coarse_blocks == 0U);
+    RWN_CHECK(rig.video.idrs == idrs);
+    for (int i = 0; i < 10'000 && rig->mode() != HybridVisualMode::exact; ++i) pass();
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact && model.shows(scroll_frame(240)));
+}
+
+// A text window scrolled sideways: text on the left of a white page (white
+// matches any shift), the ACKs late, a frame skipped now and then. What is
+// shown is the exact picture at every commit (the model checks).
+inline RawFrame page_frame_at(const std::uint32_t shift) {
+    static const auto desk = progressive_patcher_tests::noise_frame(640, 480, 3);
+    static const auto page = [] {
+        auto image = progressive_patcher_tests::noise_frame(900, 400, 11);
+        for (std::uint32_t y = 0; y < 400; ++y)
+            for (std::uint32_t x = 0; x < 900; ++x) {
+                const bool text = x < 400 && (y % 30) >= 10 && (y % 30) < 20 && (x % 9) < 6;
+                if (!text)
+                    std::fill_n(image.bgra.begin() + (y * image.row_stride + x * 4U), 4U, std::byte{0xFF});
+            }
+        return image;
+    }();
+    auto frame = desk;
+    for (std::uint32_t row = 0; row < 400; ++row)
+        std::copy_n(page.bgra.begin() + row * page.row_stride + shift * 4U, 520U * 4U,
+                    frame.bgra.begin() + (40U + row) * frame.row_stride + 60U * 4U);
+    return frame;
+}
+
+inline void a_sideways_scroll_with_late_acks_stays_exact() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    settle(rig, model, page_frame_at(0));
+    std::uint32_t shift = 0;
+    std::uint32_t pass = 0;
+    for (std::uint32_t step = 1; step <= 60; ++step) {
+        shift += step % 7 == 0 ? 6U : 3U;
+        rig.source.update(page_frame_at(shift));
+        for (int i = 0; i < 16; ++i, ++pass) {
+            // The Viewer's side lags 25 ms behind.
+            std::optional<FrameCommitAck> ack;
+            if (pass % 25 == 0) {
+                ack = model.apply(rig.wire);
+                rig->receipt(model.received);
+            }
+            rig.clock += 1'000;
+            static_cast<void>(rig.step(false, ack));
+        }
+    }
+    RWN_CHECK(rig->mode() != HybridVisualMode::video);
+    run_to_exact(rig, model, 2'000);
+    RWN_CHECK(model.shows(page_frame_at(shift)) && rig->metrics().surface_copies > 10U);
 }
 }  // namespace hybrid_visual_tests

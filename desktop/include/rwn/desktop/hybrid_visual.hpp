@@ -440,6 +440,9 @@ private:
     // Objects.
     bool object_detection_{true};
     bool dragging_{};
+    bool dragged_since_plan_{};
+    // The pixels the last copy did not explain.
+    std::uint64_t moved_new_pixels_{};
     std::optional<std::pair<std::int32_t, std::int32_t>> pointer_;
     std::optional<std::pair<std::int32_t, std::int32_t>> plan_pointer_;
     std::optional<std::pair<std::int32_t, std::int32_t>> last_move_;

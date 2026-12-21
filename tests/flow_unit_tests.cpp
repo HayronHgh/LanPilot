@@ -8398,12 +8398,16 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("hybrid: forget clears capacity", hybrid_visual_tests::forget_clears_capacity);
     runner.run("objects: a scroll is copied, not sent as video", hybrid_visual_tests::a_scroll_is_copied_not_sent_as_video);
     runner.run("objects: a drag uses the pointer hint", hybrid_visual_tests::a_drag_uses_the_pointer_hint);
+    runner.run("objects: a drag released with its last move is copied", hybrid_visual_tests::a_drag_released_with_its_last_move_is_copied);
     runner.run("objects: no moves without objects", hybrid_visual_tests::no_moves_without_objects);
     runner.run("objects: no moves while detection is off", hybrid_visual_tests::no_moves_while_detection_is_off);
     runner.run("objects: a big residual still goes to video", hybrid_visual_tests::a_big_residual_still_goes_to_video);
     runner.run("objects: commits pipeline", hybrid_visual_tests::commits_pipeline_with_objects);
     runner.run("objects: a digest mismatch still starts over", hybrid_visual_tests::a_digest_mismatch_still_starts_over);
     runner.run("objects: slow links get coarse, then exact", hybrid_visual_tests::slow_links_get_coarse_then_exact);
+    runner.run("objects: a full pipeline waits instead of video", hybrid_visual_tests::a_full_pipeline_waits_instead_of_video);
+    runner.run("objects: a busy link stays a scroll", hybrid_visual_tests::a_busy_link_stays_a_scroll);
+    runner.run("objects: a sideways scroll with late ACKs stays exact", hybrid_visual_tests::a_sideways_scroll_with_late_acks_stays_exact);
     runner.run("viewer: a skipped IDR still opened the epoch", video_epoch_gate_tests::a_skipped_idr_still_opened_the_epoch);
     runner.run("viewer: a P-frame cannot open an epoch", video_epoch_gate_tests::a_p_frame_cannot_open_an_epoch);
     runner.run("viewer: a new generation needs its own IDR", video_epoch_gate_tests::a_new_generation_needs_its_own_idr);
@@ -8462,6 +8466,9 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("patcher: a copy moves the mirror like the Viewer", progressive_patcher_tests::copy_moves_the_mirror_like_the_viewer);
     runner.run("patcher: copy then plan leaves the edge", progressive_patcher_tests::copy_then_plan_leaves_the_edge);
     runner.run("patcher: deferred blocks go coarse then exact", progressive_patcher_tests::deferred_blocks_go_coarse_then_exact);
+    runner.run("patcher: coarse blocks leave the residual", progressive_patcher_tests::coarse_blocks_leave_the_residual);
+    runner.run("patcher: copies defer only where stale pixels land", progressive_patcher_tests::copies_defer_only_where_stale_pixels_land);
+    runner.run("patcher: coarse blocks are not shown", progressive_patcher_tests::coarse_blocks_are_not_shown);
     runner.run("moves: a vertical scroll", move_finder_tests::finds_a_vertical_scroll);
     runner.run("moves: a horizontal scroll", move_finder_tests::finds_a_horizontal_scroll);
     runner.run("moves: a drag from the hint", move_finder_tests::finds_a_drag_from_the_hint);
@@ -8469,6 +8476,9 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("moves: none for a new picture", move_finder_tests::no_move_for_a_new_picture);
     runner.run("moves: none when nothing changed", move_finder_tests::no_move_when_nothing_changed);
     runner.run("moves: a wrong hint is never taken", move_finder_tests::a_wrong_hint_is_never_taken);
+    runner.run("moves: edges are found to the pixel", move_finder_tests::edges_are_found_to_the_pixel);
+    runner.run("moves: pixels not moved are the new rows", move_finder_tests::pixels_not_moved_are_the_new_rows);
+    runner.run("moves: a hint matching only white loses", move_finder_tests::a_hint_matching_only_white_loses);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);
