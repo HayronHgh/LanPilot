@@ -111,7 +111,8 @@ inline void patches_only_what_differs() {
     fill(frame, 70, 70, 10, 10, std::byte{0x11});
     patcher.plan(shared(frame), 2);
     const auto patches = drain(patcher);
-    RWN_CHECK(patches.size() == 1U && patches[0].x == 64U && patches[0].y == 64U);
+    // Video covered the block: it is patched whole.
+    RWN_CHECK(patches.size() == 1U && patches[0].x == 64U && patches[0].y == 64U && patches[0].width == 64U);
     RWN_CHECK(area(patcher.take_restores()) == 320U * 240U - 64U * 64U);
     RWN_CHECK(patcher.complete() && patcher.mirror_digest() == rwn::core::sha256(frame.bgra));
 }
@@ -180,4 +181,101 @@ inline void judge_matches_the_selector() {
     RWN_CHECK(patcher.judge(noise_frame(640, 480), 10'000, 8, 128U * 1024U) == HybridRectDecision::ratio_exceeded);
 }
 
+
+// ---- Phase 2: tight patches, copies, coarse blocks --------------------------
+
+// `frame` moved up `rows` px; the rows it exposes at the bottom are new.
+inline RawFrame scrolled_up(const RawFrame& frame, const std::uint32_t rows, const std::uint32_t seed) {
+    auto next = frame;
+    for (std::uint32_t y = 0; y + rows < frame.height; ++y)
+        std::copy_n(frame.bgra.begin() + (y + rows) * frame.row_stride, frame.width * 4U,
+                    next.bgra.begin() + y * frame.row_stride);
+    const auto fresh = noise_frame(frame.width, rows, seed);
+    std::copy(fresh.bgra.begin(), fresh.bgra.end(), next.bgra.begin() + (frame.height - rows) * frame.row_stride);
+    return next;
+}
+
+inline void patches_are_the_changed_pixels_only() {
+    ProgressivePatcher patcher;
+    auto frame = noise_frame(320, 240);
+    patcher.plan(shared(frame), 1);
+    static_cast<void>(drain(patcher));
+    RWN_CHECK(patcher.mirror_known());
+    fill(frame, 70, 10, 3, 2, std::byte{0x33});
+    patcher.plan(shared(frame), 2);
+    const auto patches = drain(patcher);
+    RWN_CHECK(patches.size() == 1U && patches[0].x == 70U && patches[0].y == 10U && patches[0].width == 3U &&
+              patches[0].height == 2U);
+    RWN_CHECK(patcher.complete() && patcher.mirror_digest() == rwn::core::sha256(frame.bgra));
+}
+
+inline void copy_moves_the_mirror_like_the_viewer() {
+    ProgressivePatcher patcher;
+    const auto frame = noise_frame(320, 240);
+    patcher.plan(shared(frame), 1);
+    static_cast<void>(drain(patcher));
+    patcher.video_shown();
+    // Up 6 px: source and destination overlap almost entirely.
+    patcher.apply_copy({.src_x = 0, .src_y = 6, .dst_x = 0, .dst_y = 0, .width = 320, .height = 234});
+    auto expected = frame;
+    for (std::uint32_t y = 0; y < 234; ++y)
+        std::copy_n(frame.bgra.begin() + (y + 6U) * frame.row_stride, 320U * 4U,
+                    expected.bgra.begin() + y * frame.row_stride);
+    RWN_CHECK(patcher.mirror() == expected.bgra);
+    // The same, down and to the right.
+    patcher.apply_copy({.src_x = 0, .src_y = 0, .dst_x = 5, .dst_y = 2, .width = 300, .height = 200});
+    auto moved = expected;
+    for (std::uint32_t y = 200; y-- > 0;)
+        std::copy_n(expected.bgra.begin() + y * 1280U, 300U * 4U, moved.bgra.begin() + (y + 2U) * 1280U + 20U);
+    RWN_CHECK(patcher.mirror() == moved.bgra);
+    // Blocks wholly inside the first copy's destination are shown; the rest
+    // are restored.
+    patcher.plan(shared(moved), 2);
+    RWN_CHECK(!patcher.take_patch());
+    RWN_CHECK(area(patcher.take_restores()) == 320U * 240U - 5U * 3U * 64U * 64U);
+    RWN_CHECK(patcher.complete());
+}
+
+inline void copy_then_plan_leaves_the_edge() {
+    ProgressivePatcher patcher;
+    const auto frame = noise_frame(320, 240);
+    patcher.plan(shared(frame), 1);
+    static_cast<void>(drain(patcher));
+    const auto next = scrolled_up(frame, 6, 41);
+    patcher.apply_copy({.src_x = 0, .src_y = 6, .dst_x = 0, .dst_y = 0, .width = 320, .height = 234});
+    patcher.plan(shared(next), 2);
+    const auto residual = patcher.residual();
+    RWN_CHECK(residual.pixels == 320U * 6U && residual.bytes > 0U);
+    const auto patches = drain(patcher);
+    RWN_CHECK(patches.size() == 5U);
+    for (const auto& patch : patches) RWN_CHECK(patch.y == 234U && patch.height == 6U && patch.width == 64U);
+    RWN_CHECK(patcher.complete() && patcher.mirror() == next.bgra);
+}
+
+inline void deferred_blocks_go_coarse_then_exact() {
+    ProgressivePatcher patcher;
+    const auto frame = noise_frame(320, 240);
+    patcher.plan(shared(frame), 1);
+    static_cast<void>(drain(patcher));
+    const auto next = scrolled_up(frame, 6, 43);
+    patcher.apply_copy({.src_x = 0, .src_y = 6, .dst_x = 0, .dst_y = 0, .width = 320, .height = 234});
+    patcher.plan(shared(next), 2);
+    patcher.defer_urgent();
+    RWN_CHECK(patcher.has_deferred());
+    RWN_CHECK(!patcher.take_patch() && !patcher.complete());
+    std::size_t coarse{};
+    while (const auto rect = patcher.take_coarse()) {
+        RWN_CHECK(rect->y == 234U && rect->height == 6U && rect->scale == 4U);
+        RWN_CHECK(decode_visual_lz4_coarse_pixels(*rect).size() == 16U * 2U * 4U);
+        ++coarse;
+    }
+    RWN_CHECK(coarse == 5U);
+    RWN_CHECK(!patcher.complete());
+    patcher.release_deferred();
+    RWN_CHECK(!patcher.has_deferred());
+    RWN_CHECK(drain(patcher).size() == 5U);
+    RWN_CHECK(patcher.take_restores().size() > 0U || patcher.complete());
+    static_cast<void>(patcher.take_restores());
+    RWN_CHECK(patcher.complete() && patcher.mirror() == next.bgra);
+}
 }  // namespace progressive_patcher_tests

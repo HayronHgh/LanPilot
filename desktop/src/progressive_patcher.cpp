@@ -32,6 +32,28 @@ namespace {
     return pixels;
 }
 
+// The smallest rectangle of `rect` holding every pixel where the mirror and
+// `frame` differ (some do).
+[[nodiscard]] DirtyTileRect changed_pixels(const std::byte* mirror, const std::size_t mirror_stride,
+                                           const RawFrame& frame, const DirtyTileRect& rect) {
+    std::uint32_t top = rect.height, bottom = 0, left = rect.width, right = 0;
+    for (std::uint32_t y = 0; y < rect.height; ++y) {
+        const auto* a = mirror + (rect.y + y) * mirror_stride + rect.x * 4U;
+        const auto* b = frame.bgra.data() + static_cast<std::size_t>(rect.y + y) * frame.row_stride + rect.x * 4U;
+        if (std::memcmp(a, b, static_cast<std::size_t>(rect.width) * 4U) == 0) continue;
+        top = std::min(top, y);
+        bottom = y + 1U;
+        std::uint32_t first = 0;
+        while (first < rect.width && std::memcmp(a + first * 4U, b + first * 4U, 4U) == 0) ++first;
+        std::uint32_t last = rect.width;
+        while (last > first && std::memcmp(a + (last - 1U) * 4U, b + (last - 1U) * 4U, 4U) == 0) --last;
+        left = std::min(left, first);
+        right = std::max(right, last);
+    }
+    if (bottom == 0) return rect;
+    return {rect.x + left, rect.y + top, right - left, bottom - top};
+}
+
 void validate(const RawFrame& frame) {
     if (frame.width == 0 || frame.height == 0 || frame.row_stride < frame.width * 4U ||
         frame.bgra.size() < static_cast<std::size_t>(frame.row_stride) * frame.height)
@@ -70,10 +92,13 @@ void ProgressivePatcher::plan(std::shared_ptr<const RawFrame> latest, const std:
         block.urgent = previous && changed;
         if (!block.differs) {
             block.lz4.clear();
+            block.deferred = block.coarse_sent = false;
             continue;
         }
-        // The previous plan's LZ4 still holds when the block did not change.
-        if (changed || !was_pending || block.lz4.empty()) block.lz4 = lz4_compress_block(packed_block(frame, block.rect));
+        // The previous plan's patch still holds when the block did not change
+        // (and no copy changed the mirror under it).
+        if (changed || !was_pending || block.lz4.empty()) refresh(block, frame);
+        if (changed) block.coarse_sent = false;
         order_.push_back(index);
     }
     std::ranges::sort(order_, [&](const std::size_t a, const std::size_t b) {
@@ -124,19 +149,21 @@ std::vector<DirtyTileRect> ProgressivePatcher::take_restores() {
 std::optional<VisualLz4Rect> ProgressivePatcher::take_patch() {
     while (next_ < order_.size()) {
         auto& block = blocks_[order_[next_++]];
-        if (!block.differs) continue;
+        if (!block.differs || block.deferred) continue;
         const auto& frame = *planned_;
+        if (block.lz4.empty() || (!block.shown && !(block.patch == block.rect))) refresh(block, frame);
         const auto mirror_stride = static_cast<std::size_t>(width_) * 4U;
-        for (std::uint32_t y = 0; y < block.rect.height; ++y)
-            std::memcpy(mirror_.data() + (block.rect.y + y) * mirror_stride + block.rect.x * 4U,
-                        frame.bgra.data() + static_cast<std::size_t>(block.rect.y + y) * frame.row_stride +
-                            block.rect.x * 4U,
-                        static_cast<std::size_t>(block.rect.width) * 4U);
+        // Only the patch: the Viewer writes nothing else.
+        const auto& patch = block.patch;
+        for (std::uint32_t y = 0; y < patch.height; ++y)
+            std::memcpy(mirror_.data() + (patch.y + y) * mirror_stride + patch.x * 4U,
+                        frame.bgra.data() + static_cast<std::size_t>(patch.y + y) * frame.row_stride + patch.x * 4U,
+                        static_cast<std::size_t>(patch.width) * 4U);
         block.known = block.shown = true;
         block.differs = block.urgent = false;
-        return VisualLz4Rect{.surface_width = width_, .surface_height = height_, .x = block.rect.x,
-                             .y = block.rect.y, .width = block.rect.width, .height = block.rect.height,
-                             .lz4 = std::exchange(block.lz4, {})};
+        block.coarse_sent = false;
+        return VisualLz4Rect{.surface_width = width_, .surface_height = height_, .x = patch.x, .y = patch.y,
+                             .width = patch.width, .height = patch.height, .lz4 = std::exchange(block.lz4, {})};
     }
     return std::nullopt;
 }
@@ -152,6 +179,95 @@ bool ProgressivePatcher::complete() const noexcept {
 
 core::Sha256Digest ProgressivePatcher::mirror_digest() const { return core::sha256(mirror_); }
 
+
+void ProgressivePatcher::refresh(Block& block, const RawFrame& frame) const {
+    const auto mirror_stride = static_cast<std::size_t>(width_) * 4U;
+    // A block not shown exactly (video over it) is patched whole: the Viewer
+    // shows only what it writes.
+    block.patch = block.known && block.shown ? changed_pixels(mirror_.data(), mirror_stride, frame, block.rect)
+                                             : block.rect;
+    block.lz4 = lz4_compress_block(packed_block(frame, block.patch));
+}
+
+bool ProgressivePatcher::mirror_known() const noexcept {
+    return has_mirror_ && std::ranges::all_of(blocks_, [](const Block& block) { return block.known; });
+}
+
+void ProgressivePatcher::apply_copy(const VisualSurfaceCopy& copy) {
+    if (!has_mirror_) throw std::logic_error("a copy without a mirror");
+    validate_visual_surface_copy(copy, width_, height_);
+    const auto stride = static_cast<std::size_t>(width_) * 4U;
+    const auto row = static_cast<std::size_t>(copy.width) * 4U;
+    // Rows in the order that never reads a row already written; memmove for
+    // the overlap within a row.
+    const auto move_row = [&](const std::uint32_t y) {
+        std::memmove(mirror_.data() + (copy.dst_y + y) * stride + copy.dst_x * 4U,
+                     mirror_.data() + (copy.src_y + y) * stride + copy.src_x * 4U, row);
+    };
+    if (copy.dst_y > copy.src_y) {
+        for (std::uint32_t y = copy.height; y-- > 0;) move_row(y);
+    } else {
+        for (std::uint32_t y = 0; y < copy.height; ++y) move_row(y);
+    }
+    const auto overlaps = [](const DirtyTileRect& a, const std::uint32_t x, const std::uint32_t y,
+                             const std::uint32_t w, const std::uint32_t h) {
+        return a.x < x + w && x < a.x + a.width && a.y < y + h && y < a.y + a.height;
+    };
+    bool source_known = true;
+    for (const auto& block : blocks_)
+        if (!block.known && overlaps(block.rect, copy.src_x, copy.src_y, copy.width, copy.height)) source_known = false;
+    for (auto& block : blocks_) {
+        if (!overlaps(block.rect, copy.dst_x, copy.dst_y, copy.width, copy.height)) continue;
+        // Its mirror changed: the patch is worked out again when needed.
+        block.lz4.clear();
+        if (!source_known) block.known = false;
+        if (block.rect.x >= copy.dst_x && block.rect.y >= copy.dst_y &&
+            block.rect.x + block.rect.width <= copy.dst_x + copy.width &&
+            block.rect.y + block.rect.height <= copy.dst_y + copy.height)
+            block.shown = true;
+    }
+}
+
+ProgressivePatcher::Residual ProgressivePatcher::residual() const {
+    Residual result;
+    for (const auto& block : blocks_) {
+        if (!block.differs || !block.urgent) continue;
+        result.pixels += static_cast<std::uint64_t>(block.patch.width) * block.patch.height;
+        result.bytes += block.lz4.size();
+    }
+    return result;
+}
+
+void ProgressivePatcher::defer_urgent() {
+    for (auto& block : blocks_)
+        if (block.differs && block.urgent) block.deferred = true;
+}
+
+std::optional<VisualLz4CoarseRect> ProgressivePatcher::take_coarse() {
+    for (const auto index : order_) {
+        auto& block = blocks_[index];
+        if (!block.differs || !block.deferred || block.coarse_sent) continue;
+        const auto& frame = *planned_;
+        if (block.lz4.empty()) refresh(block, frame);
+        // Drawn over the patch only; the block differs until its patch.
+        block.coarse_sent = true;
+        const auto& patch = block.patch;
+        return VisualLz4CoarseRect{
+            .surface_width = width_, .surface_height = height_, .x = patch.x, .y = patch.y, .width = patch.width,
+            .height = patch.height, .scale = visual_coarse_scale,
+            .lz4 = lz4_compress_block(downscale_coarse_block(frame, patch, visual_coarse_scale))};
+    }
+    return std::nullopt;
+}
+
+void ProgressivePatcher::release_deferred() noexcept {
+    for (auto& block : blocks_) block.deferred = false;
+    next_ = 0;
+}
+
+bool ProgressivePatcher::has_deferred() const noexcept {
+    return std::ranges::any_of(blocks_, [](const Block& block) { return block.differs && block.deferred; });
+}
 void ProgressivePatcher::invalidate() noexcept {
     has_mirror_ = false;
     blocks_.clear();

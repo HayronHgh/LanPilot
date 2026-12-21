@@ -8449,6 +8449,10 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("patcher: urgent first, then smallest", progressive_patcher_tests::urgent_blocks_come_first_then_smallest);
     runner.run("patcher: a size change invalidates the mirror", progressive_patcher_tests::size_change_invalidates_the_mirror);
     runner.run("patcher: judge matches the selector", progressive_patcher_tests::judge_matches_the_selector);
+    runner.run("patcher: patches are the changed pixels only", progressive_patcher_tests::patches_are_the_changed_pixels_only);
+    runner.run("patcher: a copy moves the mirror like the Viewer", progressive_patcher_tests::copy_moves_the_mirror_like_the_viewer);
+    runner.run("patcher: copy then plan leaves the edge", progressive_patcher_tests::copy_then_plan_leaves_the_edge);
+    runner.run("patcher: deferred blocks go coarse then exact", progressive_patcher_tests::deferred_blocks_go_coarse_then_exact);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);

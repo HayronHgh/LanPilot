@@ -52,6 +52,29 @@ public:
     [[nodiscard]] std::uint32_t width() const noexcept { return width_; }
     [[nodiscard]] std::uint32_t height() const noexcept { return height_; }
 
+    // ---- Objects (phase 2) ----
+    // Every block of the mirror holds what the Viewer holds.
+    [[nodiscard]] bool mirror_known() const noexcept;
+    // The mirror, width * 4 bytes a row.
+    [[nodiscard]] const std::vector<std::byte>& mirror() const noexcept { return mirror_; }
+    // The Viewer applies `copy` (plane 0 to 0): the mirror does the same, as
+    // if the source were read whole before writing. Blocks wholly inside the
+    // destination are shown; the rest keep their state. Plan again after it.
+    void apply_copy(const VisualSurfaceCopy& copy);
+    // What this plan must still send for the blocks that changed since the
+    // last plan: their patch rectangles' pixels and LZ4 bytes.
+    struct Residual {
+        std::uint64_t pixels{};
+        std::size_t bytes{};
+    };
+    [[nodiscard]] Residual residual() const;
+    // Those blocks wait for release_deferred(); take_coarse() gives their
+    // 1/4 picture once (again after they change).
+    void defer_urgent();
+    [[nodiscard]] std::optional<VisualLz4CoarseRect> take_coarse();
+    void release_deferred() noexcept;
+    [[nodiscard]] bool has_deferred() const noexcept;
+
 private:
     struct Block {
         DirtyTileRect rect;
@@ -62,9 +85,18 @@ private:
         // The mirror differs from the plan here.
         bool differs{};
         bool urgent{};
-        // The LZ4 of the planned frame's block (valid while `differs`).
+        // The pixels of the block that differ from the mirror (the whole block
+        // when the mirror is unknown there), and their LZ4 (valid while
+        // `differs`; empty when a copy changed the mirror under it).
+        DirtyTileRect patch;
         std::vector<std::byte> lz4;
+        // Waits for release_deferred(); its 1/4 picture was sent.
+        bool deferred{};
+        bool coarse_sent{};
     };
+
+    // The block's patch rectangle and its LZ4 against the mirror now.
+    void refresh(Block& block, const RawFrame& frame) const;
 
     std::uint32_t width_{};
     std::uint32_t height_{};
