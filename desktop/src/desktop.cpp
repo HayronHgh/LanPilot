@@ -32,6 +32,8 @@ bool visual_message_allowed(
         case VisualMessageType::lz4_rect:
         case VisualMessageType::copy_rect:
         case VisualMessageType::exact_restore:
+        case VisualMessageType::surface_copy:
+        case VisualMessageType::lz4_coarse_rect:
             return false;
     }
     return false;
@@ -40,6 +42,9 @@ bool visual_message_allowed(
 bool visual_message_allowed(
     const VisualRuntimeMode mode, const VisualMessageType type,
     const std::uint32_t negotiated_capabilities) noexcept {
+    if (type == VisualMessageType::surface_copy || type == VisualMessageType::lz4_coarse_rect)
+        return mode != VisualRuntimeMode::h264 && (negotiated_capabilities & visual_capability_progressive) != 0 &&
+               (negotiated_capabilities & visual_capability_objects) != 0;
     if (type == VisualMessageType::lz4_rect || type == VisualMessageType::exact_restore)
         return mode != VisualRuntimeMode::h264 &&
                (negotiated_capabilities & visual_capability_progressive) != 0;
@@ -203,7 +208,7 @@ void validate_encoded_preview_header(
 void validate_visual_header(const VisualMessageHeader& header) {
     const auto type = static_cast<std::uint8_t>(header.type);
     if (type < static_cast<std::uint8_t>(VisualMessageType::h264_access_unit) ||
-        type > static_cast<std::uint8_t>(VisualMessageType::exact_restore) ||
+        type > static_cast<std::uint8_t>(VisualMessageType::lz4_coarse_rect) || type == 14U ||
         header.session_generation == 0 || header.representation_epoch == 0 ||
         header.visual_sequence == 0 ||
         header.captured_at_us == 0) {
@@ -650,9 +655,13 @@ std::uint32_t negotiate_visual_capabilities(
     if (!offer) return 0;
     const auto both = offer->capabilities & viewer_capabilities &
         visual_capabilities_known;
-    // Progressive patches need no video; exact_restore does.
-    return (both & (visual_capability_h264 | visual_capability_h265)) != 0 ? both
-                                                                         : both & visual_capability_progressive;
+    // Progressive patches need no video; exact_restore does. Objects need
+    // progressive patches.
+    auto result = (both & (visual_capability_h264 | visual_capability_h265)) != 0
+                      ? both
+                      : both & (visual_capability_progressive | visual_capability_objects);
+    if ((result & visual_capability_progressive) == 0) result &= ~visual_capability_objects;
+    return result;
 }
 
 std::optional<VideoCodec> negotiated_video_codec(const std::uint32_t negotiated) noexcept {
@@ -666,12 +675,14 @@ VisualMessageType visual_video_message_type(const VideoCodec codec) noexcept {
                                      : VisualMessageType::h264_access_unit;
 }
 
-std::uint32_t visual_answer_for(const bool h265_decoder, const bool h264_decoder, const bool progressive) noexcept {
+std::uint32_t visual_answer_for(const bool h265_decoder, const bool h264_decoder, const bool progressive,
+                                const bool objects) noexcept {
     std::uint32_t answer{};
     if (h265_decoder) answer |= visual_capability_h265;
     if (h264_decoder) answer |= visual_capability_h264;
     if (answer != 0) answer |= visual_capability_exact_restore;
     if (progressive) answer |= visual_capability_progressive;
+    if (progressive && objects) answer |= visual_capability_objects;
     return answer;
 }
 
@@ -701,6 +712,12 @@ void validate_visual_message_payload(
             return;
         case VisualMessageType::exact_restore:
             static_cast<void>(decode_visual_exact_restore(payload));
+            return;
+        case VisualMessageType::surface_copy:
+            static_cast<void>(decode_visual_surface_copy(payload));
+            return;
+        case VisualMessageType::lz4_coarse_rect:
+            static_cast<void>(decode_visual_lz4_coarse_rect(payload));
             return;
         case VisualMessageType::copy_rect:
             if (payload.size() != 24U) {
@@ -837,6 +854,169 @@ std::vector<std::byte> decode_visual_lz4_pixels(const VisualLz4Rect& rect) {
     return lz4_decompress_block(rect.lz4, static_cast<std::size_t>(rect.width) * rect.height * 4U);
 }
 
+
+std::vector<std::byte> encode_visual_surface_copy(const VisualSurfaceCopy& copy) {
+    if (copy.src_surface != 0 || copy.dst_surface != 0)
+        throw std::invalid_argument("surface_copy plane not supported");
+    // Any real surface (the exact budget allows 8K); the surface itself is
+    // checked where the copy is applied (validate_visual_surface_copy).
+    constexpr std::uint32_t limit = 16384U;
+    if (copy.width == 0 || copy.height == 0 || copy.width > limit || copy.height > limit || copy.src_x >= limit ||
+        copy.dst_x >= limit || copy.src_y >= limit || copy.dst_y >= limit)
+        throw std::invalid_argument("invalid surface_copy rectangle");
+    Writer writer;
+    writer.u8(copy.src_surface);
+    writer.u8(copy.dst_surface);
+    writer.u16(0);
+    writer.u32(copy.src_x);
+    writer.u32(copy.src_y);
+    writer.u32(copy.dst_x);
+    writer.u32(copy.dst_y);
+    writer.u32(copy.width);
+    writer.u32(copy.height);
+    return writer.finish();
+}
+
+VisualSurfaceCopy decode_visual_surface_copy(const std::span<const std::byte> payload) {
+    if (payload.size() != 28U) throw std::invalid_argument("invalid surface_copy size");
+    Reader reader(payload);
+    VisualSurfaceCopy copy;
+    copy.src_surface = reader.u8();
+    copy.dst_surface = reader.u8();
+    if (reader.u8() != 0 || reader.u8() != 0) throw std::invalid_argument("surface_copy reserved bytes set");
+    copy.src_x = reader.u32();
+    copy.src_y = reader.u32();
+    copy.dst_x = reader.u32();
+    copy.dst_y = reader.u32();
+    copy.width = reader.u32();
+    copy.height = reader.u32();
+    static_cast<void>(encode_visual_surface_copy(copy));
+    return copy;
+}
+
+void validate_visual_surface_copy(const VisualSurfaceCopy& copy, const std::uint32_t surface_width,
+                                  const std::uint32_t surface_height) {
+    static_cast<void>(encode_visual_surface_copy(copy));
+    const auto inside = [&](const std::uint32_t x, const std::uint32_t y) {
+        return x < surface_width && y < surface_height && copy.width <= surface_width - x &&
+               copy.height <= surface_height - y;
+    };
+    if (!inside(copy.src_x, copy.src_y) || !inside(copy.dst_x, copy.dst_y))
+        throw std::invalid_argument("surface_copy outside the surface");
+}
+
+namespace {
+
+[[nodiscard]] std::uint32_t coarse_side(const std::uint32_t side, const std::uint8_t scale) noexcept {
+    return (side + scale - 1U) / scale;
+}
+
+}  // namespace
+
+std::vector<std::byte> encode_visual_lz4_coarse_rect(const VisualLz4CoarseRect& rect) {
+    validate_surface_rect(rect.surface_width, rect.surface_height, {rect.x, rect.y, rect.width, rect.height},
+                          visual_lz4_rect_maximum_side, "invalid coarse rectangle");
+    if (rect.scale != visual_coarse_scale) throw std::invalid_argument("invalid coarse scale");
+    if (rect.lz4.empty() || rect.lz4.size() > visual_lz4_rect_maximum_data)
+        throw std::invalid_argument("invalid coarse rectangle data");
+    Writer writer;
+    writer.u32(rect.surface_width);
+    writer.u32(rect.surface_height);
+    writer.u32(rect.x);
+    writer.u32(rect.y);
+    writer.u32(rect.width);
+    writer.u32(rect.height);
+    writer.u8(rect.scale);
+    writer.u32(checked_u32(rect.lz4.size()));
+    writer.bytes(rect.lz4);
+    return writer.finish();
+}
+
+VisualLz4CoarseRect decode_visual_lz4_coarse_rect(const std::span<const std::byte> payload) {
+    if (payload.size() < 30U || payload.size() > 29U + visual_lz4_rect_maximum_data)
+        throw std::invalid_argument("invalid coarse rectangle size");
+    Reader reader(payload);
+    VisualLz4CoarseRect rect{
+        .surface_width = reader.u32(),
+        .surface_height = reader.u32(),
+        .x = reader.u32(),
+        .y = reader.u32(),
+        .width = reader.u32(),
+        .height = reader.u32(),
+        .scale = reader.u8(),
+        .lz4 = {},
+    };
+    const auto data = reader.bytes(reader.u32());
+    if (!reader.empty()) throw std::invalid_argument("trailing coarse rectangle bytes");
+    rect.lz4.assign(data.begin(), data.end());
+    static_cast<void>(encode_visual_lz4_coarse_rect(rect));
+    return rect;
+}
+
+std::vector<std::byte> decode_visual_lz4_coarse_pixels(const VisualLz4CoarseRect& rect) {
+    static_cast<void>(encode_visual_lz4_coarse_rect(rect));
+    return lz4_decompress_block(rect.lz4, static_cast<std::size_t>(coarse_side(rect.width, rect.scale)) *
+                                              coarse_side(rect.height, rect.scale) * 4U);
+}
+
+std::vector<std::byte> upscale_coarse_pixels(const VisualLz4CoarseRect& rect, const std::span<const std::byte> small) {
+    const auto sw = coarse_side(rect.width, rect.scale);
+    const auto sh = coarse_side(rect.height, rect.scale);
+    if (small.size() != static_cast<std::size_t>(sw) * sh * 4U)
+        throw std::invalid_argument("coarse pixels of another size");
+    std::vector<std::byte> out(static_cast<std::size_t>(rect.width) * rect.height * 4U);
+    const double scale = rect.scale;
+    for (std::uint32_t y = 0; y < rect.height; ++y) {
+        // Sample at the pixel centre, between the small pixels' centres.
+        const double fy = std::clamp((y + 0.5) / scale - 0.5, 0.0, static_cast<double>(sh - 1U));
+        const auto y0 = static_cast<std::uint32_t>(fy);
+        const auto y1 = std::min(y0 + 1U, sh - 1U);
+        const double wy = fy - y0;
+        for (std::uint32_t x = 0; x < rect.width; ++x) {
+            const double fx = std::clamp((x + 0.5) / scale - 0.5, 0.0, static_cast<double>(sw - 1U));
+            const auto x0 = static_cast<std::uint32_t>(fx);
+            const auto x1 = std::min(x0 + 1U, sw - 1U);
+            const double wx = fx - x0;
+            for (std::uint32_t c = 0; c < 4; ++c) {
+                const auto at = [&](const std::uint32_t px, const std::uint32_t py) {
+                    return static_cast<double>(small[(static_cast<std::size_t>(py) * sw + px) * 4U + c]);
+                };
+                const double v = (at(x0, y0) * (1 - wx) + at(x1, y0) * wx) * (1 - wy) +
+                                 (at(x0, y1) * (1 - wx) + at(x1, y1) * wx) * wy;
+                out[(static_cast<std::size_t>(y) * rect.width + x) * 4U + c] =
+                    static_cast<std::byte>(static_cast<std::uint8_t>(std::lround(v)));
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<std::byte> downscale_coarse_block(const RawFrame& frame, const DirtyTileRect& rect,
+                                              const std::uint8_t scale) {
+    if (scale == 0 || rect.width == 0 || rect.height == 0 || rect.x + rect.width > frame.width ||
+        rect.y + rect.height > frame.height ||
+        frame.bgra.size() < static_cast<std::size_t>(frame.row_stride) * frame.height)
+        throw std::invalid_argument("invalid coarse block");
+    const auto sw = coarse_side(rect.width, scale);
+    const auto sh = coarse_side(rect.height, scale);
+    std::vector<std::byte> small(static_cast<std::size_t>(sw) * sh * 4U);
+    for (std::uint32_t sy = 0; sy < sh; ++sy)
+        for (std::uint32_t sx = 0; sx < sw; ++sx) {
+            std::array<std::uint32_t, 4> sum{};
+            std::uint32_t count{};
+            for (std::uint32_t y = sy * scale; y < std::min<std::uint32_t>((sy + 1U) * scale, rect.height); ++y)
+                for (std::uint32_t x = sx * scale; x < std::min<std::uint32_t>((sx + 1U) * scale, rect.width); ++x) {
+                    const auto* p = frame.bgra.data() + static_cast<std::size_t>(rect.y + y) * frame.row_stride +
+                                    static_cast<std::size_t>(rect.x + x) * 4U;
+                    for (std::size_t c = 0; c < 4; ++c) sum[c] += std::to_integer<std::uint32_t>(p[c]);
+                    ++count;
+                }
+            for (std::size_t c = 0; c < 4; ++c)
+                small[(static_cast<std::size_t>(sy) * sw + sx) * 4U + c] =
+                    static_cast<std::byte>((sum[c] + count / 2U) / count);
+        }
+    return small;
+}
 std::vector<std::byte> encode_visual_exact_restore(const VisualExactRestore& restore) {
     if (restore.rects.empty() || restore.rects.size() > visual_exact_restore_maximum_rects) {
         throw std::invalid_argument("invalid exact restore rectangle count");

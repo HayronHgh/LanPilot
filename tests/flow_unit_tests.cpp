@@ -8418,6 +8418,12 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("progressive: lz4_rect payload limits", visual_negotiation_tests::lz4_rect_payload_limits);
     runner.run("progressive: exact_restore round-trips", visual_negotiation_tests::exact_restore_round_trips_and_limits);
     runner.run("progressive: visual_receipt is eight bytes", visual_negotiation_tests::visual_receipt_is_eight_bytes);
+    runner.run("objects: surface_copy round-trips", visual_negotiation_tests::surface_copy_round_trips);
+    runner.run("objects: surface_copy rejects the cache plane", visual_negotiation_tests::surface_copy_rejects_cache_surface);
+    runner.run("objects: surface_copy is 28 bytes", visual_negotiation_tests::surface_copy_rejects_wrong_size);
+    runner.run("objects: coarse rect round-trips and upscales", visual_negotiation_tests::coarse_rect_round_trips_and_upscales);
+    runner.run("objects: objects need progressive", visual_negotiation_tests::objects_need_progressive);
+    runner.run("objects: objects messages need objects", visual_negotiation_tests::objects_messages_need_objects);
     runner.run("flow: starts with 64 KiB", visual_flow_tests::starts_with_64_kib);
     runner.run("flow: in flight is written minus received", visual_flow_tests::in_flight_is_written_minus_received);
     runner.run("flow: budget follows rate and RTT", visual_flow_tests::budget_follows_rate_and_rtt);

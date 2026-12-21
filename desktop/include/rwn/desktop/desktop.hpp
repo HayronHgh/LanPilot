@@ -112,6 +112,11 @@ enum class VisualMessageType : std::uint8_t {
     // Rectangles copied from the Viewer's retained exact framebuffer onto
     // the picture it shows (VisualExactRestore). Progressive patches only.
     exact_restore = 12,
+    // Objects (visual_capability_objects): a block of pixels moved within the
+    // exact picture (VisualSurfaceCopy), and a 1/4 picture drawn only on what
+    // is shown (VisualLz4CoarseRect). 14 is reserved for XOR patches.
+    surface_copy = 13,
+    lz4_coarse_rect = 15,
 };
 
 enum class VisualRuntimeMode : std::uint8_t {
@@ -124,6 +129,7 @@ enum class VisualRuntimeMode : std::uint8_t {
     VisualRuntimeMode mode, VisualMessageType type) noexcept;
 // The same, for a session that negotiated `negotiated_capabilities`: lz4_rect
 // and exact_restore are allowed only with visual_capability_progressive.
+// surface_copy and lz4_coarse_rect only with visual_capability_objects too.
 [[nodiscard]] bool visual_message_allowed(
     VisualRuntimeMode mode, VisualMessageType type,
     std::uint32_t negotiated_capabilities) noexcept;
@@ -474,9 +480,12 @@ inline constexpr std::uint32_t visual_capability_h265 = 1U << 2U;
 // framebuffer, frame_commit verified against the retained exact one, and
 // visual_receipt flow control.
 inline constexpr std::uint32_t visual_capability_progressive = 1U << 3U;
+// Objects (phase 2): surface_copy and lz4_coarse_rect. Only with
+// visual_capability_progressive.
+inline constexpr std::uint32_t visual_capability_objects = 1U << 4U;
 inline constexpr std::uint32_t visual_capabilities_known =
     visual_capability_h264 | visual_capability_exact_restore | visual_capability_h265 |
-    visual_capability_progressive;
+    visual_capability_progressive | visual_capability_objects;
 
 // VisualMessageType::lz4_rect: one block of at most 64x64 BGRA8 pixels as an
 // LZ4 block (packed rows, width * 4 bytes each).
@@ -512,6 +521,55 @@ struct VisualExactRestore {
 };
 [[nodiscard]] std::vector<std::byte> encode_visual_exact_restore(const VisualExactRestore& restore);
 [[nodiscard]] VisualExactRestore decode_visual_exact_restore(std::span<const std::byte> payload);
+
+// VisualMessageType::surface_copy (28 bytes): pixels moved within a plane or
+// between planes. Plane 0 is the exact picture; a copy into it is also drawn
+// on what is shown. Plane 1 (the cache) comes later: only 0 to 0 here.
+struct VisualSurfaceCopy {
+    std::uint8_t src_surface{};
+    std::uint8_t dst_surface{};
+    std::uint32_t src_x{};
+    std::uint32_t src_y{};
+    std::uint32_t dst_x{};
+    std::uint32_t dst_y{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+
+    [[nodiscard]] bool operator==(const VisualSurfaceCopy&) const = default;
+};
+[[nodiscard]] std::vector<std::byte> encode_visual_surface_copy(const VisualSurfaceCopy& copy);
+[[nodiscard]] VisualSurfaceCopy decode_visual_surface_copy(std::span<const std::byte> payload);
+// Both rectangles inside a surface of that size; std::invalid_argument if not.
+void validate_visual_surface_copy(const VisualSurfaceCopy& copy, std::uint32_t surface_width,
+                                  std::uint32_t surface_height);
+
+// VisualMessageType::lz4_coarse_rect: a block (at most 64 x 64 on the
+// surface) sent at 1/scale per side (scale 4), LZ4 of the small pixels
+// (ceil(width / scale) x ceil(height / scale) BGRA8).
+inline constexpr std::uint8_t visual_coarse_scale = 4U;
+struct VisualLz4CoarseRect {
+    std::uint32_t surface_width{};
+    std::uint32_t surface_height{};
+    std::uint32_t x{};
+    std::uint32_t y{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::uint8_t scale{visual_coarse_scale};
+    std::vector<std::byte> lz4;
+
+    [[nodiscard]] bool operator==(const VisualLz4CoarseRect&) const = default;
+};
+[[nodiscard]] std::vector<std::byte> encode_visual_lz4_coarse_rect(const VisualLz4CoarseRect& rect);
+[[nodiscard]] VisualLz4CoarseRect decode_visual_lz4_coarse_rect(std::span<const std::byte> payload);
+// The small pixels; std::invalid_argument unless the LZ4 holds exactly them.
+[[nodiscard]] std::vector<std::byte> decode_visual_lz4_coarse_pixels(const VisualLz4CoarseRect& rect);
+// The small pixels drawn at full size (bilinear): width x height BGRA8.
+[[nodiscard]] std::vector<std::byte> upscale_coarse_pixels(const VisualLz4CoarseRect& rect,
+                                                         std::span<const std::byte> small);
+// The host side: `rect` of `frame` at 1/scale per side, each pixel the
+// average of its scale x scale square (clipped at the edge).
+[[nodiscard]] std::vector<std::byte> downscale_coarse_block(const RawFrame& frame, const DirtyTileRect& rect,
+                                                          std::uint8_t scale);
 
 // ReverseControlType::visual_receipt.
 [[nodiscard]] std::vector<std::byte> encode_visual_receipt(std::uint64_t received_bytes);
@@ -555,7 +613,7 @@ encode_visual_capability_offer(const VisualCapabilityOffer& offer);
 // What a Viewer answers given the decoders it could start: their codecs,
 // plus exact_restore when it has any decoder.
 [[nodiscard]] std::uint32_t visual_answer_for(bool h265_decoder, bool h264_decoder,
-                                             bool progressive = false) noexcept;
+                                             bool progressive = false, bool objects = false) noexcept;
 
 struct ReverseControlHeader {
     ReverseControlType type{ReverseControlType::ping};

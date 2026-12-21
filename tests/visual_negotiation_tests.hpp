@@ -373,4 +373,128 @@ inline void visual_receipt_is_eight_bytes() {
         [&] { validate_reverse_control_payload(header, std::span(payload).first(7)); }, "short receipt");
 }
 
+
+// ---- Objects (phase 2): surface_copy and coarse patches -------------------
+
+inline void surface_copy_round_trips() {
+    using namespace rwn::desktop;
+    const VisualSurfaceCopy copy{.src_x = 10, .src_y = 46, .dst_x = 10, .dst_y = 40, .width = 1100, .height = 600};
+    const auto payload = encode_visual_surface_copy(copy);
+    RWN_CHECK(payload.size() == 28U);
+    RWN_CHECK(decode_visual_surface_copy(payload) == copy);
+    VisualMessageHeader header{.type = VisualMessageType::surface_copy,
+                               .payload_size = static_cast<std::uint32_t>(payload.size()),
+                               .session_generation = 1, .representation_epoch = 1, .visual_sequence = 1,
+                               .frame_id = 1, .captured_at_us = 1};
+    validate_visual_message_payload(header, payload);
+    validate_visual_surface_copy(copy, 1920, 1080);
+    // A 4K surface: copies are not bound to the preview size.
+    validate_visual_surface_copy({.src_x = 2000, .src_y = 1500, .dst_x = 2000, .dst_y = 1494, .width = 1800, .height = 600},
+                                 3840, 2160);
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { validate_visual_surface_copy(copy, 1100, 1080); }, "a copy past the surface");
+}
+
+inline void surface_copy_rejects_cache_surface() {
+    using namespace rwn::desktop;
+    for (const auto& copy : {VisualSurfaceCopy{.src_surface = 1, .width = 8, .height = 8},
+                             VisualSurfaceCopy{.dst_surface = 1, .width = 8, .height = 8}}) {
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { static_cast<void>(encode_visual_surface_copy(copy)); }, "the cache plane is phase 4");
+    }
+    auto payload = encode_visual_surface_copy({.width = 8, .height = 8});
+    payload[0] = std::byte{1};
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(decode_visual_surface_copy(payload)); }, "forged source plane");
+    payload = encode_visual_surface_copy({.width = 8, .height = 8});
+    payload[2] = std::byte{1};
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(decode_visual_surface_copy(payload)); }, "reserved bytes set");
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(encode_visual_surface_copy({.width = 0, .height = 8})); }, "empty copy");
+}
+
+inline void surface_copy_rejects_wrong_size() {
+    using namespace rwn::desktop;
+    auto payload = encode_visual_surface_copy({.width = 8, .height = 8});
+    auto shorter = payload;
+    shorter.pop_back();
+    auto longer = payload;
+    longer.push_back(std::byte{0});
+    for (const auto& bytes : {shorter, longer})
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { static_cast<void>(decode_visual_surface_copy(bytes)); }, "not 28 bytes");
+}
+
+inline void coarse_rect_round_trips_and_upscales() {
+    using namespace rwn::desktop;
+    std::vector<std::byte> source(16U * 16U * 4U);
+    for (std::size_t i = 0; i < source.size(); i += 4) {
+        source[i] = std::byte{10};
+        source[i + 1] = std::byte{20};
+        source[i + 2] = std::byte{30};
+        source[i + 3] = std::byte{255};
+    }
+    const VisualLz4CoarseRect coarse{.surface_width = 1920, .surface_height = 1080, .x = 64, .y = 128,
+                                     .width = 64, .height = 64, .scale = 4, .lz4 = lz4_compress_block(source)};
+    const auto payload = encode_visual_lz4_coarse_rect(coarse);
+    RWN_CHECK(decode_visual_lz4_coarse_rect(payload) == coarse);
+    const auto pixels = decode_visual_lz4_coarse_pixels(coarse);
+    RWN_CHECK(pixels == source);
+    const auto shown = upscale_coarse_pixels(coarse, pixels);
+    RWN_CHECK(shown.size() == 64U * 64U * 4U);
+    for (std::size_t i = 0; i < shown.size(); i += 4)
+        RWN_CHECK(shown[i] == std::byte{10} && shown[i + 1] == std::byte{20} && shown[i + 2] == std::byte{30});
+    // An edge block: 60 x 6 px is 15 x 2 source pixels.
+    const VisualLz4CoarseRect edge{.surface_width = 1920, .surface_height = 1080, .x = 1856, .y = 1074,
+                                   .width = 60, .height = 6, .scale = 4,
+                                   .lz4 = lz4_compress_block(std::vector<std::byte>(15U * 2U * 4U))};
+    RWN_CHECK(decode_visual_lz4_coarse_pixels(edge).size() == 15U * 2U * 4U);
+    auto three = coarse;
+    three.scale = 3;
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(encode_visual_lz4_coarse_rect(three)); }, "scale is 4");
+    VisualMessageHeader header{.type = VisualMessageType::lz4_coarse_rect,
+                               .payload_size = static_cast<std::uint32_t>(payload.size()),
+                               .session_generation = 1, .representation_epoch = 1, .visual_sequence = 1,
+                               .frame_id = 1, .captured_at_us = 1};
+    validate_visual_message_payload(header, payload);
+    // The host's 1/4 picture of a block: the average of each 4 x 4.
+    RawFrame frame{.width = 8, .height = 4, .row_stride = 32, .bgra = std::vector<std::byte>(128)};
+    for (std::uint32_t x = 0; x < 4; ++x) frame.bgra[x * 4U] = std::byte{40};
+    const auto small = downscale_coarse_block(frame, {0, 0, 8, 4}, 4);
+    RWN_CHECK(small.size() == 2U * 4U && small[0] == std::byte{10} && small[4] == std::byte{0});
+}
+
+inline void objects_need_progressive() {
+    using namespace rwn::desktop;
+    const VisualCapabilityOffer offer{.capabilities = visual_capability_h265 | visual_capability_progressive |
+                                                      visual_capability_objects};
+    RWN_CHECK((visual_capabilities_known & visual_capability_objects) != 0U);
+    RWN_CHECK((negotiate_visual_capabilities(offer, visual_capability_h265 | visual_capability_objects) &
+               visual_capability_objects) == 0U);
+    RWN_CHECK((negotiate_visual_capabilities(offer, visual_answer_for(true, true, true, true)) &
+               visual_capability_objects) != 0U);
+    RWN_CHECK((visual_answer_for(true, true, true) & visual_capability_objects) == 0U);
+}
+
+inline void objects_messages_need_objects() {
+    using namespace rwn::desktop;
+    const auto progressive = visual_capability_h265 | visual_capability_progressive;
+    const auto objects = progressive | visual_capability_objects;
+    for (const auto type : {VisualMessageType::surface_copy, VisualMessageType::lz4_coarse_rect}) {
+        RWN_CHECK(!visual_message_allowed(VisualRuntimeMode::hybrid, type, progressive));
+        RWN_CHECK(!visual_message_allowed(VisualRuntimeMode::hybrid, type, visual_capability_objects));
+        RWN_CHECK(visual_message_allowed(VisualRuntimeMode::hybrid, type, objects));
+        RWN_CHECK(!visual_message_allowed(VisualRuntimeMode::hybrid, type));
+    }
+    RWN_CHECK(!visual_message_allowed(VisualRuntimeMode::hybrid, VisualMessageType::copy_rect, objects));
+    // Type 14 (XOR patches) is phase 3: still an unknown type.
+    const VisualMessageHeader header{.type = static_cast<VisualMessageType>(14), .payload_size = 1,
+                                     .session_generation = 1, .representation_epoch = 1, .visual_sequence = 1,
+                                     .frame_id = 1, .captured_at_us = 1};
+    const std::array<std::byte, 1> one{};
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { validate_visual_message_payload(header, one); }, "type 14 is unknown");
+}
 }  // namespace visual_negotiation_tests
