@@ -5,6 +5,7 @@ add_library(rwn_desktop
   src/visual_flow.cpp
   src/activity_mode.cpp
   src/progressive_patcher.cpp
+  src/move_finder.cpp
   src/visual_evidence.cpp
   src/visual_trace.cpp
 )

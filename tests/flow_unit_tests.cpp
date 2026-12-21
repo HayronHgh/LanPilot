@@ -9,6 +9,7 @@
 #include "visual_negotiation_tests.hpp"
 #include "lz4_block_tests.hpp"
 #include "visual_flow_tests.hpp"
+#include "move_finder_tests.hpp"
 #include "progressive_patcher_tests.hpp"
 #include "rwn/core/audit.hpp"
 #include "rwn/audio/audio.hpp"
@@ -8453,6 +8454,13 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("patcher: a copy moves the mirror like the Viewer", progressive_patcher_tests::copy_moves_the_mirror_like_the_viewer);
     runner.run("patcher: copy then plan leaves the edge", progressive_patcher_tests::copy_then_plan_leaves_the_edge);
     runner.run("patcher: deferred blocks go coarse then exact", progressive_patcher_tests::deferred_blocks_go_coarse_then_exact);
+    runner.run("moves: a vertical scroll", move_finder_tests::finds_a_vertical_scroll);
+    runner.run("moves: a horizontal scroll", move_finder_tests::finds_a_horizontal_scroll);
+    runner.run("moves: a drag from the hint", move_finder_tests::finds_a_drag_from_the_hint);
+    runner.run("moves: a drag from its rows", move_finder_tests::finds_a_drag_from_its_rows);
+    runner.run("moves: none for a new picture", move_finder_tests::no_move_for_a_new_picture);
+    runner.run("moves: none when nothing changed", move_finder_tests::no_move_when_nothing_changed);
+    runner.run("moves: a wrong hint is never taken", move_finder_tests::a_wrong_hint_is_never_taken);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);
