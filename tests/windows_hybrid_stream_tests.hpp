@@ -927,4 +927,205 @@ inline void receipts_before_negotiation_end_the_session() {
                   offered, visual_capability_h264 | visual_capability_progressive, payload) == 4096U);
 }
 
+// ---- Activity pacing (phase 1) ----
+
+// Every pixel differs from the frame before: always a large change.
+inline RawFrame busy_frame(const std::uint32_t width, const std::uint32_t height, const std::uint32_t seed) {
+    RawFrame frame{.frame_id = 1, .captured_at_us = 1, .width = width, .height = height, .row_stride = width * 4U,
+                   .bgra = std::vector<std::byte>(static_cast<std::size_t>(width) * height * 4U)};
+    for (std::uint32_t y = 0; y < height; ++y)
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const auto at = (static_cast<std::size_t>(y) * width + x) * 4U;
+            const auto value = static_cast<std::byte>((x + y + seed * 37U) & 0xffU);
+            frame.bgra[at] = value;
+            frame.bgra[at + 1U] = static_cast<std::byte>((x * 3U + seed * 11U) & 0xffU);
+            frame.bgra[at + 2U] = value;
+            frame.bgra[at + 3U] = std::byte{255};
+        }
+    return frame;
+}
+
+// Records the settings of every encode, delegating to the software encoder.
+struct RecordedSettings {
+    std::vector<rwn::desktop::VideoSettings> opened;
+    rwn::desktop::VideoSettings last{};
+};
+inline rwn::preview::WindowsVideoEncoderFactory recording_encoder(std::shared_ptr<RecordedSettings> record) {
+    class Recording final : public rwn::desktop::VideoEncoder {
+    public:
+        Recording(std::unique_ptr<rwn::desktop::VideoEncoder> inner, std::shared_ptr<RecordedSettings> record)
+            : inner_(std::move(inner)), record_(std::move(record)) {}
+        rwn::desktop::VideoFrame encode(const RawFrame& frame, const rwn::desktop::VideoSettings& settings,
+                                        const bool force) override {
+            record_->last = settings;
+            return inner_->encode(frame, settings, force);
+        }
+
+    private:
+        std::unique_ptr<rwn::desktop::VideoEncoder> inner_;
+        std::shared_ptr<RecordedSettings> record_;
+    };
+    return [record](const rwn::desktop::VideoSettings& settings) -> std::unique_ptr<rwn::desktop::VideoEncoder> {
+        record->opened.push_back(settings);
+        return std::make_unique<Recording>(software_encoder()(settings), record);
+    };
+}
+
+// Busy frames every 16.7 ms for `duration_us`, a key down and up every
+// 200 ms when `keys`; the video frames written in the last second.
+inline std::uint64_t busy_for(LinkedSession& session, const std::uint64_t duration_us, const bool keys,
+                              std::uint32_t& seed) {
+    const auto start = session.clock_us;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;  // (time, total frames)
+    while (session.clock_us - start < duration_us) {
+        if (keys && (session.clock_us - start) % 200'000U < 16'667U) {
+            session.stream.note_input(rwn::desktop::InputKind::raw_key, true, session.clock_us);
+            session.stream.note_input(rwn::desktop::InputKind::raw_key, false, session.clock_us);
+        }
+        session.pass(busy_frame(640, 360, ++seed));
+        written.emplace_back(session.clock_us, session.stream.counters().video_frames);
+        session.clock_us += 16'667U;
+    }
+    const auto end = session.clock_us;
+    const auto total = written.back().second;
+    for (const auto& [at, frames] : written)
+        if (end - at <= 1'000'000U) return total - frames;
+    return total;
+}
+
+// The first picture patched to exact: the session knows its link capacity.
+// Noise, so the patches fill the flow window (a picture that compresses to
+// less than the window measures how fast the host wrote, not the link).
+inline void patch_first(LinkedSession& session) {
+    auto still = busy_frame(640, 360, 0);
+    std::uint32_t state = 0x9e3779b9U;
+    for (std::size_t i = 0; i < still.bgra.size(); i += 4U)
+        for (std::size_t c = 0; c < 3U; ++c) {
+            state ^= state << 13U;
+            state ^= state >> 17U;
+            state ^= state << 5U;
+            still.bgra[i + c] = static_cast<std::byte>(state & 0xffU);
+        }
+    session.pass(still);
+    rwn::test::require(session.until_exact(opaque(still), 10'000'000U).has_value(), "the first picture exact");
+}
+
+inline void a_key_captures_without_waiting_for_the_beat() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    std::uint32_t seed = 0;
+    static_cast<void>(busy_for(session, 300'000U, false, seed));
+    // Right after a frame went out.
+    auto frames = session.stream.counters().video_frames;
+    while (session.stream.counters().video_frames == frames) {
+        session.clock_us += 1'000U;
+        session.pass(busy_frame(640, 360, ++seed));
+    }
+    frames = session.stream.counters().video_frames;
+    session.clock_us += 5'000U;
+    session.stream.note_input(rwn::desktop::InputKind::raw_key, true, session.clock_us);
+    session.clock_us += 4'000U;
+    session.pass(busy_frame(640, 360, ++seed));
+    RWN_CHECK(session.stream.counters().video_frames == frames + 1U);
+}
+
+inline void pointer_moves_keep_the_beat() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    std::uint32_t seed = 0;
+    static_cast<void>(busy_for(session, 300'000U, false, seed));
+    auto frames = session.stream.counters().video_frames;
+    while (session.stream.counters().video_frames == frames) {
+        session.clock_us += 1'000U;
+        session.pass(busy_frame(640, 360, ++seed));
+    }
+    frames = session.stream.counters().video_frames;
+    session.clock_us += 5'000U;
+    session.stream.note_input(rwn::desktop::InputKind::pointer_move, false, session.clock_us);
+    session.clock_us += 4'000U;
+    session.pass(busy_frame(640, 360, ++seed));
+    RWN_CHECK(session.stream.counters().video_frames == frames);
+    session.clock_us += 25'000U;
+    session.pass(busy_frame(640, 360, ++seed));
+    RWN_CHECK(session.stream.counters().video_frames == frames + 1U);
+}
+
+inline void rapid_runs_at_sixty_with_room() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    patch_first(session);
+    RWN_CHECK(session.stream.controller().link_capacity_bytes_per_second() != 0U);
+    std::uint32_t seed = 0;
+    const auto frames = busy_for(session, 2'000'000U, true, seed);
+    RWN_CHECK(frames >= 55U);
+    RWN_CHECK(session.stream.activity() == rwn::desktop::ActivityMode::rapid);
+}
+
+inline void rapid_stays_at_thirty_without_room() {
+    LinkedSession session({.bytes_per_second = 200'000U, .round_trip_us = 85'000U}, software_encoder());
+    patch_first(session);
+    std::uint32_t seed = 0;
+    const auto frames = busy_for(session, 2'000'000U, true, seed);
+    RWN_CHECK(frames <= 31U);
+}
+
+inline void playback_runs_at_sixty_with_room() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    patch_first(session);
+    std::uint32_t seed = 0;
+    const auto frames = busy_for(session, 2'000'000U, false, seed);
+    RWN_CHECK(frames >= 55U);
+    RWN_CHECK(session.stream.activity() == rwn::desktop::ActivityMode::playback);
+}
+
+inline void encoder_opens_at_the_maximum_with_scaled_bitrate() {
+    auto record = std::make_shared<RecordedSettings>();
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, recording_encoder(record));
+    std::uint32_t seed = 0;
+    static_cast<void>(busy_for(session, 300'000U, false, seed));
+    RWN_CHECK(!record->opened.empty() && record->opened.front().frames_per_second == 60U);
+    RWN_CHECK(record->last.frames_per_second == 60U);
+    RWN_CHECK(record->last.bitrate_kbps == session.stream.bitrate_kbps() * 2U);
+
+    auto fast = std::make_shared<RecordedSettings>();
+    LinkedSession rapid({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, recording_encoder(fast));
+    patch_first(rapid);
+    static_cast<void>(busy_for(rapid, 2'000'000U, true, seed));
+    RWN_CHECK(rapid.stream.activity() == rwn::desktop::ActivityMode::rapid);
+    RWN_CHECK(fast->last.frames_per_second == 60U && fast->last.bitrate_kbps == rapid.stream.bitrate_kbps());
+}
+
+inline void a_new_size_keeps_the_scaled_bitrate() {
+    auto record = std::make_shared<RecordedSettings>();
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, recording_encoder(record));
+    std::uint32_t seed = 0;
+    static_cast<void>(busy_for(session, 300'000U, false, seed));
+    const auto opened = record->opened.size();
+    for (int i = 0; i < 10; ++i) {
+        session.pass(busy_frame(800, 600, ++seed));
+        session.clock_us += 16'667U;
+    }
+    RWN_CHECK(record->opened.size() > opened);
+    RWN_CHECK(record->opened.back().width == 800U && record->opened.back().frames_per_second == 60U);
+    RWN_CHECK(record->last.bitrate_kbps == session.stream.bitrate_kbps() * 2U);
+}
+
+inline void exact_only_ignores_pacing() {
+    LinkedSession session({.bytes_per_second = 10'000'000U, .round_trip_us = 2'000U}, failing_encoder());
+    const auto still = desktop_frame(640, 360, 40, 30, 0);
+    session.stream.note_input(rwn::desktop::InputKind::raw_key, true, session.clock_us);
+    session.pass(still);
+    rwn::test::require(session.until_exact(opaque(still), 2'000'000U).has_value(), "exact without an encoder");
+    session.stream.note_input(rwn::desktop::InputKind::vertical_wheel, true, session.clock_us);
+    RWN_CHECK(session.stream.capture_timeout() == std::chrono::milliseconds{16});
+}
+
+inline void back_pressure_returns_to_thirty() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    patch_first(session);
+    std::uint32_t seed = 0;
+    RWN_CHECK(busy_for(session, 2'000'000U, true, seed) >= 55U);
+    session.link.reshape({.bytes_per_second = 50'000U, .round_trip_us = 1'000U});
+    const auto frames = busy_for(session, 4'000'000U, true, seed);
+    RWN_CHECK(frames <= 31U);
+    RWN_CHECK(session.stream.controller().link_capacity_bytes_per_second() == 0U);
+}
+
 }  // namespace windows_hybrid_stream_tests

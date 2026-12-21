@@ -405,6 +405,15 @@ int main() {
     runner.run("host: an old Viewer gets no progressive messages", exact::an_old_viewer_gets_no_progressive_messages);
     runner.run("host: a new desktop size restarts progressive patches", exact::a_new_desktop_size_restarts_progressive);
     runner.run("host: receipts before negotiation end the session", exact::receipts_before_negotiation_end_the_session);
+    runner.run("pacing: a key captures without waiting for the beat", exact::a_key_captures_without_waiting_for_the_beat);
+    runner.run("pacing: pointer moves keep the beat", exact::pointer_moves_keep_the_beat);
+    runner.run("pacing: rapid runs at sixty with room", exact::rapid_runs_at_sixty_with_room);
+    runner.run("pacing: rapid stays at thirty without room", exact::rapid_stays_at_thirty_without_room);
+    runner.run("pacing: playback runs at sixty with room", exact::playback_runs_at_sixty_with_room);
+    runner.run("pacing: encoder opens at the maximum with scaled bitrate", exact::encoder_opens_at_the_maximum_with_scaled_bitrate);
+    runner.run("pacing: a new size keeps the scaled bitrate", exact::a_new_size_keeps_the_scaled_bitrate);
+    runner.run("pacing: exact only ignores pacing", exact::exact_only_ignores_pacing);
+    runner.run("pacing: back pressure returns to thirty", exact::back_pressure_returns_to_thirty);
     if (runner.exit_code() != 0) return runner.exit_code();
     return missing ? skipped_exit_code : 0;
 }

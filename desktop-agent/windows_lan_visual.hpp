@@ -23,6 +23,7 @@
 // start or fails switches the session to exact-only; that never ends it.
 
 #include "rwn/desktop/desktop.hpp"
+#include "rwn/desktop/activity_mode.hpp"
 #include "rwn/desktop/hybrid_visual.hpp"
 
 #include <algorithm>
@@ -102,7 +103,11 @@ using WindowsVideoEncoderFactory =
 }
 
 struct WindowsVideoTuning {
+    // The work-mode rate; rapid and playback may pace up to the maximum. The
+    // encoder always runs configured at the maximum, its bitrate scaled to
+    // the paced rate, so a mode change never reopens it (no IDR).
     std::uint32_t frames_per_second{30};
+    std::uint32_t maximum_frames_per_second{60};
     std::uint32_t keyframe_interval{600};
     std::uint32_t minimum_bitrate_kbps{500};
     // Scaled by pixel count for other sizes (at least 1.5 Mbps).
@@ -179,8 +184,10 @@ struct WindowsVideoCounters {
 class WindowsHybridVideo final : public desktop::HybridVideoControl {
 public:
     explicit WindowsHybridVideo(const WindowsVideoTuning tuning = {}) : tuning_(tuning) {
-        if (tuning_.frames_per_second == 0 || tuning_.keyframe_interval == 0)
+        if (tuning_.frames_per_second == 0 || tuning_.keyframe_interval == 0 ||
+            tuning_.maximum_frames_per_second < tuning_.frames_per_second)
             throw std::invalid_argument("invalid Windows video settings");
+        paced_ = tuning_.frames_per_second;
     }
 
     void lock() override {}
@@ -213,9 +220,16 @@ public:
         encoder_.reset();
         idr_requested_ = false;
     }
-    [[nodiscard]] std::chrono::microseconds frame_interval() const noexcept {
-        return std::chrono::microseconds{1'000'000 / tuning_.frames_per_second};
+    // The paced rate (the activity mode's), between the work rate and the maximum.
+    void set_paced_frames_per_second(const std::uint32_t fps) noexcept {
+        paced_ = std::clamp(fps, tuning_.frames_per_second, tuning_.maximum_frames_per_second);
     }
+    [[nodiscard]] std::uint32_t paced_frames_per_second() const noexcept { return paced_; }
+    [[nodiscard]] std::chrono::microseconds frame_interval() const noexcept {
+        return std::chrono::microseconds{1'000'000 / paced_};
+    }
+    // True once after the rate controller cut the bitrate (the link pushed back).
+    [[nodiscard]] bool take_back_pressure() noexcept { return std::exchange(back_pressure_, false); }
 
     // One input. The access unit to send, or nothing: the encoder held the
     // frame back, or it was a frame from before a requested IDR. On failure
@@ -267,7 +281,11 @@ public:
     // One access unit was handed to the socket in `write_time`.
     void written(const std::size_t bytes, const std::chrono::microseconds write_time, const bool keyframe,
                  const VisualClock::time_point now) {
-        if (rate_) rate_->on_frame(bytes, write_time, frame_interval(), keyframe, now);
+        if (rate_) {
+            const auto before = rate_->bitrate_kbps();
+            rate_->on_frame(bytes, write_time, frame_interval(), keyframe, now);
+            if (rate_->bitrate_kbps() < before) back_pressure_ = true;
+        }
         ++counters.video_frames;
         if (keyframe) ++counters.keyframes;
     }
@@ -294,8 +312,12 @@ private:
             rate_width_ = width;
             rate_height_ = height;
         }
-        return {.width = width, .height = height, .frames_per_second = tuning_.frames_per_second,
-                .bitrate_kbps = rate_->bitrate_kbps(), .keyframe_interval = tuning_.keyframe_interval};
+        // Configured at the maximum rate: each frame gets bitrate / maximum, so
+        // at a lower paced rate the bitrate is scaled up to keep kbps.
+        const auto scaled = static_cast<std::uint64_t>(rate_->bitrate_kbps()) * tuning_.maximum_frames_per_second / paced_;
+        return {.width = width, .height = height, .frames_per_second = tuning_.maximum_frames_per_second,
+                .bitrate_kbps = static_cast<std::uint32_t>(std::min<std::uint64_t>(scaled, 100'000U)),
+                .keyframe_interval = tuning_.keyframe_interval};
     }
 
     WindowsVideoTuning tuning_;
@@ -312,6 +334,8 @@ private:
     // That IDR was already asked of the encoder.
     bool idr_requested_{};
     bool refine_{};
+    bool back_pressure_{};
+    std::uint32_t paced_{30};
     std::uint64_t epoch_{1};
     std::uint64_t sequence_{};
     unsigned empty_outputs_{};
@@ -330,7 +354,8 @@ public:
     WindowsHybridVisualStream(desktop::HybridVisualWire& wire, const std::uint64_t generation,
                               std::function<std::uint64_t()> now_us, Report report = {},
                               const WindowsVideoTuning tuning = {})
-        : now_us_(std::move(now_us)), video_(tuning), counting_(wire, video_.counters), source_(now_us_),
+        : now_us_(std::move(now_us)), report_(std::move(report)), video_(tuning), counting_(wire, video_.counters),
+          source_(now_us_),
           controller_(windows_hybrid_policy(false), generation, 1,
                       desktop::HybridVisualPorts{
                           .source = &source_,
@@ -338,8 +363,9 @@ public:
                           .wire = &counting_,
                           .now_us = now_us_,
                           .lifecycle = nullptr,
-                          .report = report ? std::move(report)
-                                           : Report([](desktop::HybridReportKind, std::string_view) {}),
+                          .report = [this](const desktop::HybridReportKind kind, const std::string_view text) {
+                              if (report_) report_(kind, text);
+                          },
                           .bytes_written = [this] { return counting_.bytes(); },
                       }) {}
 
@@ -367,14 +393,28 @@ public:
         controller_.set_policy(windows_hybrid_policy(video_.available(), true));
     }
 
+    // An input event the host received (at_us on the stream's clock): it
+    // tells the activity mode, and a key, button or wheel lets the next
+    // changed picture go out without waiting for the frame beat.
+    void note_input(const desktop::InputKind kind, const bool pressed, const std::uint64_t at_us) {
+        activity_.input(kind, pressed, at_us);
+        if (desktop::ActivityClassifier::discrete(kind, pressed)) capture_on_input_ = true;
+    }
+    void note_release_all(const std::uint64_t at_us) { activity_.release_all(at_us); }
+    [[nodiscard]] desktop::ActivityMode activity() const noexcept { return mode_; }
+
     void pass(std::optional<desktop::RawFrame> capture, const bool recovery,
               const std::optional<desktop::FrameCommitAck>& ack,
               const std::optional<std::uint64_t> receipt = std::nullopt) {
         if (receipt) controller_.receipt(*receipt);
         if (capture) {
             normalize(*capture);
-            if (source_.update(std::move(*capture))) fresh_ = true;
+            if (source_.update(std::move(*capture))) {
+                fresh_ = true;
+                activity_.frame(controller_.mode() == desktop::HybridVisualMode::video, now_us_());
+            }
         }
+        update_activity();
         // The per-interval samples (latencies) are kept for one second, as
         // the Mac clears them at each metrics line; the counters keep counting.
         if (const auto now = now_us_(); now - metrics_interval_started_us_ >= 1'000'000U) {
@@ -383,6 +423,7 @@ public:
         }
         if (!controller_.step(recovery, ack)) return;
         if (!produce_video()) controller_.video_idle();
+        if (video_.take_back_pressure()) controller_.forget_link_capacity();
     }
 
     // How long the next capture may wait for a new picture: not at all while
@@ -498,7 +539,10 @@ private:
         }
         const bool tail = !fresh_ && !video_.idr_pending() && tail_.repeat_due(now);
         if (!fresh_ && !video_.idr_pending() && !tail) return false;
-        if (now < next_video_at_us_) return false;
+        // After a key, button or wheel a changed picture goes out at once, at
+        // least early_gap_us after the frame before.
+        const bool early = capture_on_input_ && fresh_ && (last_video_at_us_ == 0 || now - last_video_at_us_ >= early_gap_us);
+        if (now < next_video_at_us_ && !early) return false;
         // H.264 needs even dimensions.
         if (((latest->width | latest->height) & 1U) != 0U) {
             fall_back("odd desktop size " + std::to_string(latest->width) + "x" + std::to_string(latest->height));
@@ -522,6 +566,8 @@ private:
             return false;
         }
         next_video_at_us_ = now + static_cast<std::uint64_t>(video_.frame_interval().count());
+        last_video_at_us_ = now;
+        capture_on_input_ = false;
         if (fresh_) {
             fresh_ = false;
             tail_frame_id_ = frame_id;
@@ -546,8 +592,25 @@ private:
         return true;
     }
 
+    static constexpr std::uint64_t early_gap_us = 8'000U;
+
+    // The mode as of now, the frame rate it allows, and a line when it changes.
+    void update_activity() {
+        const auto now = now_us_();
+        const auto mode = activity_.mode(now);
+        if (mode != mode_) {
+            mode_ = mode;
+            if (report_)
+                report_(desktop::HybridReportKind::status,
+                        std::string("activity: ") + std::string(desktop::activity_mode_name(mode)));
+        }
+        video_.set_paced_frames_per_second(desktop::paced_frames_per_second(
+            mode_, controller_.link_capacity_bytes_per_second(), video_.bitrate_kbps()));
+    }
+
     desktop::VisualMessageType video_message_{desktop::VisualMessageType::h264_access_unit};
     std::function<std::uint64_t()> now_us_;
+    Report report_;
     WindowsHybridVideo video_;
     CountingWire counting_;
     desktop::CpuHybridExactSource source_;
@@ -558,6 +621,10 @@ private:
     std::uint64_t metrics_interval_started_us_{};
     bool fresh_{};
     bool progressive_{};
+    desktop::ActivityClassifier activity_;
+    desktop::ActivityMode mode_{desktop::ActivityMode::work};
+    bool capture_on_input_{};
+    std::uint64_t last_video_at_us_{};
 };
 
 }  // namespace rwn::preview
