@@ -5,6 +5,7 @@
 #include "hybrid_visual_tests.hpp"
 #include "video_epoch_gate_tests.hpp"
 #include "visual_negotiation_tests.hpp"
+#include "lz4_block_tests.hpp"
 #include "rwn/core/audit.hpp"
 #include "rwn/audio/audio.hpp"
 #include "rwn/client/session_client.hpp"
@@ -8393,6 +8394,9 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("visual: H.265 alone is a valid negotiation", visual_negotiation_tests::h265_only_is_a_valid_negotiation);
     runner.run("visual: no decoder answers zero", visual_negotiation_tests::no_decoder_answers_zero);
     runner.run("visual: H.265 units are allowed like H.264", visual_negotiation_tests::h265_message_is_allowed_like_h264);
+    runner.run("lz4: blocks round-trip", lz4_block_tests::round_trips);
+    runner.run("lz4: flat blocks compress", lz4_block_tests::compresses_flat_blocks);
+    runner.run("lz4: malformed blocks are rejected", lz4_block_tests::rejects_malformed_blocks);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);

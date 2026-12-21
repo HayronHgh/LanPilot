@@ -87,6 +87,17 @@ add_dependencies(rwn_flow_unit_tests rwn_process_fixture)
 add_test(NAME workflow-unit COMMAND rwn_flow_unit_tests)
 set_tests_properties(workflow-unit PROPERTIES LABELS "unit;workflow")
 
+# Our LZ4 block codec against the reference library, where the build has it.
+find_library(RWN_REFERENCE_LZ4 lz4)
+find_path(RWN_REFERENCE_LZ4_INCLUDE lz4.h)
+if(RWN_REFERENCE_LZ4 AND RWN_REFERENCE_LZ4_INCLUDE)
+  add_executable(rwn_lz4_reference_tests lz4_reference_tests.cpp)
+  target_include_directories(rwn_lz4_reference_tests PRIVATE "${RWN_REFERENCE_LZ4_INCLUDE}")
+  target_link_libraries(rwn_lz4_reference_tests PRIVATE rwn::desktop "${RWN_REFERENCE_LZ4}" rwn_project_options)
+  add_test(NAME lz4-reference COMMAND rwn_lz4_reference_tests)
+  set_tests_properties(lz4-reference PROPERTIES LABELS "unit" PASS_REGULAR_EXPRESSION "lz4_reference=PASS")
+endif()
+
 add_executable(rwn_security_tests security_tests.cpp)
 target_compile_definitions(rwn_security_tests PRIVATE
   RWN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
