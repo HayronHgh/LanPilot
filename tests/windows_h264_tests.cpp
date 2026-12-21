@@ -386,6 +386,7 @@ int main() {
         runner.run("host: typical activity bandwidth at 1080p", stream::typical_activity_bandwidth);
         runner.run("host: H.265 video goes out as H.265 units", stream::hevc_access_units_use_the_h265_type);
         runner.run("host: a new desktop size restarts H.265", stream::a_new_desktop_size_restarts_hevc);
+        runner.run("host: progressive video becomes exact on a slow link", stream::progressive_video_on_a_slow_link);
     }
     namespace session_io = windows_session_io_tests;
     runner.run("host: a message deadline scales with its size", session_io::message_deadline_scales_with_size);
@@ -400,6 +401,10 @@ int main() {
     runner.run("host: the bitrate follows the link", exact::rate_controller_follows_the_link);
     runner.run("host: H.265 is offered only with a hardware encoder", exact::host_without_hevc_offers_h264);
     runner.run("host: a failing H.265 encoder falls back to exact pixels", exact::a_failing_hevc_encoder_falls_back_to_exact_pixels);
+    runner.run("host: progressive exact pixels become exact on a slow link", exact::progressive_exact_only_on_a_slow_link);
+    runner.run("host: an old Viewer gets no progressive messages", exact::an_old_viewer_gets_no_progressive_messages);
+    runner.run("host: a new desktop size restarts progressive patches", exact::a_new_desktop_size_restarts_progressive);
+    runner.run("host: receipts before negotiation end the session", exact::receipts_before_negotiation_end_the_session);
     if (runner.exit_code() != 0) return runner.exit_code();
     return missing ? skipped_exit_code : 0;
 }

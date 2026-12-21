@@ -354,6 +354,8 @@ inline host::EndReason serve_windows_lan_connection(
     // recovery request, taken at its next pass.
     std::optional<FrameCommitAck> received_ack;
     std::uint64_t received_acks{};
+    // The latest visual_receipt (progressive patches): bytes received.
+    std::optional<std::uint64_t> received_receipt;
     bool recover = false;
     bool closed = false;
     // The Viewer's answer to the visual offer (visual_capabilities).
@@ -472,6 +474,9 @@ inline host::EndReason serve_windows_lan_connection(
                         // waits for; a stale one is counted there and ignored.
                         received_ack = ack;
                         ++received_acks;
+                    } else if (header.type == ReverseControlType::visual_receipt) {
+                        // Only after an answer that took progressive patches.
+                        received_receipt = windows_accept_visual_receipt(offered_visual, visual_answer, payload);
                     }
                 }
                 changed.notify_one();
@@ -573,11 +578,13 @@ inline host::EndReason serve_windows_lan_connection(
             bool recovery{};
             std::optional<FrameCommitAck> ack;
             std::optional<std::uint32_t> answer;
+            std::optional<std::uint64_t> receipt;
             {
                 std::lock_guard lock(mutex);
                 if (closed) break;
                 recovery = std::exchange(recover, false);
                 ack = std::exchange(received_ack, std::nullopt);
+                receipt = std::exchange(received_receipt, std::nullopt);
                 answer = visual_answer;
             }
             if (!visual_negotiated && answer) {
@@ -590,15 +597,18 @@ inline host::EndReason serve_windows_lan_connection(
                                                            return make_default_windows_video_encoder(s, c);
                                                        }},
                                      *codec);
+                const bool progressive = (negotiated & visual_capability_progressive) != 0U;
+                if (progressive) stream.use_progressive();
                 std::cerr << "Windows desktop picture: "
                           << (!codec ? "exact pixels"
                               : *codec == desktop::VideoCodec::hevc ? "hybrid (H.265 and exact pixels)"
                                                                      : "hybrid (H.264 and exact pixels)")
+                          << (progressive ? ", progressive patches" : "")
                           << '\n';
             }
             auto source = capture.capture(stream.capture_timeout());
             const bool first = !stream.started();
-            stream.pass(std::move(source), recovery, ack);
+            stream.pass(std::move(source), recovery, ack, receipt);
             send_pointer();
             if (first && stream.started()) send_pointer();
         }

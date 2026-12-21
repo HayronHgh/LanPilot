@@ -10,6 +10,7 @@
 #include "rwn/desktop/desktop.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/video_encoder.hpp"
+#include "simulated_link.hpp"
 #include "test_support.hpp"
 
 #include <algorithm>
@@ -84,6 +85,33 @@ public:
             rects_.push_back(std::move(rectangle));
             return;
         }
+        case VisualMessageType::exact_restore: {
+            rwn::test::require(progressive && epoch == epoch_, "restores only to a progressive Viewer, in its epoch");
+            const auto restore = decode_visual_exact_restore(payload);
+            ensure_progressive(restore.surface_width, restore.surface_height);
+            for (const auto& rect : restore.rects)
+                for (auto y = rect.y; y < rect.y + rect.height; ++y) {
+                    const auto offset = (static_cast<std::size_t>(y) * width_ + rect.x) * 4U;
+                    std::copy_n(exact_.begin() + static_cast<std::ptrdiff_t>(offset), rect.width * 4U,
+                                shown_.begin() + static_cast<std::ptrdiff_t>(offset));
+                }
+            ++restores;
+            return;
+        }
+        case VisualMessageType::lz4_rect: {
+            rwn::test::require(progressive && epoch == epoch_, "patches only to a progressive Viewer, in its epoch");
+            const auto block = decode_visual_lz4_rect(payload);
+            ensure_progressive(block.surface_width, block.surface_height);
+            const auto pixels = decode_visual_lz4_pixels(block);
+            for (std::uint32_t row = 0; row < block.height; ++row) {
+                const auto offset = (static_cast<std::size_t>(block.y + row) * width_ + block.x) * 4U;
+                const auto from = pixels.begin() + static_cast<std::ptrdiff_t>(row * block.width * 4U);
+                std::copy_n(from, block.width * 4U, exact_.begin() + static_cast<std::ptrdiff_t>(offset));
+                std::copy_n(from, block.width * 4U, shown_.begin() + static_cast<std::ptrdiff_t>(offset));
+            }
+            ++patches;
+            return;
+        }
         case VisualMessageType::frame_commit: {
             rwn::test::require(epoch == epoch_, "a commit is in the current epoch");
             std::array<std::byte, 32> digest{};
@@ -98,12 +126,18 @@ public:
                 digest = advance_canonical_rect_digest(digest_, frame_id, rects_);
                 ++rect_commits;
                 rects_.clear();
+            } else if (progressive && snapshot_.empty()) {
+                // Progressive: the retained exact picture, as patched.
+                rwn::test::require(shown_ == exact_, "every block restored or patched before the commit");
+                digest = rwn::core::sha256(exact_);
+                ++patch_commits;
             } else {
                 rwn::test::require(!snapshot_.empty() &&
                                        snapshot_.size() ==
                                            static_cast<std::size_t>(snapshot_width_) * snapshot_height_ * 4U,
                                    "complete snapshot");
                 exact_ = std::move(snapshot_);
+                if (progressive) shown_ = exact_;
                 snapshot_.clear();
                 width_ = snapshot_width_;
                 height_ = snapshot_height_;
@@ -126,6 +160,8 @@ public:
             }
             showing_video = true;
             exact_frame_id_ = 0;
+            // Video over the shown picture; the retained exact one stays.
+            if (progressive) std::ranges::fill(shown_, std::byte{0xEE});
             ++video_frames;
             if (keyframe) ++keyframes;
             if (decoder_) {
@@ -167,7 +203,8 @@ public:
 
     // Whether the Viewer shows exact pixels equal to `frame`.
     [[nodiscard]] bool shows_exact(const RawFrame& frame) const {
-        return !showing_video && width_ == frame.width && height_ == frame.height && exact_ == frame.bgra;
+        return !showing_video && width_ == frame.width && height_ == frame.height && exact_ == frame.bgra &&
+               (!progressive || shown_ == frame.bgra);
     }
     // Every decoded video picture (benchmarks measure quality from it).
     std::function<void(const win::WindowsNv12Frame&)> on_picture;
@@ -181,9 +218,25 @@ public:
     std::uint64_t decoded_frames{};
     std::uint64_t resets{};
     bool showing_video{};
+    // The Viewer takes progressive patches (it answered with the bit).
+    bool progressive{};
+    std::uint64_t restores{};
+    std::uint64_t patches{};
+    std::uint64_t patch_commits{};
 
 private:
+    // A progressive surface: a new size starts over (nothing retained).
+    void ensure_progressive(const std::uint32_t width, const std::uint32_t height) {
+        if (width == width_ && height == height_ && exact_.size() == static_cast<std::size_t>(width) * height * 4U)
+            return;
+        width_ = width;
+        height_ = height;
+        exact_.assign(static_cast<std::size_t>(width) * height * 4U, std::byte{0x77});
+        shown_.assign(exact_.size(), std::byte{0xEE});
+    }
+
     rwn::desktop::VideoCodec codec_;
+    std::vector<std::byte> shown_;
     std::unique_ptr<win::WindowsMediaFoundationH264Decoder> decoder_;
     std::uint64_t sequence_{};
     std::uint64_t epoch_{};
@@ -671,8 +724,9 @@ inline rwn::preview::WindowsVideoEncoderFactory hevc_encoder() {
 // A host offers H.265 only when it has a hardware H.265 encoder; H.264 always.
 inline void host_without_hevc_offers_h264() {
     using namespace rwn::desktop;
-    RWN_CHECK(rwn::preview::windows_host_visual_offer(false) == visual_capability_h264);
-    RWN_CHECK(rwn::preview::windows_host_visual_offer(true) == (visual_capability_h264 | visual_capability_h265));
+    RWN_CHECK(rwn::preview::windows_host_visual_offer(false) == (visual_capability_h264 | visual_capability_progressive));
+    RWN_CHECK(rwn::preview::windows_host_visual_offer(true) ==
+              (visual_capability_h264 | visual_capability_h265 | visual_capability_progressive));
 }
 
 // With H.265 negotiated every video message is an H.265 access unit, the
@@ -718,6 +772,131 @@ inline void a_failing_hevc_encoder_falls_back_to_exact_pixels() {
 inline void a_new_desktop_size_restarts_hevc() {
     if (!hevc_available()) return;
     restart_at_a_new_size(rwn::desktop::VideoCodec::hevc, hevc_encoder());
+}
+
+// ---- 0.4 progressive exact patches ----------------------------------------
+
+inline rwn::preview::WindowsVideoEncoderFactory failing_encoder() {
+    return [](const rwn::desktop::VideoSettings&) -> std::unique_ptr<rwn::desktop::VideoEncoder> {
+        throw std::runtime_error("no video encoder could be started");
+    };
+}
+
+// The stream to a progressive Viewer over a simulated link, the Viewer's
+// ACKs and receipts coming back over it. Passes every 5 ms.
+struct LinkedSession {
+    std::uint64_t clock_us{1'000'000};
+    ModelViewer viewer;
+    rwn::test::SimulatedLink link;
+    WindowsHybridVisualStream stream;
+    LinkedSession(const rwn::test::LinkShape shape, rwn::preview::WindowsVideoEncoderFactory factory)
+        : viewer(false), link(shape, clock_us), stream(link, 1, [this] { return clock_us; }) {
+        viewer.progressive = true;
+        stream.use_progressive();
+        stream.use_video(std::move(factory), rwn::desktop::VideoCodec::h264);
+    }
+    void pass(std::optional<RawFrame> frame) {
+        link.deliver([&](const rwn::test::LinkMessage& message) {
+            viewer.write(message.type, message.flags, message.epoch, message.frame_id, message.captured_at_us,
+                         message.payload, true);
+            if (auto ack = viewer.take_ack()) link.send_back(*ack, message);
+            link.send_receipt(viewer.bytes, message);
+        });
+        if (frame) frame->captured_at_us = clock_us;
+        stream.pass(std::move(frame), false, link.take_ack(), link.take_receipt());
+    }
+    // Passes until `frame` is shown exactly or `limit_us` passed; the time
+    // it took, if it did.
+    std::optional<std::uint64_t> until_exact(const RawFrame& frame, const std::uint64_t limit_us) {
+        const auto start = clock_us;
+        while (clock_us - start < limit_us) {
+            clock_us += 5'000U;
+            pass(std::nullopt);
+            if (viewer.shows_exact(frame)) return clock_us - start;
+        }
+        return std::nullopt;
+    }
+};
+
+// A 1 MB/s link with an 85 ms round trip (a relay): a 720p desktop that
+// went quiet becomes exact through patches, never a full snapshot, within
+// 5 s; then a few typed glyphs are exact within 0.8 s.
+inline void progressive_session_becomes_exact_on_a_slow_link(rwn::preview::WindowsVideoEncoderFactory factory) {
+    LinkedSession session({.bytes_per_second = 1'000'000U, .round_trip_us = 85'000U}, std::move(factory));
+    constexpr std::uint32_t w = 1280, h = 720;
+    for (std::uint32_t i = 0; i < 10; ++i) {
+        session.pass(desktop_frame(w, h, 20U + i * 30U, 30U + i * 10U, 0));
+        for (int k = 0; k < 7; ++k) {
+            session.clock_us += 5'000U;
+            session.pass(std::nullopt);
+        }
+    }
+    auto last = opaque(desktop_frame(w, h, 20U + 9U * 30U, 30U + 9U * 10U, 0));
+    const auto took = session.until_exact(last, 5'000'000U);
+    rwn::test::require(took.has_value(), "exact within 5 s of quiet on a 1 MB/s link");
+    const auto& sent = session.viewer.messages;
+    RWN_CHECK(std::ranges::count(sent, VisualMessageType::full_snapshot) == 0);
+    RWN_CHECK(std::ranges::count(sent, VisualMessageType::raw_rect) == 0);
+    RWN_CHECK(session.viewer.patches > 0U && session.viewer.patch_commits >= 1U);
+    // Typing: three glyphs, then quiet.
+    session.pass(desktop_frame(w, h, 20U + 9U * 30U, 30U + 9U * 10U, 3));
+    last = opaque(desktop_frame(w, h, 20U + 9U * 30U, 30U + 9U * 10U, 3));
+    const auto typed = session.until_exact(last, 800'000U);
+    rwn::test::require(typed.has_value(), "typed glyphs exact within 0.8 s on a 1 MB/s link");
+}
+inline void progressive_exact_only_on_a_slow_link() { progressive_session_becomes_exact_on_a_slow_link(failing_encoder()); }
+inline void progressive_video_on_a_slow_link() { progressive_session_becomes_exact_on_a_slow_link(software_encoder()); }
+
+// A Viewer that did not answer with the progressive bit gets what it got
+// before: snapshots and RAW_RECT, never a patch or a restore.
+inline void an_old_viewer_gets_no_progressive_messages() {
+    using namespace rwn::desktop;
+    const auto negotiated = negotiate_visual_capabilities(
+        VisualCapabilityOffer{rwn::preview::windows_host_visual_offer(false)}, visual_capability_h264);
+    RWN_CHECK((negotiated & visual_capability_progressive) == 0U);
+    Session session(false);
+    session.stream.use_video(failing_encoder(), VideoCodec::h264);
+    if ((negotiated & visual_capability_progressive) != 0U) session.stream.use_progressive();
+    RawFrame last;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        last = desktop_frame(320, 240, 10U + i * 9U, 10U + i * 7U, i);
+        session.at(std::chrono::milliseconds{i * 300U}, last);
+        session.idle_until(std::chrono::milliseconds{i * 300U + 250U});
+        session.viewer.require_exact(opaque(last));
+    }
+    const auto& sent = session.viewer.messages;
+    RWN_CHECK(std::ranges::count(sent, VisualMessageType::lz4_rect) == 0);
+    RWN_CHECK(std::ranges::count(sent, VisualMessageType::exact_restore) == 0);
+    RWN_CHECK(session.viewer.snapshot_commits >= 1U);
+}
+
+// A new desktop size: the mirror starts over at the new size, every block
+// patched, and the picture ends exact.
+inline void a_new_desktop_size_restarts_progressive() {
+    LinkedSession session({.bytes_per_second = 10'000'000U, .round_trip_us = 2'000U}, failing_encoder());
+    const auto small = desktop_frame(640, 360, 40, 30, 0);
+    session.pass(small);
+    rwn::test::require(session.until_exact(opaque(small), 2'000'000U).has_value(), "exact at 640x360");
+    const auto patches = session.viewer.patches;
+    const auto large = desktop_frame(800, 600, 60, 50, 2);
+    session.pass(large);
+    rwn::test::require(session.until_exact(opaque(large), 2'000'000U).has_value(), "exact at 800x600");
+    RWN_CHECK(session.viewer.patches - patches >= ((800U + 63U) / 64U) * ((600U + 63U) / 64U));
+}
+
+// A visual_receipt from a Viewer that did not take progressive patches (or
+// before it answered the offer) ends the session.
+inline void receipts_before_negotiation_end_the_session() {
+    using namespace rwn::desktop;
+    const auto offered = rwn::preview::windows_host_visual_offer(false);
+    const auto payload = encode_visual_receipt(4096);
+    rwn::test::require_throws<std::invalid_argument>([&] { static_cast<void>(rwn::preview::windows_accept_visual_receipt(offered, std::nullopt, payload)); },
+                              "a receipt before the answer");
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(rwn::preview::windows_accept_visual_receipt(offered, visual_capability_h264, payload)); },
+        "a receipt without progressive patches");
+    RWN_CHECK(rwn::preview::windows_accept_visual_receipt(
+                  offered, visual_capability_h264 | visual_capability_progressive, payload) == 4096U);
 }
 
 }  // namespace windows_hybrid_stream_tests

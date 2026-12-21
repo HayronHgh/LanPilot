@@ -54,7 +54,19 @@ using WindowsVideoEncoderFactory =
 // hardware H.265 encoder. exact_restore is not offered: after video the
 // shared policy refreshes with a full snapshot.
 [[nodiscard]] inline std::uint32_t windows_host_visual_offer(const bool hevc_encoder) noexcept {
-    return desktop::visual_capability_h264 | (hevc_encoder ? desktop::visual_capability_h265 : 0U);
+    return desktop::visual_capability_h264 | (hevc_encoder ? desktop::visual_capability_h265 : 0U) |
+           desktop::visual_capability_progressive;
+}
+
+// A visual_receipt from the Viewer: only once it answered the offer with
+// progressive patches; any other ends the session.
+[[nodiscard]] inline std::uint64_t windows_accept_visual_receipt(const std::uint32_t offered,
+                                                                const std::optional<std::uint32_t>& answer,
+                                                                const std::span<const std::byte> payload) {
+    if (!answer || (desktop::negotiate_visual_capabilities(desktop::VisualCapabilityOffer{offered}, *answer) &
+                    desktop::visual_capability_progressive) == 0U)
+        throw std::invalid_argument("Windows visual receipt without progressive patches");
+    return desktop::decode_visual_receipt(payload);
 }
 
 // The shared policy with the Windows host's values. The Windows host serves
@@ -67,7 +79,10 @@ using WindowsVideoEncoderFactory =
 //    buffered tail of an 8-15 MB snapshot plus the Viewer's digest can
 //    outlast a fixed second on such a link, and the snapshot would then
 //    repeat forever.
-[[nodiscard]] inline desktop::HybridVisualPolicy windows_hybrid_policy(const bool h264) noexcept {
+// With progressive patches (the Viewer took them) there is no snapshot and
+// nothing to refine: the patches keep within the link's window instead.
+[[nodiscard]] inline desktop::HybridVisualPolicy windows_hybrid_policy(const bool h264,
+                                                                    const bool progressive = false) noexcept {
     auto policy = desktop::HybridVisualPolicy::defaults(!h264, true);
     policy.rect_ack_timeout_us = 1'000'000U;
     policy.snapshot_ack_timeout_us = 4'000'000U;
@@ -79,6 +94,10 @@ using WindowsVideoEncoderFactory =
     policy.snapshot_survives_small_changes = true;
     policy.reentry_cooldown_max_us = 8'000'000U;
     policy.snapshot_transfer_limit_us = 1'500'000U;
+    if (progressive) {
+        policy.progressive = true;
+        policy.snapshot_transfer_limit_us = 0;
+    }
     return policy;
 }
 
@@ -321,6 +340,7 @@ public:
                           .lifecycle = nullptr,
                           .report = report ? std::move(report)
                                            : Report([](desktop::HybridReportKind, std::string_view) {}),
+                          .bytes_written = [this] { return counting_.bytes(); },
                       }) {}
 
     // A video codec settled with the Viewer (negotiated_video_codec): the
@@ -333,15 +353,24 @@ public:
         if (!factory) return;
         video_message_ = desktop::visual_video_message_type(codec);
         video_.use_encoder(std::move(factory));
-        controller_.set_policy(windows_hybrid_policy(true));
+        controller_.set_policy(windows_hybrid_policy(true, progressive_));
         if (!started() && controller_.mode() == desktop::HybridVisualMode::video) {
             video_.set_submissions_enabled(true);
             video_.force_next_idr();
         }
     }
 
+    // The Viewer took progressive patches (visual_capability_progressive):
+    // exact pixels go out as LZ4 blocks against its retained picture.
+    void use_progressive() {
+        progressive_ = true;
+        controller_.set_policy(windows_hybrid_policy(video_.available(), true));
+    }
+
     void pass(std::optional<desktop::RawFrame> capture, const bool recovery,
-              const std::optional<desktop::FrameCommitAck>& ack) {
+              const std::optional<desktop::FrameCommitAck>& ack,
+              const std::optional<std::uint64_t> receipt = std::nullopt) {
+        if (receipt) controller_.receipt(*receipt);
         if (capture) {
             normalize(*capture);
             if (source_.update(std::move(*capture))) fresh_ = true;
@@ -367,6 +396,8 @@ public:
         case desktop::HybridVisualMode::quiescing:
         case desktop::HybridVisualMode::awaiting_ack:
         case desktop::HybridVisualMode::awaiting_rect_ack:
+        case desktop::HybridVisualMode::patching:
+        case desktop::HybridVisualMode::awaiting_patch_ack:
             return 1ms;
         case desktop::HybridVisualMode::exact:
             return 16ms;
@@ -405,12 +436,16 @@ private:
                 counters_.video_bytes += bytes;
             else counters_.exact_bytes += bytes;
             ++counters_.messages;
+            bytes_ += bytes;
         }
         void flush() override { out_.flush(); }
+        // Every visual byte written, headers included: what receipts count.
+        [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
 
     private:
         desktop::HybridVisualWire& out_;
         WindowsVideoCounters& counters_;
+        std::uint64_t bytes_{};
     };
 
     static void normalize(desktop::RawFrame& frame) {
@@ -436,7 +471,7 @@ private:
     void fall_back(const std::string_view reason) {
         std::cerr << "Windows video encoder unavailable, continuing with exact pixels: " << reason << '\n';
         if (!video_.failure()) video_.fail(reason);
-        controller_.set_policy(windows_hybrid_policy(false));
+        controller_.set_policy(windows_hybrid_policy(false, progressive_));
         controller_.resync(desktop::VisualStateResetReason::snapshot_required,
                            desktop::VisualFallbackReason::feature_disabled);
     }
@@ -517,6 +552,7 @@ private:
     std::uint64_t next_video_at_us_{};
     std::uint64_t metrics_interval_started_us_{};
     bool fresh_{};
+    bool progressive_{};
 };
 
 }  // namespace rwn::preview

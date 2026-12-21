@@ -81,6 +81,20 @@ public:
         }
         return latest;
     }
+    // A visual_receipt the Viewer sent when `message` arrived (its total bytes
+    // received): back at the host half a round trip later.
+    void send_receipt(const std::uint64_t total, const LinkMessage& message) {
+        receipts_.push_back({message.arrives_at_us + shape_.round_trip_us / 2U, total});
+    }
+    // The latest receipt that is back by now.
+    [[nodiscard]] std::optional<std::uint64_t> take_receipt() {
+        std::optional<std::uint64_t> latest;
+        while (!receipts_.empty() && receipts_.front().first <= clock_) {
+            latest = receipts_.front().second;
+            receipts_.pop_front();
+        }
+        return latest;
+    }
     [[nodiscard]] bool idle() const noexcept { return in_flight_.empty() && drained_at_us_ <= clock_; }
 
     std::uint64_t bytes_written{};
@@ -91,6 +105,7 @@ private:
     std::uint64_t drained_at_us_{};
     std::deque<LinkMessage> in_flight_;
     std::deque<std::pair<std::uint64_t, desktop::FrameCommitAck>> acks_;
+    std::deque<std::pair<std::uint64_t, std::uint64_t>> receipts_;
 };
 
 }  // namespace rwn::test
