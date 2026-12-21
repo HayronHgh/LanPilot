@@ -5,6 +5,8 @@
 // -> exact -> RAW_RECT -> video, its cancels, the cooldown and recovery.
 #include "rwn/core/content_hash.hpp"
 #include "rwn/desktop/hybrid_visual.hpp"
+#include "rwn/desktop/lz4_block.hpp"
+#include "progressive_patcher_tests.hpp"
 #include "simulated_link.hpp"
 #include "test_support.hpp"
 
@@ -29,11 +31,14 @@ struct WrittenMessage {
 
 struct RecordingWire final : HybridVisualWire {
     std::vector<WrittenMessage> messages;
+    // Visual bytes written, counted as the Viewer counts them for receipts.
+    std::uint64_t bytes{};
     std::size_t flushes{};
     void write(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
                const std::uint64_t frame_id, std::uint64_t, const std::span<const std::byte> payload,
                const bool flush) override {
         messages.push_back({type, flags, epoch, frame_id, {payload.begin(), payload.end()}});
+        bytes += visual_message_header_size + payload.size();
         if (flush) ++flushes;
     }
     void flush() override { ++flushes; }
@@ -127,7 +132,8 @@ struct Rig {
                                              .report = [this](HybridReportKind kind, std::string_view line) {
                                                  if (kind == HybridReportKind::snapshot_event)
                                                      reports.emplace_back(line);
-                                             }});
+                                             },
+                                             .bytes_written = [this] { return wire.bytes; }});
     }
     bool step(const bool recover = false, const std::optional<FrameCommitAck>& ack = std::nullopt) {
         return controller->step(recover, ack);
@@ -775,6 +781,245 @@ inline void a_link_that_became_fast_gets_exact_pixels_again() {
         rig.clock += 5'000;
     }
     RWN_CHECK(rig.snapshot_commits == 1U && rig.controller->mode() == HybridVisualMode::exact);
+}
+
+// ---- 0.4 progressive exact patches ----------------------------------------
+
+[[nodiscard]] inline HybridVisualPolicy progressive_policy() {
+    auto policy = HybridVisualPolicy::defaults(false, true);
+    policy.progressive = true;
+    return policy;
+}
+
+// The Viewer as progressive patches see it: what it shows and its retained
+// exact picture, both packed BGRA8. Video (any STATE_RESET) scribbles over
+// what it shows.
+struct ProgressiveModel {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::vector<std::byte> shown;
+    std::vector<std::byte> exact;
+    std::size_t next{};
+    std::uint64_t received{};
+    std::size_t patches{};
+    std::size_t restores{};
+    std::size_t commits{};
+    std::optional<FrameCommitAck> ack;
+
+    void ensure(const std::uint32_t w, const std::uint32_t h) {
+        if (w == width && h == height) return;
+        width = w;
+        height = h;
+        shown.assign(static_cast<std::size_t>(w) * h * 4U, std::byte{0xEE});
+        exact.assign(shown.size(), std::byte{0x77});
+    }
+    // Applies everything written since the last call; returns the ACK of a
+    // commit among them.
+    std::optional<FrameCommitAck> apply(const RecordingWire& wire) {
+        std::optional<FrameCommitAck> result;
+        for (; next < wire.messages.size(); ++next) {
+            const auto& message = wire.messages[next];
+            received += visual_message_header_size + message.payload.size();
+            switch (message.type) {
+                case VisualMessageType::state_reset:
+                    std::ranges::fill(shown, std::byte{0xEE});
+                    break;
+                case VisualMessageType::exact_restore: {
+                    const auto restore = decode_visual_exact_restore(message.payload);
+                    ensure(restore.surface_width, restore.surface_height);
+                    for (const auto& rect : restore.rects)
+                        for (auto y = rect.y; y < rect.y + rect.height; ++y) {
+                            const auto offset = (static_cast<std::size_t>(y) * width + rect.x) * 4U;
+                            std::copy_n(exact.begin() + offset, rect.width * 4U, shown.begin() + offset);
+                        }
+                    ++restores;
+                    break;
+                }
+                case VisualMessageType::lz4_rect: {
+                    const auto block = decode_visual_lz4_rect(message.payload);
+                    ensure(block.surface_width, block.surface_height);
+                    const auto pixels = decode_visual_lz4_pixels(block);
+                    for (std::uint32_t row = 0; row < block.height; ++row) {
+                        const auto offset = (static_cast<std::size_t>(block.y + row) * width + block.x) * 4U;
+                        std::copy_n(pixels.begin() + row * block.width * 4U, block.width * 4U, exact.begin() + offset);
+                        std::copy_n(pixels.begin() + row * block.width * 4U, block.width * 4U, shown.begin() + offset);
+                    }
+                    ++patches;
+                    break;
+                }
+                case VisualMessageType::frame_commit:
+                    ++commits;
+                    result = FrameCommitAck{generation, message.epoch, message.frame_id, rwn::core::sha256(exact)};
+                    break;
+                default:
+                    break;
+            }
+        }
+        return result;
+    }
+    [[nodiscard]] bool shows(const RawFrame& frame) const { return shown == frame.bgra && exact == frame.bgra; }
+};
+
+inline bool wrote_any(const RecordingWire& wire, const std::size_t first, const VisualMessageType type) {
+    for (auto i = first; i < wire.messages.size(); ++i)
+        if (wire.messages[i].type == type) return true;
+    return false;
+}
+
+// Quiet after a change: into patching. Returns the first message index.
+inline std::size_t quiet_into_patching(Rig& rig) {
+    rig.clock += 700'000;
+    const auto first = rig.wire.messages.size();
+    RWN_CHECK(rig.step());
+    RWN_CHECK(rig->mode() == HybridVisualMode::quiescing);
+    rig->video_idle();
+    RWN_CHECK(rig->mode() == HybridVisualMode::patching);
+    return first;
+}
+
+// Steps with every receipt and ACK delivered until exact (at most `passes`).
+inline void run_to_exact(Rig& rig, ProgressiveModel& model, const int passes = 200) {
+    for (int i = 0; i < passes && rig->mode() != HybridVisualMode::exact; ++i) {
+        const auto ack = model.apply(rig.wire);
+        rig->receipt(model.received);
+        rig.clock += 1'000;
+        static_cast<void>(rig.step(false, ack));
+    }
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact);
+}
+
+inline void progressive_moves_from_video_to_exact_through_patches() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    const auto frame = picture(320, 240, 0);
+    rig.source.update(frame);
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    const auto first = quiet_into_patching(rig);
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(frame) && model.commits == 1U && model.patches == 5U * 4U);
+    RWN_CHECK(!wrote_any(rig.wire, first, VisualMessageType::full_snapshot));
+    RWN_CHECK(!wrote_any(rig.wire, first, VisualMessageType::raw_rect));
+    RWN_CHECK(rig->metrics().patch_commits == 1U && rig->metrics().patch_blocks == 20U);
+    RWN_CHECK(rig->metrics().patch_quiet_to_exact_ms.size() == 1U);
+}
+
+inline void patches_stay_within_the_budget() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    rig.source.update(progressive_patcher_tests::noise_frame(1920, 1080));
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    const auto before = rig.wire.bytes;
+    rig.clock += 1'000;
+    RWN_CHECK(rig.step());
+    const auto one_block = visual_message_header_size + 28U + lz4_maximum_raw_block + 1024U;
+    RWN_CHECK(rig.wire.bytes - before <= 64U * 1024U + one_block);
+    // Without a receipt nothing more goes out.
+    const auto held = rig.wire.bytes;
+    rig.clock += 1'000;
+    RWN_CHECK(rig.step());
+    RWN_CHECK(rig.wire.bytes == held);
+    // A receipt for everything releases the next window.
+    static_cast<void>(model.apply(rig.wire));
+    rig->receipt(model.received);
+    rig.clock += 1'000;
+    RWN_CHECK(rig.step());
+    RWN_CHECK(rig.wire.bytes > held);
+    run_to_exact(rig, model, 2'000);
+}
+
+inline void a_wrong_digest_repaints_everything() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    const auto frame = picture(320, 240, 0);
+    rig.source.update(frame);
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    std::optional<FrameCommitAck> ack;
+    for (int i = 0; i < 20 && !ack; ++i) {
+        ack = model.apply(rig.wire);
+        rig->receipt(model.received);
+        rig.clock += 1'000;
+        if (!ack) static_cast<void>(rig.step());
+    }
+    RWN_CHECK(ack.has_value());
+    ack->canonical_sha256[0] ^= std::byte{1};
+    static_cast<void>(rig.step(false, ack));
+    RWN_CHECK(rig->mode() == HybridVisualMode::video && rig->metrics().patch_digest_mismatches == 1U);
+    model.patches = 0;
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model);
+    RWN_CHECK(model.patches == 20U && model.shows(frame));
+}
+
+inline void a_large_change_returns_to_video_and_keeps_the_mirror() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    auto frame = picture(320, 240, 0);
+    rig.source.update(frame);
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model);
+    // A large change: back to video, the Viewer shows video.
+    const auto idrs = rig.video.idrs;
+    frame = with_patch(frame, 0, 0, 320, 100);
+    rig.source.update(frame);
+    rig.clock += 1'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(rig->mode() == HybridVisualMode::video && rig.video.idrs == idrs + 1);
+    static_cast<void>(model.apply(rig.wire));
+    // Quiet again: only the two changed block rows are patched, the rest
+    // restored.
+    model.patches = 0;
+    model.restores = 0;
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model);
+    RWN_CHECK(model.patches == 10U && model.restores >= 1U && model.shows(frame));
+}
+
+inline void typing_in_exact_patches_without_video() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    auto frame = picture(320, 240, 0);
+    rig.source.update(frame);
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model);
+    const auto epoch = rig->epoch();
+    const auto idrs = rig.video.idrs;
+    const auto first = rig.wire.messages.size();
+    frame = with_patch(frame, 100, 100, 6, 9);
+    rig.source.update(frame);
+    rig.clock += 1'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(wrote_any(rig.wire, first, VisualMessageType::lz4_rect));
+    RWN_CHECK(wrote_any(rig.wire, first, VisualMessageType::frame_commit));
+    RWN_CHECK(!wrote_any(rig.wire, first, VisualMessageType::state_reset));
+    RWN_CHECK(rig->epoch() == epoch && rig.video.idrs == idrs);
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(frame) && model.commits == 2U);
+}
+
+inline void recovery_repaints_everything() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    const auto frame = picture(320, 240, 0);
+    rig.source.update(frame);
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model);
+    static_cast<void>(rig.step(true));
+    RWN_CHECK(rig->mode() == HybridVisualMode::video);
+    model.patches = 0;
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model);
+    RWN_CHECK(model.patches == 20U && model.shows(frame));
 }
 
 }  // namespace hybrid_visual_tests

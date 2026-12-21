@@ -107,6 +107,9 @@ public:
         std::size_t /*maximum_packed_bytes*/) {
         return {};
     }
+    // The latest capture itself (progressive patches read their blocks from
+    // it); a source that cannot hand it out keeps the default.
+    [[nodiscard]] virtual std::shared_ptr<const RawFrame> latest_frame() const { return {}; }
     [[nodiscard]] virtual bool promote_pending_exact(std::uint64_t frame_id) = 0;
     // No exact base and no pending target any more.
     virtual void invalidate_exact_base() noexcept = 0;
@@ -202,6 +205,12 @@ struct HybridVisualPolicy {
     bool exact_only{};
     // Exact RAW_RECT transactions after a snapshot.
     bool raw_rect{};
+    // Progressive exact patches (the Viewer negotiated
+    // visual_capability_progressive): a mirror of the Viewer's retained exact
+    // picture is brought to the latest capture in LZ4 blocks instead of a
+    // full snapshot or RAW_RECT. Needs the source's latest_frame() and the
+    // bytes_written port.
+    bool progressive{};
     std::uint32_t rect_ratio_ppm{default_raw_rect_selector_ratio_ppm};
     std::uint32_t rect_count{default_raw_rect_selector_count};
     std::size_t rect_bytes{default_raw_rect_selector_bytes};
@@ -218,6 +227,8 @@ enum class HybridVisualMode : unsigned {
     awaiting_ack = 3,
     exact = 4,
     awaiting_rect_ack = 5,
+    patching = 6,
+    awaiting_patch_ack = 7,
 };
 
 // Counters and per-interval samples, read by the host's metrics line.
@@ -251,6 +262,13 @@ struct HybridVisualMetrics {
     std::vector<double> snapshot_wire_ms;
     std::vector<double> snapshot_ack_ms;
     std::vector<double> snapshot_quiet_to_exact_ms;
+    // Progressive patches.
+    std::uint64_t patch_blocks{};
+    std::uint64_t patch_bytes{};
+    std::uint64_t restore_rects{};
+    std::uint64_t patch_commits{};
+    std::uint64_t patch_digest_mismatches{};
+    std::vector<double> patch_quiet_to_exact_ms;
 };
 
 enum class HybridReportKind { snapshot_event, status };
@@ -265,13 +283,23 @@ struct HybridVisualPorts {
     VisualLifecycleTracker* lifecycle{};
     // One diagnostics line ("RWN_SNAPSHOT ..."), newline included.
     std::function<void(HybridReportKind, std::string_view)> report;
+    // The session's visual bytes written so far (visual_message_header_size +
+    // payload per message, video included): what the Viewer's receipts
+    // count. Required with HybridVisualPolicy::progressive.
+    std::function<std::uint64_t()> bytes_written;
 };
+
+class ProgressivePatcher;
+class VisualFlowWindow;
 
 class HybridVisualController final {
 public:
     // Starts in video at `initial_epoch`, as a stream begins.
     HybridVisualController(HybridVisualPolicy policy, std::uint64_t session_generation,
                            std::uint64_t initial_epoch, HybridVisualPorts ports);
+    ~HybridVisualController();
+    HybridVisualController(const HybridVisualController&) = delete;
+    HybridVisualController& operator=(const HybridVisualController&) = delete;
 
     // One pass: the Viewer's recovery request and the ACK it sent, if any,
     // then whatever the mode, the timers and the latest source call for.
@@ -290,7 +318,9 @@ public:
                      std::uint64_t now_us);
     // A new policy from the next pass (a Windows host whose Viewer took
     // H.264 after the stream began, or whose encoder failed).
-    void set_policy(const HybridVisualPolicy& policy) noexcept { policy_ = policy; }
+    void set_policy(const HybridVisualPolicy& policy);
+    // The Viewer's visual_receipt: its total visual bytes received.
+    void receipt(std::uint64_t total_bytes_received);
 
     [[nodiscard]] const HybridVisualPolicy& policy() const noexcept { return policy_; }
     [[nodiscard]] HybridVisualMode mode() const noexcept { return mode_; }
@@ -318,6 +348,12 @@ private:
     // Whether a snapshot of `bytes` would take longer than the limit at the
     // measured rate (false while unmeasured or the measurement expired).
     [[nodiscard]] bool link_too_slow_for(std::uint64_t bytes, std::uint64_t now_us) const noexcept;
+    // Progressive patches.
+    void ensure_progressive();
+    void begin_patching();
+    [[nodiscard]] bool step_progressive(const std::optional<HybridSourceState>& exact_state);
+    void pump_patches();
+    void sync_flow();
 
     HybridVisualPolicy policy_;
     std::uint64_t session_generation_;
@@ -357,6 +393,17 @@ private:
     std::array<std::byte, 32> pending_rect_digest_{};
     std::uint64_t snapshot_status_report_at_us_{};
     HybridVisualMetrics metrics_;
+    std::unique_ptr<ProgressivePatcher> patcher_;
+    std::unique_ptr<VisualFlowWindow> flow_;
+    std::uint64_t patch_epoch_{};
+    std::uint64_t patch_content_frame_id_{};
+    std::uint64_t patch_commit_frame_id_{};
+    std::uint64_t patch_commit_sent_at_us_{};
+    std::uint64_t patch_ack_timeout_us_{};
+    std::uint64_t patch_quiet_since_us_{};
+    // patch_quiet_since_us_ holds a quiet start to measure to exact.
+    bool patch_quiet_pending_{};
+    std::array<std::byte, 32> patch_digest_{};
 };
 
 // 16 px dirty tiles (row-major, non-zero = dirty) merged into rectangles:
@@ -414,6 +461,7 @@ public:
     [[nodiscard]] HybridRectCandidate evaluate_latest_against_refined(std::uint32_t maximum_dirty_ratio_ppm,
                                                                       std::uint32_t maximum_rectangles,
                                                                       std::size_t maximum_packed_bytes) override;
+    [[nodiscard]] std::shared_ptr<const RawFrame> latest_frame() const override { return latest_; }
 
 private:
     struct Target {

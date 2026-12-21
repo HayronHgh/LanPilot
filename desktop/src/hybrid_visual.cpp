@@ -1,6 +1,8 @@
 #include "rwn/desktop/hybrid_visual.hpp"
 
 #include "rwn/core/content_hash.hpp"
+#include "rwn/desktop/progressive_patcher.hpp"
+#include "rwn/desktop/visual_flow.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -31,6 +33,29 @@ HybridVisualController::HybridVisualController(HybridVisualPolicy policy, const 
     if (ports_.video == nullptr || ports_.wire == nullptr || !ports_.now_us || !ports_.report)
         throw std::invalid_argument("hybrid visual controller needs its platform parts");
     metrics_.metrics_started_at_us = now();
+    ensure_progressive();
+}
+
+HybridVisualController::~HybridVisualController() = default;
+
+void HybridVisualController::set_policy(const HybridVisualPolicy& policy) {
+    policy_ = policy;
+    ensure_progressive();
+}
+
+void HybridVisualController::ensure_progressive() {
+    if (!policy_.progressive || patcher_) return;
+    if (!ports_.bytes_written) throw std::invalid_argument("progressive patches need the bytes_written port");
+    patcher_ = std::make_unique<ProgressivePatcher>();
+    flow_ = std::make_unique<VisualFlowWindow>();
+}
+
+void HybridVisualController::receipt(const std::uint64_t total_bytes_received) {
+    if (flow_) flow_->received(total_bytes_received, now());
+}
+
+void HybridVisualController::sync_flow() {
+    if (flow_) flow_->wrote(ports_.bytes_written(), now());
 }
 
 VisualRepresentationMode HybridVisualController::representation_mode() const noexcept {
@@ -40,6 +65,8 @@ VisualRepresentationMode HybridVisualController::representation_mode() const noe
         case HybridVisualMode::quiescing:
         case HybridVisualMode::sending:
         case HybridVisualMode::awaiting_ack:
+        case HybridVisualMode::patching:
+        case HybridVisualMode::awaiting_patch_ack:
             return VisualRepresentationMode::snapshot;
         case HybridVisualMode::exact:
         case HybridVisualMode::awaiting_rect_ack:
@@ -179,6 +206,12 @@ void HybridVisualController::resync(const VisualStateResetReason reason,
                                              : 1U;
     const auto reset_captured_at_us = latest_source ? latest_source->captured_at_us : now();
     if (ports_.source) ports_.source->invalidate_exact_base();
+    // Video covers the picture; the mirror (the Viewer's retained exact one)
+    // stays as it is.
+    if (patcher_) patcher_->video_shown();
+    patch_content_frame_id_ = 0;
+    patch_commit_frame_id_ = 0;
+    patch_quiet_pending_ = false;
     pending_snapshot_.reset();
     snapshot_wire_drain_.cancel();
     const auto reset = encode_visual_state_reset({.reason = reason});
@@ -234,6 +267,7 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
     auto* const lifecycle = ports_.lifecycle;
     if (recovery_requested) {
         ++metrics_.snapshot_cancels;
+        if (patcher_) patcher_->invalidate();
         resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::recovery_request);
     }
     if (received_ack) {
@@ -304,6 +338,33 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
                 lifecycle->record(VisualLifecycleStage::ack_accepted, ack.frame_id, now_us,
                                   VisualTraceEvent{.representation_epoch = ack.representation_epoch});
             }
+        } else if (mode_ == HybridVisualMode::awaiting_patch_ack && ack.session_generation == session_generation_ &&
+                   ack.representation_epoch == patch_epoch_ && ack.frame_id == patch_commit_frame_id_) {
+            const auto now_us = now();
+            if (ack.canonical_sha256 != patch_digest_) {
+                // The Viewer's retained exact picture is not the mirror: start over.
+                ++metrics_.patch_digest_mismatches;
+                patcher_->invalidate();
+                resync(VisualStateResetReason::base_mismatch, VisualFallbackReason::base_mismatch);
+                return false;
+            }
+            exact_frame_id_ = patch_commit_frame_id_;
+            exact_content_frame_id_ = patch_content_frame_id_;
+            rect_epoch_ = patch_epoch_;
+            if (patch_quiet_pending_ && now_us >= patch_quiet_since_us_) {
+                metrics_.patch_quiet_to_exact_ms.push_back(static_cast<double>(now_us - patch_quiet_since_us_) / 1000.0);
+                report_snapshot_event("exact", patch_epoch_, patch_commit_frame_id_, 0.0, 0.0,
+                                      static_cast<double>(now_us - patch_commit_sent_at_us_) / 1000.0,
+                                      metrics_.patch_quiet_to_exact_ms.back(), 0);
+            }
+            patch_quiet_pending_ = false;
+            snapshot_cancel_streak_ = 0;
+            mode_ = HybridVisualMode::exact;
+            if (metrics_.rect_residency_started_at_us == 0) metrics_.rect_residency_started_at_us = now_us;
+            if (lifecycle) {
+                lifecycle->record(VisualLifecycleStage::ack_accepted, ack.frame_id, now_us,
+                                  VisualTraceEvent{.representation_epoch = ack.representation_epoch});
+            }
         } else {
             ++metrics_.stale_snapshot_acks;
             const auto active_ack_mismatch =
@@ -343,6 +404,9 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
         ports_.report(HybridReportKind::status, line.str());
         snapshot_status_report_at_us_ = now_us + policy_.status_interval_us;
     }
+    if (policy_.progressive && (mode_ == HybridVisualMode::patching || mode_ == HybridVisualMode::awaiting_patch_ack ||
+                                mode_ == HybridVisualMode::exact))
+        return step_progressive(exact_state);
     if (mode_ == HybridVisualMode::awaiting_ack && now_us - snapshot_sent_at_us_ >= snapshot_ack_timeout_effective_us_) {
         ++metrics_.snapshot_cancels;
         resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::ack_timeout);
@@ -569,7 +633,7 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
         // neither: the video already carries it. Once the measurement
         // expires, the next larger change is a snapshot again, which
         // measures the link anew.
-        if (policy_.snapshot_transfer_limit_us != 0) {
+        if (policy_.snapshot_transfer_limit_us != 0 && !policy_.progressive) {
             const auto snapshot_bytes = static_cast<std::uint64_t>(exact_state->width) * exact_state->height * 4U;
             if (exact_state->content_frame_id == refined_content_frame_id_) return true;
             const auto since_refine =
@@ -621,12 +685,126 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
     return true;
 }
 
+void HybridVisualController::begin_patching() {
+    auto& source = *ports_.source;
+    const auto state = source.latest_source_state();
+    auto latest = source.latest_frame();
+    if (!state || !latest) throw std::logic_error("progressive patches without a latest capture");
+    if (snapshot_epoch_ == 0) throw std::logic_error("patch representation epoch was not reserved");
+    // Video covered the picture since the last plan.
+    patcher_->video_shown();
+    patcher_->plan(std::move(latest), state->frame_id);
+    patch_epoch_ = snapshot_epoch_;
+    patch_content_frame_id_ = state->content_frame_id;
+    patch_quiet_since_us_ = state->updated_at_us;
+    patch_quiet_pending_ = true;
+    mode_ = HybridVisualMode::patching;
+    report_snapshot_event("patching", patch_epoch_, state->frame_id, 0.0, 0.0, 0.0, 0.0, 0);
+}
+
+bool HybridVisualController::step_progressive(const std::optional<HybridSourceState>& exact_state) {
+    auto& source = *ports_.source;
+    if (exact_state && exact_state->content_frame_id != patch_content_frame_id_) {
+        auto latest = source.latest_frame();
+        if (!latest) throw std::logic_error("progressive patches without a latest capture");
+        const auto decision =
+            patcher_->judge(*latest, policy_.rect_ratio_ppm, policy_.rect_count, policy_.rect_bytes);
+        if (decision == HybridRectDecision::ratio_exceeded ||
+            decision == HybridRectDecision::rectangle_count_exceeded ||
+            decision == HybridRectDecision::byte_limit_exceeded) {
+            ++metrics_.rect_cancels;
+            resync(VisualStateResetReason::representation_transition, fallback_for_decision(decision));
+            return false;
+        }
+        // A small change: its blocks go first. While an ACK is awaited the
+        // plan waits for it (the commit names the planned frame).
+        if (mode_ != HybridVisualMode::awaiting_patch_ack) {
+            if (decision == HybridRectDecision::selected) {
+                patcher_->plan(std::move(latest), exact_state->frame_id);
+                if (mode_ == HybridVisualMode::exact) {
+                    mode_ = HybridVisualMode::patching;
+                    ++metrics_.rect_transactions;
+                }
+            }
+            patch_content_frame_id_ = exact_state->content_frame_id;
+        }
+    }
+    if (mode_ == HybridVisualMode::awaiting_patch_ack) {
+        if (now() - patch_commit_sent_at_us_ >= patch_ack_timeout_us_) {
+            ++metrics_.rect_cancels;
+            resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::ack_timeout);
+            return false;
+        }
+        return true;
+    }
+    if (mode_ == HybridVisualMode::patching) pump_patches();
+    return true;
+}
+
+void HybridVisualController::pump_patches() {
+    const auto& planned = patcher_->planned_frame();
+    if (!planned) throw std::logic_error("progressive patches without a plan");
+    const auto frame_id = patcher_->planned_frame_id();
+    const auto captured_at_us = std::max<std::uint64_t>(1U, planned->captured_at_us);
+    bool wrote{};
+    sync_flow();
+    auto restores = patcher_->take_restores();
+    for (std::size_t first = 0; first < restores.size(); first += visual_exact_restore_maximum_rects) {
+        const auto count = std::min(visual_exact_restore_maximum_rects, restores.size() - first);
+        const VisualExactRestore restore{
+            .surface_width = patcher_->width(),
+            .surface_height = patcher_->height(),
+            .rects = {restores.begin() + static_cast<std::ptrdiff_t>(first),
+                      restores.begin() + static_cast<std::ptrdiff_t>(first + count)},
+        };
+        write(VisualMessageType::exact_restore, 0, patch_epoch_, frame_id, captured_at_us,
+              encode_visual_exact_restore(restore), false);
+        metrics_.restore_rects += count;
+        wrote = true;
+    }
+    // Patches while the window allows: video and the cursor written after
+    // them wait at most about 50 ms on the link.
+    sync_flow();
+    while (flow_->may_write()) {
+        const auto patch = patcher_->take_patch();
+        if (!patch) break;
+        const auto payload = encode_visual_lz4_rect(*patch);
+        write(VisualMessageType::lz4_rect, 0, patch_epoch_, frame_id, captured_at_us, payload, false);
+        ++metrics_.patch_blocks;
+        metrics_.patch_bytes += payload.size();
+        wrote = true;
+        sync_flow();
+    }
+    if (patcher_->complete()) {
+        const auto commit = encode_visual_frame_commit({.base_frame_id = frame_id});
+        write(VisualMessageType::frame_commit, visual_flag_frame_final, patch_epoch_, frame_id, captured_at_us,
+              commit, false);
+        wrote = true;
+        patch_digest_ = patcher_->mirror_digest();
+        patch_commit_frame_id_ = frame_id;
+        patch_commit_sent_at_us_ = now();
+        // Time for what is still on the way, then the Viewer's digest.
+        const auto rate = flow_->rate_bytes_per_second();
+        patch_ack_timeout_us_ = policy_.rect_ack_timeout_us +
+                                (rate == 0 ? policy_.snapshot_ack_timeout_us
+                                           : flow_->in_flight() * 1'000'000U / rate);
+        ++metrics_.patch_commits;
+        mode_ = HybridVisualMode::awaiting_patch_ack;
+    }
+    if (wrote) ports_.wire->flush();
+    sync_flow();
+}
+
 void HybridVisualController::video_idle() {
     if (mode_ != HybridVisualMode::quiescing) return;
     if (ports_.source == nullptr) throw std::logic_error("hybrid visual snapshot without an exact source");
     const auto queue_stats = ports_.video->queue();
     const auto obsolete_in_flight = snapshot_epoch_ != 0 && snapshot_epoch_ > epoch_;
     if (queue_stats.encoded_queue_current == 0 && (queue_stats.in_flight_current == 0 || obsolete_in_flight)) {
+        if (policy_.progressive) {
+            begin_patching();
+            return;
+        }
         auto snapshot = ports_.source->snapshot_latest_source();
         if (snapshot_epoch_ == 0) {
             throw std::logic_error("snapshot representation epoch was not reserved");

@@ -2,6 +2,7 @@
 #include "text_clipboard_tests.hpp"
 #include "pairing_consent_tests.hpp"
 #include "host_service_tests.hpp"
+#include "progressive_patcher_tests.hpp"
 #include "hybrid_visual_tests.hpp"
 #include "video_epoch_gate_tests.hpp"
 #include "visual_negotiation_tests.hpp"
@@ -8383,6 +8384,12 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("hybrid: a link that became fast gets exact pixels again", hybrid_visual_tests::a_link_that_became_fast_gets_exact_pixels_again);
     runner.run("hybrid: the CPU source judges like the tile analyzer", hybrid_visual_tests::the_cpu_source_judges_like_the_tile_analyzer);
     runner.run("hybrid: dirty tiles merge into rectangles", hybrid_visual_tests::dirty_tiles_merge_into_rectangles);
+    runner.run("progressive: video to exact through patches", hybrid_visual_tests::progressive_moves_from_video_to_exact_through_patches);
+    runner.run("progressive: patches stay within the budget", hybrid_visual_tests::patches_stay_within_the_budget);
+    runner.run("progressive: a wrong digest repaints everything", hybrid_visual_tests::a_wrong_digest_repaints_everything);
+    runner.run("progressive: a large change keeps the mirror", hybrid_visual_tests::a_large_change_returns_to_video_and_keeps_the_mirror);
+    runner.run("progressive: typing patches without video", hybrid_visual_tests::typing_in_exact_patches_without_video);
+    runner.run("progressive: recovery repaints everything", hybrid_visual_tests::recovery_repaints_everything);
     runner.run("viewer: a skipped IDR still opened the epoch", video_epoch_gate_tests::a_skipped_idr_still_opened_the_epoch);
     runner.run("viewer: a P-frame cannot open an epoch", video_epoch_gate_tests::a_p_frame_cannot_open_an_epoch);
     runner.run("viewer: a new generation needs its own IDR", video_epoch_gate_tests::a_new_generation_needs_its_own_idr);
