@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -177,6 +178,9 @@ private:
     std::vector<std::wstring> lines_;
 };
 
+// The input that goes with each motion step, as the host receives it.
+enum class SceneInput { none, wheel, drag, keys, game };
+
 struct Scene {
     const char* name;
     std::uint32_t capture_hz;
@@ -185,20 +189,62 @@ struct Scene {
     std::function<RawFrame(Desk&, std::uint32_t)> picture;
     // The text window at motion step `i` (x, y, width, height), if any.
     std::function<std::optional<std::array<std::uint32_t, 4>>(std::uint32_t)> text;
+    SceneInput input{SceneInput::none};
 };
+
+// The input events of motion step `step` (1..steps): (kind, pressed).
+std::vector<std::pair<rwn::desktop::InputKind, bool>> step_inputs(const SceneInput input, const std::uint32_t step,
+                                                                  const std::uint32_t steps) {
+    using rwn::desktop::InputKind;
+    std::vector<std::pair<InputKind, bool>> events;
+    switch (input) {
+    case SceneInput::none:
+        break;
+    case SceneInput::wheel:
+        events.emplace_back(InputKind::vertical_wheel, true);
+        break;
+    case SceneInput::drag:
+        if (step == 1) events.emplace_back(InputKind::pointer_button, true);
+        events.emplace_back(InputKind::pointer_move, false);
+        if (step == steps) events.emplace_back(InputKind::pointer_button, false);
+        break;
+    case SceneInput::keys:
+        events.emplace_back(InputKind::raw_key, true);
+        events.emplace_back(InputKind::raw_key, false);
+        break;
+    case SceneInput::game:
+        events.emplace_back(InputKind::pointer_move, false);
+        if (step % 6 == 0) {
+            events.emplace_back(InputKind::pointer_button, true);
+            events.emplace_back(InputKind::pointer_button, false);
+        }
+        if (step % 10 == 0) {
+            events.emplace_back(InputKind::raw_key, true);
+            events.emplace_back(InputKind::raw_key, false);
+        }
+        break;
+    }
+    return events;
+}
 
 std::vector<Scene> scenes() {
     return {
         {"drag", 60, 2000, [](Desk& d, const std::uint32_t i) {
              return d.window(120 + static_cast<int>(i) * 5, 90 + static_cast<int>(i) * 2, 0, 0);
          },
-         [](const std::uint32_t i) { return std::optional{std::array<std::uint32_t, 4>{120 + i * 5, 90 + i * 2, 1100, 720}}; }},
+         [](const std::uint32_t i) { return std::optional{std::array<std::uint32_t, 4>{120 + i * 5, 90 + i * 2, 1100, 720}}; },
+         SceneInput::drag},
         {"scroll", 60, 2000, [](Desk& d, const std::uint32_t i) { return d.window(300, 140, static_cast<int>(i) * 6, 0); },
-         [](std::uint32_t) { return std::optional{std::array<std::uint32_t, 4>{300, 140, 1100, 720}}; }},
+         [](std::uint32_t) { return std::optional{std::array<std::uint32_t, 4>{300, 140, 1100, 720}}; },
+         SceneInput::wheel},
         {"typing", 8, 2500, [](Desk& d, const std::uint32_t i) { return d.window(300, 140, 0, static_cast<int>(i)); },
-         [](std::uint32_t) { return std::optional{std::array<std::uint32_t, 4>{300, 140, 1100, 720}}; }},
+         [](std::uint32_t) { return std::optional{std::array<std::uint32_t, 4>{300, 140, 1100, 720}}; },
+         SceneInput::keys},
         {"animation", 60, 3000, [](Desk& d, const std::uint32_t i) { return d.plasma(i); },
          [](std::uint32_t) { return std::optional<std::array<std::uint32_t, 4>>{}; }},
+        // A game: full-screen change, the mouse always moving, clicks and keys.
+        {"game", 60, 3000, [](Desk& d, const std::uint32_t i) { return d.plasma(i * 3U + 500U); },
+         [](std::uint32_t) { return std::optional<std::array<std::uint32_t, 4>>{}; }, SceneInput::game},
     };
 }
 
@@ -217,7 +263,20 @@ std::vector<Link> links() {
 
 // ---- One run ---------------------------------------------------------------
 
+// 0.3.3 (snapshots, RAW_RECT), 0.4 (progressive patches), 0.5p1 (and activity pacing).
+enum class Version { v033, v04, v05p1 };
+const char* version_name(const Version version) {
+    return version == Version::v033 ? "0.3.3" : version == Version::v04 ? "0.4" : "0.5p1";
+}
+
 struct Result {
+    // Fresh pictures a second after the first second of motion (once a mode
+    // that needs a second to be told is in force).
+    double late_fps{};
+    // Input to the Viewer showing it (or a later picture): one-way input,
+    // the host's capture wait, encode, the link and decode.
+    double in_show_p50_ms{};
+    double in_show_max_ms{};
     double fresh_fps{};
     double latency_p50_ms{};
     double latency_p95_ms{};
@@ -264,11 +323,17 @@ std::uint64_t wall_us(const Wall::time_point since) {
         std::chrono::duration_cast<std::chrono::microseconds>(Wall::now() - since).count());
 }
 
-Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCodec codec, const bool progressive) {
+Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCodec codec, const Version version) {
+    const bool progressive = version != Version::v033;
     std::uint64_t clock = 1'000'000;
     rwn::test::SimulatedLink link(link_shape.shape, clock);
     ModelViewer viewer(true, codec);
-    rwn::preview::WindowsHybridVisualStream stream(link, 1, [&] { return clock; });
+    // Before 0.5 the encoder ran at 30 fps and no input reached the stream.
+    rwn::preview::WindowsVideoTuning tuning;
+    if (version != Version::v05p1) tuning.maximum_frames_per_second = tuning.frames_per_second;
+    rwn::preview::WindowsHybridVisualStream stream(link, 1, [&] { return clock; }, {}, tuning);
+    std::deque<std::uint64_t> pending_inputs;
+    std::vector<double> in_show;
     stream.use_video(
         [codec](const rwn::desktop::VideoSettings& settings) -> std::unique_ptr<rwn::desktop::VideoEncoder> {
             return std::make_unique<win::WindowsMediaFoundationH264Encoder>(
@@ -306,6 +371,7 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
     std::vector<double> latencies;
     std::map<std::uint64_t, bool> seen_capture;
     std::uint64_t fresh_in_motion{};
+    std::uint64_t fresh_late{};
     std::uint64_t bytes_at_start{}, video_bytes_at_start{};
     std::uint64_t host_us{}, passes{};
     std::optional<double> exact_after_ms;
@@ -374,11 +440,20 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
             // A capture is on screen when its first video unit or its exact
             // commit arrives (and is decoded).
             const bool shows = video || message.type == VisualMessageType::frame_commit;
+            if (shows || exact_step)
+                while (!pending_inputs.empty() && pending_inputs.front() <= message.captured_at_us) {
+                    in_show.push_back(static_cast<double>(message.arrives_at_us + decode_us - pending_inputs.front() +
+                                                          link_shape.shape.round_trip_us / 2U) /
+                                      1000.0);
+                    pending_inputs.pop_front();
+                }
             if (shows && measuring && message.captured_at_us >= motion_start && !seen_capture[message.captured_at_us]) {
                 seen_capture[message.captured_at_us] = true;
                 latencies.push_back(static_cast<double>(message.arrives_at_us + decode_us - message.captured_at_us) /
                                     1000.0);
                 if (message.captured_at_us <= motion_end) ++fresh_in_motion;
+                if (message.captured_at_us >= motion_start + 1'000'000U && message.captured_at_us <= motion_end)
+                    ++fresh_late;
             }
             if (message.type == VisualMessageType::frame_commit) last_commit_arrival_us = message.arrives_at_us;
             if (message.type == VisualMessageType::frame_commit && !exact_after_ms && last_motion_capture_us != 0 &&
@@ -409,6 +484,15 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
                                    reinterpret_cast<const std::uint8_t*>(nv12.data()) +
                                        static_cast<std::size_t>(width) * height);
                 if (step > 0) last_motion_capture_us = clock;
+                if (step > 0) {
+                    bool any = false;
+                    for (auto s = std::max<std::uint32_t>(next_step, 1U); s <= step; ++s)
+                        for (const auto& [kind, pressed] : step_inputs(scene.input, s, steps)) {
+                            any = true;
+                            if (version == Version::v05p1) stream.note_input(kind, pressed, clock);
+                        }
+                    if (any && measuring) pending_inputs.push_back(clock);
+                }
                 if (step > 0 && typing) {
                     // A typed space draws nothing: the keystroke before it stands.
                     auto line = typed_line(frame);
@@ -449,6 +533,7 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
     Result result;
     const auto motion_seconds = scene.motion_ms / 1000.0;
     result.fresh_fps = static_cast<double>(fresh_in_motion) / motion_seconds;
+    result.late_fps = motion_seconds > 1.0 ? static_cast<double>(fresh_late) / (motion_seconds - 1.0) : 0.0;
     result.latency_p50_ms = percentile(latencies, 0.5);
     result.latency_p95_ms = percentile(latencies, 0.95);
     result.latency_max_ms = latencies.empty() ? 0.0 : *std::ranges::max_element(latencies);
@@ -467,6 +552,8 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
     result.key_p50_ms = percentile(key_ms, 0.5);
     result.key_max_ms = key_ms.empty() ? 0.0 : *std::ranges::max_element(key_ms);
     result.key_never = !keystrokes.empty();
+    result.in_show_p50_ms = percentile(in_show, 0.5);
+    result.in_show_max_ms = in_show.empty() ? 0.0 : *std::ranges::max_element(in_show);
     result.megabytes = static_cast<double>(link.bytes_written - bytes_at_start) / 1e6;
     result.video_megabytes = static_cast<double>(stream.counters().video_bytes - video_bytes_at_start) / 1e6;
     result.snapshot_cancels = stream.controller().metrics().snapshot_cancels;
@@ -480,15 +567,15 @@ const char* codec_name(const VideoCodec codec) { return codec == VideoCodec::hev
 
 int main(int argc, char** argv) {
     std::vector<VideoCodec> codecs{VideoCodec::h264, VideoCodec::hevc};
-    // 0.3.3 (snapshots and RAW_RECT) and 0.4 (progressive patches).
-    std::vector<bool> modes{false, true};
+    std::vector<Version> versions{Version::v033, Version::v04, Version::v05p1};
     std::string only_scene;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "h264") codecs = {VideoCodec::h264};
         else if (arg == "h265") codecs = {VideoCodec::hevc};
-        else if (arg == "old") modes = {false};
-        else if (arg == "new") modes = {true};
+        else if (arg == "old") versions = {Version::v033};
+        else if (arg == "new") versions = {Version::v04};
+        else if (arg == "p1") versions = {Version::v04, Version::v05p1};
         else only_scene = arg;
     }
     if (std::ranges::find(codecs, VideoCodec::hevc) != codecs.end() &&
@@ -498,15 +585,15 @@ int main(int argc, char** argv) {
         return 77;
     }
     Desk desk;
-    std::printf("%-10s %-16s %-6s %-5s %6s %22s %12s %9s %9s %14s %8s %8s\n", "scene", "link", "codec", "ver",
-                "fps", "latency p50/p95/max ms", "PSNR mean/min", "exact ms", "text ms", "key p50/max ms", "MB",
-                "videoMB");
+    std::printf("%-10s %-16s %-6s %-5s %6s %5s %22s %15s %12s %9s %9s %14s %8s %8s\n", "scene", "link", "codec", "ver",
+                "fps", "late", "latency p50/p95/max ms", "in-show p50/max", "PSNR mean/min", "exact ms", "text ms",
+                "key p50/max ms", "MB", "videoMB");
     for (const auto& scene : scenes()) {
         if (!only_scene.empty() && only_scene != scene.name) continue;
         for (const auto& link : links()) {
-            for (const auto codec : codecs) for (const bool progressive : modes) {
+            for (const auto codec : codecs) for (const auto version : versions) {
                 try {
-                    const auto r = run(desk, scene, link, codec, progressive);
+                    const auto r = run(desk, scene, link, codec, version);
                     const auto ms = [](const std::optional<double>& value) {
                         char text[16];
                         if (value) std::snprintf(text, sizeof text, "%.0f", *value);
@@ -517,15 +604,16 @@ int main(int argc, char** argv) {
                     if (std::string_view(scene.name) == "typing")
                         std::snprintf(keys, sizeof keys, "%.0f/%s", r.key_p50_ms,
                                       r.key_never ? "never" : std::to_string(static_cast<int>(r.key_max_ms + 0.5)).c_str());
-                    std::printf("%-10s %-16s %-6s %-5s %6.1f %8.0f/%5.0f/%6.0f %6.1f/%5.1f %9s %9s %14s %8.2f %8.2f\n",
-                                scene.name, link.name, codec_name(codec), progressive ? "0.4" : "0.3.3", r.fresh_fps,
-                                r.latency_p50_ms, r.latency_p95_ms, r.latency_max_ms, r.psnr_mean, r.psnr_min,
+                    std::printf("%-10s %-16s %-6s %-5s %6.1f %5.1f %8.0f/%5.0f/%6.0f %9.0f/%5.0f %6.1f/%5.1f %9s %9s %14s %8.2f %8.2f\n",
+                                scene.name, link.name, codec_name(codec), version_name(version), r.fresh_fps, r.late_fps,
+                                r.latency_p50_ms, r.latency_p95_ms, r.latency_max_ms, r.in_show_p50_ms,
+                                r.in_show_max_ms, r.psnr_mean, r.psnr_min,
                                 ms(r.exact_after_ms).c_str(), ms(r.text_after_ms).c_str(), keys, r.megabytes,
                                 r.video_megabytes);
                     std::fflush(stdout);
                 } catch (const std::exception& error) {
                     std::printf("%-10s %-16s %-6s %-5s FAILED: %s\n", scene.name, link.name, codec_name(codec),
-                                progressive ? "0.4" : "0.3.3", error.what());
+                                version_name(version), error.what());
                 }
             }
         }
