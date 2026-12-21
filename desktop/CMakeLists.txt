@@ -3,6 +3,7 @@ add_library(rwn_desktop
   src/hybrid_visual.cpp
   src/lz4_block.cpp
   src/visual_flow.cpp
+  src/activity_mode.cpp
   src/progressive_patcher.cpp
   src/visual_evidence.cpp
   src/visual_trace.cpp

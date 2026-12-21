@@ -4,6 +4,7 @@
 #include "host_service_tests.hpp"
 #include "progressive_patcher_tests.hpp"
 #include "hybrid_visual_tests.hpp"
+#include "activity_mode_tests.hpp"
 #include "video_epoch_gate_tests.hpp"
 #include "visual_negotiation_tests.hpp"
 #include "lz4_block_tests.hpp"
@@ -8419,6 +8420,18 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("flow: budget follows rate and RTT", visual_flow_tests::budget_follows_rate_and_rtt);
     runner.run("flow: RTT is the minimum", visual_flow_tests::rtt_is_the_minimum);
     runner.run("flow: an idle link keeps its rate", visual_flow_tests::idle_link_keeps_its_rate);
+    runner.run("activity: starts in work", activity_mode_tests::starts_in_work);
+    runner.run("activity: playback after a second of video without input", activity_mode_tests::playback_after_a_second_of_video_without_input);
+    runner.run("activity: pointer moves are not input", activity_mode_tests::pointer_moves_are_not_input);
+    runner.run("activity: a key leaves playback at once", activity_mode_tests::a_key_leaves_playback_at_once);
+    runner.run("activity: rapid needs input and a second of large changes", activity_mode_tests::rapid_needs_input_and_a_second_of_large_changes);
+    runner.run("activity: a small change breaks the run", activity_mode_tests::a_small_change_breaks_the_run);
+    runner.run("activity: a held button keeps input active", activity_mode_tests::a_held_button_keeps_input_active);
+    runner.run("activity: release all clears held input", activity_mode_tests::release_all_clears_held_input);
+    runner.run("activity: unbalanced releases do not wrap", activity_mode_tests::unbalanced_releases_do_not_wrap);
+    runner.run("activity: older timestamps do not underflow", activity_mode_tests::older_timestamps_do_not_underflow);
+    runner.run("activity: fewer than twenty frames a second is not continuous", activity_mode_tests::fewer_than_twenty_frames_a_second_is_not_continuous);
+    runner.run("activity: pacing is sixty only with room", activity_mode_tests::pacing_is_sixty_only_with_room);
     runner.run("patcher: no mirror patches every block", progressive_patcher_tests::no_mirror_patches_every_block);
     runner.run("patcher: edge blocks are clipped", progressive_patcher_tests::edge_blocks_are_clipped);
     runner.run("patcher: an unchanged mirror only restores", progressive_patcher_tests::an_unchanged_mirror_only_restores);
