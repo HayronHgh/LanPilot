@@ -8396,6 +8396,14 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("hybrid: capacity is learned while patching", hybrid_visual_tests::capacity_is_learned_while_patching);
     runner.run("hybrid: video receipts do not raise capacity", hybrid_visual_tests::video_receipts_do_not_raise_capacity);
     runner.run("hybrid: forget clears capacity", hybrid_visual_tests::forget_clears_capacity);
+    runner.run("objects: a scroll is copied, not sent as video", hybrid_visual_tests::a_scroll_is_copied_not_sent_as_video);
+    runner.run("objects: a drag uses the pointer hint", hybrid_visual_tests::a_drag_uses_the_pointer_hint);
+    runner.run("objects: no moves without objects", hybrid_visual_tests::no_moves_without_objects);
+    runner.run("objects: no moves while detection is off", hybrid_visual_tests::no_moves_while_detection_is_off);
+    runner.run("objects: a big residual still goes to video", hybrid_visual_tests::a_big_residual_still_goes_to_video);
+    runner.run("objects: commits pipeline", hybrid_visual_tests::commits_pipeline_with_objects);
+    runner.run("objects: a digest mismatch still starts over", hybrid_visual_tests::a_digest_mismatch_still_starts_over);
+    runner.run("objects: slow links get coarse, then exact", hybrid_visual_tests::slow_links_get_coarse_then_exact);
     runner.run("viewer: a skipped IDR still opened the epoch", video_epoch_gate_tests::a_skipped_idr_still_opened_the_epoch);
     runner.run("viewer: a P-frame cannot open an epoch", video_epoch_gate_tests::a_p_frame_cannot_open_an_epoch);
     runner.run("viewer: a new generation needs its own IDR", video_epoch_gate_tests::a_new_generation_needs_its_own_idr);

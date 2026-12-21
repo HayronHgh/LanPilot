@@ -18,11 +18,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace rwn::desktop {
@@ -211,6 +213,11 @@ struct HybridVisualPolicy {
     // full snapshot or RAW_RECT. Needs the source's latest_frame() and the
     // bytes_written port.
     bool progressive{};
+    // Objects (the Viewer negotiated visual_capability_objects; needs
+    // progressive): a block that moved is copied (surface_copy) instead of
+    // turning the change into video, a slow link gets coarse patches while
+    // things move, and commits do not wait for the previous ACK.
+    bool objects{};
     std::uint32_t rect_ratio_ppm{default_raw_rect_selector_ratio_ppm};
     std::uint32_t rect_count{default_raw_rect_selector_count};
     std::size_t rect_bytes{default_raw_rect_selector_bytes};
@@ -268,6 +275,9 @@ struct HybridVisualMetrics {
     std::uint64_t restore_rects{};
     std::uint64_t patch_commits{};
     std::uint64_t patch_digest_mismatches{};
+    // Objects.
+    std::uint64_t surface_copies{};
+    std::uint64_t coarse_blocks{};
     std::vector<double> patch_quiet_to_exact_ms;
 };
 
@@ -326,6 +336,11 @@ public:
     // until forget_link_capacity() (the link pushed back).
     [[nodiscard]] std::uint64_t link_capacity_bytes_per_second() const noexcept { return link_capacity_; }
     void forget_link_capacity() noexcept { link_capacity_ = 0; }
+    // Objects: where the pointer is, and whether a button is held (a drag:
+    // its move since the last plan is a guess for the move search).
+    void hint_pointer(std::int32_t x, std::int32_t y, bool dragging) noexcept;
+    // Off while every picture is a large change (a game): no move search.
+    void set_object_detection(bool on) noexcept { object_detection_ = on; }
 
     [[nodiscard]] const HybridVisualPolicy& policy() const noexcept { return policy_; }
     [[nodiscard]] HybridVisualMode mode() const noexcept { return mode_; }
@@ -358,6 +373,10 @@ private:
     void begin_patching();
     [[nodiscard]] bool step_progressive(const std::optional<HybridSourceState>& exact_state);
     void pump_patches();
+    // Objects: a move of the latest picture found, written and applied to
+    // the mirror.
+    [[nodiscard]] bool copy_moved_block(const RawFrame& latest, std::uint64_t frame_id);
+    void note_plan_pointer() noexcept;
     void sync_flow();
 
     HybridVisualPolicy policy_;
@@ -402,14 +421,28 @@ private:
     std::unique_ptr<VisualFlowWindow> flow_;
     std::uint64_t patch_epoch_{};
     std::uint64_t patch_content_frame_id_{};
-    std::uint64_t patch_commit_frame_id_{};
-    std::uint64_t patch_commit_sent_at_us_{};
-    std::uint64_t patch_ack_timeout_us_{};
+    // Commits sent and not yet acknowledged, oldest first (one at a time
+    // without objects).
+    struct PendingCommit {
+        std::uint64_t frame_id{};
+        std::uint64_t content_frame_id{};
+        std::uint64_t sent_at_us{};
+        std::uint64_t timeout_us{};
+        std::array<std::byte, 32> digest{};
+    };
+    static constexpr std::size_t maximum_pending_commits = 4;
+    std::deque<PendingCommit> commits_;
     std::uint64_t patch_quiet_since_us_{};
     // patch_quiet_since_us_ holds a quiet start to measure to exact.
     bool patch_quiet_pending_{};
     std::uint64_t link_capacity_{};
-    std::array<std::byte, 32> patch_digest_{};
+    // Objects.
+    bool object_detection_{true};
+    bool dragging_{};
+    std::optional<std::pair<std::int32_t, std::int32_t>> pointer_;
+    std::optional<std::pair<std::int32_t, std::int32_t>> plan_pointer_;
+    std::optional<std::pair<std::int32_t, std::int32_t>> last_move_;
+    std::uint64_t last_move_at_us_{};
 };
 
 // 16 px dirty tiles (row-major, non-zero = dirty) merged into rectangles:

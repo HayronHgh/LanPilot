@@ -804,6 +804,8 @@ struct ProgressiveModel {
     std::size_t patches{};
     std::size_t restores{};
     std::size_t commits{};
+    std::size_t copies{};
+    std::size_t coarse{};
     std::optional<FrameCommitAck> ack;
 
     void ensure(const std::uint32_t w, const std::uint32_t h) {
@@ -847,7 +849,34 @@ struct ProgressiveModel {
                     ++patches;
                     break;
                 }
+                case VisualMessageType::surface_copy: {
+                    // As the Viewer: the source read whole, then written to the
+                    // exact picture and to what is shown.
+                    const auto copy = decode_visual_surface_copy(message.payload);
+                    validate_visual_surface_copy(copy, width, height);
+                    std::vector<std::byte> block(static_cast<std::size_t>(copy.width) * copy.height * 4U);
+                    for (std::uint32_t row = 0; row < copy.height; ++row)
+                        std::copy_n(exact.begin() + ((copy.src_y + row) * static_cast<std::size_t>(width) + copy.src_x) * 4U,
+                                    copy.width * 4U, block.begin() + row * copy.width * 4U);
+                    for (std::uint32_t row = 0; row < copy.height; ++row) {
+                        const auto offset = ((copy.dst_y + row) * static_cast<std::size_t>(width) + copy.dst_x) * 4U;
+                        std::copy_n(block.begin() + row * copy.width * 4U, copy.width * 4U, exact.begin() + offset);
+                        std::copy_n(block.begin() + row * copy.width * 4U, copy.width * 4U, shown.begin() + offset);
+                    }
+                    ++copies;
+                    break;
+                }
+                case VisualMessageType::lz4_coarse_rect: {
+                    const auto rect = decode_visual_lz4_coarse_rect(message.payload);
+                    const auto big = upscale_coarse_pixels(rect, decode_visual_lz4_coarse_pixels(rect));
+                    for (std::uint32_t row = 0; row < rect.height; ++row)
+                        std::copy_n(big.begin() + row * rect.width * 4U, rect.width * 4U,
+                                    shown.begin() + ((rect.y + row) * static_cast<std::size_t>(width) + rect.x) * 4U);
+                    ++coarse;
+                    break;
+                }
                 case VisualMessageType::frame_commit:
+                    RWN_CHECK(shown == exact);
                     ++commits;
                     result = FrameCommitAck{generation, message.epoch, message.frame_id, rwn::core::sha256(exact)};
                     break;
@@ -1097,5 +1126,201 @@ inline void forget_clears_capacity() {
     RWN_CHECK(rig->link_capacity_bytes_per_second() != 0U);
     rig->forget_link_capacity();
     RWN_CHECK(rig->link_capacity_bytes_per_second() == 0U);
+}
+
+// ---- Objects (phase 2): moved blocks are copied ---------------------------
+
+[[nodiscard]] inline HybridVisualPolicy objects_policy() {
+    auto policy = progressive_policy();
+    policy.objects = true;
+    return policy;
+}
+
+// A 640 x 480 noise desktop whose region (100, 60, 400 x 300) shows a tall
+// page from row `top` (a scroll moves `top`), with `extra` new rows of noise
+// at (340, 360, 300 x extra) when asked.
+inline RawFrame scroll_frame(const std::uint32_t top, const std::uint32_t extra = 0) {
+    static const auto desk = progressive_patcher_tests::noise_frame(640, 480, 3);
+    static const auto page = progressive_patcher_tests::noise_frame(400, 1200, 77);
+    auto frame = desk;
+    for (std::uint32_t row = 0; row < 300; ++row)
+        std::copy_n(page.bgra.begin() + (top + row) * page.row_stride, 400U * 4U,
+                    frame.bgra.begin() + (60U + row) * frame.row_stride + 100U * 4U);
+    if (extra != 0) {
+        const auto fresh = progressive_patcher_tests::noise_frame(300, extra, 1234U + top);
+        for (std::uint32_t row = 0; row < extra; ++row)
+            std::copy_n(fresh.bgra.begin() + row * fresh.row_stride, 300U * 4U,
+                        frame.bgra.begin() + (360U + row) * frame.row_stride + 340U * 4U);
+    }
+    return frame;
+}
+
+// The window (300 x 200 of noise) at (x, y) on a noise photo.
+inline RawFrame drag_frame(const std::uint32_t x, const std::uint32_t y) {
+    static const auto photo = progressive_patcher_tests::noise_frame(640, 480, 5);
+    static const auto window = progressive_patcher_tests::noise_frame(300, 200, 9);
+    auto frame = photo;
+    for (std::uint32_t row = 0; row < 200; ++row)
+        std::copy_n(window.bgra.begin() + row * window.row_stride, 300U * 4U,
+                    frame.bgra.begin() + (y + row) * frame.row_stride + x * 4U);
+    return frame;
+}
+
+// `frame` exact on the Viewer.
+inline void settle(Rig& rig, ProgressiveModel& model, const RawFrame& frame) {
+    rig.source.update(frame);
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(frame));
+}
+
+inline void a_scroll_is_copied_not_sent_as_video() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    settle(rig, model, scroll_frame(0));
+    const auto idrs = rig.video.idrs;
+    const auto first = rig.wire.messages.size();
+    const auto next = scroll_frame(2);
+    rig.source.update(next);
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(wrote_any(rig.wire, first, VisualMessageType::surface_copy));
+    RWN_CHECK(rig->mode() != HybridVisualMode::video && rig.video.idrs == idrs);
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(next) && model.copies == 1U && rig->metrics().surface_copies == 1U);
+}
+
+inline void a_drag_uses_the_pointer_hint() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    rig->hint_pointer(250, 110, false);
+    settle(rig, model, drag_frame(100, 100));
+    rig->hint_pointer(250, 110, true);
+    rig->hint_pointer(255, 112, true);
+    const auto first = rig.wire.messages.size();
+    const auto next = drag_frame(105, 102);
+    rig.source.update(next);
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(wrote_any(rig.wire, first, VisualMessageType::surface_copy));
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(next));
+}
+
+inline void no_moves_without_objects() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    settle(rig, model, scroll_frame(0));
+    const auto idrs = rig.video.idrs;
+    rig.source.update(scroll_frame(2));
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(rig->mode() == HybridVisualMode::video && rig.video.idrs == idrs + 1);
+    RWN_CHECK(!wrote_any(rig.wire, 0, VisualMessageType::surface_copy));
+}
+
+inline void no_moves_while_detection_is_off() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    settle(rig, model, scroll_frame(0));
+    rig->set_object_detection(false);
+    rig.source.update(scroll_frame(2));
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(rig->mode() == HybridVisualMode::video);
+    RWN_CHECK(!wrote_any(rig.wire, 0, VisualMessageType::surface_copy));
+}
+
+inline void a_big_residual_still_goes_to_video() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    settle(rig, model, scroll_frame(0));
+    // The scroll, and 300 x 120 px of new noise beside it (over 10%).
+    rig.source.update(scroll_frame(2, 120));
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(rig->mode() == HybridVisualMode::video);
+    // The copy went out before the residual was judged: the mirror kept it,
+    // and quiet patches still end exact.
+    static_cast<void>(model.apply(rig.wire));
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(scroll_frame(2, 120)));
+}
+
+inline void commits_pipeline_with_objects() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    settle(rig, model, scroll_frame(0));
+    // Two scroll steps, no ACK in between.
+    for (std::uint32_t step = 1; step <= 2; ++step) {
+        rig.source.update(scroll_frame(step * 2U));
+        rig.clock += 16'000;
+        static_cast<void>(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_patch_ack);
+    }
+    std::size_t commits{};
+    for (const auto& message : rig.wire.messages)
+        if (message.type == VisualMessageType::frame_commit) ++commits;
+    // The settle's commit, then one for each step.
+    RWN_CHECK(commits == 3U);
+    // The Viewer's latest ACK covers both.
+    const auto ack = model.apply(rig.wire);
+    RWN_CHECK(ack.has_value());
+    rig.clock += 1'000;
+    static_cast<void>(rig.step(false, ack));
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact && model.shows(scroll_frame(4)));
+}
+
+inline void a_digest_mismatch_still_starts_over() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    settle(rig, model, scroll_frame(0));
+    rig.source.update(scroll_frame(2));
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    auto ack = model.apply(rig.wire);
+    RWN_CHECK(ack.has_value());
+    ack->canonical_sha256[0] ^= std::byte{1};
+    rig.clock += 1'000;
+    static_cast<void>(rig.step(false, ack));
+    RWN_CHECK(rig->mode() == HybridVisualMode::video && rig->metrics().patch_digest_mismatches == 1U);
+}
+
+inline void slow_links_get_coarse_then_exact() {
+    Rig rig(objects_policy());
+    ProgressiveModel model;
+    // Exact over a 1 MB/s link: the flow window learns its rate.
+    rig.source.update(scroll_frame(0));
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    // Receipts never run ahead of 1 byte a microsecond from here.
+    static_cast<void>(model.apply(rig.wire));
+    const auto start = rig.clock;
+    const auto received_at_start = model.received;
+    const auto run_slowly = [&](const int passes) {
+        for (int i = 0; i < passes; ++i) {
+            const auto ack = model.apply(rig.wire);
+            rig->receipt(std::min<std::uint64_t>(model.received, received_at_start + (rig.clock - start)));
+            rig.clock += 1'000;
+            static_cast<void>(rig.step(false, ack));
+            if (rig->mode() == HybridVisualMode::exact) return;
+        }
+    };
+    run_slowly(5'000);
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact);
+    // A 30-row scroll: 48 KB of new rows, over 1/30 s of the link.
+    const auto next = scroll_frame(30);
+    rig.source.update(next);
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(rig->metrics().surface_copies == 1U && rig->metrics().coarse_blocks > 0U);
+    RWN_CHECK(rig->mode() == HybridVisualMode::patching);
+    // Quiet: the coarse blocks are patched exactly.
+    run_slowly(5'000);
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact && model.shows(next));
 }
 }  // namespace hybrid_visual_tests
