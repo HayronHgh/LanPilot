@@ -7,6 +7,7 @@
 #include "visual_negotiation_tests.hpp"
 #include "lz4_block_tests.hpp"
 #include "visual_flow_tests.hpp"
+#include "progressive_patcher_tests.hpp"
 #include "rwn/core/audit.hpp"
 #include "rwn/audio/audio.hpp"
 #include "rwn/client/session_client.hpp"
@@ -8410,6 +8411,13 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("flow: budget follows rate and RTT", visual_flow_tests::budget_follows_rate_and_rtt);
     runner.run("flow: RTT is the minimum", visual_flow_tests::rtt_is_the_minimum);
     runner.run("flow: an idle link keeps its rate", visual_flow_tests::idle_link_keeps_its_rate);
+    runner.run("patcher: no mirror patches every block", progressive_patcher_tests::no_mirror_patches_every_block);
+    runner.run("patcher: edge blocks are clipped", progressive_patcher_tests::edge_blocks_are_clipped);
+    runner.run("patcher: an unchanged mirror only restores", progressive_patcher_tests::an_unchanged_mirror_only_restores);
+    runner.run("patcher: patches only what differs", progressive_patcher_tests::patches_only_what_differs);
+    runner.run("patcher: urgent first, then smallest", progressive_patcher_tests::urgent_blocks_come_first_then_smallest);
+    runner.run("patcher: a size change invalidates the mirror", progressive_patcher_tests::size_change_invalidates_the_mirror);
+    runner.run("patcher: judge matches the selector", progressive_patcher_tests::judge_matches_the_selector);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);

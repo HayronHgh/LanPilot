@@ -713,6 +713,8 @@ std::uint64_t elapsed_us(const std::chrono::steady_clock::time_point started) {
 // `latest` against `base` in 16 px tiles, judged against the three limits:
 // the decision, tile counts, ratio and bytes in `result`; the merged
 // rectangles when selected.
+}  // namespace
+
 std::vector<DirtyTileRect> judge_tiles(const RawFrame& base, const RawFrame& latest,
                                        const std::uint32_t maximum_dirty_ratio_ppm,
                                        const std::uint32_t maximum_rectangles,
@@ -777,6 +779,8 @@ std::vector<DirtyTileRect> judge_tiles(const RawFrame& base, const RawFrame& lat
     result.decision = HybridRectDecision::selected;
     return merged;
 }
+
+namespace {
 
 bool same_pixels(const RawFrame& a, const RawFrame& b) {
     if (a.width != b.width || a.height != b.height) return false;

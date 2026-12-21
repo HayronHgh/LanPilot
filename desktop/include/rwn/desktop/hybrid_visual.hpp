@@ -368,6 +368,15 @@ private:
                                                            std::uint32_t surface_width,
                                                            std::uint32_t surface_height);
 
+// `latest` against `base` in 16 px tiles, judged against the three selector
+// limits (bytes as packed BGRA8): the decision, tile counts, ratio and bytes
+// in `result`; the merged rectangles when selected. Another surface size is
+// ratio_exceeded. Shared by the CPU exact source and the progressive patcher.
+[[nodiscard]] std::vector<DirtyTileRect> judge_tiles(const RawFrame& base, const RawFrame& latest,
+                                                     std::uint32_t maximum_dirty_ratio_ppm,
+                                                     std::uint32_t maximum_rectangles,
+                                                     std::size_t maximum_packed_bytes, HybridRectCandidate& result);
+
 }  // namespace rwn::desktop
 
 namespace rwn::desktop {
