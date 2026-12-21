@@ -78,10 +78,10 @@ inline void budget_follows_rate_and_rtt() {
     RWN_CHECK(rate >= 900'000U && rate <= 1'100'000U);
     // The base RTT, plus at most one message's time in the queue.
     RWN_CHECK(window.min_rtt_us() >= 85'000U && window.min_rtt_us() <= 85'000U + 17'000U);
-    RWN_CHECK(window.budget() == rate * (window.min_rtt_us() + 50'000U) / 1'000'000U);
+    RWN_CHECK(window.budget() == rate * (window.min_rtt_us() + rwn::desktop::VisualFlowWindow::queue_target_us) / 1'000'000U);
     // What waits in the queue beyond the pipe is about 50 ms of the link.
     const auto pipe = rate * window.min_rtt_us() / 1'000'000U;
-    RWN_CHECK(window.in_flight() <= pipe + rate * 50'000U / 1'000'000U + 16U * 1024U);
+    RWN_CHECK(window.in_flight() <= pipe + rate * rwn::desktop::VisualFlowWindow::queue_target_us / 1'000'000U + 16U * 1024U);
 }
 
 inline void rtt_is_the_minimum() {

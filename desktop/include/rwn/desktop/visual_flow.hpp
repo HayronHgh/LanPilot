@@ -2,8 +2,9 @@
 
 // How many visual bytes a host may have on the way to the Viewer while it
 // sends progressive patches: enough to keep the link busy (its rate x the
-// round trip) plus 50 ms of queue, so a video frame or a cursor written
-// after the patches waits at most about 50 ms. Measured from the Viewer's
+// round trip) plus 30 ms of queue, so a video frame or a cursor written
+// after the patches waits at most about 30 ms (30 ms: measured, keystrokes during patching stay faster than
+// 0.3.3 video while a relay still fills its link). Measured from the Viewer's
 // visual_receipt (bytes received), the way BBR measures delivery rate:
 // each receipt is compared with what had been received when the bytes it
 // covers were written.
@@ -17,7 +18,7 @@ namespace rwn::desktop {
 class VisualFlowWindow {
 public:
     static constexpr std::uint64_t minimum_budget = 64U * 1024U;
-    static constexpr std::uint64_t queue_target_us = 50'000U;
+    static constexpr std::uint64_t queue_target_us = 30'000U;
     static constexpr std::uint64_t rate_window_us = 1'000'000U;
     static constexpr std::uint64_t rtt_window_us = 10'000'000U;
 
@@ -28,7 +29,7 @@ public:
     void received(std::uint64_t total_bytes_received, std::uint64_t now_us);
 
     [[nodiscard]] std::uint64_t in_flight() const noexcept { return written_ - received_; }
-    // max(64 KiB, rate x (min RTT + 50 ms)); 64 KiB while the rate is unknown.
+    // max(64 KiB, rate x (min RTT + 30 ms)); 64 KiB while the rate is unknown.
     [[nodiscard]] std::uint64_t budget() const noexcept;
     [[nodiscard]] bool may_write() const noexcept { return in_flight() < budget(); }
     // Bytes per second, the largest delivery-rate sample of the last second

@@ -770,7 +770,7 @@ void HybridVisualController::pump_patches() {
         wrote = true;
     }
     // Patches while the window allows: video and the cursor written after
-    // them wait at most about 50 ms on the link.
+    // them wait at most about 30 ms on the link.
     sync_flow();
     while (flow_->may_write()) {
         const auto patch = patcher_->take_patch();

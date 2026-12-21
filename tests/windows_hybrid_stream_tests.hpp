@@ -206,6 +206,34 @@ public:
         return !showing_video && width_ == frame.width && height_ == frame.height && exact_ == frame.bgra &&
                (!progressive || shown_ == frame.bgra);
     }
+    // Whether the Viewer shows the region (x, y, w, h) of `frame` exactly:
+    // what it shows (progressive) or its committed exact picture.
+    // The same against a region already packed (w * 4 bytes a row).
+    [[nodiscard]] bool region_equals(const std::span<const std::byte> packed, const std::uint32_t x,
+                                     const std::uint32_t y, const std::uint32_t w, const std::uint32_t h) const {
+        if (!progressive && showing_video) return false;
+        const auto& picture = progressive ? shown_ : exact_;
+        if (x + w > width_ || y + h > height_ || picture.size() != static_cast<std::size_t>(width_) * height_ * 4U)
+            return false;
+        for (std::uint32_t row = 0; row < h; ++row) {
+            const auto offset = (static_cast<std::size_t>(y + row) * width_ + x) * 4U;
+            if (std::memcmp(picture.data() + offset, packed.data() + static_cast<std::size_t>(row) * w * 4U, w * 4U) != 0)
+                return false;
+        }
+        return true;
+    }
+    [[nodiscard]] bool region_shows(const RawFrame& frame, const std::uint32_t x, const std::uint32_t y,
+                                    const std::uint32_t w, const std::uint32_t h) const {
+        if (width_ != frame.width || height_ != frame.height) return false;
+        if (!progressive && showing_video) return false;
+        const auto& picture = progressive ? shown_ : exact_;
+        if (picture.size() != frame.bgra.size()) return false;
+        for (auto row = y; row < y + h; ++row) {
+            const auto offset = (static_cast<std::size_t>(row) * width_ + x) * 4U;
+            if (std::memcmp(picture.data() + offset, frame.bgra.data() + offset, w * 4U) != 0) return false;
+        }
+        return true;
+    }
     // Every decoded video picture (benchmarks measure quality from it).
     std::function<void(const win::WindowsNv12Frame&)> on_picture;
     std::vector<VisualMessageType> messages;
