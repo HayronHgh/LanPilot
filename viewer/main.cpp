@@ -508,6 +508,10 @@ struct ProgressiveStep {
     std::uint32_t surface_width{};
     std::uint32_t surface_height{};
     bool restore{};
+    // Objects: a move within the exact picture, or a coarse block shown.
+    bool copy{};
+    bool coarse{};
+    rwn::desktop::VisualSurfaceCopy surface_copy{};
     std::vector<rwn::desktop::DirtyTileRect> rects;
     std::uint32_t x{};
     std::uint32_t y{};
@@ -754,6 +758,8 @@ struct ViewerState {
     std::atomic_uint64_t progressive_patches{};
     std::atomic_uint64_t progressive_restores{};
     std::atomic_uint64_t progressive_commits{};
+    std::atomic_uint64_t progressive_copies{};
+    std::atomic_uint64_t progressive_coarse{};
     std::uint64_t next_control_order{};
     std::uint64_t next_wire_sequence{};
     std::uint64_t next_reliable_input_sequence{};
@@ -1628,7 +1634,14 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                     case SnapshotCommandKind::progressive_batch: {
                         for (const auto& step : snapshot_command->progressive) {
                             const bool fresh = state.renderer->ensure_exact(step.surface_width, step.surface_height);
-                            if (step.restore) {
+                            if (step.copy) {
+                                if (fresh) throw std::runtime_error("retained exact picture lost; recovery requested");
+                                state.renderer->copy_exact(step.surface_copy);
+                                state.progressive_copies.fetch_add(1, std::memory_order_relaxed);
+                            } else if (step.coarse) {
+                                state.renderer->coarse_shown(step.x, step.y, step.width, step.height, step.bgra);
+                                state.progressive_coarse.fetch_add(1, std::memory_order_relaxed);
+                            } else                             if (step.restore) {
                                 // The retained exact picture the host mirrors
                                 // is gone (a new surface size since).
                                 if (fresh) throw std::runtime_error("retained exact picture lost; recovery requested");
@@ -1974,7 +1987,7 @@ void frame_reader_loop(
                 }
             }
             const auto answer = rwn::desktop::negotiate_visual_capabilities(
-                offer, rwn::desktop::visual_answer_for(hevc_decoder != nullptr, h264_decoder != nullptr, true));
+                offer, rwn::desktop::visual_answer_for(hevc_decoder != nullptr, h264_decoder != nullptr, true, true));
             negotiated_visual = answer;
             progressive = (answer & rwn::desktop::visual_capability_progressive) != 0;
             const auto codec = rwn::desktop::negotiated_video_codec(answer);
@@ -2131,7 +2144,9 @@ void frame_reader_loop(
                 visual_bytes_received += rwn::desktop::visual_message_header_size + payload.size();
                 rwn::desktop::validate_visual_message_payload(header, payload);
                 const bool progressive_step = header.type == rwn::desktop::VisualMessageType::lz4_rect ||
-                                              header.type == rwn::desktop::VisualMessageType::exact_restore;
+                                              header.type == rwn::desktop::VisualMessageType::exact_restore ||
+                                              header.type == rwn::desktop::VisualMessageType::surface_copy ||
+                                              header.type == rwn::desktop::VisualMessageType::lz4_coarse_rect;
                 // Anything else after patches: they are shown first, in order.
                 if (!progressive_step) flush_progressive();
                 if (!rwn::desktop::visual_message_allowed(
@@ -2264,7 +2279,27 @@ void frame_reader_loop(
                         state.video_liveness_enabled.store(false, std::memory_order_release);
                     }
                     ProgressiveStep step;
-                    if (header.type == rwn::desktop::VisualMessageType::exact_restore) {
+                    if (header.type == rwn::desktop::VisualMessageType::surface_copy) {
+                        // No size of its own: the surface the patches built.
+                        if (progressive_surface_width == 0)
+                            throw std::runtime_error("surface_copy before any progressive patch");
+                        step.surface_width = progressive_surface_width;
+                        step.surface_height = progressive_surface_height;
+                        step.copy = true;
+                        step.surface_copy = rwn::desktop::decode_visual_surface_copy(payload);
+                        rwn::desktop::validate_visual_surface_copy(step.surface_copy, step.surface_width,
+                                                                   step.surface_height);
+                    } else if (header.type == rwn::desktop::VisualMessageType::lz4_coarse_rect) {
+                        const auto rect = rwn::desktop::decode_visual_lz4_coarse_rect(payload);
+                        step.surface_width = rect.surface_width;
+                        step.surface_height = rect.surface_height;
+                        step.coarse = true;
+                        step.x = rect.x;
+                        step.y = rect.y;
+                        step.width = rect.width;
+                        step.height = rect.height;
+                        step.bgra = rwn::desktop::upscale_coarse_pixels(rect, rwn::desktop::decode_visual_lz4_coarse_pixels(rect));
+                    } else                     if (header.type == rwn::desktop::VisualMessageType::exact_restore) {
                         auto restore = rwn::desktop::decode_visual_exact_restore(payload);
                         step.surface_width = restore.surface_width;
                         step.surface_height = restore.surface_height;

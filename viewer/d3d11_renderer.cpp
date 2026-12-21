@@ -522,6 +522,36 @@ public:
         }
     }
 
+    // Objects: a block moved within the retained exact picture (through the
+    // scratch texture, so overlapping rectangles are safe), then shown.
+    void copy_exact(const desktop::VisualSurfaceCopy& copy) {
+        if (!exact_retained_) throw std::logic_error("no retained exact framebuffer to copy within");
+        desktop::validate_visual_surface_copy(copy, surface_width_, surface_height_);
+        begin_framebuffer_update();
+        const D3D11_BOX source{.left = copy.src_x, .top = copy.src_y, .front = 0,
+                               .right = copy.src_x + copy.width, .bottom = copy.src_y + copy.height, .back = 1};
+        context_->CopySubresourceRegion(scratch_bgra_.Get(), 0, 0, 0, 0, exact_bgra_.Get(), 0, &source);
+        const D3D11_BOX scratch{.left = 0, .top = 0, .front = 0, .right = copy.width, .bottom = copy.height, .back = 1};
+        context_->CopySubresourceRegion(exact_bgra_.Get(), 0, copy.dst_x, copy.dst_y, 0, scratch_bgra_.Get(), 0,
+                                        &scratch);
+        const D3D11_BOX moved{.left = copy.dst_x, .top = copy.dst_y, .front = 0,
+                              .right = copy.dst_x + copy.width, .bottom = copy.dst_y + copy.height, .back = 1};
+        context_->CopySubresourceRegion(working_bgra_.Get(), 0, copy.dst_x, copy.dst_y, 0, exact_bgra_.Get(), 0,
+                                        &moved);
+    }
+
+    // Objects: a coarse block, drawn only on what is shown.
+    void coarse_shown(const std::uint32_t x, const std::uint32_t y, const std::uint32_t width,
+                      const std::uint32_t height, const std::span<const std::byte> bgra) {
+        if (!exact_retained_) throw std::logic_error("no progressive framebuffer for a coarse block");
+        validate_rect(x, y, width, height);
+        if (bgra.size() != static_cast<std::size_t>(width) * height * 4U)
+            throw std::invalid_argument("invalid coarse block payload");
+        begin_framebuffer_update();
+        const D3D11_BOX box{.left = x, .top = y, .front = 0, .right = x + width, .bottom = y + height, .back = 1};
+        context_->UpdateSubresource(working_bgra_.Get(), 0, &box, bgra.data(), width * 4U, 0);
+    }
+
     D3D11RenderReceipt present_progress(const HWND window, const std::uint64_t frame_id) {
         if (!framebuffer_initialized_) throw std::logic_error("no progressive framebuffer to present");
         if (framebuffer_update_active_) {
@@ -1132,6 +1162,11 @@ void D3D11Nv12Renderer::patch_exact(const std::uint32_t x, const std::uint32_t y
 }
 void D3D11Nv12Renderer::restore_exact(const std::span<const desktop::DirtyTileRect> rects) {
     impl_->restore_exact(rects);
+}
+void D3D11Nv12Renderer::copy_exact(const desktop::VisualSurfaceCopy& copy) { impl_->copy_exact(copy); }
+void D3D11Nv12Renderer::coarse_shown(const std::uint32_t x, const std::uint32_t y, const std::uint32_t width,
+                                     const std::uint32_t height, const std::span<const std::byte> bgra) {
+    impl_->coarse_shown(x, y, width, height, bgra);
 }
 D3D11RenderReceipt D3D11Nv12Renderer::present_progress(const HWND window, const std::uint64_t frame_id) {
     return impl_->present_progress(window, frame_id);

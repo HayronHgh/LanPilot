@@ -416,6 +416,8 @@ int main() {
     runner.run("pacing: back pressure returns to thirty", exact::back_pressure_returns_to_thirty);
     runner.run("pacing: a key keeps the beat without room", exact::a_key_keeps_the_beat_without_room);
     runner.run("pacing: a drag with room runs at sixty", exact::a_drag_with_room_runs_at_sixty);
+    runner.run("objects: the model Viewer copies overlapping rows", exact::model_viewer_copies_overlapping_rows);
+    runner.run("objects: the model Viewer needs objects", exact::model_viewer_rejects_objects_messages_without_objects);
     if (runner.exit_code() != 0) return runner.exit_code();
     return missing ? skipped_exit_code : 0;
 }

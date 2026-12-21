@@ -104,6 +104,11 @@ public:
     void patch_exact(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height,
                      std::span<const std::byte> bgra);
     void restore_exact(std::span<const desktop::DirtyTileRect> rects);
+    // Objects: a block moved within the retained exact picture, then shown
+    // (overlap is safe); a coarse block drawn only on what is shown.
+    void copy_exact(const desktop::VisualSurfaceCopy& copy);
+    void coarse_shown(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height,
+                      std::span<const std::byte> bgra);
     // Shows the patched picture (without copying it into the retained exact
     // texture); with nothing patched, presents what is committed.
     [[nodiscard]] D3D11RenderReceipt present_progress(HWND window, std::uint64_t frame_id);

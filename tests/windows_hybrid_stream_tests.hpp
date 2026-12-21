@@ -10,6 +10,8 @@
 #include "rwn/desktop/desktop.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/video_encoder.hpp"
+#include "progressive_patcher_tests.hpp"
+#include "rwn/desktop/lz4_block.hpp"
 #include "simulated_link.hpp"
 #include "test_support.hpp"
 
@@ -110,6 +112,37 @@ public:
                 std::copy_n(from, block.width * 4U, shown_.begin() + static_cast<std::ptrdiff_t>(offset));
             }
             ++patches;
+            return;
+        }
+        case VisualMessageType::surface_copy: {
+            rwn::test::require(progressive && objects && epoch == epoch_, "copies only with objects, in the epoch");
+            const auto copy = decode_visual_surface_copy(payload);
+            validate_visual_surface_copy(copy, width_, height_);
+            // The source read whole, then written to both pictures.
+            std::vector<std::byte> block(static_cast<std::size_t>(copy.width) * copy.height * 4U);
+            for (std::uint32_t row = 0; row < copy.height; ++row)
+                std::copy_n(exact_.begin() + static_cast<std::ptrdiff_t>(
+                                                 (static_cast<std::size_t>(copy.src_y + row) * width_ + copy.src_x) * 4U),
+                            copy.width * 4U, block.begin() + static_cast<std::ptrdiff_t>(row * copy.width * 4U));
+            for (std::uint32_t row = 0; row < copy.height; ++row) {
+                const auto offset = (static_cast<std::size_t>(copy.dst_y + row) * width_ + copy.dst_x) * 4U;
+                const auto from = block.begin() + static_cast<std::ptrdiff_t>(row * copy.width * 4U);
+                std::copy_n(from, copy.width * 4U, exact_.begin() + static_cast<std::ptrdiff_t>(offset));
+                std::copy_n(from, copy.width * 4U, shown_.begin() + static_cast<std::ptrdiff_t>(offset));
+            }
+            ++copies;
+            return;
+        }
+        case VisualMessageType::lz4_coarse_rect: {
+            rwn::test::require(progressive && objects && epoch == epoch_, "coarse only with objects, in the epoch");
+            const auto rect = decode_visual_lz4_coarse_rect(payload);
+            ensure_progressive(rect.surface_width, rect.surface_height);
+            const auto big = upscale_coarse_pixels(rect, decode_visual_lz4_coarse_pixels(rect));
+            for (std::uint32_t row = 0; row < rect.height; ++row)
+                std::copy_n(big.begin() + static_cast<std::ptrdiff_t>(row * rect.width * 4U), rect.width * 4U,
+                            shown_.begin() + static_cast<std::ptrdiff_t>(
+                                                 (static_cast<std::size_t>(rect.y + row) * width_ + rect.x) * 4U));
+            ++coarse;
             return;
         }
         case VisualMessageType::frame_commit: {
@@ -250,6 +283,10 @@ public:
     bool progressive{};
     std::uint64_t restores{};
     std::uint64_t patches{};
+    // ... and objects (surface_copy, lz4_coarse_rect).
+    bool objects{};
+    std::uint64_t copies{};
+    std::uint64_t coarse{};
     std::uint64_t patch_commits{};
 
 private:
@@ -357,6 +394,54 @@ struct Session {
 };
 
 // The shared policy's Windows values: only the RAW_RECT ACK timeout differs.
+
+// ---- Objects (phase 2): the model Viewer applies copies and coarse ------
+
+inline void model_viewer_copies_overlapping_rows() {
+    using namespace rwn::desktop;
+    ModelViewer viewer(false);
+    viewer.progressive = true;
+    viewer.objects = true;
+    const auto frame = progressive_patcher_tests::noise_frame(64, 64, 21);
+    viewer.write(VisualMessageType::state_reset, 0, 1, 1, 1,
+                 encode_visual_state_reset({.reason = VisualStateResetReason::representation_transition}), true);
+    viewer.write(VisualMessageType::lz4_rect, 0, 1, 1, 1,
+                 encode_visual_lz4_rect({.surface_width = 64, .surface_height = 64, .x = 0, .y = 0, .width = 64,
+                                         .height = 64, .lz4 = lz4_compress_block(frame.bgra)}),
+                 true);
+    // Up 6 px: source and destination overlap.
+    viewer.write(VisualMessageType::surface_copy, 0, 1, 2, 1,
+                 encode_visual_surface_copy({.src_x = 0, .src_y = 6, .dst_x = 0, .dst_y = 0, .width = 64, .height = 58}),
+                 true);
+    auto expected = frame;
+    for (std::uint32_t y = 0; y < 58; ++y)
+        std::copy_n(frame.bgra.begin() + (y + 6U) * 256U, 256U, expected.bgra.begin() + y * 256U);
+    viewer.write(VisualMessageType::frame_commit, visual_flag_frame_final, 1, 2, 1,
+                 encode_visual_frame_commit({.base_frame_id = 2}), true);
+    viewer.require_exact(expected);
+    RWN_CHECK(viewer.copies == 1U);
+    // A coarse block changes only what is shown: no commit until patched.
+    viewer.write(VisualMessageType::lz4_coarse_rect, 0, 1, 3, 1,
+                 encode_visual_lz4_coarse_rect({.surface_width = 64, .surface_height = 64, .x = 0, .y = 0, .width = 8,
+                                                .height = 8, .scale = 4,
+                                                .lz4 = lz4_compress_block(std::vector<std::byte>(2U * 2U * 4U))}),
+                 true);
+    RWN_CHECK(viewer.coarse == 1U && !viewer.shows_exact(expected));
+}
+
+inline void model_viewer_rejects_objects_messages_without_objects() {
+    using namespace rwn::desktop;
+    ModelViewer viewer(false);
+    viewer.progressive = true;
+    viewer.write(VisualMessageType::state_reset, 0, 1, 1, 1,
+                 encode_visual_state_reset({.reason = VisualStateResetReason::representation_transition}), true);
+    rwn::test::require_throws<std::runtime_error>(
+        [&] {
+            viewer.write(VisualMessageType::surface_copy, 0, 1, 2, 1,
+                         encode_visual_surface_copy({.width = 8, .height = 8}), true);
+        },
+        "surface_copy needs objects");
+}
 inline void windows_policy_is_the_shared_policy() {
     const auto mac = rwn::desktop::HybridVisualPolicy::defaults(false, true);
     const auto windows = rwn::preview::windows_hybrid_policy(true);
