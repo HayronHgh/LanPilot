@@ -129,6 +129,19 @@ inline void fewer_than_twenty_frames_a_second_is_not_continuous() {
     RWN_CHECK(classifier.mode(at) == ActivityMode::work);
 }
 
+
+// A held key repeats its key-down (auto-repeat) but is released once; a
+// button pressed twice without its up (a lost event) is still one button.
+inline void repeated_downs_are_one_held_key() {
+    ActivityClassifier classifier;
+    for (int i = 0; i < 30; ++i) classifier.input(InputKind::raw_key, true, 1'000U + i * 33'000U, 0x1E);
+    classifier.input(InputKind::raw_key, false, 2'000'000U, 0x1E);
+    classifier.input(InputKind::pointer_button, true, 2'000'000U, 1);
+    classifier.input(InputKind::pointer_button, true, 2'000'000U, 1);
+    classifier.input(InputKind::pointer_button, false, 2'000'000U, 1);
+    RWN_CHECK(classifier.input_active(2'500'000U));
+    RWN_CHECK(!classifier.input_active(3'100'000U));
+}
 inline void pacing_is_sixty_only_with_room() {
     RWN_CHECK(!link_has_room(0, 4000));
     RWN_CHECK(link_has_room(1'250'000, 4000));

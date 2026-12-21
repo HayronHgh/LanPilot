@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <vector>
 #include <string_view>
 
 namespace rwn::desktop {
@@ -32,7 +33,9 @@ public:
     // A longer pause between large frames ends a run.
     static constexpr std::uint64_t run_gap_us = 200'000U;
 
-    void input(InputKind kind, bool pressed, std::uint64_t at_us) noexcept;
+    // `code`: the key or button (InputEvent::value_a); a repeated down of a
+    // held one changes nothing.
+    void input(InputKind kind, bool pressed, std::uint64_t at_us, std::uint32_t code = 0);
     // The Viewer released everything (it lost focus): nothing is held.
     void release_all(std::uint64_t at_us) noexcept;
     // One captured frame: a large change (sent as video) or not.
@@ -46,8 +49,11 @@ public:
 private:
     [[nodiscard]] bool continuous(std::uint64_t now_us) const noexcept;
 
-    std::uint32_t held_buttons_{};
-    std::uint32_t held_keys_{};
+    // The buttons and keys held now, by code.
+    // At most max_held of each: no more keys than hands (more are ignored).
+    static constexpr std::size_t max_held = 32;
+    std::vector<std::uint32_t> held_buttons_;
+    std::vector<std::uint32_t> held_keys_;
     bool any_input_{};
     std::uint64_t last_input_us_{};
     std::deque<std::uint64_t> large_;

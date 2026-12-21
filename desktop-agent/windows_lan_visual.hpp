@@ -396,8 +396,9 @@ public:
     // An input event the host received (at_us on the stream's clock): it
     // tells the activity mode, and a key, button or wheel lets the next
     // changed picture go out without waiting for the frame beat.
-    void note_input(const desktop::InputKind kind, const bool pressed, const std::uint64_t at_us) {
-        activity_.input(kind, pressed, at_us);
+    void note_input(const desktop::InputKind kind, const bool pressed, const std::uint64_t at_us,
+                    const std::uint32_t code = 0) {
+        activity_.input(kind, pressed, at_us, code);
         if (desktop::ActivityClassifier::discrete(kind, pressed)) capture_on_input_ = true;
     }
     void note_release_all(const std::uint64_t at_us) { activity_.release_all(at_us); }

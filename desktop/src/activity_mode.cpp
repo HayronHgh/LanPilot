@@ -1,11 +1,20 @@
 #include "rwn/desktop/activity_mode.hpp"
 
+#include <algorithm>
+
 namespace rwn::desktop {
 namespace {
 
 // now - then, or 0 when then is later (timestamps from another thread).
 std::uint64_t since(const std::uint64_t now_us, const std::uint64_t then_us) noexcept {
     return now_us > then_us ? now_us - then_us : 0U;
+}
+
+// Holds `code` on a down (once, whatever the repeats) and lets it go on an up.
+void hold(std::vector<std::uint32_t>& held, const std::uint32_t code, const bool pressed, const std::size_t limit) {
+    const auto found = std::ranges::find(held, code);
+    if (pressed && found == held.end() && held.size() < limit) held.push_back(code);
+    else if (!pressed && found != held.end()) held.erase(found);
 }
 
 }  // namespace
@@ -37,22 +46,18 @@ bool ActivityClassifier::discrete(const InputKind kind, const bool pressed) noex
     return false;
 }
 
-void ActivityClassifier::input(const InputKind kind, const bool pressed, const std::uint64_t at_us) noexcept {
-    if (kind == InputKind::pointer_button) {
-        if (pressed) ++held_buttons_;
-        else if (held_buttons_ > 0) --held_buttons_;
-    } else if (kind == InputKind::raw_key) {
-        if (pressed) ++held_keys_;
-        else if (held_keys_ > 0) --held_keys_;
-    }
+void ActivityClassifier::input(const InputKind kind, const bool pressed, const std::uint64_t at_us,
+                               const std::uint32_t code) {
+    if (kind == InputKind::pointer_button) hold(held_buttons_, code, pressed, max_held);
+    else if (kind == InputKind::raw_key) hold(held_keys_, code, pressed, max_held);
     if (!discrete(kind, pressed)) return;
     if (!any_input_ || at_us > last_input_us_) last_input_us_ = at_us;
     any_input_ = true;
 }
 
 void ActivityClassifier::release_all(const std::uint64_t) noexcept {
-    held_buttons_ = 0;
-    held_keys_ = 0;
+    held_buttons_.clear();
+    held_keys_.clear();
 }
 
 void ActivityClassifier::frame(const bool large_change, const std::uint64_t at_us) {
@@ -70,7 +75,7 @@ void ActivityClassifier::frame(const bool large_change, const std::uint64_t at_u
 }
 
 bool ActivityClassifier::input_active(const std::uint64_t now_us) const noexcept {
-    if (held_buttons_ > 0 || held_keys_ > 0) return true;
+    if (!held_buttons_.empty() || !held_keys_.empty()) return true;
     return any_input_ && since(now_us, last_input_us_) <= input_window_us;
 }
 

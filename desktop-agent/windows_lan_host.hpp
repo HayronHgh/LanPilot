@@ -356,10 +356,11 @@ inline host::EndReason serve_windows_lan_connection(
     std::uint64_t received_acks{};
     // The latest visual_receipt (progressive patches): bytes received.
     std::optional<std::uint64_t> received_receipt;
-    // Input the reader accepted, for the activity mode: (kind, pressed, at)
+    // Input the reader accepted, for the activity mode: (kind, pressed, at,
+    // key or button)
     // (pointer moves are not input there and are left out), and when the
     // Viewer last released everything.
-    std::vector<std::tuple<InputKind, bool, std::uint64_t>> received_inputs;
+    std::vector<std::tuple<InputKind, bool, std::uint64_t, std::uint32_t>> received_inputs;
     std::optional<std::uint64_t> received_release_all;
     bool recover = false;
     bool closed = false;
@@ -451,7 +452,7 @@ inline host::EndReason serve_windows_lan_connection(
                                                         authorization, local_now_us()));
                         if (event.kind != InputKind::pointer_move) {
                             std::lock_guard lock(mutex);
-                            received_inputs.emplace_back(event.kind, event.pressed, local_now_us());
+                            received_inputs.emplace_back(event.kind, event.pressed, local_now_us(), event.value_a);
                         }
                     }
                     continue;
@@ -593,7 +594,7 @@ inline host::EndReason serve_windows_lan_connection(
             std::optional<FrameCommitAck> ack;
             std::optional<std::uint32_t> answer;
             std::optional<std::uint64_t> receipt;
-            std::vector<std::tuple<InputKind, bool, std::uint64_t>> inputs;
+            std::vector<std::tuple<InputKind, bool, std::uint64_t, std::uint32_t>> inputs;
             std::optional<std::uint64_t> release_all;
             {
                 std::lock_guard lock(mutex);
@@ -625,7 +626,7 @@ inline host::EndReason serve_windows_lan_connection(
                           << '\n';
             }
             if (release_all) stream.note_release_all(*release_all);
-            for (const auto& [kind, pressed, at] : inputs) stream.note_input(kind, pressed, at);
+            for (const auto& [kind, pressed, at, code] : inputs) stream.note_input(kind, pressed, at, code);
             auto source = capture.capture(stream.capture_timeout());
             const bool first = !stream.started();
             stream.pass(std::move(source), recovery, ack, receipt);

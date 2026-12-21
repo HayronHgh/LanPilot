@@ -8435,6 +8435,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("activity: older timestamps do not underflow", activity_mode_tests::older_timestamps_do_not_underflow);
     runner.run("activity: fewer than twenty frames a second is not continuous", activity_mode_tests::fewer_than_twenty_frames_a_second_is_not_continuous);
     runner.run("activity: pacing is sixty only with room", activity_mode_tests::pacing_is_sixty_only_with_room);
+    runner.run("activity: repeated downs are one held key", activity_mode_tests::repeated_downs_are_one_held_key);
     runner.run("patcher: no mirror patches every block", progressive_patcher_tests::no_mirror_patches_every_block);
     runner.run("patcher: edge blocks are clipped", progressive_patcher_tests::edge_blocks_are_clipped);
     runner.run("patcher: an unchanged mirror only restores", progressive_patcher_tests::an_unchanged_mirror_only_restores);
