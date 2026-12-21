@@ -321,6 +321,11 @@ public:
     void set_policy(const HybridVisualPolicy& policy);
     // The Viewer's visual_receipt: its total visual bytes received.
     void receipt(std::uint64_t total_bytes_received);
+    // Bytes per second the link delivered while progressive patches filled
+    // the flow window (not app-limited, unlike video); 0 when unknown. Kept
+    // until forget_link_capacity() (the link pushed back).
+    [[nodiscard]] std::uint64_t link_capacity_bytes_per_second() const noexcept { return link_capacity_; }
+    void forget_link_capacity() noexcept { link_capacity_ = 0; }
 
     [[nodiscard]] const HybridVisualPolicy& policy() const noexcept { return policy_; }
     [[nodiscard]] HybridVisualMode mode() const noexcept { return mode_; }
@@ -403,6 +408,7 @@ private:
     std::uint64_t patch_quiet_since_us_{};
     // patch_quiet_since_us_ holds a quiet start to measure to exact.
     bool patch_quiet_pending_{};
+    std::uint64_t link_capacity_{};
     std::array<std::byte, 32> patch_digest_{};
 };
 

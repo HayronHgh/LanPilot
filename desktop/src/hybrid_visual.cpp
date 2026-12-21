@@ -56,6 +56,8 @@ void HybridVisualController::receipt(const std::uint64_t total_bytes_received) {
     // bytes the window knows were written.
     sync_flow();
     flow_->received(total_bytes_received, now());
+    if (mode_ == HybridVisualMode::patching || mode_ == HybridVisualMode::awaiting_patch_ack)
+        link_capacity_ = std::max(link_capacity_, flow_->rate_bytes_per_second());
 }
 
 void HybridVisualController::sync_flow() {

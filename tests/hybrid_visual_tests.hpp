@@ -1044,4 +1044,58 @@ inline void receipts_for_earlier_video_open_the_window() {
     run_to_exact(rig, model);
 }
 
+
+// Patches on a 1 MB/s link (receipts never run ahead of what that link
+// could have delivered) until exact.
+inline void patch_over_a_one_megabyte_link(Rig& rig, ProgressiveModel& model) {
+    rig.source.update(progressive_patcher_tests::noise_frame(640, 480));
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    static_cast<void>(model.apply(rig.wire));
+    const auto start = rig.clock;
+    const auto received_at_start = model.received;
+    for (int i = 0; i < 5'000 && rig->mode() != HybridVisualMode::exact; ++i) {
+        const auto ack = model.apply(rig.wire);
+        rig->receipt(std::min<std::uint64_t>(model.received, received_at_start + (rig.clock - start)));
+        rig.clock += 1'000;
+        static_cast<void>(rig.step(false, ack));
+    }
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact);
+}
+
+inline void capacity_is_learned_while_patching() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    RWN_CHECK(rig->link_capacity_bytes_per_second() == 0U);
+    patch_over_a_one_megabyte_link(rig, model);
+    const auto capacity = rig->link_capacity_bytes_per_second();
+    RWN_CHECK(capacity >= 800'000U && capacity <= 1'200'000U);
+}
+
+inline void video_receipts_do_not_raise_capacity() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    rig.source.update(picture(320, 240, 0));
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    for (int i = 0; i < 20; ++i) {
+        rig.wire.write(VisualMessageType::h264_access_unit, 0, rig->epoch(), 1, 1, std::vector<std::byte>(50'000),
+                       false);
+        static_cast<void>(model.apply(rig.wire));
+        rig->receipt(model.received);
+        rig.clock += 1'000;
+    }
+    RWN_CHECK(rig->mode() == HybridVisualMode::video);
+    RWN_CHECK(rig->link_capacity_bytes_per_second() == 0U);
+}
+
+inline void forget_clears_capacity() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    patch_over_a_one_megabyte_link(rig, model);
+    RWN_CHECK(rig->link_capacity_bytes_per_second() != 0U);
+    rig->forget_link_capacity();
+    RWN_CHECK(rig->link_capacity_bytes_per_second() == 0U);
+}
 }  // namespace hybrid_visual_tests
