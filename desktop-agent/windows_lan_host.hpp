@@ -356,6 +356,11 @@ inline host::EndReason serve_windows_lan_connection(
     std::uint64_t received_acks{};
     // The latest visual_receipt (progressive patches): bytes received.
     std::optional<std::uint64_t> received_receipt;
+    // Input the reader accepted, for the activity mode: (kind, pressed, at)
+    // (pointer moves are not input there and are left out), and when the
+    // Viewer last released everything.
+    std::vector<std::tuple<InputKind, bool, std::uint64_t>> received_inputs;
+    std::optional<std::uint64_t> received_release_all;
     bool recover = false;
     bool closed = false;
     // The Viewer's answer to the visual offer (visual_capabilities).
@@ -438,10 +443,16 @@ inline host::EndReason serve_windows_lan_connection(
                     if (!input.accept_input_epoch(header.input_epoch, release)) continue;
                     if (release) {
                         static_cast<void>(input.release_all_input());
+                        std::lock_guard lock(mutex);
+                        received_release_all = local_now_us();
                     } else {
                         const auto event = decode_input_event(payload);
                         static_cast<void>(input.receive(event, event.kind != InputKind::pointer_move,
                                                         authorization, local_now_us()));
+                        if (event.kind != InputKind::pointer_move) {
+                            std::lock_guard lock(mutex);
+                            received_inputs.emplace_back(event.kind, event.pressed, local_now_us());
+                        }
                     }
                     continue;
                 }
@@ -535,6 +546,7 @@ inline host::EndReason serve_windows_lan_connection(
     WindowsHybridVisualStream stream(wire, generation, now_us,
                                      [](const HybridReportKind kind, const std::string_view line) {
                                          if (kind == HybridReportKind::snapshot_event) std::cerr << line;
+                                         else if (line.starts_with("activity: ")) std::cerr << line << '\n';
                                      });
     bool visual_negotiated = false;
     std::uint64_t cursor_messages{};
@@ -581,12 +593,16 @@ inline host::EndReason serve_windows_lan_connection(
             std::optional<FrameCommitAck> ack;
             std::optional<std::uint32_t> answer;
             std::optional<std::uint64_t> receipt;
+            std::vector<std::tuple<InputKind, bool, std::uint64_t>> inputs;
+            std::optional<std::uint64_t> release_all;
             {
                 std::lock_guard lock(mutex);
                 if (closed) break;
                 recovery = std::exchange(recover, false);
                 ack = std::exchange(received_ack, std::nullopt);
                 receipt = std::exchange(received_receipt, std::nullopt);
+                inputs = std::exchange(received_inputs, {});
+                release_all = std::exchange(received_release_all, std::nullopt);
                 answer = visual_answer;
             }
             if (!visual_negotiated && answer) {
@@ -608,6 +624,8 @@ inline host::EndReason serve_windows_lan_connection(
                           << (progressive ? ", progressive patches" : "")
                           << '\n';
             }
+            if (release_all) stream.note_release_all(*release_all);
+            for (const auto& [kind, pressed, at] : inputs) stream.note_input(kind, pressed, at);
             auto source = capture.capture(stream.capture_timeout());
             const bool first = !stream.started();
             stream.pass(std::move(source), recovery, ack, receipt);
