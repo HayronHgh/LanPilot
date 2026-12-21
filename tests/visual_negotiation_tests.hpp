@@ -2,6 +2,7 @@
 // H.264 negotiation between a Windows host and the Viewer, and the exact
 // framebuffer the Viewer keeps while it shows video.
 #include "rwn/desktop/desktop.hpp"
+#include "rwn/desktop/lz4_block.hpp"
 #include "rwn/host/session_policy.hpp"
 #include "test_support.hpp"
 
@@ -239,6 +240,137 @@ inline void exact_base_survives_video() {
     RWN_CHECK(state.commit_video(4, 10));
     RWN_CHECK(state.enter_representation(VisualRepresentation::rect, 5));
     RWN_CHECK(!state.begin_rect(5, 9, 11));
+}
+
+// ---- 0.4 progressive exact patches ----------------------------------------
+
+inline void progressive_is_negotiated_when_both_name_it() {
+    using namespace rwn::desktop;
+    RWN_CHECK(visual_capability_progressive == (1U << 3U));
+    RWN_CHECK((visual_capabilities_known & visual_capability_progressive) != 0);
+    const auto offer = VisualCapabilityOffer{visual_capability_h264 | visual_capability_h265 |
+                                             visual_capability_progressive};
+    const auto answer = visual_answer_for(true, true, true);
+    RWN_CHECK((answer & visual_capability_progressive) != 0);
+    const auto negotiated = negotiate_visual_capabilities(offer, answer);
+    RWN_CHECK((negotiated & visual_capability_progressive) != 0);
+    RWN_CHECK(negotiated_video_codec(negotiated) == VideoCodec::hevc);
+    RWN_CHECK((visual_answer_for(true, true, false) & visual_capability_progressive) == 0);
+}
+
+// Progressive patches need no video: a Viewer without any decoder still
+// gets exact pixels in patches.
+inline void progressive_survives_without_video() {
+    using namespace rwn::desktop;
+    const auto offer = VisualCapabilityOffer{visual_capability_h264 | visual_capability_progressive};
+    const auto answer = visual_answer_for(false, false, true);
+    RWN_CHECK(answer == visual_capability_progressive);
+    RWN_CHECK(negotiate_visual_capabilities(offer, answer) == visual_capability_progressive);
+    RWN_CHECK(!negotiated_video_codec(visual_capability_progressive));
+}
+
+// A 0.3.3 Viewer answers H.264/H.265 + exact_restore: no progressive.
+inline void an_old_answer_has_no_progressive() {
+    using namespace rwn::desktop;
+    const auto offer = VisualCapabilityOffer{visual_capability_h264 | visual_capability_h265 |
+                                             visual_capability_progressive};
+    const auto negotiated =
+        negotiate_visual_capabilities(offer, visual_capability_h264 | visual_capability_exact_restore);
+    RWN_CHECK((negotiated & visual_capability_progressive) == 0);
+    RWN_CHECK(!visual_message_allowed(VisualRuntimeMode::hybrid, VisualMessageType::lz4_rect, negotiated));
+    RWN_CHECK(!visual_message_allowed(VisualRuntimeMode::hybrid, VisualMessageType::exact_restore, negotiated));
+    RWN_CHECK(visual_message_allowed(VisualRuntimeMode::hybrid, VisualMessageType::lz4_rect,
+                                     visual_capability_progressive));
+    RWN_CHECK(visual_message_allowed(VisualRuntimeMode::exact_only, VisualMessageType::exact_restore,
+                                     visual_capability_progressive));
+    RWN_CHECK(!visual_message_allowed(VisualRuntimeMode::h264, VisualMessageType::lz4_rect,
+                                      visual_capability_progressive));
+}
+
+inline rwn::desktop::VisualLz4Rect lz4_block(const std::uint32_t x, const std::uint32_t y, const std::uint32_t width,
+                                             const std::uint32_t height) {
+    std::vector<std::byte> pixels(static_cast<std::size_t>(width) * height * 4U);
+    for (std::size_t i = 0; i < pixels.size(); ++i) pixels[i] = static_cast<std::byte>(i % 7U);
+    return {.surface_width = 1920, .surface_height = 1080, .x = x, .y = y, .width = width, .height = height,
+            .lz4 = rwn::desktop::lz4_compress_block(pixels)};
+}
+
+inline void lz4_rect_round_trips() {
+    using namespace rwn::desktop;
+    const auto block = lz4_block(1856, 1024, 64, 56);
+    const auto payload = encode_visual_lz4_rect(block);
+    RWN_CHECK(decode_visual_lz4_rect(payload) == block);
+    const auto pixels = decode_visual_lz4_pixels(block);
+    RWN_CHECK(pixels.size() == 64U * 56U * 4U && pixels[8] == std::byte{1});
+    VisualMessageHeader header{.type = VisualMessageType::lz4_rect, .payload_size = static_cast<std::uint32_t>(payload.size()),
+                               .session_generation = 1, .representation_epoch = 1, .visual_sequence = 1,
+                               .frame_id = 1, .captured_at_us = 1};
+    validate_visual_message_payload(header, payload);
+}
+
+inline void lz4_rect_payload_limits() {
+    using namespace rwn::desktop;
+    const auto rejects = [](VisualLz4Rect block, const char* what) {
+        rwn::test::require_throws<std::invalid_argument>(
+            [&] { static_cast<void>(encode_visual_lz4_rect(block)); }, what);
+    };
+    rejects(lz4_block(1900, 0, 64, 64), "block past the right edge");
+    rejects(lz4_block(0, 1050, 64, 64), "block past the bottom edge");
+    rejects(lz4_block(0, 0, 65, 64), "block wider than 64");
+    auto empty = lz4_block(0, 0, 64, 64);
+    empty.lz4.clear();
+    rejects(empty, "no compressed bytes");
+    auto oversize = lz4_block(0, 0, 64, 64);
+    oversize.lz4.resize(lz4_maximum_raw_block + 2048U);
+    rejects(oversize, "compressed bytes beyond the bound");
+    // Geometry is checked on decode too; the pixels only when asked for.
+    auto payload = encode_visual_lz4_rect(lz4_block(0, 0, 64, 64));
+    payload[8] = std::byte{0xF0};  // x far outside the surface
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(decode_visual_lz4_rect(payload)); }, "forged x");
+    auto lying = lz4_block(0, 0, 64, 64);
+    lying.height = 32;  // the data holds 64 rows
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(decode_visual_lz4_pixels(lying)); }, "size the data does not hold");
+}
+
+inline void exact_restore_round_trips_and_limits() {
+    using namespace rwn::desktop;
+    const VisualExactRestore restore{.surface_width = 1920, .surface_height = 1080,
+                                     .rects = {{0, 0, 64, 64}, {1856, 1024, 64, 56}}};
+    const auto payload = encode_visual_exact_restore(restore);
+    RWN_CHECK(decode_visual_exact_restore(payload) == restore);
+    VisualMessageHeader header{.type = VisualMessageType::exact_restore,
+                               .payload_size = static_cast<std::uint32_t>(payload.size()),
+                               .session_generation = 1, .representation_epoch = 1, .visual_sequence = 1,
+                               .frame_id = 1, .captured_at_us = 1};
+    validate_visual_message_payload(header, payload);
+    rwn::test::require_throws<std::invalid_argument>(
+        [] { static_cast<void>(encode_visual_exact_restore({.surface_width = 1920, .surface_height = 1080})); },
+        "no rectangles");
+    rwn::test::require_throws<std::invalid_argument>(
+        [] {
+            static_cast<void>(encode_visual_exact_restore(
+                {.surface_width = 1920, .surface_height = 1080, .rects = {{1900, 0, 64, 64}}}));
+        },
+        "rectangle outside the surface");
+    VisualExactRestore many{.surface_width = 1920, .surface_height = 1080};
+    many.rects.assign(2049, {0, 0, 16, 16});
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { static_cast<void>(encode_visual_exact_restore(many)); }, "too many rectangles");
+}
+
+inline void visual_receipt_is_eight_bytes() {
+    using namespace rwn::desktop;
+    const auto payload = encode_visual_receipt(123456789012345ULL);
+    RWN_CHECK(payload.size() == 8U);
+    RWN_CHECK(decode_visual_receipt(payload) == 123456789012345ULL);
+    ReverseControlHeader header{.type = ReverseControlType::visual_receipt, .payload_size = 8,
+                                .input_epoch = 1, .sequence = 1, .occurred_at_us = 1};
+    validate_reverse_control_payload(header, payload);
+    header.payload_size = 7;
+    rwn::test::require_throws<std::invalid_argument>(
+        [&] { validate_reverse_control_payload(header, std::span(payload).first(7)); }, "short receipt");
 }
 
 }  // namespace visual_negotiation_tests

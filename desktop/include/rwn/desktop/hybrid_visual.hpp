@@ -363,12 +363,6 @@ private:
 // runs of dirty tiles in a row, extended downwards while the next row has a
 // run of the same columns. Clipped to the surface. Shared by both hosts'
 // exact sources.
-struct DirtyTileRect {
-    std::uint32_t x{};
-    std::uint32_t y{};
-    std::uint32_t width{};
-    std::uint32_t height{};
-};
 [[nodiscard]] std::vector<DirtyTileRect> merge_dirty_tiles(const std::vector<std::uint8_t>& dirty,
                                                            std::uint32_t columns, std::uint32_t rows,
                                                            std::uint32_t surface_width,

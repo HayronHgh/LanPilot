@@ -8397,6 +8397,13 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("lz4: blocks round-trip", lz4_block_tests::round_trips);
     runner.run("lz4: flat blocks compress", lz4_block_tests::compresses_flat_blocks);
     runner.run("lz4: malformed blocks are rejected", lz4_block_tests::rejects_malformed_blocks);
+    runner.run("progressive: negotiated when both name it", visual_negotiation_tests::progressive_is_negotiated_when_both_name_it);
+    runner.run("progressive: survives without video", visual_negotiation_tests::progressive_survives_without_video);
+    runner.run("progressive: an old answer has none", visual_negotiation_tests::an_old_answer_has_no_progressive);
+    runner.run("progressive: lz4_rect round-trips", visual_negotiation_tests::lz4_rect_round_trips);
+    runner.run("progressive: lz4_rect payload limits", visual_negotiation_tests::lz4_rect_payload_limits);
+    runner.run("progressive: exact_restore round-trips", visual_negotiation_tests::exact_restore_round_trips_and_limits);
+    runner.run("progressive: visual_receipt is eight bytes", visual_negotiation_tests::visual_receipt_is_eight_bytes);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);

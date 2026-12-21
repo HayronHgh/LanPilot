@@ -1,4 +1,5 @@
 #include "rwn/desktop/desktop.hpp"
+#include "rwn/desktop/lz4_block.hpp"
 #include "rwn/desktop/text_clipboard.hpp"
 
 #include "rwn/core/content_hash.hpp"
@@ -30,9 +31,19 @@ bool visual_message_allowed(
             return mode != VisualRuntimeMode::h264;
         case VisualMessageType::lz4_rect:
         case VisualMessageType::copy_rect:
+        case VisualMessageType::exact_restore:
             return false;
     }
     return false;
+}
+
+bool visual_message_allowed(
+    const VisualRuntimeMode mode, const VisualMessageType type,
+    const std::uint32_t negotiated_capabilities) noexcept {
+    if (type == VisualMessageType::lz4_rect || type == VisualMessageType::exact_restore)
+        return mode != VisualRuntimeMode::h264 &&
+               (negotiated_capabilities & visual_capability_progressive) != 0;
+    return visual_message_allowed(mode, type);
 }
 namespace {
 
@@ -192,7 +203,7 @@ void validate_encoded_preview_header(
 void validate_visual_header(const VisualMessageHeader& header) {
     const auto type = static_cast<std::uint8_t>(header.type);
     if (type < static_cast<std::uint8_t>(VisualMessageType::h264_access_unit) ||
-        type > static_cast<std::uint8_t>(VisualMessageType::h265_access_unit) ||
+        type > static_cast<std::uint8_t>(VisualMessageType::exact_restore) ||
         header.session_generation == 0 || header.representation_epoch == 0 ||
         header.visual_sequence == 0 ||
         header.captured_at_us == 0) {
@@ -232,7 +243,7 @@ void validate_visual_header(const VisualMessageHeader& header) {
 void validate_reverse_control_header(const ReverseControlHeader& header) {
     const auto type = static_cast<std::uint8_t>(header.type);
     if (type < static_cast<std::uint8_t>(ReverseControlType::input_event) ||
-        type > static_cast<std::uint8_t>(ReverseControlType::visual_capabilities) ||
+        type > static_cast<std::uint8_t>(ReverseControlType::visual_receipt) ||
         header.flags != 0 || header.input_epoch == 0 || header.sequence == 0 ||
         header.occurred_at_us == 0 ||
         header.payload_size > maximum_reverse_control_payload) {
@@ -556,6 +567,9 @@ void validate_reverse_control_payload(
         case ReverseControlType::visual_capabilities:
             static_cast<void>(decode_visual_capabilities(payload));
             return;
+        case ReverseControlType::visual_receipt:
+            static_cast<void>(decode_visual_receipt(payload));
+            return;
     }
     throw std::invalid_argument("unknown reverse control type");
 }
@@ -636,7 +650,9 @@ std::uint32_t negotiate_visual_capabilities(
     if (!offer) return 0;
     const auto both = offer->capabilities & viewer_capabilities &
         visual_capabilities_known;
-    return (both & (visual_capability_h264 | visual_capability_h265)) != 0 ? both : 0U;
+    // Progressive patches need no video; exact_restore does.
+    return (both & (visual_capability_h264 | visual_capability_h265)) != 0 ? both
+                                                                         : both & visual_capability_progressive;
 }
 
 std::optional<VideoCodec> negotiated_video_codec(const std::uint32_t negotiated) noexcept {
@@ -650,11 +666,12 @@ VisualMessageType visual_video_message_type(const VideoCodec codec) noexcept {
                                      : VisualMessageType::h264_access_unit;
 }
 
-std::uint32_t visual_answer_for(const bool h265_decoder, const bool h264_decoder) noexcept {
+std::uint32_t visual_answer_for(const bool h265_decoder, const bool h264_decoder, const bool progressive) noexcept {
     std::uint32_t answer{};
     if (h265_decoder) answer |= visual_capability_h265;
     if (h264_decoder) answer |= visual_capability_h264;
     if (answer != 0) answer |= visual_capability_exact_restore;
+    if (progressive) answer |= visual_capability_progressive;
     return answer;
 }
 
@@ -680,7 +697,11 @@ void validate_visual_message_payload(
             static_cast<void>(decode_visual_raw_rect(payload));
             return;
         case VisualMessageType::lz4_rect:
-            throw std::invalid_argument("LZ4 rectangle is not enabled");
+            static_cast<void>(decode_visual_lz4_rect(payload));
+            return;
+        case VisualMessageType::exact_restore:
+            static_cast<void>(decode_visual_exact_restore(payload));
+            return;
         case VisualMessageType::copy_rect:
             if (payload.size() != 24U) {
                 throw std::invalid_argument("invalid copy rectangle payload");
@@ -756,6 +777,118 @@ VisualFullSnapshotChunk decode_visual_full_snapshot_chunk(
     chunk.chunk.assign(bytes.begin(), bytes.end());
     static_cast<void>(encode_visual_full_snapshot_chunk(chunk));
     return chunk;
+}
+
+namespace {
+
+void validate_surface_rect(const std::uint32_t surface_width, const std::uint32_t surface_height,
+                           const DirtyTileRect& rect, const std::uint32_t maximum_side, const char* what) {
+    validate_dimensions(surface_width, surface_height);
+    if (rect.width == 0 || rect.height == 0 || rect.width > maximum_side || rect.height > maximum_side ||
+        rect.x >= surface_width || rect.y >= surface_height || rect.width > surface_width - rect.x ||
+        rect.height > surface_height - rect.y) {
+        throw std::invalid_argument(what);
+    }
+}
+
+}  // namespace
+
+std::vector<std::byte> encode_visual_lz4_rect(const VisualLz4Rect& rect) {
+    validate_surface_rect(rect.surface_width, rect.surface_height, {rect.x, rect.y, rect.width, rect.height},
+                          visual_lz4_rect_maximum_side, "invalid LZ4 rectangle");
+    if (rect.lz4.empty() || rect.lz4.size() > visual_lz4_rect_maximum_data) {
+        throw std::invalid_argument("invalid LZ4 rectangle data");
+    }
+    Writer writer;
+    writer.u32(rect.surface_width);
+    writer.u32(rect.surface_height);
+    writer.u32(rect.x);
+    writer.u32(rect.y);
+    writer.u32(rect.width);
+    writer.u32(rect.height);
+    writer.u32(checked_u32(rect.lz4.size()));
+    writer.bytes(rect.lz4);
+    return writer.finish();
+}
+
+VisualLz4Rect decode_visual_lz4_rect(const std::span<const std::byte> payload) {
+    if (payload.size() < 29U || payload.size() > 28U + visual_lz4_rect_maximum_data) {
+        throw std::invalid_argument("invalid LZ4 rectangle size");
+    }
+    Reader reader(payload);
+    VisualLz4Rect rect{
+        .surface_width = reader.u32(),
+        .surface_height = reader.u32(),
+        .x = reader.u32(),
+        .y = reader.u32(),
+        .width = reader.u32(),
+        .height = reader.u32(),
+        .lz4 = {},
+    };
+    const auto data = reader.bytes(reader.u32());
+    if (!reader.empty()) throw std::invalid_argument("trailing LZ4 rectangle bytes");
+    rect.lz4.assign(data.begin(), data.end());
+    static_cast<void>(encode_visual_lz4_rect(rect));
+    return rect;
+}
+
+std::vector<std::byte> decode_visual_lz4_pixels(const VisualLz4Rect& rect) {
+    static_cast<void>(encode_visual_lz4_rect(rect));
+    return lz4_decompress_block(rect.lz4, static_cast<std::size_t>(rect.width) * rect.height * 4U);
+}
+
+std::vector<std::byte> encode_visual_exact_restore(const VisualExactRestore& restore) {
+    if (restore.rects.empty() || restore.rects.size() > visual_exact_restore_maximum_rects) {
+        throw std::invalid_argument("invalid exact restore rectangle count");
+    }
+    Writer writer;
+    writer.u32(restore.surface_width);
+    writer.u32(restore.surface_height);
+    writer.u32(checked_u32(restore.rects.size()));
+    for (const auto& rect : restore.rects) {
+        validate_surface_rect(restore.surface_width, restore.surface_height, rect,
+                              std::max(restore.surface_width, restore.surface_height),
+                              "invalid exact restore rectangle");
+        writer.u32(rect.x);
+        writer.u32(rect.y);
+        writer.u32(rect.width);
+        writer.u32(rect.height);
+    }
+    return writer.finish();
+}
+
+VisualExactRestore decode_visual_exact_restore(const std::span<const std::byte> payload) {
+    if (payload.size() < 28U || payload.size() > 12U + 16U * visual_exact_restore_maximum_rects ||
+        (payload.size() - 12U) % 16U != 0) {
+        throw std::invalid_argument("invalid exact restore size");
+    }
+    Reader reader(payload);
+    VisualExactRestore restore{.surface_width = reader.u32(), .surface_height = reader.u32(), .rects = {}};
+    const auto count = reader.u32();
+    if (count != (payload.size() - 12U) / 16U) throw std::invalid_argument("invalid exact restore count");
+    restore.rects.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        DirtyTileRect rect{};
+        rect.x = reader.u32();
+        rect.y = reader.u32();
+        rect.width = reader.u32();
+        rect.height = reader.u32();
+        restore.rects.push_back(rect);
+    }
+    static_cast<void>(encode_visual_exact_restore(restore));
+    return restore;
+}
+
+std::vector<std::byte> encode_visual_receipt(const std::uint64_t received_bytes) {
+    Writer writer;
+    writer.u64(received_bytes);
+    return writer.finish();
+}
+
+std::uint64_t decode_visual_receipt(const std::span<const std::byte> payload) {
+    if (payload.size() != 8U) throw std::invalid_argument("invalid visual receipt payload");
+    Reader reader(payload);
+    return reader.u64();
 }
 
 std::vector<std::byte> encode_visual_raw_rect(const VisualRawRect& rect) {

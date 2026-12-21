@@ -122,9 +122,9 @@ inline void reverse_control_secure_attention_round_trips() {
     // Ctrl+Alt+Del is not activity: it never extends a session.
     RWN_CHECK(!rwn::host::counts_as_activity(ReverseControlType::secure_attention));
     auto forged = wire;
-    forged.at(6) = std::byte{11};
+    forged.at(6) = std::byte{12};
     rwn::test::require_throws<std::invalid_argument>(
-        [&] { static_cast<void>(decode_reverse_control_header(forged)); }, "reverse control type 11");
+        [&] { static_cast<void>(decode_reverse_control_header(forged)); }, "reverse control type 12");
 }
 
 // ---- hosting in trusted-devices.json ---------------------------------------------

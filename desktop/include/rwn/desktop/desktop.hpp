@@ -109,6 +109,9 @@ enum class VisualMessageType : std::uint8_t {
     // Same payload as h264_access_unit (VisualH264AccessUnit); the Annex B
     // bytes are H.265.
     h265_access_unit = 11,
+    // Rectangles copied from the Viewer's retained exact framebuffer onto
+    // the picture it shows (VisualExactRestore). Progressive patches only.
+    exact_restore = 12,
 };
 
 enum class VisualRuntimeMode : std::uint8_t {
@@ -119,6 +122,21 @@ enum class VisualRuntimeMode : std::uint8_t {
 
 [[nodiscard]] bool visual_message_allowed(
     VisualRuntimeMode mode, VisualMessageType type) noexcept;
+// The same, for a session that negotiated `negotiated_capabilities`: lz4_rect
+// and exact_restore are allowed only with visual_capability_progressive.
+[[nodiscard]] bool visual_message_allowed(
+    VisualRuntimeMode mode, VisualMessageType type,
+    std::uint32_t negotiated_capabilities) noexcept;
+
+// A rectangle of the surface in pixels (a dirty-tile run, a patch block, a
+// restore).
+struct DirtyTileRect {
+    std::uint32_t x{};
+    std::uint32_t y{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    [[nodiscard]] bool operator==(const DirtyTileRect&) const = default;
+};
 
 inline constexpr std::uint8_t visual_flag_frame_final = 1U << 0U;
 inline constexpr std::uint8_t visual_flag_keyframe = 1U << 1U;
@@ -426,6 +444,10 @@ enum class ReverseControlType : std::uint8_t {
     // takes (4-byte payload, see encode_visual_capabilities). Sent only to a
     // host that offered; every other host rejects the type.
     visual_capabilities = 10,
+    // The Viewer has received this many visual bytes in the session (every
+    // message's visual_message_header_size + payload size; 8-byte payload).
+    // Sent only to a host that negotiated visual_capability_progressive.
+    visual_receipt = 11,
 };
 
 // ---- Visual capability negotiation (Windows hosts) --------------------------
@@ -447,8 +469,53 @@ inline constexpr std::uint32_t visual_capability_h264 = 1U << 0U;
 inline constexpr std::uint32_t visual_capability_exact_restore = 1U << 1U;
 // H.265 access units (VisualMessageType::h265_access_unit) may be sent.
 inline constexpr std::uint32_t visual_capability_h265 = 1U << 2U;
+// Progressive exact patches (0.4): lz4_rect blocks and exact_restore
+// rectangles applied to both the shown picture and the retained exact
+// framebuffer, frame_commit verified against the retained exact one, and
+// visual_receipt flow control.
+inline constexpr std::uint32_t visual_capability_progressive = 1U << 3U;
 inline constexpr std::uint32_t visual_capabilities_known =
-    visual_capability_h264 | visual_capability_exact_restore | visual_capability_h265;
+    visual_capability_h264 | visual_capability_exact_restore | visual_capability_h265 |
+    visual_capability_progressive;
+
+// VisualMessageType::lz4_rect: one block of at most 64x64 BGRA8 pixels as an
+// LZ4 block (packed rows, width * 4 bytes each).
+inline constexpr std::uint32_t visual_lz4_rect_maximum_side = 64U;
+inline constexpr std::size_t visual_lz4_rect_maximum_data = 64U * 64U * 4U + 1024U;
+struct VisualLz4Rect {
+    std::uint32_t surface_width{};
+    std::uint32_t surface_height{};
+    std::uint32_t x{};
+    std::uint32_t y{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::vector<std::byte> lz4;
+
+    [[nodiscard]] bool operator==(const VisualLz4Rect&) const = default;
+};
+// Both check the geometry (inside the surface, 1..64 px per side) and the
+// data size (1..visual_lz4_rect_maximum_data); neither decompresses.
+[[nodiscard]] std::vector<std::byte> encode_visual_lz4_rect(const VisualLz4Rect& rect);
+[[nodiscard]] VisualLz4Rect decode_visual_lz4_rect(std::span<const std::byte> payload);
+// The block's pixels (packed BGRA8); throws std::invalid_argument when the
+// data is not exactly width * height * 4 bytes of LZ4.
+[[nodiscard]] std::vector<std::byte> decode_visual_lz4_pixels(const VisualLz4Rect& rect);
+
+// VisualMessageType::exact_restore: 1..2048 rectangles inside the surface.
+inline constexpr std::size_t visual_exact_restore_maximum_rects = 2048U;
+struct VisualExactRestore {
+    std::uint32_t surface_width{};
+    std::uint32_t surface_height{};
+    std::vector<DirtyTileRect> rects;
+
+    [[nodiscard]] bool operator==(const VisualExactRestore&) const = default;
+};
+[[nodiscard]] std::vector<std::byte> encode_visual_exact_restore(const VisualExactRestore& restore);
+[[nodiscard]] VisualExactRestore decode_visual_exact_restore(std::span<const std::byte> payload);
+
+// ReverseControlType::visual_receipt.
+[[nodiscard]] std::vector<std::byte> encode_visual_receipt(std::uint64_t received_bytes);
+[[nodiscard]] std::uint64_t decode_visual_receipt(std::span<const std::byte> payload);
 
 struct VisualCapabilityOffer {
     std::uint32_t capabilities{};
@@ -487,7 +554,8 @@ encode_visual_capability_offer(const VisualCapabilityOffer& offer);
 [[nodiscard]] VisualMessageType visual_video_message_type(VideoCodec codec) noexcept;
 // What a Viewer answers given the decoders it could start: their codecs,
 // plus exact_restore when it has any decoder.
-[[nodiscard]] std::uint32_t visual_answer_for(bool h265_decoder, bool h264_decoder) noexcept;
+[[nodiscard]] std::uint32_t visual_answer_for(bool h265_decoder, bool h264_decoder,
+                                             bool progressive = false) noexcept;
 
 struct ReverseControlHeader {
     ReverseControlType type{ReverseControlType::ping};
