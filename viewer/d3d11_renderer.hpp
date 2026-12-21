@@ -95,6 +95,21 @@ public:
         verify_working_bgra(
             std::span<const desktop::VisualRawRect> rectangles);
 
+    // Progressive exact patches. The retained exact texture is the Viewer's
+    // exact picture the host mirrors; patches go into it and into what is
+    // shown, restores copy from it into what is shown.
+    // A retained exact texture of that size: a new size starts black (the
+    // shown picture too) and true is returned.
+    bool ensure_exact(std::uint32_t width, std::uint32_t height);
+    void patch_exact(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height,
+                     std::span<const std::byte> bgra);
+    void restore_exact(std::span<const desktop::DirtyTileRect> rects);
+    // Shows the patched picture (without copying it into the retained exact
+    // texture); with nothing patched, presents what is committed.
+    [[nodiscard]] D3D11RenderReceipt present_progress(HWND window, std::uint64_t frame_id);
+    [[nodiscard]] std::array<std::byte, 32> exact_sha256();
+    [[nodiscard]] std::vector<std::byte> exact_bgra();
+
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;

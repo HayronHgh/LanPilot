@@ -496,6 +496,24 @@ enum class SnapshotCommandKind {
     commit,
     rect_transaction,
     cancel,
+    // Progressive exact patches: restores and LZ4 blocks of one read batch,
+    // then shown; a commit acknowledges the retained exact picture.
+    progressive_batch,
+    progressive_commit,
+};
+
+// One step of a progressive batch: a restore from the retained exact
+// picture, or a decoded block patched into it.
+struct ProgressiveStep {
+    std::uint32_t surface_width{};
+    std::uint32_t surface_height{};
+    bool restore{};
+    std::vector<rwn::desktop::DirtyTileRect> rects;
+    std::uint32_t x{};
+    std::uint32_t y{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::vector<std::byte> bgra;
 };
 
 struct SnapshotCommand {
@@ -510,6 +528,7 @@ struct SnapshotCommand {
     rwn::core::Sha256Digest canonical_sha256{};
     std::vector<rwn::desktop::VisualRawRect> rectangles;
     std::vector<std::byte> bytes;
+    std::vector<ProgressiveStep> progressive{};
 };
 
 std::wstring quote_windows_argument(const std::wstring_view value) {
@@ -704,6 +723,13 @@ struct ViewerState {
     bool read_visual(std::span<std::byte> bytes, bool message_start = false) {
         return tls ? tls->read(bytes, message_start) : read_exact(output_read,bytes);
     }
+    // Whether more of the visual stream is already here (waits at most 1 ms
+    // on TLS): a read batch ends when it is not.
+    bool visual_pending() {
+        if (tls) return tls->visual_pending();
+        DWORD available{};
+        return PeekNamedPipe(output_read, nullptr, 0, nullptr, &available, nullptr) && available != 0;
+    }
     void write_control(std::span<const std::byte> bytes) {
         if (tls) tls->write(bytes); else write_exact(input_write,bytes);
     }
@@ -723,6 +749,11 @@ struct ViewerState {
     std::deque<PendingControlMessage> reliable_control;
     std::optional<PendingControlMessage> pointer_control;
     std::optional<PendingControlMessage> clipboard_control;
+    // The latest visual_receipt (progressive patches): only the newest counts.
+    std::optional<PendingControlMessage> receipt_control;
+    std::atomic_uint64_t progressive_patches{};
+    std::atomic_uint64_t progressive_restores{};
+    std::atomic_uint64_t progressive_commits{};
     std::uint64_t next_control_order{};
     std::uint64_t next_wire_sequence{};
     std::uint64_t next_reliable_input_sequence{};
@@ -814,6 +845,8 @@ struct ViewerState {
             message.input_epoch = input_epoch;
             if(message.type==rwn::desktop::ReverseControlType::text_clipboard){
                 clipboard_control=std::move(message); // One low-priority latest clipboard state.
+            } else if (message.type == rwn::desktop::ReverseControlType::visual_receipt) {
+                receipt_control = std::move(message);
             } else if (pointer_latest) {
                 if (pointer_control && pointer_control->input_correlation_id != 0U) {
                     superseded_correlation = pointer_control->input_correlation_id;
@@ -1592,6 +1625,50 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                         ++state.rect_commits;
                         break;
                     }
+                    case SnapshotCommandKind::progressive_batch: {
+                        for (const auto& step : snapshot_command->progressive) {
+                            const bool fresh = state.renderer->ensure_exact(step.surface_width, step.surface_height);
+                            if (step.restore) {
+                                // The retained exact picture the host mirrors
+                                // is gone (a new surface size since).
+                                if (fresh) throw std::runtime_error("retained exact picture lost; recovery requested");
+                                state.renderer->restore_exact(step.rects);
+                                state.progressive_restores.fetch_add(1, std::memory_order_relaxed);
+                            } else {
+                                state.renderer->patch_exact(step.x, step.y, step.width, step.height, step.bgra);
+                                state.progressive_patches.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                        static_cast<void>(state.renderer->present_progress(state.window, snapshot_command->frame_id));
+                        break;
+                    }
+                    case SnapshotCommandKind::progressive_commit: {
+                        if (!state.canonical_framebuffer.enter_representation(
+                                rwn::desktop::VisualRepresentation::snapshot,
+                                snapshot_command->representation_epoch) ||
+                            !state.canonical_framebuffer.commit_snapshot(
+                                snapshot_command->representation_epoch, snapshot_command->frame_id)) {
+                            throw std::runtime_error("progressive canonical commit precondition failed");
+                        }
+                        const auto digest = state.renderer->exact_sha256();
+                        const auto receipt = state.renderer->present_progress(state.window, snapshot_command->frame_id);
+                        state.record_present_receipt(receipt);
+                        state.exact_surface_width.store(snapshot_command->width, std::memory_order_release);
+                        state.exact_surface_height.store(snapshot_command->height, std::memory_order_release);
+                        const auto ack = state.canonical_framebuffer.take_commit_ack(
+                            snapshot_command->session_generation, digest);
+                        if (!ack) throw std::logic_error("progressive commit did not produce ACK");
+                        state.enqueue_control({
+                            .type = rwn::desktop::ReverseControlType::frame_commit_ack,
+                            .payload = rwn::desktop::encode_frame_commit_ack(*ack),
+                            .occurred_at_us = steady_timestamp_us(),
+                            .trace_session_generation = ack->session_generation,
+                            .trace_representation_epoch = ack->representation_epoch,
+                            .trace_frame_id = ack->frame_id,
+                        }, false);
+                        state.progressive_commits.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
                     case SnapshotCommandKind::cancel:
                         state.renderer->cancel_full_snapshot();
                         state.renderer->cancel_framebuffer_update();
@@ -1615,8 +1692,10 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                 state.snapshot_started_at_us = 0;
                 ++state.snapshot_cancels;
                 if (snapshot_command->kind ==
-                    SnapshotCommandKind::rect_transaction) {
-                    ++state.rect_cancels;
+                    SnapshotCommandKind::rect_transaction ||
+                    snapshot_command->kind == SnapshotCommandKind::progressive_batch ||
+                    snapshot_command->kind == SnapshotCommandKind::progressive_commit) {
+                    if (snapshot_command->kind == SnapshotCommandKind::rect_transaction) ++state.rect_cancels;
                     if (state.interactive || state.tls) {
                         state.enqueue_control({
                             .type = rwn::desktop::ReverseControlType::
@@ -1747,10 +1826,12 @@ void control_writer_loop(ViewerState& state) {
                     return state.control_closing ||
                         state.pointer_control.has_value() ||
                         state.clipboard_control.has_value() ||
+                        state.receipt_control.has_value() ||
                         !state.reliable_control.empty();
                 });
                 if (!state.pointer_control &&
-                    state.reliable_control.empty() && !state.clipboard_control) {
+                    state.reliable_control.empty() && !state.clipboard_control &&
+                    !state.receipt_control) {
                     if (state.control_closing) break;
                     continue;
                 }
@@ -1761,6 +1842,10 @@ void control_writer_loop(ViewerState& state) {
                 if (pointer_first) {
                     message = std::move(*state.pointer_control);
                     state.pointer_control.reset();
+                } else if (state.receipt_control) {
+                    message = std::move(*state.receipt_control);
+                    message.input_epoch = state.input_epoch;
+                    state.receipt_control.reset();
                 } else if(!state.reliable_control.empty()) {
                     message = std::move(state.reliable_control.front());
                     state.reliable_control.pop_front();
@@ -1846,6 +1931,11 @@ void frame_reader_loop(
         // After video, RAW_RECT may restore the exact frame kept from before
         // it (a Windows host that negotiated exact_restore).
         bool exact_restore = false;
+        // What was negotiated with a Windows host, and whether it sends
+        // progressive exact patches (then a visual_receipt follows each
+        // read batch).
+        std::uint32_t negotiated_visual{};
+        bool progressive = false;
         if (!exact_only) {
             decoder = std::make_unique<
                 rwn::platform::windows::WindowsMediaFoundationH264Decoder>(
@@ -1880,7 +1970,9 @@ void frame_reader_loop(
                 }
             }
             const auto answer = rwn::desktop::negotiate_visual_capabilities(
-                offer, rwn::desktop::visual_answer_for(hevc_decoder != nullptr, h264_decoder != nullptr));
+                offer, rwn::desktop::visual_answer_for(hevc_decoder != nullptr, h264_decoder != nullptr, true));
+            negotiated_visual = answer;
+            progressive = (answer & rwn::desktop::visual_capability_progressive) != 0;
             const auto codec = rwn::desktop::negotiated_video_codec(answer);
             if (codec == VideoCodec::hevc) decoder = std::move(hevc_decoder);
             else if (codec == VideoCodec::h264) decoder = std::move(h264_decoder);
@@ -1888,7 +1980,7 @@ void frame_reader_loop(
             exact_only = decoder == nullptr;
             exact_restore = (answer & rwn::desktop::visual_capability_exact_restore) != 0;
             // The GPU copy per exact commit only when a restore can use it.
-            if (state.renderer) state.renderer->set_retain_exact(exact_restore);
+            if (state.renderer) state.renderer->set_retain_exact(exact_restore && !progressive);
             state.enqueue_control({
                 .type = rwn::desktop::ReverseControlType::visual_capabilities,
                 .payload = rwn::desktop::encode_visual_capabilities(answer),
@@ -1898,6 +1990,7 @@ void frame_reader_loop(
                       << (exact_only                                     ? "exact pixels"
                           : video_codec == rwn::desktop::VideoCodec::hevc ? "H.265 with exact refresh"
                                                                           : "H.264 with exact refresh")
+                      << (progressive ? ", progressive patches" : "")
                       << '\n';
         }
         if (exact_only) {
@@ -1987,11 +2080,42 @@ void frame_reader_loop(
                 poisoned_raw_rect_epoch.value_or(0U), epoch);
             recover_snapshot(reason);
         };
+        // Progressive patches: the epoch they build in, the read batch not yet
+        // shown, and the visual bytes received (and last receipted).
+        std::uint64_t progressive_epoch{};
+        std::uint32_t progressive_surface_width{};
+        std::uint32_t progressive_surface_height{};
+        SnapshotCommand progressive_pending{.kind = SnapshotCommandKind::progressive_batch};
+        std::uint64_t visual_bytes_received{};
+        std::uint64_t visual_bytes_receipted{};
+        const auto flush_progressive = [&] {
+            if (progressive_pending.progressive.empty()) return;
+            state.enqueue_snapshot_command(std::move(progressive_pending));
+            progressive_pending = SnapshotCommand{.kind = SnapshotCommandKind::progressive_batch};
+        };
+        constexpr std::uint64_t progressive_receipt_bytes = 64U * 1024U;
+        constexpr std::size_t progressive_batch_steps = 64U;
         rwn::viewer::VideoEpochGate video_epoch_gate;
         while (!state.stopping) {
             rwn::desktop::VideoFrame encoded;
             std::uint64_t frame_session_generation{};
             if (visual_protocol) {
+                // A read batch ends when nothing more is here: show it and
+                // tell the host what arrived (its patches wait for that).
+                if (progressive && (!progressive_pending.progressive.empty() ||
+                                    visual_bytes_received != visual_bytes_receipted)) {
+                    const bool more = state.visual_pending();
+                    if (!more || progressive_pending.progressive.size() >= progressive_batch_steps)
+                        flush_progressive();
+                    if (!more || visual_bytes_received - visual_bytes_receipted >= progressive_receipt_bytes) {
+                        state.enqueue_control({
+                            .type = rwn::desktop::ReverseControlType::visual_receipt,
+                            .payload = rwn::desktop::encode_visual_receipt(visual_bytes_received),
+                            .occurred_at_us = steady_timestamp_us(),
+                        }, false);
+                        visual_bytes_receipted = visual_bytes_received;
+                    }
+                }
                 std::array<
                     std::byte,
                     rwn::desktop::visual_message_header_size> visual_wire{};
@@ -2000,12 +2124,17 @@ void frame_reader_loop(
                     rwn::desktop::decode_visual_message_header(visual_wire);
                 std::vector<std::byte> payload(header.payload_size);
                 if (!state.read_visual(payload)) break;
+                visual_bytes_received += rwn::desktop::visual_message_header_size + payload.size();
                 rwn::desktop::validate_visual_message_payload(header, payload);
+                const bool progressive_step = header.type == rwn::desktop::VisualMessageType::lz4_rect ||
+                                              header.type == rwn::desktop::VisualMessageType::exact_restore;
+                // Anything else after patches: they are shown first, in order.
+                if (!progressive_step) flush_progressive();
                 if (!rwn::desktop::visual_message_allowed(
                         exact_only
                             ? rwn::desktop::VisualRuntimeMode::exact_only
                             : rwn::desktop::VisualRuntimeMode::hybrid,
-                        header.type)) {
+                        header.type, negotiated_visual)) {
                     throw std::runtime_error(
                         "visual message is forbidden by the selected runtime mode");
                 }
@@ -2106,6 +2235,53 @@ void frame_reader_loop(
                         .rectangles = {},
                         .bytes = {},
                     });
+                    continue;
+                }
+                if (progressive_step) {
+                    if (poisoned_raw_rect_epoch &&
+                        header.representation_epoch <= *poisoned_raw_rect_epoch) {
+                        continue;
+                    }
+                    // The first patch of an epoch follows its STATE_RESET.
+                    if (header.representation_epoch != progressive_epoch) {
+                        if (!reset_epoch || *reset_epoch != header.representation_epoch) {
+                            poison_raw_rect_transaction(
+                                header.representation_epoch,
+                                L"Progressive patch without STATE_RESET; recovery requested");
+                            continue;
+                        }
+                        progressive_epoch = header.representation_epoch;
+                        pixel_representation = rwn::desktop::VisualRepresentation::snapshot;
+                        pixel_representation_epoch = header.representation_epoch;
+                        pixel_canonical_digest_valid = false;
+                        reset_epoch.reset();
+                        incoming_snapshot.reset();
+                        incoming_rect.reset();
+                        state.video_liveness_enabled.store(false, std::memory_order_release);
+                    }
+                    ProgressiveStep step;
+                    if (header.type == rwn::desktop::VisualMessageType::exact_restore) {
+                        auto restore = rwn::desktop::decode_visual_exact_restore(payload);
+                        step.surface_width = restore.surface_width;
+                        step.surface_height = restore.surface_height;
+                        step.restore = true;
+                        step.rects = std::move(restore.rects);
+                    } else {
+                        const auto block = rwn::desktop::decode_visual_lz4_rect(payload);
+                        step.surface_width = block.surface_width;
+                        step.surface_height = block.surface_height;
+                        step.x = block.x;
+                        step.y = block.y;
+                        step.width = block.width;
+                        step.height = block.height;
+                        step.bgra = rwn::desktop::decode_visual_lz4_pixels(block);
+                    }
+                    progressive_pending.session_generation = header.session_generation;
+                    progressive_pending.representation_epoch = header.representation_epoch;
+                    progressive_pending.frame_id = header.frame_id;
+                    progressive_surface_width = step.surface_width;
+                    progressive_surface_height = step.surface_height;
+                    progressive_pending.progressive.push_back(std::move(step));
                     continue;
                 }
                 if (header.type ==
@@ -2259,6 +2435,28 @@ void frame_reader_loop(
                     rwn::desktop::VisualMessageType::frame_commit) {
                     const auto commit =
                         rwn::desktop::decode_visual_frame_commit(payload);
+                    // Progressive: the patched picture is the frame.
+                    if (!incoming_rect && !incoming_snapshot && progressive_epoch != 0 &&
+                        header.representation_epoch == progressive_epoch) {
+                        if (commit.base_frame_id != header.frame_id) {
+                            poison_raw_rect_transaction(
+                                header.representation_epoch,
+                                L"Progressive commit mismatch; recovery requested");
+                            continue;
+                        }
+                        state.enqueue_snapshot_command({
+                            .kind = SnapshotCommandKind::progressive_commit,
+                            .session_generation = header.session_generation,
+                            .representation_epoch = header.representation_epoch,
+                            .frame_id = header.frame_id,
+                            .width = progressive_surface_width,
+                            .height = progressive_surface_height,
+                            .rectangles = {},
+                            .bytes = {},
+                        });
+                        exact_frame_id = header.frame_id;
+                        continue;
+                    }
                     if (incoming_rect) {
                         if (!incoming_rect->guard.ready_to_commit(
                                 header, commit)) {

@@ -51,7 +51,11 @@ void HybridVisualController::ensure_progressive() {
 }
 
 void HybridVisualController::receipt(const std::uint64_t total_bytes_received) {
-    if (flow_) flow_->received(total_bytes_received, now());
+    if (!flow_) return;
+    // Everything written so far first (video too): a receipt can only cover
+    // bytes the window knows were written.
+    sync_flow();
+    flow_->received(total_bytes_received, now());
 }
 
 void HybridVisualController::sync_flow() {
@@ -265,6 +269,9 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
     if (ports_.source == nullptr) throw std::logic_error("hybrid visual step without an exact source");
     auto& source = *ports_.source;
     auto* const lifecycle = ports_.lifecycle;
+    // Video and everything else written since the last pass, so that the
+    // window's marks (its RTT and rate samples) follow every write.
+    sync_flow();
     if (recovery_requested) {
         ++metrics_.snapshot_cancels;
         if (patcher_) patcher_->invalidate();

@@ -1022,4 +1022,26 @@ inline void recovery_repaints_everything() {
     RWN_CHECK(model.patches == 20U && model.shows(frame));
 }
 
+// Receipts for video written before patching (the flow window had not seen
+// those bytes yet) still count: patching starts at once, never deadlocks.
+inline void receipts_for_earlier_video_open_the_window() {
+    Rig rig(progressive_policy());
+    ProgressiveModel model;
+    const auto frame = picture(320, 240, 0);
+    rig.source.update(frame);
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    // Video the controller did not write: 1 MB on the same wire.
+    rig.wire.write(VisualMessageType::h264_access_unit, visual_flag_keyframe, rig->epoch(), 1, 1,
+                   std::vector<std::byte>(1'000'000), false);
+    static_cast<void>(model.apply(rig.wire));
+    rig->receipt(model.received);
+    static_cast<void>(quiet_into_patching(rig));
+    const auto before = rig.wire.messages.size();
+    rig.clock += 1'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(wrote_any(rig.wire, before, VisualMessageType::lz4_rect));
+    run_to_exact(rig, model);
+}
+
 }  // namespace hybrid_visual_tests

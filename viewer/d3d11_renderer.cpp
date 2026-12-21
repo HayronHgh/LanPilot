@@ -440,8 +440,18 @@ public:
             hash_staging_bgra_ == nullptr) {
             throw std::logic_error("committed framebuffer is unavailable");
         }
-        context_->CopyResource(
-            hash_staging_bgra_.Get(), committed_bgra_.Get());
+        return read_bgra(committed_bgra_.Get());
+    }
+
+    std::vector<std::byte> exact_bgra() {
+        if (!exact_retained_ || exact_bgra_ == nullptr || hash_staging_bgra_ == nullptr)
+            throw std::logic_error("retained exact framebuffer is unavailable");
+        return read_bgra(exact_bgra_.Get());
+    }
+
+    // A surface-sized BGRA texture, packed.
+    std::vector<std::byte> read_bgra(ID3D11Texture2D* texture) {
+        context_->CopyResource(hash_staging_bgra_.Get(), texture);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         require_hresult(
             context_->Map(
@@ -462,6 +472,69 @@ public:
 
     std::array<std::byte, 32> committed_framebuffer_sha256() {
         return core::sha256(committed_framebuffer_bgra());
+    }
+
+    bool ensure_exact(const std::uint32_t width, const std::uint32_t height) {
+        if (width == 0 || height == 0 ||
+            static_cast<std::uint64_t>(width) * height > desktop::maximum_snapshot_total_bytes / 4U)
+            throw std::invalid_argument("progressive surface exceeds BGRA budget");
+        if (device_ == nullptr || swap_chain_ == nullptr || snapshot_update_active_)
+            throw std::logic_error("progressive patches require an initialized device");
+        if (framebuffer_initialized_ && exact_retained_ && width == surface_width_ && height == surface_height_)
+            return false;
+        if (width != surface_width_ || height != surface_height_ || working_bgra_ == nullptr)
+            ensure_persistent_pipeline(width, height, output_width_, output_height_);
+        // Black, shown and retained alike, until patched.
+        const std::vector<std::byte> black(static_cast<std::size_t>(width) * height * 4U);
+        for (auto* texture : {committed_bgra_.Get(), working_bgra_.Get(), exact_bgra_.Get()})
+            context_->UpdateSubresource(texture, 0, nullptr, black.data(), width * 4U, 0);
+        framebuffer_initialized_ = true;
+        framebuffer_update_active_ = false;
+        exact_retained_ = true;
+        return true;
+    }
+
+    void patch_exact(const std::uint32_t x, const std::uint32_t y, const std::uint32_t width,
+                     const std::uint32_t height, const std::span<const std::byte> bgra) {
+        if (!exact_retained_) throw std::logic_error("no retained exact framebuffer to patch");
+        validate_rect(x, y, width, height);
+        if (bgra.size() != static_cast<std::size_t>(width) * height * 4U)
+            throw std::invalid_argument("invalid progressive patch payload");
+        begin_framebuffer_update();
+        const D3D11_BOX box{.left = x, .top = y, .front = 0, .right = x + width, .bottom = y + height, .back = 1};
+        context_->UpdateSubresource(exact_bgra_.Get(), 0, &box, bgra.data(), width * 4U, 0);
+        context_->UpdateSubresource(working_bgra_.Get(), 0, &box, bgra.data(), width * 4U, 0);
+    }
+
+    void restore_exact(const std::span<const desktop::DirtyTileRect> rects) {
+        if (!exact_retained_) throw std::logic_error("no retained exact framebuffer to restore from");
+        begin_framebuffer_update();
+        for (const auto& rect : rects) {
+            validate_rect(rect.x, rect.y, rect.width, rect.height);
+            const D3D11_BOX box{.left = rect.x, .top = rect.y, .front = 0,
+                                .right = rect.x + rect.width, .bottom = rect.y + rect.height, .back = 1};
+            context_->CopySubresourceRegion(working_bgra_.Get(), 0, rect.x, rect.y, 0, exact_bgra_.Get(), 0, &box);
+        }
+    }
+
+    D3D11RenderReceipt present_progress(const HWND window, const std::uint64_t frame_id) {
+        if (!framebuffer_initialized_) throw std::logic_error("no progressive framebuffer to present");
+        if (framebuffer_update_active_) {
+            working_bgra_.Swap(committed_bgra_);
+            framebuffer_update_active_ = false;
+        }
+        const auto committed_at_us = steady_timestamp_us();
+        RECT client{};
+        GetClientRect(window, &client);
+        const auto output_width = static_cast<std::uint32_t>(std::max<LONG>(1, client.right - client.left));
+        const auto output_height = static_cast<std::uint32_t>(std::max<LONG>(1, client.bottom - client.top));
+        ensure_swap_chain(output_width, output_height);
+        ensure_persistent_pipeline(surface_width_, surface_height_, output_width, output_height);
+        return {
+            .frame_id = frame_id,
+            .framebuffer_committed_at_us = committed_at_us,
+            .present_submitted_at_us = present_committed(output_width, output_height),
+        };
     }
 
     D3D11PixelVerificationReceipt verify_working_bgra(
@@ -1045,6 +1118,21 @@ D3D11Nv12Renderer::committed_framebuffer_sha256() {
 std::vector<std::byte> D3D11Nv12Renderer::committed_framebuffer_bgra() {
     return impl_->committed_framebuffer_bgra();
 }
+bool D3D11Nv12Renderer::ensure_exact(const std::uint32_t width, const std::uint32_t height) {
+    return impl_->ensure_exact(width, height);
+}
+void D3D11Nv12Renderer::patch_exact(const std::uint32_t x, const std::uint32_t y, const std::uint32_t width,
+                                    const std::uint32_t height, const std::span<const std::byte> bgra) {
+    impl_->patch_exact(x, y, width, height, bgra);
+}
+void D3D11Nv12Renderer::restore_exact(const std::span<const desktop::DirtyTileRect> rects) {
+    impl_->restore_exact(rects);
+}
+D3D11RenderReceipt D3D11Nv12Renderer::present_progress(const HWND window, const std::uint64_t frame_id) {
+    return impl_->present_progress(window, frame_id);
+}
+std::array<std::byte, 32> D3D11Nv12Renderer::exact_sha256() { return core::sha256(impl_->exact_bgra()); }
+std::vector<std::byte> D3D11Nv12Renderer::exact_bgra() { return impl_->exact_bgra(); }
 D3D11PixelVerificationReceipt D3D11Nv12Renderer::verify_working_bgra(
     const std::span<const desktop::VisualRawRect> rectangles) {
     return impl_->verify_working_bgra(rectangles);

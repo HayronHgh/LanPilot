@@ -418,6 +418,10 @@ public:
     [[nodiscard]] const desktop::HybridVisualController& controller() const noexcept { return controller_; }
     [[nodiscard]] const WindowsVideoCounters& counters() const noexcept { return video_.counters; }
     [[nodiscard]] bool h264_active() const noexcept { return video_.available(); }
+    // A visual message the host wrote on the same channel past the stream (a
+    // cursor position): counted with the stream's, as the Viewer's receipts
+    // count every visual byte.
+    void wrote_outside(const std::uint64_t bytes) noexcept { counting_.add(bytes); }
     [[nodiscard]] std::uint32_t bitrate_kbps() const noexcept { return video_.bitrate_kbps(); }
 
 private:
@@ -441,6 +445,7 @@ private:
         void flush() override { out_.flush(); }
         // Every visual byte written, headers included: what receipts count.
         [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
+        void add(const std::uint64_t bytes) noexcept { bytes_ += bytes; }
 
     private:
         desktop::HybridVisualWire& out_;

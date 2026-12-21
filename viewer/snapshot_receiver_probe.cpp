@@ -220,7 +220,10 @@ RawFrameForProbe probe_desktop(const std::uint32_t width, const std::uint32_t he
 // answer and the stream stays exact-only (a snapshot, then RAW_RECT).
 // `windows-h265`: the same session with H.265 offered and taken: the host's
 // hardware H.265 encoder feeds the Viewer's H.265 decoder on the GPU.
-int run_windows_h264_case(const bool offered, const bool hevc = false) {
+// `windows-progressive`: the H.264 session with progressive patches offered
+// and taken: exact pixels arrive as LZ4 blocks and restores against the
+// Viewer's retained exact picture, paced by its receipts.
+int run_windows_h264_case(const bool offered, const bool hevc = false, const bool progressive = false) {
     using namespace rwn::desktop;
     using namespace std::chrono_literals;
     HWND window{};
@@ -235,7 +238,8 @@ int run_windows_h264_case(const bool offered, const bool hevc = false) {
         state.interactive = true; // ACK queue only; never install input hooks.
         state.visual_protocol = true;
         state.windows_host = true;
-        const auto offer = visual_capability_h264 | visual_capability_exact_restore | (hevc ? visual_capability_h265 : 0U);
+        const auto offer = visual_capability_h264 | visual_capability_exact_restore | (hevc ? visual_capability_h265 : 0U) |
+                           (progressive ? visual_capability_progressive : 0U);
         if (offered) state.windows_visual_offer = VisualCapabilityOffer{offer};
         state.renderer = std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
         state.renderer->initialize(window);
@@ -270,6 +274,11 @@ int run_windows_h264_case(const bool offered, const bool hevc = false) {
             std::optional<FrameCommitAck> ack;
             bool recovery{};
             std::lock_guard lock(state.control_mutex);
+            std::optional<std::uint64_t> receipt;
+            if (state.receipt_control) {
+                receipt = decode_visual_receipt(state.receipt_control->payload);
+                state.receipt_control.reset();
+            }
             std::size_t acks_seen{}, recoveries_seen{};
             for (const auto& control : state.reliable_control) {
                 if (control.type == ReverseControlType::frame_commit_ack && ++acks_seen > acks_taken)
@@ -279,7 +288,7 @@ int run_windows_h264_case(const bool offered, const bool hevc = false) {
             }
             acks_taken = acks_seen;
             recoveries_taken = recoveries_seen;
-            return std::pair{ack, recovery};
+            return std::tuple{ack, recovery, receipt};
         };
         state.compositor = std::jthread([&](std::stop_token stop) { compositor_loop(state, stop); });
         std::exception_ptr writer_error;
@@ -314,12 +323,18 @@ int run_windows_h264_case(const bool offered, const bool hevc = false) {
                                 .allow_hardware = hevc, .allow_software = !hevc,
                                 .codec = hevc ? VideoCodec::hevc : VideoCodec::h264});
                     }, *codec);
+                    if (progressive) {
+                        if ((negotiate_visual_capabilities(VisualCapabilityOffer{offer}, *answer) &
+                             visual_capability_progressive) == 0)
+                            throw std::runtime_error("the Viewer did not take progressive patches");
+                        stream.use_progressive();
+                    }
                 }
                 // The host loop: a pass per capture or per 5 ms without one.
                 const auto pass = [&](std::optional<RawFrameForProbe> frame) {
                     if (frame) last = *frame;
-                    const auto [ack, recovery] = from_viewer();
-                    stream.pass(std::move(frame), recovery, ack);
+                    const auto [ack, recovery, receipt] = from_viewer();
+                    stream.pass(std::move(frame), recovery, ack, receipt);
                 };
                 const auto run_for = [&](const std::chrono::milliseconds duration) {
                     const auto until = std::chrono::steady_clock::now() + duration;
@@ -344,9 +359,17 @@ int run_windows_h264_case(const bool offered, const bool hevc = false) {
                 // Quiet until the last picture is exact and acknowledged.
                 const auto deadline = std::chrono::steady_clock::now() + 10s;
                 while (stream.controller().mode() != HybridVisualMode::exact ||
-                       stream.controller().metrics().snapshot_attempts == 0) {
+                       (progressive ? stream.controller().metrics().patch_commits
+                                    : stream.controller().metrics().snapshot_attempts) == 0) {
                     if (std::chrono::steady_clock::now() >= deadline)
-                        throw std::runtime_error("the last picture never became exact");
+                        throw std::runtime_error("the last picture never became exact (mode=" +
+                                                 std::to_string(static_cast<int>(stream.controller().mode())) + " patch_commits=" +
+                                                 std::to_string(stream.controller().metrics().patch_commits) + " blocks=" +
+                                                 std::to_string(stream.controller().metrics().patch_blocks) + " mismatches=" +
+                                                 std::to_string(stream.controller().metrics().patch_digest_mismatches) + " viewer_patches=" +
+                                                 std::to_string(state.progressive_patches.load()) + " viewer_commits=" +
+                                                 std::to_string(state.progressive_commits.load()) + " cancels=" +
+                                                 std::to_string(state.snapshot_cancels.load()) + ")");
                     pass(std::nullopt);
                     std::this_thread::sleep_for(5ms);
                 }
@@ -380,16 +403,22 @@ int run_windows_h264_case(const bool offered, const bool hevc = false) {
         if (!offered && (answered || counted.video_frames != 0 || state.rendered_frames.load() != 0 ||
                          hybrid.rect_transactions < 30))
             throw std::runtime_error("a Windows host without the offer did not get the exact stream");
-        if (offered && (counted.video_frames < 20 || hybrid.snapshot_attempts < 3 || hybrid.rect_transactions < 4 ||
+        if (offered && (counted.video_frames < 20 || (progressive ? hybrid.patch_commits < 3 || state.snapshot_commits.load() != 0 : hybrid.snapshot_attempts < 3) || hybrid.rect_transactions < 4 ||
                         counted.encoder_failed))
             throw std::runtime_error("the host did not stream the hybrid picture (video=" +
                                      std::to_string(counted.video_frames) + " snapshots=" +
                                      std::to_string(hybrid.snapshot_attempts) + " rects=" +
                                      std::to_string(hybrid.rect_transactions) + ")");
         if (offered && state.rendered_frames.load() == 0) throw std::runtime_error("no video frame was shown");
+        if (progressive && (state.progressive_patches.load() == 0 || state.progressive_restores.load() == 0 ||
+                            state.progressive_commits.load() < 3))
+            throw std::runtime_error("the Viewer did not apply progressive patches (patches=" +
+                                     std::to_string(state.progressive_patches.load()) + " restores=" +
+                                     std::to_string(state.progressive_restores.load()) + " commits=" +
+                                     std::to_string(state.progressive_commits.load()) + ")");
         if (state.renderer->committed_framebuffer_bgra() != last.bgra)
             throw std::runtime_error("the final picture is not the host's last capture");
-        std::cout << (!offered ? "receiver_old_host=PASS" : hevc ? "receiver_h265=PASS" : "receiver_h264=PASS") << " video_frames=" << counted.video_frames
+        std::cout << (!offered ? "receiver_old_host=PASS" : hevc ? "receiver_h265=PASS" : progressive ? "receiver_progressive=PASS" : "receiver_h264=PASS") << " video_frames=" << counted.video_frames
                   << " shown=" << state.rendered_frames.load() << " snapshot_attempts=" << hybrid.snapshot_attempts
                   << " snapshot_cancels=" << hybrid.snapshot_cancels
                   << " rect_transactions=" << hybrid.rect_transactions << " acks=" << acks_taken
@@ -559,6 +588,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && (std::string_view(argv[1]) == "slow" || std::string_view(argv[1]) == "resume"))
         return run_link_case(std::string_view(argv[1]) == "resume");
     if (argc == 2 && (std::string_view(argv[1]) == "windows-h264" || std::string_view(argv[1]) == "windows-old-host" ||
+                      std::string_view(argv[1]) == "windows-progressive" ||
                       std::string_view(argv[1]) == "windows-restore-resize")) {
         if (const auto reason = windows_case_skip_reason(std::string_view(argv[1]) != "windows-old-host")) {
             std::cout << "[SKIP] " << argv[1] << ": " << *reason << "\n";
@@ -579,6 +609,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "windows-h264") return run_windows_h264_case(true);
     if (argc == 2 && std::string_view(argv[1]) == "windows-old-host") return run_windows_h264_case(false);
+    if (argc == 2 && std::string_view(argv[1]) == "windows-progressive") return run_windows_h264_case(true, false, true);
     if (argc == 2 && std::string_view(argv[1]) == "windows-restore-resize") return run_restore_after_resize_case();
     const bool timeout_case = argc == 2 && std::string_view(argv[1]) == "timeout";
     const bool malformed = argc == 2 && std::string_view(argv[1]) == "malformed";

@@ -260,6 +260,12 @@ if(WIN32)
   add_test(NAME lanpilot-viewer-windows-old-host COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-old-host)
   set_tests_properties(lanpilot-viewer-windows-old-host PROPERTIES
     LABELS "workflow" TIMEOUT 120 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_old_host=PASS")
+  # Progressive patches: exact pixels as LZ4 blocks and restores against the
+  # Viewer's retained exact picture, acknowledged by its digest.
+  add_test(NAME lanpilot-viewer-windows-progressive
+    COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-progressive)
+  set_tests_properties(lanpilot-viewer-windows-progressive PROPERTIES
+    LABELS "workflow" TIMEOUT 120 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_progressive=PASS")
   # Video that changes the surface size drops the exact frame the Viewer
   # kept; a restore against it is refused with a recovery request.
   add_test(NAME lanpilot-viewer-windows-restore-resize

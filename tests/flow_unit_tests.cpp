@@ -8390,6 +8390,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("progressive: a large change keeps the mirror", hybrid_visual_tests::a_large_change_returns_to_video_and_keeps_the_mirror);
     runner.run("progressive: typing patches without video", hybrid_visual_tests::typing_in_exact_patches_without_video);
     runner.run("progressive: recovery repaints everything", hybrid_visual_tests::recovery_repaints_everything);
+    runner.run("progressive: receipts for earlier video open the window", hybrid_visual_tests::receipts_for_earlier_video_open_the_window);
     runner.run("viewer: a skipped IDR still opened the epoch", video_epoch_gate_tests::a_skipped_idr_still_opened_the_epoch);
     runner.run("viewer: a P-frame cannot open an epoch", video_epoch_gate_tests::a_p_frame_cannot_open_an_epoch);
     runner.run("viewer: a new generation needs its own IDR", video_epoch_gate_tests::a_new_generation_needs_its_own_idr);

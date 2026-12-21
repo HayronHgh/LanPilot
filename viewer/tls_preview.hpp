@@ -163,6 +163,11 @@ public:
         if(size)io_[1]->read_exact(std::span{wire}.subspan(header.size()),std::chrono::seconds(5));
         return desktop::decode_text_clipboard(wire);
     }
+    // Whether a visual message start is already here, waiting at most 1 ms.
+    bool visual_pending() {
+        try { return io_[0]->wait_message_start(std::chrono::milliseconds(1)); }
+        catch (...) { cancel(); throw; }
+    }
     bool read(std::span<std::byte> bytes, bool message_start = false) {
         try {
             if (message_start) {

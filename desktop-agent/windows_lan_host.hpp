@@ -543,8 +543,10 @@ inline host::EndReason serve_windows_lan_connection(
         if (!interactive || !stream.started()) return;
         const auto pointer = capture.separate_pointer();
         if (!pointer || pointer == previous_pointer) return;
+        const auto cursor = encode_visual_cursor_position(*pointer);
         wire.write(VisualMessageType::cursor_position, 0, stream.epoch(), 0, std::max<std::uint64_t>(now_us(), 1),
-                   encode_visual_cursor_position(*pointer), true);
+                   cursor, true);
+        stream.wrote_outside(visual_message_header_size + cursor.size());
         previous_pointer = pointer;
         ++cursor_messages;
     };
