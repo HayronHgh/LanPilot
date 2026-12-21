@@ -555,6 +555,8 @@ inline host::EndReason serve_windows_lan_connection(
     const auto send_pointer = [&] {
         if (!interactive || !stream.started()) return;
         const auto pointer = capture.separate_pointer();
+        if (pointer && pointer != previous_pointer)
+            stream.note_pointer(static_cast<std::int32_t>(pointer->x), static_cast<std::int32_t>(pointer->y));
         if (!pointer || pointer == previous_pointer) return;
         const auto cursor = encode_visual_cursor_position(*pointer);
         wire.write(VisualMessageType::cursor_position, 0, stream.epoch(), 0, std::max<std::uint64_t>(now_us(), 1),
@@ -617,12 +619,15 @@ inline host::EndReason serve_windows_lan_connection(
                                                        }},
                                      *codec);
                 const bool progressive = (negotiated & visual_capability_progressive) != 0U;
-                if (progressive) stream.use_progressive();
+                const bool objects = (negotiated & visual_capability_objects) != 0U;
+                if (objects) stream.use_objects();
+                else if (progressive) stream.use_progressive();
                 std::cerr << "Windows desktop picture: "
                           << (!codec ? "exact pixels"
                               : *codec == desktop::VideoCodec::hevc ? "hybrid (H.265 and exact pixels)"
                                                                      : "hybrid (H.264 and exact pixels)")
                           << (progressive ? ", progressive patches" : "")
+                          << (objects ? ", moved blocks" : "")
                           << '\n';
             }
             if (release_all) stream.note_release_all(*release_all);

@@ -837,9 +837,10 @@ inline rwn::preview::WindowsVideoEncoderFactory hevc_encoder() {
 // A host offers H.265 only when it has a hardware H.265 encoder; H.264 always.
 inline void host_without_hevc_offers_h264() {
     using namespace rwn::desktop;
-    RWN_CHECK(rwn::preview::windows_host_visual_offer(false) == (visual_capability_h264 | visual_capability_progressive));
+    RWN_CHECK(rwn::preview::windows_host_visual_offer(false) ==
+              (visual_capability_h264 | visual_capability_progressive | visual_capability_objects));
     RWN_CHECK(rwn::preview::windows_host_visual_offer(true) ==
-              (visual_capability_h264 | visual_capability_h265 | visual_capability_progressive));
+              (visual_capability_h264 | visual_capability_h265 | visual_capability_progressive | visual_capability_objects));
 }
 
 // With H.265 negotiated every video message is an H.265 access unit, the
@@ -1135,6 +1136,77 @@ inline void pointer_moves_keep_the_beat() {
     RWN_CHECK(session.stream.counters().video_frames == frames + 1U);
 }
 
+
+// ---- Objects (phase 2): the Windows host copies moved blocks -------------
+
+// 640 x 360 of noise; the region (80, 40, 400 x 240) shows a tall page from
+// row `top`.
+inline RawFrame page_frame(const std::uint32_t top) {
+    static const auto desk = progressive_patcher_tests::noise_frame(640, 360, 3);
+    static const auto page = progressive_patcher_tests::noise_frame(400, 900, 77);
+    auto frame = desk;
+    for (std::uint32_t row = 0; row < 240; ++row)
+        std::copy_n(page.bgra.begin() + (top + row) * page.row_stride, 400U * 4U,
+                    frame.bgra.begin() + (40U + row) * frame.row_stride + 80U * 4U);
+    return opaque(std::move(frame));
+}
+
+// The window (300 x 200 of noise) at (x, y) on a noise photo.
+inline RawFrame window_frame(const std::uint32_t x, const std::uint32_t y) {
+    static const auto photo = progressive_patcher_tests::noise_frame(640, 360, 5);
+    static const auto window = progressive_patcher_tests::noise_frame(300, 200, 9);
+    auto frame = photo;
+    for (std::uint32_t row = 0; row < 200; ++row)
+        std::copy_n(window.bgra.begin() + row * window.row_stride, 300U * 4U,
+                    frame.bgra.begin() + (y + row) * frame.row_stride + x * 4U);
+    return opaque(std::move(frame));
+}
+
+inline void with_objects(LinkedSession& session) {
+    session.viewer.objects = true;
+    session.stream.use_objects();
+}
+
+inline void objects_scroll_sends_copies() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    with_objects(session);
+    session.pass(page_frame(0));
+    RWN_CHECK(session.until_exact(page_frame(0), 10'000'000U).has_value());
+    const auto video = session.stream.counters().video_frames;
+    for (std::uint32_t step = 1; step <= 10; ++step) {
+        session.clock_us += 16'000U;
+        session.pass(page_frame(step * 3U));
+    }
+    RWN_CHECK(session.until_exact(page_frame(30), 1'000'000U).has_value());
+    RWN_CHECK(session.viewer.copies >= 5U && session.stream.counters().video_frames == video);
+}
+
+inline void rapid_mode_skips_detection() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    with_objects(session);
+    patch_first(session);
+    RWN_CHECK(session.stream.controller().object_detection());
+    std::uint32_t seed = 0;
+    static_cast<void>(busy_for(session, 2'000'000U, true, seed));
+    RWN_CHECK(session.stream.activity() == rwn::desktop::ActivityMode::rapid);
+    RWN_CHECK(!session.stream.controller().object_detection());
+}
+
+inline void pointer_drag_hint_reaches_the_controller() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    with_objects(session);
+    session.stream.note_pointer(250, 110);
+    session.pass(window_frame(100, 100));
+    RWN_CHECK(session.until_exact(window_frame(100, 100), 10'000'000U).has_value());
+    session.stream.note_input(rwn::desktop::InputKind::pointer_button, true, session.clock_us, 1);
+    for (std::uint32_t step = 1; step <= 4; ++step) {
+        session.clock_us += 16'000U;
+        session.stream.note_pointer(static_cast<std::int32_t>(250U + step * 5U), static_cast<std::int32_t>(110U + step * 2U));
+        session.pass(window_frame(100U + step * 5U, 100U + step * 2U));
+    }
+    RWN_CHECK(session.until_exact(window_frame(120, 108), 1'000'000U).has_value());
+    RWN_CHECK(session.viewer.copies >= 2U);
+}
 inline void rapid_runs_at_sixty_with_room() {
     LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
     patch_first(session);

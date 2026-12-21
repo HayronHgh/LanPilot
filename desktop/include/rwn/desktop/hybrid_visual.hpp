@@ -341,6 +341,7 @@ public:
     void hint_pointer(std::int32_t x, std::int32_t y, bool dragging) noexcept;
     // Off while every picture is a large change (a game): no move search.
     void set_object_detection(bool on) noexcept { object_detection_ = on; }
+    [[nodiscard]] bool object_detection() const noexcept { return object_detection_; }
 
     [[nodiscard]] const HybridVisualPolicy& policy() const noexcept { return policy_; }
     [[nodiscard]] HybridVisualMode mode() const noexcept { return mode_; }

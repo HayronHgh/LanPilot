@@ -418,6 +418,9 @@ int main() {
     runner.run("pacing: a drag with room runs at sixty", exact::a_drag_with_room_runs_at_sixty);
     runner.run("objects: the model Viewer copies overlapping rows", exact::model_viewer_copies_overlapping_rows);
     runner.run("objects: the model Viewer needs objects", exact::model_viewer_rejects_objects_messages_without_objects);
+    runner.run("objects: a scroll sends copies", exact::objects_scroll_sends_copies);
+    runner.run("objects: rapid mode skips detection", exact::rapid_mode_skips_detection);
+    runner.run("objects: the drag hint reaches the controller", exact::pointer_drag_hint_reaches_the_controller);
     if (runner.exit_code() != 0) return runner.exit_code();
     return missing ? skipped_exit_code : 0;
 }

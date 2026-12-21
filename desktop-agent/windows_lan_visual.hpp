@@ -56,7 +56,7 @@ using WindowsVideoEncoderFactory =
 // shared policy refreshes with a full snapshot.
 [[nodiscard]] inline std::uint32_t windows_host_visual_offer(const bool hevc_encoder) noexcept {
     return desktop::visual_capability_h264 | (hevc_encoder ? desktop::visual_capability_h265 : 0U) |
-           desktop::visual_capability_progressive;
+           desktop::visual_capability_progressive | desktop::visual_capability_objects;
 }
 
 // A visual_receipt from the Viewer: only once it answered the offer with
@@ -83,7 +83,8 @@ using WindowsVideoEncoderFactory =
 // With progressive patches (the Viewer took them) there is no snapshot and
 // nothing to refine: the patches keep within the link's window instead.
 [[nodiscard]] inline desktop::HybridVisualPolicy windows_hybrid_policy(const bool h264,
-                                                                    const bool progressive = false) noexcept {
+                                                                    const bool progressive = false,
+                                                                    const bool objects = false) noexcept {
     auto policy = desktop::HybridVisualPolicy::defaults(!h264, true);
     policy.rect_ack_timeout_us = 1'000'000U;
     policy.snapshot_ack_timeout_us = 4'000'000U;
@@ -97,6 +98,7 @@ using WindowsVideoEncoderFactory =
     policy.snapshot_transfer_limit_us = 1'500'000U;
     if (progressive) {
         policy.progressive = true;
+        policy.objects = objects;
         policy.snapshot_transfer_limit_us = 0;
     }
     return policy;
@@ -379,7 +381,7 @@ public:
         if (!factory) return;
         video_message_ = desktop::visual_video_message_type(codec);
         video_.use_encoder(std::move(factory));
-        controller_.set_policy(windows_hybrid_policy(true, progressive_));
+        controller_.set_policy(windows_hybrid_policy(true, progressive_, objects_));
         if (!started() && controller_.mode() == desktop::HybridVisualMode::video) {
             video_.set_submissions_enabled(true);
             video_.force_next_idr();
@@ -390,7 +392,20 @@ public:
     // exact pixels go out as LZ4 blocks against its retained picture.
     void use_progressive() {
         progressive_ = true;
-        controller_.set_policy(windows_hybrid_policy(video_.available(), true));
+        controller_.set_policy(windows_hybrid_policy(video_.available(), true, objects_));
+    }
+
+    // The Viewer took objects too (visual_capability_objects): moved blocks
+    // are copied on its side, and commits do not wait for each ACK.
+    void use_objects() {
+        objects_ = true;
+        use_progressive();
+    }
+
+    // Where the pointer is on the captured surface: with a button held its
+    // move is the guess for what a drag moved.
+    void note_pointer(const std::int32_t x, const std::int32_t y) noexcept {
+        controller_.hint_pointer(x, y, activity_.button_held());
     }
 
     // An input event the host received (at_us on the stream's clock): it
@@ -518,7 +533,7 @@ private:
     void fall_back(const std::string_view reason) {
         std::cerr << "Windows video encoder unavailable, continuing with exact pixels: " << reason << '\n';
         if (!video_.failure()) video_.fail(reason);
-        controller_.set_policy(windows_hybrid_policy(false, progressive_));
+        controller_.set_policy(windows_hybrid_policy(false, progressive_, objects_));
         controller_.resync(desktop::VisualStateResetReason::snapshot_required,
                            desktop::VisualFallbackReason::feature_disabled);
     }
@@ -606,6 +621,8 @@ private:
                 report_(desktop::HybridReportKind::status,
                         std::string("activity: ") + std::string(desktop::activity_mode_name(mode)));
         }
+        // A game changes most of the picture every frame: no move search.
+        controller_.set_object_detection(mode_ != desktop::ActivityMode::rapid);
         const auto capacity = controller_.link_capacity_bytes_per_second();
         room_ = desktop::link_has_room(capacity, video_.bitrate_kbps());
         video_.set_paced_frames_per_second(
@@ -625,6 +642,7 @@ private:
     std::uint64_t metrics_interval_started_us_{};
     bool fresh_{};
     bool progressive_{};
+    bool objects_{};
     desktop::ActivityClassifier activity_;
     desktop::ActivityMode mode_{desktop::ActivityMode::work};
     bool capture_on_input_{};

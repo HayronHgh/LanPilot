@@ -43,6 +43,8 @@ public:
     [[nodiscard]] ActivityMode mode(std::uint64_t now_us) const noexcept;
     // A mouse button or key held, or a discrete input within input_window_us.
     [[nodiscard]] bool input_active(std::uint64_t now_us) const noexcept;
+    // A mouse button held (a drag, when the pointer moves).
+    [[nodiscard]] bool button_held() const noexcept { return !held_buttons_.empty(); }
     // A key down, a text commit, a wheel, or a mouse button down or up.
     [[nodiscard]] static bool discrete(InputKind kind, bool pressed) noexcept;
 
