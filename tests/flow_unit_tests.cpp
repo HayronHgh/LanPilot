@@ -6,6 +6,7 @@
 #include "video_epoch_gate_tests.hpp"
 #include "visual_negotiation_tests.hpp"
 #include "lz4_block_tests.hpp"
+#include "visual_flow_tests.hpp"
 #include "rwn/core/audit.hpp"
 #include "rwn/audio/audio.hpp"
 #include "rwn/client/session_client.hpp"
@@ -8404,6 +8405,11 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("progressive: lz4_rect payload limits", visual_negotiation_tests::lz4_rect_payload_limits);
     runner.run("progressive: exact_restore round-trips", visual_negotiation_tests::exact_restore_round_trips_and_limits);
     runner.run("progressive: visual_receipt is eight bytes", visual_negotiation_tests::visual_receipt_is_eight_bytes);
+    runner.run("flow: starts with 64 KiB", visual_flow_tests::starts_with_64_kib);
+    runner.run("flow: in flight is written minus received", visual_flow_tests::in_flight_is_written_minus_received);
+    runner.run("flow: budget follows rate and RTT", visual_flow_tests::budget_follows_rate_and_rtt);
+    runner.run("flow: RTT is the minimum", visual_flow_tests::rtt_is_the_minimum);
+    runner.run("flow: an idle link keeps its rate", visual_flow_tests::idle_link_keeps_its_rate);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);

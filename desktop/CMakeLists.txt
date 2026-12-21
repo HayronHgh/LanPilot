@@ -2,6 +2,7 @@ add_library(rwn_desktop
   src/desktop.cpp
   src/hybrid_visual.cpp
   src/lz4_block.cpp
+  src/visual_flow.cpp
   src/visual_evidence.cpp
   src/visual_trace.cpp
 )
