@@ -130,11 +130,17 @@ inline void fewer_than_twenty_frames_a_second_is_not_continuous() {
 }
 
 inline void pacing_is_sixty_only_with_room() {
-    RWN_CHECK(paced_frames_per_second(ActivityMode::rapid, 0, 4000) == 30);
-    RWN_CHECK(paced_frames_per_second(ActivityMode::rapid, 1'250'000, 4000) == 60);
-    RWN_CHECK(paced_frames_per_second(ActivityMode::rapid, 1'249'999, 4000) == 30);
-    RWN_CHECK(paced_frames_per_second(ActivityMode::playback, 1'250'000, 4000) == 60);
-    RWN_CHECK(paced_frames_per_second(ActivityMode::work, 10'000'000, 4000) == 30);
+    RWN_CHECK(!link_has_room(0, 4000));
+    RWN_CHECK(link_has_room(1'250'000, 4000));
+    RWN_CHECK(!link_has_room(1'249'999, 4000));
+    RWN_CHECK(paced_frames_per_second(ActivityMode::rapid, true, 0, 4000) == 30);
+    RWN_CHECK(paced_frames_per_second(ActivityMode::rapid, true, 1'250'000, 4000) == 60);
+    RWN_CHECK(paced_frames_per_second(ActivityMode::rapid, true, 1'249'999, 4000) == 30);
+    RWN_CHECK(paced_frames_per_second(ActivityMode::playback, false, 1'250'000, 4000) == 60);
+    // Work: 60 only while someone operates (a held button, a recent key).
+    RWN_CHECK(paced_frames_per_second(ActivityMode::work, false, 10'000'000, 4000) == 30);
+    RWN_CHECK(paced_frames_per_second(ActivityMode::work, true, 10'000'000, 4000) == 60);
+    RWN_CHECK(paced_frames_per_second(ActivityMode::work, true, 1'000'000, 4000) == 30);
 }
 
 }  // namespace activity_mode_tests

@@ -1012,6 +1012,7 @@ inline void patch_first(LinkedSession& session) {
 
 inline void a_key_captures_without_waiting_for_the_beat() {
     LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    patch_first(session);
     std::uint32_t seed = 0;
     static_cast<void>(busy_for(session, 300'000U, false, seed));
     // Right after a frame went out.
@@ -1030,6 +1031,7 @@ inline void a_key_captures_without_waiting_for_the_beat() {
 
 inline void pointer_moves_keep_the_beat() {
     LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    patch_first(session);
     std::uint32_t seed = 0;
     static_cast<void>(busy_for(session, 300'000U, false, seed));
     auto frames = session.stream.counters().video_frames;
@@ -1117,6 +1119,38 @@ inline void exact_only_ignores_pacing() {
     RWN_CHECK(session.stream.capture_timeout() == std::chrono::milliseconds{16});
 }
 
+
+// Without room on the link a key does not add a frame: the beat stays (a
+// relay would only queue it).
+inline void a_key_keeps_the_beat_without_room() {
+    LinkedSession session({.bytes_per_second = 200'000U, .round_trip_us = 85'000U}, software_encoder());
+    patch_first(session);
+    std::uint32_t seed = 0;
+    static_cast<void>(busy_for(session, 300'000U, false, seed));
+    auto frames = session.stream.counters().video_frames;
+    while (session.stream.counters().video_frames == frames) {
+        session.clock_us += 1'000U;
+        session.pass(busy_frame(640, 360, ++seed));
+    }
+    frames = session.stream.counters().video_frames;
+    session.clock_us += 5'000U;
+    session.stream.note_input(rwn::desktop::InputKind::raw_key, true, session.clock_us);
+    session.clock_us += 4'000U;
+    session.pass(busy_frame(640, 360, ++seed));
+    RWN_CHECK(session.stream.counters().video_frames == frames);
+}
+
+// A drag (a held button, the pointer moving) on a link with room runs at
+// 60 from the start, before any mode is told.
+inline void a_drag_with_room_runs_at_sixty() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    patch_first(session);
+    session.stream.note_input(rwn::desktop::InputKind::pointer_button, true, session.clock_us);
+    std::uint32_t seed = 0;
+    const auto frames = busy_for(session, 900'000U, false, seed);
+    RWN_CHECK(session.stream.activity() == rwn::desktop::ActivityMode::work);
+    RWN_CHECK(frames >= 50U);
+}
 inline void back_pressure_returns_to_thirty() {
     LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
     patch_first(session);

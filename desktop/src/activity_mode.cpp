@@ -90,11 +90,17 @@ ActivityMode ActivityClassifier::mode(const std::uint64_t now_us) const noexcept
     return input_active(now_us) ? ActivityMode::rapid : ActivityMode::playback;
 }
 
-std::uint32_t paced_frames_per_second(const ActivityMode mode, const std::uint64_t capacity_bytes_per_second,
-                                      const std::uint32_t bitrate_kbps) noexcept {
-    if (mode == ActivityMode::work || capacity_bytes_per_second == 0) return 30;
+bool link_has_room(const std::uint64_t capacity_bytes_per_second, const std::uint32_t bitrate_kbps) noexcept {
     // capacity x 8 >= bitrate x 1000 x 2.5
-    return capacity_bytes_per_second * 8U * 2U >= static_cast<std::uint64_t>(bitrate_kbps) * 1000U * 5U ? 60 : 30;
+    return capacity_bytes_per_second != 0 &&
+           capacity_bytes_per_second * 8U * 2U >= static_cast<std::uint64_t>(bitrate_kbps) * 1000U * 5U;
+}
+
+std::uint32_t paced_frames_per_second(const ActivityMode mode, const bool input_active,
+                                      const std::uint64_t capacity_bytes_per_second,
+                                      const std::uint32_t bitrate_kbps) noexcept {
+    if (mode == ActivityMode::work && !input_active) return 30;
+    return link_has_room(capacity_bytes_per_second, bitrate_kbps) ? 60 : 30;
 }
 
 }  // namespace rwn::desktop

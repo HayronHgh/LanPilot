@@ -58,9 +58,13 @@ private:
     std::uint64_t newest_frame_us_{};
 };
 
-// The video frame rate: 60 in rapid and playback when the link has room
-// (capacity x 8 >= bitrate x 2.5), else 30. A capacity of 0 is unknown.
-[[nodiscard]] std::uint32_t paced_frames_per_second(ActivityMode mode, std::uint64_t capacity_bytes_per_second,
+// The link has room for more video: capacity x 8 >= bitrate x 2.5. A
+// capacity of 0 is unknown (no room).
+[[nodiscard]] bool link_has_room(std::uint64_t capacity_bytes_per_second, std::uint32_t bitrate_kbps) noexcept;
+// The video frame rate: 60 when the link has room and someone is watching
+// or operating (rapid, playback, or work with input active), else 30.
+[[nodiscard]] std::uint32_t paced_frames_per_second(ActivityMode mode, bool input_active,
+                                                    std::uint64_t capacity_bytes_per_second,
                                                     std::uint32_t bitrate_kbps) noexcept;
 
 }  // namespace rwn::desktop

@@ -414,6 +414,8 @@ int main() {
     runner.run("pacing: a new size keeps the scaled bitrate", exact::a_new_size_keeps_the_scaled_bitrate);
     runner.run("pacing: exact only ignores pacing", exact::exact_only_ignores_pacing);
     runner.run("pacing: back pressure returns to thirty", exact::back_pressure_returns_to_thirty);
+    runner.run("pacing: a key keeps the beat without room", exact::a_key_keeps_the_beat_without_room);
+    runner.run("pacing: a drag with room runs at sixty", exact::a_drag_with_room_runs_at_sixty);
     if (runner.exit_code() != 0) return runner.exit_code();
     return missing ? skipped_exit_code : 0;
 }

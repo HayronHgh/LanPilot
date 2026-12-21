@@ -541,7 +541,8 @@ private:
         if (!fresh_ && !video_.idr_pending() && !tail) return false;
         // After a key, button or wheel a changed picture goes out at once, at
         // least early_gap_us after the frame before.
-        const bool early = capture_on_input_ && fresh_ && (last_video_at_us_ == 0 || now - last_video_at_us_ >= early_gap_us);
+        // Only with room on the link: without it an extra frame only queues.
+        const bool early = room_ && capture_on_input_ && fresh_ && (last_video_at_us_ == 0 || now - last_video_at_us_ >= early_gap_us);
         if (now < next_video_at_us_ && !early) return false;
         // H.264 needs even dimensions.
         if (((latest->width | latest->height) & 1U) != 0U) {
@@ -604,8 +605,10 @@ private:
                 report_(desktop::HybridReportKind::status,
                         std::string("activity: ") + std::string(desktop::activity_mode_name(mode)));
         }
-        video_.set_paced_frames_per_second(desktop::paced_frames_per_second(
-            mode_, controller_.link_capacity_bytes_per_second(), video_.bitrate_kbps()));
+        const auto capacity = controller_.link_capacity_bytes_per_second();
+        room_ = desktop::link_has_room(capacity, video_.bitrate_kbps());
+        video_.set_paced_frames_per_second(
+            desktop::paced_frames_per_second(mode_, activity_.input_active(now), capacity, video_.bitrate_kbps()));
     }
 
     desktop::VisualMessageType video_message_{desktop::VisualMessageType::h264_access_unit};
@@ -624,6 +627,7 @@ private:
     desktop::ActivityClassifier activity_;
     desktop::ActivityMode mode_{desktop::ActivityMode::work};
     bool capture_on_input_{};
+    bool room_{};
     std::uint64_t last_video_at_us_{};
 };
 
