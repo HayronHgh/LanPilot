@@ -5,7 +5,8 @@
 //
 // Time is a manual clock. What the host really computes (capture diff,
 // NV12 conversion, encoding) and what the Viewer really decodes are timed on
-// this machine and added to it, so a faster GPU makes faster numbers. The
+// this machine and added to it as it happens, so a faster machine makes
+// faster numbers. The
 // link is a bottleneck with a send buffer and a round trip (simulated_link).
 //
 // Not a CTest: run rwn_visual_bench [codec...] and read the table.
@@ -23,9 +24,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <span>
 #include <numbers>
 #include <optional>
 #include <string>
@@ -64,6 +67,8 @@ public:
         title_font_ = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
                                   L"Segoe UI");
+        code_font_ = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
         wallpaper_.resize(static_cast<std::size_t>(width) * height * 4U);
         std::uint32_t seed = 12345;
         for (std::uint32_t y = 0; y < height; ++y) {
@@ -92,6 +97,7 @@ public:
     ~Desk() {
         DeleteObject(font_);
         DeleteObject(title_font_);
+        DeleteObject(code_font_);
         DeleteObject(bitmap_);
         DeleteDC(dc_);
     }
@@ -128,6 +134,55 @@ public:
             const auto count = static_cast<UINT>(std::min<std::size_t>(sentence.size(), static_cast<std::size_t>(typed)));
             SetTextColor(dc_, RGB(0, 70, 160));
             TextOutW(dc_, x + 10, y + h - 32, sentence.c_str(), count);
+        }
+        return take();
+    }
+
+    // A maximised window of text, a different one at every `page`: dark code,
+    // white CJK, white Latin, in turn. `photo` puts a picture on it, a new one
+    // on every page; `clip` a playing one at frame `clip` of its own.
+    RawFrame page(const std::uint32_t page, const bool photo = false, const int clip = -1) {
+        const auto style = page % 3U;
+        const bool dark = style == 0U;
+        RECT all{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        fill(all, dark ? RGB(30, 30, 30) : RGB(255, 255, 255));
+        RECT bar{0, static_cast<LONG>(height) - 48, static_cast<LONG>(width), static_cast<LONG>(height)};
+        fill(bar, RGB(32, 32, 36));
+        RECT side{0, 0, 260, static_cast<LONG>(height) - 48};
+        fill(side, dark ? RGB(37, 37, 38) : RGB(243, 243, 246));
+        SetBkMode(dc_, TRANSPARENT);
+        SelectObject(dc_, style == 0U ? code_font_ : style == 1U ? font_ : title_font_);
+        static const wchar_t* const words[3][8]{
+            {L"const auto ", L"return ", L"frame.width", L" = ", L"std::uint32_t ", L"(block);", L"if (!ready) ", L"// 等待 "},
+            {L"遠端桌面", L"的畫面在", L"換頁時，", L"整張都會", L"改變；文字", L"與背景", L"分開傳送", L"就比較省。"},
+            {L"The remote ", L"picture ", L"changes ", L"entirely when ", L"a page is ", L"turned, and ", L"text compresses ", L"very well. "}};
+        static constexpr COLORREF colours[3][4]{{RGB(212, 212, 212), RGB(86, 156, 214), RGB(206, 145, 120), RGB(106, 153, 85)},
+                                                {RGB(32, 33, 36), RGB(32, 33, 36), RGB(32, 33, 36), RGB(26, 13, 171)},
+                                                {RGB(32, 33, 36), RGB(32, 33, 36), RGB(32, 33, 36), RGB(11, 87, 208)}};
+        std::uint32_t random = page * 7919U + 17U;
+        const auto next = [&] { return (random = random * 1664525U + 1013904223U) >> 12U; };
+        for (int y = 12; y + 24 < static_cast<int>(height) - 48; y += 24) {
+            int x = 290 + (dark ? static_cast<int>(next() % 4U) * 32 : 0);
+            const auto count = 4U + next() % (dark ? 7U : 12U);
+            for (std::uint32_t i = 0; i < count && x < static_cast<int>(width) - 200; ++i) {
+                const auto* const word = words[style][next() % 8U];
+                const auto length = static_cast<int>(std::wcslen(word));
+                SetTextColor(dc_, colours[style][next() % 4U]);
+                TextOutW(dc_, x, y, word, length);
+                SIZE size{};
+                GetTextExtentPoint32W(dc_, word, length, &size);
+                x += size.cx;
+            }
+        }
+        if (photo || clip >= 0) {
+            GdiFlush();
+            const std::uint32_t w = 640, h = 400, left = 1000, top = 300;
+            const auto shift = clip >= 0 ? static_cast<std::uint32_t>(clip) * 9U : page * 131U;
+            for (std::uint32_t y = 0; y < h; ++y)
+                for (std::uint32_t x = 0; x < w; ++x)
+                    std::memcpy(bits_ + (static_cast<std::size_t>(top + y) * width + left + x) * 4U,
+                                wallpaper_.data() + (static_cast<std::size_t>((y + shift / 3U) % height) * width +
+                                                     (x + shift) % width) * 4U, 4U);
         }
         return take();
     }
@@ -175,6 +230,7 @@ private:
     std::uint8_t* bits_{};
     HFONT font_{};
     HFONT title_font_{};
+    HFONT code_font_{};
     std::vector<std::uint8_t> wallpaper_;
     std::vector<std::wstring> lines_;
 };
@@ -255,6 +311,16 @@ std::vector<Scene> scenes() {
         // A game: full-screen change, the mouse always moving, clicks and keys.
         {"game", 60, 3000, [](Desk& d, const std::uint32_t i) { return d.plasma(i * 3U + 500U); },
          [](std::uint32_t) { return std::optional<std::array<std::uint32_t, 4>>{}; }, SceneInput::game, {}},
+        // A new page of text twice a second; the same with a photo on it; pages
+        // turned as fast as a held key; a picture playing on a page.
+        {"pages", 2, 5000, [](Desk& d, const std::uint32_t i) { return d.page(i); },
+         [](std::uint32_t) { return std::optional<std::array<std::uint32_t, 4>>{}; }, SceneInput::keys, {}},
+        {"photo", 2, 5000, [](Desk& d, const std::uint32_t i) { return d.page(i, true); },
+         [](std::uint32_t) { return std::optional<std::array<std::uint32_t, 4>>{}; }, SceneInput::keys, {}},
+        {"flip", 20, 2000, [](Desk& d, const std::uint32_t i) { return d.page(i); },
+         [](std::uint32_t) { return std::optional<std::array<std::uint32_t, 4>>{}; }, SceneInput::keys, {}},
+        {"clip", 30, 3000, [](Desk& d, const std::uint32_t i) { return d.page(1, false, static_cast<int>(i)); },
+         [](std::uint32_t) { return std::optional<std::array<std::uint32_t, 4>>{}; }, SceneInput::none, {}},
     };
 }
 
@@ -274,13 +340,15 @@ std::vector<Link> links() {
 // ---- One run ---------------------------------------------------------------
 
 // 0.3.3 (snapshots, RAW_RECT), 0.4 (progressive patches), 0.5p1 (and activity
-// pacing), 0.5p2 (and moved blocks: surface copies, coarse patches).
-enum class Version { v033, v04, v05p1, v05p2 };
+// pacing), 0.5p2 (and moved blocks: surface copies, coarse patches), 0.5p3
+// (and coded batches).
+enum class Version { v033, v04, v05p1, v05p2, v05p3 };
 const char* version_name(const Version version) {
     return version == Version::v033 ? "0.3.3"
            : version == Version::v04  ? "0.4"
            : version == Version::v05p1 ? "0.5p1"
-                                       : "0.5p2";
+           : version == Version::v05p2 ? "0.5p2"
+                                       : "0.5p3";
 }
 
 struct Result {
@@ -291,6 +359,10 @@ struct Result {
     // the host's capture wait, encode, the link and decode.
     double in_show_p50_ms{};
     double in_show_max_ms{};
+    // The same until the whole picture is there: a video picture or an exact
+    // commit, not the first part of it.
+    double whole_p50_ms{};
+    double whole_max_ms{};
     double fresh_fps{};
     double latency_p50_ms{};
     double latency_p95_ms{};
@@ -340,18 +412,65 @@ std::uint64_t wall_us(const Wall::time_point since) {
         std::chrono::duration_cast<std::chrono::microseconds>(Wall::now() - since).count());
 }
 
+// What the host computes in a pass moves the clock before each message it
+// writes, not only at the end of the pass: a message cannot leave before it
+// was made.
+class ComputeClock {
+public:
+    explicit ComputeClock(std::uint64_t& clock) : clock_(clock) {}
+    void start() { since_ = Wall::now(), running_ = true, total_ = 0; }
+    void stop() { sync(), running_ = false; }
+    void sync() {
+        if (!running_) return;
+        const auto at = Wall::now();
+        const auto us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(at - since_).count());
+        since_ += std::chrono::microseconds(us);
+        clock_ += us;
+        total_ += us;
+    }
+    [[nodiscard]] std::uint64_t total() const { return total_; }
+
+private:
+    std::uint64_t& clock_;
+    Wall::time_point since_{};
+    bool running_{};
+    std::uint64_t total_{};
+};
+
+class TimedWire final : public rwn::desktop::HybridVisualWire {
+public:
+    TimedWire(rwn::desktop::HybridVisualWire& wire, ComputeClock& compute) : wire_(wire), compute_(compute) {}
+    void write(const VisualMessageType type, const std::uint8_t flags, const std::uint64_t epoch,
+               const std::uint64_t frame_id, const std::uint64_t captured_at_us,
+               const std::span<const std::byte> payload, const bool flush) override {
+        compute_.sync();
+        wire_.write(type, flags, epoch, frame_id, captured_at_us, payload, flush);
+    }
+    void flush() override { wire_.flush(); }
+
+private:
+    rwn::desktop::HybridVisualWire& wire_;
+    ComputeClock& compute_;
+};
+
 Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCodec codec, const Version version) {
     const bool progressive = version != Version::v033;
     std::uint64_t clock = 1'000'000;
     rwn::test::SimulatedLink link(link_shape.shape, clock);
+    ComputeClock compute(clock);
+    TimedWire wire(link, compute);
+    // The Viewer decodes one message after the other.
+    std::uint64_t viewer_free_us{};
     ModelViewer viewer(true, codec);
     // Before 0.5 the encoder ran at 30 fps and no input reached the stream.
     rwn::preview::WindowsVideoTuning tuning;
-    const bool paced = version == Version::v05p1 || version == Version::v05p2;
+    const bool paced = version >= Version::v05p1;
     if (!paced) tuning.maximum_frames_per_second = tuning.frames_per_second;
-    rwn::preview::WindowsHybridVisualStream stream(link, 1, [&] { return clock; }, {}, tuning);
+    rwn::preview::WindowsHybridVisualStream stream(wire, 1, [&] { compute.sync(); return clock; }, {}, tuning);
     std::deque<std::uint64_t> pending_inputs;
     std::vector<double> in_show;
+    std::deque<std::uint64_t> pending_whole;
+    std::vector<double> whole;
     stream.use_video(
         [codec](const rwn::desktop::VideoSettings& settings) -> std::unique_ptr<rwn::desktop::VideoEncoder> {
             return std::make_unique<win::WindowsMediaFoundationH264Encoder>(
@@ -360,10 +479,14 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
                                                          .codec = codec});
         },
         codec);
-    if (version == Version::v05p2) {
+    if (version >= Version::v05p2) {
         viewer.progressive = true;
         viewer.objects = true;
         stream.use_objects();
+        if (version == Version::v05p3) {
+            viewer.coded = true;
+            stream.use_coded();
+        }
     } else if (progressive) {
         viewer.progressive = true;
         stream.use_progressive();
@@ -435,29 +558,38 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
             viewer.write(message.type, message.flags, message.epoch, message.frame_id, message.captured_at_us,
                          message.payload, true);
             const auto decode_us = wall_us(started);
-            if (auto ack = viewer.take_ack()) link.send_back(*ack, message);
+            const auto ready_us = std::max(viewer_free_us, message.arrives_at_us);
+            viewer_free_us = ready_us + decode_us;
+            // On screen: a commit only checks what is already there.
+            const auto shown_us = message.type == VisualMessageType::frame_commit ? ready_us : viewer_free_us;
+            if (auto ack = viewer.take_ack()) {
+                auto done = message;
+                done.arrives_at_us = viewer_free_us;
+                link.send_back(*ack, done);
+            }
             if (progressive) link.send_receipt(viewer.bytes, message);
             const bool exact_step = message.type == VisualMessageType::frame_commit ||
                                     message.type == VisualMessageType::lz4_rect ||
                                     message.type == VisualMessageType::exact_restore ||
                                     message.type == VisualMessageType::surface_copy ||
-                                    message.type == VisualMessageType::lz4_coarse_rect;
+                                    message.type == VisualMessageType::lz4_coarse_rect ||
+                                    message.type == VisualMessageType::pixel_batch;
             if (exact_step && !text_after_ms && last_motion_capture_us != 0 && next_step > steps) {
                 if (const auto rect = scene.text(steps);
                     rect && viewer.region_shows(final_picture, (*rect)[0], (*rect)[1], (*rect)[2], (*rect)[3]))
-                    text_after_ms = static_cast<double>(message.arrives_at_us - last_motion_capture_us) / 1000.0;
+                    text_after_ms = static_cast<double>(shown_us - last_motion_capture_us) / 1000.0;
             }
-            if (exact_step) last_exact_arrival_us = message.arrives_at_us;
+            if (exact_step) last_exact_arrival_us = shown_us;
             if (typing && exact_step && !keystrokes.empty()) {
                 for (auto newest = keystrokes.size(); newest-- > 0;) {
                     if (!viewer.region_equals(keystrokes[newest].line, line_x, line_y, line_w, line_h)) continue;
                     for (std::size_t k = 0; k <= newest; ++k) {
                         const auto at = keystrokes[k].at;
-                        key_ms.push_back(static_cast<double>(message.arrives_at_us - at) / 1000.0);
+                        key_ms.push_back(static_cast<double>(shown_us - at) / 1000.0);
                         // A keystroke shown exactly is a new picture shown.
                         if (measuring && !seen_capture[at]) {
                             seen_capture[at] = true;
-                            latencies.push_back(static_cast<double>(message.arrives_at_us - at) / 1000.0);
+                            latencies.push_back(static_cast<double>(shown_us - at) / 1000.0);
                             if (at <= motion_end) ++fresh_in_motion;
                         }
                     }
@@ -472,25 +604,32 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
             // presents each progressive batch as it lands.
             const bool shows = video || message.type == VisualMessageType::frame_commit ||
                                (progressive && exact_step);
+            if (video || message.type == VisualMessageType::frame_commit)
+                while (!pending_whole.empty() && pending_whole.front() <= message.captured_at_us) {
+                    whole.push_back(static_cast<double>(shown_us - pending_whole.front() +
+                                                        link_shape.shape.round_trip_us / 2U) /
+                                    1000.0);
+                    pending_whole.pop_front();
+                }
             if (shows || exact_step)
                 while (!pending_inputs.empty() && pending_inputs.front() <= message.captured_at_us) {
-                    in_show.push_back(static_cast<double>(message.arrives_at_us + decode_us - pending_inputs.front() +
+                    in_show.push_back(static_cast<double>(shown_us - pending_inputs.front() +
                                                           link_shape.shape.round_trip_us / 2U) /
                                       1000.0);
                     pending_inputs.pop_front();
                 }
             if (shows && measuring && message.captured_at_us >= motion_start && !seen_capture[message.captured_at_us]) {
                 seen_capture[message.captured_at_us] = true;
-                latencies.push_back(static_cast<double>(message.arrives_at_us + decode_us - message.captured_at_us) /
+                latencies.push_back(static_cast<double>(shown_us - message.captured_at_us) /
                                     1000.0);
                 if (message.captured_at_us <= motion_end) ++fresh_in_motion;
                 if (message.captured_at_us >= motion_start + 1'000'000U && message.captured_at_us <= motion_end)
                     ++fresh_late;
             }
-            if (message.type == VisualMessageType::frame_commit) last_commit_arrival_us = message.arrives_at_us;
+            if (message.type == VisualMessageType::frame_commit) last_commit_arrival_us = shown_us;
             if (message.type == VisualMessageType::frame_commit && !exact_after_ms && last_motion_capture_us != 0 &&
                 next_step > steps && viewer.shows_exact(final_picture))
-                exact_after_ms = static_cast<double>(message.arrives_at_us - last_motion_capture_us) / 1000.0;
+                exact_after_ms = static_cast<double>(shown_us - last_motion_capture_us) / 1000.0;
         });
         if (motion_start > clock && next_step == 1 && clock - first_us >= settle_us &&
             (viewer.shows_exact(still_picture) || clock - first_us >= settle_limit_us)) {
@@ -529,10 +668,13 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
                             any = true;
                             if (paced) stream.note_input(kind, pressed, clock);
                         }
-                    if (any && measuring) pending_inputs.push_back(clock);
+                    if (any && measuring) {
+                        pending_inputs.push_back(clock);
+                        pending_whole.push_back(clock);
+                    }
                 }
                 // After the button went down: the pointer moves the window.
-                if (version == Version::v05p2 && scene.pointer)
+                if (version >= Version::v05p2 && scene.pointer)
                     if (const auto at = scene.pointer(step)) stream.note_pointer(at->first, at->second);
                 if (step > 0 && typing) {
                     // A typed space draws nothing: the keystroke before it stands.
@@ -550,12 +692,11 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
         }
         // Old luma is not needed any more.
         while (!luma.empty() && luma.begin()->first + 3'000'000 < clock) luma.erase(luma.begin());
-        const auto started = Wall::now();
+        compute.start();
         stream.pass(std::move(capture), false, link.take_ack(), progressive ? link.take_receipt() : std::nullopt);
-        const auto computed = wall_us(started);
-        host_us += computed;
+        compute.stop();
+        host_us += compute.total();
         ++passes;
-        clock = std::max(clock, tick + computed);
         clock = std::max(clock, tick + 1'000);
     }
 
@@ -596,6 +737,8 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
     result.key_never = !keystrokes.empty();
     result.in_show_p50_ms = percentile(in_show, 0.5);
     result.in_show_max_ms = in_show.empty() ? 0.0 : *std::ranges::max_element(in_show);
+    result.whole_p50_ms = percentile(whole, 0.5);
+    result.whole_max_ms = whole.empty() ? 0.0 : *std::ranges::max_element(whole);
     result.megabytes = static_cast<double>(link.bytes_written - bytes_at_start) / 1e6;
     result.video_megabytes = static_cast<double>(stream.counters().video_bytes - video_bytes_at_start) / 1e6;
     result.copies = stream.controller().metrics().surface_copies;
@@ -621,6 +764,7 @@ int main(int argc, char** argv) {
         else if (arg == "new") versions = {Version::v04};
         else if (arg == "p1") versions = {Version::v04, Version::v05p1};
         else if (arg == "p2") versions = {Version::v04, Version::v05p2};
+        else if (arg == "p3") versions = {Version::v05p2, Version::v05p3};
         else only_scene = arg;
     }
     if (std::ranges::find(codecs, VideoCodec::hevc) != codecs.end() &&
@@ -630,8 +774,8 @@ int main(int argc, char** argv) {
         return 77;
     }
     Desk desk;
-    std::printf("%-10s %-16s %-6s %-5s %6s %5s %22s %15s %12s %9s %9s %14s %8s %8s %7s %7s %7s\n", "scene", "link", "codec", "ver",
-                "fps", "late", "latency p50/p95/max ms", "in-show p50/max", "PSNR mean/min", "exact ms", "text ms",
+    std::printf("%-10s %-16s %-6s %-5s %6s %5s %22s %15s %15s %12s %9s %9s %14s %8s %8s %7s %7s %7s\n", "scene", "link", "codec", "ver",
+                "fps", "late", "latency p50/p95/max ms", "in-show p50/max", "whole p50/max", "PSNR mean/min", "exact ms", "text ms",
                 "key p50/max ms", "MB", "videoMB", "copies", "coarse", "host ms");
     for (const auto& scene : scenes()) {
         if (!only_scene.empty() && only_scene != scene.name) continue;
@@ -649,10 +793,10 @@ int main(int argc, char** argv) {
                     if (std::string_view(scene.name) == "typing")
                         std::snprintf(keys, sizeof keys, "%.0f/%s", r.key_p50_ms,
                                       r.key_never ? "never" : std::to_string(static_cast<int>(r.key_max_ms + 0.5)).c_str());
-                    std::printf("%-10s %-16s %-6s %-5s %6.1f %5.1f %8.0f/%5.0f/%6.0f %9.0f/%5.0f %6.1f/%5.1f %9s %9s %14s %8.2f %8.2f %7llu %7llu %7.2f\n",
+                    std::printf("%-10s %-16s %-6s %-5s %6.1f %5.1f %8.0f/%5.0f/%6.0f %9.0f/%5.0f %9.0f/%5.0f %6.1f/%5.1f %9s %9s %14s %8.2f %8.2f %7llu %7llu %7.2f\n",
                                 scene.name, link.name, codec_name(codec), version_name(version), r.fresh_fps, r.late_fps,
                                 r.latency_p50_ms, r.latency_p95_ms, r.latency_max_ms, r.in_show_p50_ms,
-                                r.in_show_max_ms, r.psnr_mean, r.psnr_min,
+                                r.in_show_max_ms, r.whole_p50_ms, r.whole_max_ms, r.psnr_mean, r.psnr_min,
                                 ms(r.exact_after_ms).c_str(), ms(r.text_after_ms).c_str(), keys, r.megabytes,
                                 r.video_megabytes, static_cast<unsigned long long>(r.copies),
                                 static_cast<unsigned long long>(r.coarse), r.host_ms_per_pass);
