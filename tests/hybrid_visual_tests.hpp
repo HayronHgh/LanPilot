@@ -1523,7 +1523,7 @@ inline void a_photo_page_still_goes_to_video() {
 struct SlowLinkRig {
     Rig rig{coded_policy()};
     ProgressiveModel model;
-    std::uint64_t start{}, before{}, held_at{};
+    std::uint64_t carried{}, held_at{};
     std::optional<FrameCommitAck> held;
 
     explicit SlowLinkRig(const RawFrame& frame) {
@@ -1534,14 +1534,14 @@ struct SlowLinkRig {
         RWN_CHECK(rig.step());
         static_cast<void>(quiet_into_patching(rig));
         static_cast<void>(model.apply(rig.wire));
-        start = rig.clock;
-        before = model.received;
+        carried = model.received;
         for (int i = 0; i < 5'000 && rig->mode() != HybridVisualMode::exact; ++i) pass();
         RWN_CHECK(rig->mode() == HybridVisualMode::exact);
     }
     void pass() {
         if (const auto ack = model.apply(rig.wire)) held = ack, held_at = model.received;
-        const auto carried = std::min<std::uint64_t>(model.received, before + (rig.clock - start) / 4U);
+        // What it does not carry now is lost: an idle link saves nothing up.
+        carried = std::min<std::uint64_t>(model.received, carried + 250U);
         rig->receipt(carried);
         const auto due = held && carried >= held_at ? std::exchange(held, std::nullopt) : std::nullopt;
         rig.clock += 1'000;
@@ -1697,13 +1697,13 @@ inline void a_fast_drag_over_a_photo_is_copied() {
     SlowLinkRig slow(drag_frame(100, 100));
     auto& rig = slow.rig;
     rig->hint_pointer(250, 110, true);
-    rig->hint_pointer(280, 125, true);
+    rig->hint_pointer(320, 140, true);
     const auto idrs = rig.video.idrs;
-    rig.source.update(drag_frame(130, 115));
+    rig.source.update(drag_frame(170, 130));
     slow.pass();
     RWN_CHECK(rig->mode() != HybridVisualMode::video && rig.video.idrs == idrs);
     for (int i = 0; i < 5'000 && rig->mode() != HybridVisualMode::exact; ++i) slow.pass();
-    RWN_CHECK(rig->mode() == HybridVisualMode::exact && slow.model.shows(drag_frame(130, 115)));
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact && slow.model.shows(drag_frame(170, 130)));
     RWN_CHECK(slow.model.copies == 1U && rig.video.idrs == idrs);
 }
 
