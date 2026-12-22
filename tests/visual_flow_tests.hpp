@@ -120,4 +120,24 @@ inline void idle_time_is_not_transfer_time() {
     RWN_CHECK(window.rate_bytes_per_second() > 10'000'000U);
 }
 
+// A page of 160 KB after a pause, 14 Mbit/s and 16 ms: too short to fill the
+// link for several round trips, long enough to tell its rate.
+inline void a_short_burst_tells_the_rate() {
+    VisualFlowWindow window;
+    Link link{.rate = 1'750'000U, .one_way_us = 8'000U};
+    std::uint64_t now{1};
+    const auto write = [&](const std::uint64_t bytes) {
+        link.write(bytes, now);
+        window.wrote(link.sent, now);
+    };
+    write(1'000);
+    for (; now < 500'000U; now += 1'000U) link.deliver(window, now);
+    for (int left = 10; now < 800'000U; now += 1'000U) {
+        link.deliver(window, now);
+        for (; left > 0 && window.may_write(); --left) write(16U * 1024U);
+    }
+    RWN_CHECK(window.rate_bytes_per_second() > 1'600'000U);
+    RWN_CHECK(window.rate_bytes_per_second() < 1'950'000U);
+}
+
 }  // namespace visual_flow_tests

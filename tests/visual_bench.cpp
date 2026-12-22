@@ -564,7 +564,7 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
             const auto decode_us = wall_us(started);
             const auto ready_us = std::max(viewer_free_us, message.arrives_at_us);
             viewer_free_us = ready_us + decode_us;
-            if (decode_us > 200'000U)
+            if (measuring && decode_us > 200'000U)
                 std::fprintf(stderr, "disturbed: one decode took %llu ms\n", static_cast<unsigned long long>(decode_us / 1000U));
             // On screen: a commit only checks what is already there.
             const auto shown_us = message.type == VisualMessageType::frame_commit ? ready_us : viewer_free_us;
@@ -703,7 +703,7 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
         compute.stop();
         host_us += compute.total();
         ++passes;
-        if (compute.total() > 200'000U)
+        if (measuring && compute.total() > 200'000U)
             std::fprintf(stderr, "disturbed: one host pass took %llu ms\n",
                          static_cast<unsigned long long>(compute.total() / 1000U));
         clock = std::max(clock, tick + 1'000);

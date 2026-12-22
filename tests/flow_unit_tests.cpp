@@ -8468,6 +8468,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("flow: RTT is the minimum", visual_flow_tests::rtt_is_the_minimum);
     runner.run("flow: an idle link keeps its rate", visual_flow_tests::idle_link_keeps_its_rate);
     runner.run("flow: idle time is not transfer time", visual_flow_tests::idle_time_is_not_transfer_time);
+    runner.run("flow: a short burst tells the rate", visual_flow_tests::a_short_burst_tells_the_rate);
     runner.run("activity: starts in work", activity_mode_tests::starts_in_work);
     runner.run("activity: playback after a second of video without input", activity_mode_tests::playback_after_a_second_of_video_without_input);
     runner.run("activity: pointer moves are not input", activity_mode_tests::pointer_moves_are_not_input);
