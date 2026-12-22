@@ -1614,4 +1614,27 @@ inline void one_character_is_one_small_batch() {
     RWN_CHECK(model.shows(next));
 }
 
+// 60 changes a second on a round trip of 130 ms: eight are on the way.
+inline void eight_commits_wait_for_their_acks() {
+    Rig rig(coded_policy());
+    ProgressiveModel model;
+    settle(rig, model, text_page(0));
+    const auto commits = [&] {
+        return std::ranges::count_if(rig.wire.messages, [](const auto& message) {
+            return message.type == VisualMessageType::frame_commit;
+        });
+    };
+    const auto before = commits();
+    auto next = text_page(0);
+    for (std::uint32_t i = 0; i < 9U; ++i) {
+        next.bgra[(200U * 640U + 300U + i) * 4U] ^= std::byte{0x40};
+        rig.source.update(next);
+        rig.clock += 16'000;
+        static_cast<void>(rig.step());
+    }
+    RWN_CHECK(commits() == before + 8);
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(next));
+}
+
 }  // namespace hybrid_visual_tests

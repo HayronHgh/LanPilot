@@ -6218,6 +6218,28 @@ void one_way_manifest_diff_handles_rename_and_resume() {
     RWN_CHECK(transfer.missing() == std::vector<std::size_t>{1});
 }
 
+// The CPU's SHA instructions, where there are any, and the portable rounds
+// give the same digest, however the input is cut.
+void sha256_is_the_same_everywhere() {
+    const std::string million(1'000'000U, 'a');
+    RWN_CHECK(rwn::core::sha256_hex(million) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    std::uint32_t random = 1;
+    const auto next = [&] { return (random = random * 1664525U + 1013904223U) >> 8U; };
+    for (unsigned i = 0; i < 300U; ++i) {
+        std::vector<std::byte> bytes(next() % 700U);
+        for (auto& byte : bytes) byte = static_cast<std::byte>(next());
+        const auto expected = rwn::core::sha256_portable(bytes);
+        RWN_CHECK(rwn::core::sha256(bytes) == expected);
+        rwn::core::Sha256Accumulator parts;
+        for (std::size_t at = 0; at < bytes.size();) {
+            const auto size = std::min<std::size_t>(bytes.size() - at, 1U + next() % 200U);
+            parts.update(std::span{bytes}.subspan(at, size));
+            at += size;
+        }
+        RWN_CHECK(parts.bytes_received() == bytes.size() && parts.finish() == expected);
+    }
+}
+
 void sha256_and_filesystem_manifest_are_content_authoritative() {
     constexpr auto abc_hash =
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -8445,6 +8467,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("flow: budget follows rate and RTT", visual_flow_tests::budget_follows_rate_and_rtt);
     runner.run("flow: RTT is the minimum", visual_flow_tests::rtt_is_the_minimum);
     runner.run("flow: an idle link keeps its rate", visual_flow_tests::idle_link_keeps_its_rate);
+    runner.run("flow: idle time is not transfer time", visual_flow_tests::idle_time_is_not_transfer_time);
     runner.run("activity: starts in work", activity_mode_tests::starts_in_work);
     runner.run("activity: playback after a second of video without input", activity_mode_tests::playback_after_a_second_of_video_without_input);
     runner.run("activity: pointer moves are not input", activity_mode_tests::pointer_moves_are_not_input);
@@ -8501,6 +8524,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("coded: a scroll is still copied", hybrid_visual_tests::a_scroll_is_still_copied_when_coded);
     runner.run("coded: a playing picture goes to video", hybrid_visual_tests::a_playing_picture_goes_to_video);
     runner.run("coded: one character is one small batch", hybrid_visual_tests::one_character_is_one_small_batch);
+    runner.run("coded: eight commits wait for their ACKs", hybrid_visual_tests::eight_commits_wait_for_their_acks);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);
@@ -8633,6 +8657,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("strict policy file is loaded", strict_policy_file_is_readable_and_authorizes_by_intersection);
     runner.run("one-way manifest rename and chunk resume", one_way_manifest_diff_handles_rename_and_resume);
     runner.run("SHA-256 manifest is content authoritative", sha256_and_filesystem_manifest_are_content_authoritative);
+    runner.run("SHA-256 is the same with and without CPU instructions", sha256_is_the_same_everywhere);
     runner.run("Git stage supplies executable metadata", git_index_stage_modes_supply_executable_metadata);
     runner.run("transfer encoding skips compressed files", transfer_encoding_skips_already_compressed_content);
     runner.run("watcher events debounce before manifest scan", watcher_events_are_debounced_as_triggers_only);

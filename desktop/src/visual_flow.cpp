@@ -19,6 +19,9 @@ std::uint64_t VisualFlowWindow::budget() const noexcept {
 
 void VisualFlowWindow::wrote(const std::uint64_t total_bytes_written, const std::uint64_t now_us) {
     if (total_bytes_written <= written_) return;
+    // Nothing on the way: the time since the last receipt was idle, not spent
+    // on these bytes.
+    if (in_flight() == 0U && last_receipt_at_us_ != 0U) last_receipt_at_us_ = now_us;
     written_ = total_bytes_written;
     // Too little on the way to measure the link with: the receipts for these
     // bytes show how fast the host wrote, not how fast the link is.

@@ -19,7 +19,7 @@ public:
     [[nodiscard]] std::uint64_t bytes_received() const noexcept;
 
 private:
-    void transform();
+    void transform(const std::uint8_t* blocks, std::size_t count);
 
     std::array<std::uint32_t, 8> state_{
         0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
@@ -29,9 +29,14 @@ private:
     std::size_t buffer_size_{};
     std::uint64_t total_bytes_{};
     bool finished_{};
+    bool portable_{};
+
+    friend Sha256Digest sha256_portable(std::span<const std::byte> bytes);
 };
 
 [[nodiscard]] Sha256Digest sha256(std::span<const std::byte> bytes);
+// The same without the CPU's SHA instructions, for the tests.
+[[nodiscard]] Sha256Digest sha256_portable(std::span<const std::byte> bytes);
 [[nodiscard]] std::string sha256_hex(std::span<const std::byte> bytes);
 [[nodiscard]] std::string sha256_hex(std::string_view text);
 [[nodiscard]] std::string sha256_file(const std::filesystem::path& path);

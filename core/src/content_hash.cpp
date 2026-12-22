@@ -6,7 +6,17 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <cstring>
 #include <stdexcept>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
 
 namespace rwn::core {
 namespace {
@@ -30,6 +40,129 @@ constexpr std::array<std::uint32_t, 64> round_constants{
     0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
 };
 
+#if defined(__x86_64__) || defined(_M_X64)
+#define RWN_SHA256_X86 1
+
+[[nodiscard]] bool cpu_has_sha() noexcept {
+    static const bool present = [] {
+#if defined(_MSC_VER) && !defined(__clang__)
+        int leaf[4]{};
+        __cpuid(leaf, 0);
+        if (leaf[0] < 7) return false;
+        __cpuid(leaf, 1);
+        const auto features = static_cast<unsigned>(leaf[2]);
+        __cpuidex(leaf, 7, 0);
+        const auto extended = static_cast<unsigned>(leaf[1]);
+#else
+        unsigned a{}, extended{}, features{}, d{}, unused{};
+        if (__get_cpuid_max(0, nullptr) < 7U) return false;
+        __cpuid(1, a, unused, features, d);
+        __cpuid_count(7, 0, a, extended, unused, d);
+#endif
+        // SSSE3, SSE4.1, SHA.
+        return (features >> 9U & 1U) != 0U && (features >> 19U & 1U) != 0U && (extended >> 29U & 1U) != 0U;
+    }();
+    return present;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("sha,ssse3,sse4.1")))
+#endif
+void transform_sha(std::array<std::uint32_t, 8>& state, const std::uint8_t* data, std::size_t count) noexcept {
+    const auto swap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    // The instructions want the state as ABEF and CDGH.
+    auto low = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data())), 0xB1);
+    auto high = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data() + 4)), 0x1B);
+    auto abef = _mm_alignr_epi8(low, high, 8);
+    auto cdgh = _mm_blend_epi16(high, low, 0xF0);
+    for (; count != 0; --count, data += 64) {
+        const auto abef_before = abef;
+        const auto cdgh_before = cdgh;
+        __m128i words[4];
+        for (int i = 0; i < 4; ++i)
+            words[i] = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i * 16)), swap);
+        for (std::size_t round = 0; round < 64U; round += 4U) {
+            auto& current = words[round / 4U % 4U];
+            if (round >= 16U) {
+                // current is w[t-16..t-13]; the next three follow it.
+                const auto& after = words[(round / 4U + 1U) % 4U];
+                const auto& third = words[(round / 4U + 2U) % 4U];
+                const auto& last = words[(round / 4U + 3U) % 4U];
+                current = _mm_sha256msg2_epu32(
+                    _mm_add_epi32(_mm_sha256msg1_epu32(current, after), _mm_alignr_epi8(last, third, 4)), last);
+            }
+            const auto keyed = _mm_add_epi32(
+                current, _mm_loadu_si128(reinterpret_cast<const __m128i*>(round_constants.data() + round)));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, keyed);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(keyed, 0x0E));
+        }
+        abef = _mm_add_epi32(abef, abef_before);
+        cdgh = _mm_add_epi32(cdgh, cdgh_before);
+    }
+    low = _mm_shuffle_epi32(abef, 0x1B);
+    high = _mm_shuffle_epi32(cdgh, 0xB1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data()), _mm_blend_epi16(low, high, 0xF0));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data() + 4), _mm_alignr_epi8(high, low, 8));
+}
+#endif
+
+void transform_portable(std::array<std::uint32_t, 8>& state, const std::uint8_t* const block) {
+    std::array<std::uint32_t, 64> schedule{};
+    for (std::size_t index = 0; index < 16; ++index) {
+        schedule[index] =
+            (static_cast<std::uint32_t>(block[index * 4]) << 24U) |
+            (static_cast<std::uint32_t>(block[index * 4 + 1]) << 16U) |
+            (static_cast<std::uint32_t>(block[index * 4 + 2]) << 8U) |
+            static_cast<std::uint32_t>(block[index * 4 + 3]);
+    }
+    for (std::size_t index = 16; index < schedule.size(); ++index) {
+        const auto s0 = std::rotr(schedule[index - 15], 7) ^
+                        std::rotr(schedule[index - 15], 18) ^
+                        (schedule[index - 15] >> 3U);
+        const auto s1 = std::rotr(schedule[index - 2], 17) ^
+                        std::rotr(schedule[index - 2], 19) ^
+                        (schedule[index - 2] >> 10U);
+        schedule[index] = schedule[index - 16] + s0 +
+                          schedule[index - 7] + s1;
+    }
+
+    auto a = state[0];
+    auto b = state[1];
+    auto c = state[2];
+    auto d = state[3];
+    auto e = state[4];
+    auto f = state[5];
+    auto g = state[6];
+    auto h = state[7];
+    for (std::size_t index = 0; index < schedule.size(); ++index) {
+        const auto sum1 =
+            std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
+        const auto choice = (e & f) ^ (~e & g);
+        const auto temporary1 = h + sum1 + choice +
+                                round_constants[index] + schedule[index];
+        const auto sum0 =
+            std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
+        const auto majority = (a & b) ^ (a & c) ^ (b & c);
+        const auto temporary2 = sum0 + majority;
+        h = g;
+        g = f;
+        f = e;
+        e = d + temporary1;
+        d = c;
+        c = b;
+        b = a;
+        a = temporary1 + temporary2;
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
 std::string to_hex(const Sha256Digest& digest) {
     constexpr char digits[] = "0123456789abcdef";
     std::string result;
@@ -52,14 +185,28 @@ void Sha256Accumulator::update(const std::span<const std::byte> input) {
             bytes_received()) {
         throw std::overflow_error("SHA-256 input length overflow");
     }
-    for (const auto value : input) {
-        buffer_[buffer_size_++] = std::to_integer<std::uint8_t>(value);
-        if (buffer_size_ == buffer_.size()) {
-            transform();
-            total_bytes_ += buffer_.size();
-            buffer_size_ = 0;
-        }
+    if (input.empty()) return;
+    const auto* data = reinterpret_cast<const std::uint8_t*>(input.data());
+    auto left = input.size();
+    if (buffer_size_ != 0) {
+        const auto size = std::min(left, buffer_.size() - buffer_size_);
+        std::memcpy(buffer_.data() + buffer_size_, data, size);
+        buffer_size_ += size;
+        data += size;
+        left -= size;
+        if (buffer_size_ != buffer_.size()) return;
+        transform(buffer_.data(), 1);
+        total_bytes_ += buffer_.size();
+        buffer_size_ = 0;
     }
+    if (const auto blocks = left / buffer_.size(); blocks != 0) {
+        transform(data, blocks);
+        total_bytes_ += blocks * buffer_.size();
+        data += blocks * buffer_.size();
+        left -= blocks * buffer_.size();
+    }
+    if (left != 0) std::memcpy(buffer_.data(), data, left);
+    buffer_size_ = left;
 }
 
 Sha256Digest Sha256Accumulator::finish() {
@@ -72,7 +219,7 @@ Sha256Digest Sha256Accumulator::finish() {
     if (buffer_size_ > 56) {
         std::fill(buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_size_),
                   buffer_.end(), 0U);
-        transform();
+        transform(buffer_.data(), 1);
         buffer_size_ = 0;
     }
     std::fill(buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_size_),
@@ -82,7 +229,7 @@ Sha256Digest Sha256Accumulator::finish() {
         buffer_[63 - index] =
             static_cast<std::uint8_t>(bit_length >> (index * 8U));
     }
-    transform();
+    transform(buffer_.data(), 1);
 
     Sha256Digest digest{};
     for (std::size_t word = 0; word < state_.size(); ++word) {
@@ -98,65 +245,25 @@ std::uint64_t Sha256Accumulator::bytes_received() const noexcept {
     return total_bytes_ + buffer_size_;
 }
 
-void Sha256Accumulator::transform() {
-    std::array<std::uint32_t, 64> schedule{};
-    for (std::size_t index = 0; index < 16; ++index) {
-        schedule[index] =
-            (static_cast<std::uint32_t>(buffer_[index * 4]) << 24U) |
-            (static_cast<std::uint32_t>(buffer_[index * 4 + 1]) << 16U) |
-            (static_cast<std::uint32_t>(buffer_[index * 4 + 2]) << 8U) |
-            static_cast<std::uint32_t>(buffer_[index * 4 + 3]);
+void Sha256Accumulator::transform(const std::uint8_t* const blocks, const std::size_t count) {
+#if defined(RWN_SHA256_X86)
+    if (!portable_ && cpu_has_sha()) {
+        transform_sha(state_, blocks, count);
+        return;
     }
-    for (std::size_t index = 16; index < schedule.size(); ++index) {
-        const auto s0 = std::rotr(schedule[index - 15], 7) ^
-                        std::rotr(schedule[index - 15], 18) ^
-                        (schedule[index - 15] >> 3U);
-        const auto s1 = std::rotr(schedule[index - 2], 17) ^
-                        std::rotr(schedule[index - 2], 19) ^
-                        (schedule[index - 2] >> 10U);
-        schedule[index] = schedule[index - 16] + s0 +
-                          schedule[index - 7] + s1;
-    }
-
-    auto a = state_[0];
-    auto b = state_[1];
-    auto c = state_[2];
-    auto d = state_[3];
-    auto e = state_[4];
-    auto f = state_[5];
-    auto g = state_[6];
-    auto h = state_[7];
-    for (std::size_t index = 0; index < schedule.size(); ++index) {
-        const auto sum1 =
-            std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
-        const auto choice = (e & f) ^ (~e & g);
-        const auto temporary1 = h + sum1 + choice +
-                                round_constants[index] + schedule[index];
-        const auto sum0 =
-            std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
-        const auto majority = (a & b) ^ (a & c) ^ (b & c);
-        const auto temporary2 = sum0 + majority;
-        h = g;
-        g = f;
-        f = e;
-        e = d + temporary1;
-        d = c;
-        c = b;
-        b = a;
-        a = temporary1 + temporary2;
-    }
-    state_[0] += a;
-    state_[1] += b;
-    state_[2] += c;
-    state_[3] += d;
-    state_[4] += e;
-    state_[5] += f;
-    state_[6] += g;
-    state_[7] += h;
+#endif
+    for (std::size_t block = 0; block < count; ++block) transform_portable(state_, blocks + block * 64U);
 }
 
 Sha256Digest sha256(const std::span<const std::byte> bytes) {
     Sha256Accumulator state;
+    state.update(bytes);
+    return state.finish();
+}
+
+Sha256Digest sha256_portable(const std::span<const std::byte> bytes) {
+    Sha256Accumulator state;
+    state.portable_ = true;
     state.update(bytes);
     return state.finish();
 }

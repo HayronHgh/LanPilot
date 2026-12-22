@@ -441,7 +441,7 @@ private:
         std::uint64_t timeout_us{};
         std::array<std::byte, 32> digest{};
     };
-    static constexpr std::size_t maximum_pending_commits = 4;
+    static constexpr std::size_t maximum_pending_commits = 8;
     std::deque<PendingCommit> commits_;
     std::uint64_t patch_quiet_since_us_{};
     // patch_quiet_since_us_ holds a quiet start to measure to exact.

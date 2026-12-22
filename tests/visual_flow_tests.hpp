@@ -110,4 +110,14 @@ inline void idle_link_keeps_its_rate() {
     RWN_CHECK(window.rate_bytes_per_second() >= rate * 9U / 10U);
 }
 
+// A page after half a second of nothing: the link was idle, not slow.
+inline void idle_time_is_not_transfer_time() {
+    VisualFlowWindow window;
+    window.wrote(1'000, 1);
+    window.received(1'000, 1'001);
+    window.wrote(1'000U + 64U * 1024U, 500'000);
+    window.received(1'000U + 64U * 1024U, 506'000);
+    RWN_CHECK(window.rate_bytes_per_second() > 10'000'000U);
+}
+
 }  // namespace visual_flow_tests
