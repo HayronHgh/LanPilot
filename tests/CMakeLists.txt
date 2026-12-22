@@ -91,6 +91,17 @@ set_tests_properties(workflow-unit PROPERTIES LABELS "unit;workflow")
 find_library(RWN_REFERENCE_LZ4 lz4)
 find_path(RWN_REFERENCE_LZ4_INCLUDE lz4.h)
 if(RWN_REFERENCE_LZ4 AND RWN_REFERENCE_LZ4_INCLUDE)
+  # It must link for every architecture built: a universal macOS build can
+  # find a library that holds only one of them.
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_INCLUDES "${RWN_REFERENCE_LZ4_INCLUDE}")
+  set(CMAKE_REQUIRED_LIBRARIES "${RWN_REFERENCE_LZ4}")
+  check_cxx_source_compiles("#include <lz4.h>
+int main() { return LZ4_versionNumber() > 0 ? 0 : 1; }" RWN_REFERENCE_LZ4_LINKS)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+endif()
+if(RWN_REFERENCE_LZ4_LINKS)
   add_executable(rwn_lz4_reference_tests lz4_reference_tests.cpp)
   target_include_directories(rwn_lz4_reference_tests PRIVATE "${RWN_REFERENCE_LZ4_INCLUDE}")
   target_link_libraries(rwn_lz4_reference_tests PRIVATE rwn::desktop "${RWN_REFERENCE_LZ4}" rwn_project_options)
