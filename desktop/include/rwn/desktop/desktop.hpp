@@ -117,6 +117,9 @@ enum class VisualMessageType : std::uint8_t {
     // is shown (VisualLz4CoarseRect). 14 is reserved for XOR patches.
     surface_copy = 13,
     lz4_coarse_rect = 15,
+    // Up to 16 rectangles of exact pixels packed together (VisualPixelBatch,
+    // pixel_batch.hpp). Only with visual_capability_coded.
+    pixel_batch = 16,
 };
 
 enum class VisualRuntimeMode : std::uint8_t {
@@ -130,6 +133,7 @@ enum class VisualRuntimeMode : std::uint8_t {
 // The same, for a session that negotiated `negotiated_capabilities`: lz4_rect
 // and exact_restore are allowed only with visual_capability_progressive.
 // surface_copy and lz4_coarse_rect only with visual_capability_objects too.
+// pixel_batch only with visual_capability_progressive and _coded.
 [[nodiscard]] bool visual_message_allowed(
     VisualRuntimeMode mode, VisualMessageType type,
     std::uint32_t negotiated_capabilities) noexcept;
@@ -483,9 +487,12 @@ inline constexpr std::uint32_t visual_capability_progressive = 1U << 3U;
 // Objects (phase 2): surface_copy and lz4_coarse_rect. Only with
 // visual_capability_progressive.
 inline constexpr std::uint32_t visual_capability_objects = 1U << 4U;
+// Coded batches (phase 3): pixel_batch in place of lz4_rect. Only with
+// visual_capability_progressive.
+inline constexpr std::uint32_t visual_capability_coded = 1U << 5U;
 inline constexpr std::uint32_t visual_capabilities_known =
     visual_capability_h264 | visual_capability_exact_restore | visual_capability_h265 |
-    visual_capability_progressive | visual_capability_objects;
+    visual_capability_progressive | visual_capability_objects | visual_capability_coded;
 
 // VisualMessageType::lz4_rect: one block of at most 64x64 BGRA8 pixels as an
 // LZ4 block (packed rows, width * 4 bytes each).
@@ -613,7 +620,7 @@ encode_visual_capability_offer(const VisualCapabilityOffer& offer);
 // What a Viewer answers given the decoders it could start: their codecs,
 // plus exact_restore when it has any decoder.
 [[nodiscard]] std::uint32_t visual_answer_for(bool h265_decoder, bool h264_decoder,
-                                             bool progressive = false, bool objects = false) noexcept;
+                                             bool progressive = false, bool objects = false, bool coded = false) noexcept;
 
 struct ReverseControlHeader {
     ReverseControlType type{ReverseControlType::ping};

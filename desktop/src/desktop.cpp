@@ -1,5 +1,6 @@
 #include "rwn/desktop/desktop.hpp"
 #include "rwn/desktop/lz4_block.hpp"
+#include "rwn/desktop/pixel_batch.hpp"
 #include "rwn/desktop/text_clipboard.hpp"
 
 #include "rwn/core/content_hash.hpp"
@@ -34,6 +35,7 @@ bool visual_message_allowed(
         case VisualMessageType::exact_restore:
         case VisualMessageType::surface_copy:
         case VisualMessageType::lz4_coarse_rect:
+        case VisualMessageType::pixel_batch:
             return false;
     }
     return false;
@@ -42,6 +44,9 @@ bool visual_message_allowed(
 bool visual_message_allowed(
     const VisualRuntimeMode mode, const VisualMessageType type,
     const std::uint32_t negotiated_capabilities) noexcept {
+    if (type == VisualMessageType::pixel_batch)
+        return mode != VisualRuntimeMode::h264 && (negotiated_capabilities & visual_capability_progressive) != 0 &&
+               (negotiated_capabilities & visual_capability_coded) != 0;
     if (type == VisualMessageType::surface_copy || type == VisualMessageType::lz4_coarse_rect)
         return mode != VisualRuntimeMode::h264 && (negotiated_capabilities & visual_capability_progressive) != 0 &&
                (negotiated_capabilities & visual_capability_objects) != 0;
@@ -208,7 +213,7 @@ void validate_encoded_preview_header(
 void validate_visual_header(const VisualMessageHeader& header) {
     const auto type = static_cast<std::uint8_t>(header.type);
     if (type < static_cast<std::uint8_t>(VisualMessageType::h264_access_unit) ||
-        type > static_cast<std::uint8_t>(VisualMessageType::lz4_coarse_rect) || type == 14U ||
+        type > static_cast<std::uint8_t>(VisualMessageType::pixel_batch) || type == 14U ||
         header.session_generation == 0 || header.representation_epoch == 0 ||
         header.visual_sequence == 0 ||
         header.captured_at_us == 0) {
@@ -659,8 +664,9 @@ std::uint32_t negotiate_visual_capabilities(
     // progressive patches.
     auto result = (both & (visual_capability_h264 | visual_capability_h265)) != 0
                       ? both
-                      : both & (visual_capability_progressive | visual_capability_objects);
-    if ((result & visual_capability_progressive) == 0) result &= ~visual_capability_objects;
+                      : both & (visual_capability_progressive | visual_capability_objects | visual_capability_coded);
+    if ((result & visual_capability_progressive) == 0) 
+        result &= ~(visual_capability_objects | visual_capability_coded);
     return result;
 }
 
@@ -676,13 +682,14 @@ VisualMessageType visual_video_message_type(const VideoCodec codec) noexcept {
 }
 
 std::uint32_t visual_answer_for(const bool h265_decoder, const bool h264_decoder, const bool progressive,
-                                const bool objects) noexcept {
+                                const bool objects, const bool coded) noexcept {
     std::uint32_t answer{};
     if (h265_decoder) answer |= visual_capability_h265;
     if (h264_decoder) answer |= visual_capability_h264;
     if (answer != 0) answer |= visual_capability_exact_restore;
     if (progressive) answer |= visual_capability_progressive;
     if (progressive && objects) answer |= visual_capability_objects;
+    if (progressive && coded) answer |= visual_capability_coded;
     return answer;
 }
 
@@ -718,6 +725,9 @@ void validate_visual_message_payload(
             return;
         case VisualMessageType::lz4_coarse_rect:
             static_cast<void>(decode_visual_lz4_coarse_rect(payload));
+            return;
+        case VisualMessageType::pixel_batch:
+            static_cast<void>(decode_visual_pixel_batch(payload));
             return;
         case VisualMessageType::copy_rect:
             if (payload.size() != 24U) {

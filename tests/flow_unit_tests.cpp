@@ -2,6 +2,7 @@
 #include "text_clipboard_tests.hpp"
 #include "pairing_consent_tests.hpp"
 #include "host_service_tests.hpp"
+#include "pixel_batch_tests.hpp"
 #include "progressive_patcher_tests.hpp"
 #include "hybrid_visual_tests.hpp"
 #include "activity_mode_tests.hpp"
@@ -8484,6 +8485,10 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("packer: text packs below LZ4", byte_packer_tests::text_packs_below_lz4);
     runner.run("packer: long codes are limited", byte_packer_tests::one_symbol_and_skewed_streams_round_trip);
     runner.run("packer: damaged bytes are rejected", byte_packer_tests::damaged_bytes_are_rejected_or_sized);
+    runner.run("batch: round trips", pixel_batch_tests::round_trips);
+    runner.run("batch: bad geometry is rejected", pixel_batch_tests::bad_geometry_is_rejected);
+    runner.run("batch: damaged batches are rejected", pixel_batch_tests::damaged_batches_are_rejected);
+    runner.run("batch: batches need coded", pixel_batch_tests::batches_need_coded);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);
