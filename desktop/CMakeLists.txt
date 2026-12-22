@@ -2,6 +2,7 @@ add_library(rwn_desktop
   src/desktop.cpp
   src/hybrid_visual.cpp
   src/lz4_block.cpp
+  src/byte_packer.cpp
   src/visual_flow.cpp
   src/activity_mode.cpp
   src/progressive_patcher.cpp

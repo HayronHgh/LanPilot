@@ -7,6 +7,7 @@
 #include "activity_mode_tests.hpp"
 #include "video_epoch_gate_tests.hpp"
 #include "visual_negotiation_tests.hpp"
+#include "byte_packer_tests.hpp"
 #include "lz4_block_tests.hpp"
 #include "visual_flow_tests.hpp"
 #include "move_finder_tests.hpp"
@@ -8479,6 +8480,10 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("moves: edges are found to the pixel", move_finder_tests::edges_are_found_to_the_pixel);
     runner.run("moves: pixels not moved are the new rows", move_finder_tests::pixels_not_moved_are_the_new_rows);
     runner.run("moves: a hint matching only white loses", move_finder_tests::a_hint_matching_only_white_loses);
+    runner.run("packer: round trips", byte_packer_tests::round_trips);
+    runner.run("packer: text packs below LZ4", byte_packer_tests::text_packs_below_lz4);
+    runner.run("packer: long codes are limited", byte_packer_tests::one_symbol_and_skewed_streams_round_trip);
+    runner.run("packer: damaged bytes are rejected", byte_packer_tests::damaged_bytes_are_rejected_or_sized);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);
