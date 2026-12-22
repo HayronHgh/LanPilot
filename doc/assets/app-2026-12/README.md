@@ -53,14 +53,14 @@ itself, because Windows draws nothing for them off screen:
 | `app-this-pc-refused` | The host service refuses settings to a session that is not at the screen (for example a Remote Desktop session) |
 | `app-this-pc-rename` | A trusted device's ⋯: rename |
 | `app-this-pc-remove-confirm` | A trusted device's 移除這台裝置: the question |
-| `menu-tray` | The notification-area menu: 開啟 LanPilot (default), 結束 LanPilot |
+| `menu-tray` | The notification-area menu: 開啟 LanPilot (default), 結束 LanPilot; 顯示控制列 joins it while the bar is hidden |
 | `menu-tray-prompt` | The same while a consent prompt is open: 回應連線要求 first and default |
 | `menu-app-more` | The window's ⋯: 版本, 開啟記錄 |
 | `menu-row-windows` | A paired Windows row's ⋯: 重新配對, 移除 |
 | `menu-row-mac` | The Mac row's ⋯: 診斷 (opens the form without connecting) |
 | `consent-desktop-request` | The prompt when a trusted device asks to control this computer |
 | `consent-pairing-request` | The prompt when a new device asks to pair (compare the code) |
-| `controlled-bar` | The bar shown while this computer is being controlled |
+| `controlled-bar` | The bar shown while this computer is being controlled, with 隱藏 and 中斷 |
 | `setup-initial` | Setup's first screen with the optional host checkbox |
 | `setup-installing` | Setup while installing |
 | `setup-done` | Setup finished, the host service set up |
@@ -195,11 +195,11 @@ itself, because Windows draws nothing for them off screen:
 | [consent-pairing-request_zh-TW_dark_96dpi.png](consent-pairing-request_zh-TW_dark_96dpi.png) | 432x208 | 14334 |
 | [consent-pairing-request_zh-TW_light_192dpi.png](consent-pairing-request_zh-TW_light_192dpi.png) | 864x416 | 32748 |
 | [consent-pairing-request_zh-TW_light_96dpi.png](consent-pairing-request_zh-TW_light_96dpi.png) | 432x208 | 14331 |
-| [controlled-bar_en_light_96dpi.png](controlled-bar_en_light_96dpi.png) | 480x56 | 3195 |
-| [controlled-bar_zh-TW_dark_192dpi.png](controlled-bar_zh-TW_dark_192dpi.png) | 960x112 | 7497 |
-| [controlled-bar_zh-TW_dark_96dpi.png](controlled-bar_zh-TW_dark_96dpi.png) | 480x56 | 2907 |
-| [controlled-bar_zh-TW_light_192dpi.png](controlled-bar_zh-TW_light_192dpi.png) | 960x112 | 7546 |
-| [controlled-bar_zh-TW_light_96dpi.png](controlled-bar_zh-TW_light_96dpi.png) | 480x56 | 2906 |
+| [controlled-bar_en_light_96dpi.png](controlled-bar_en_light_96dpi.png) | 552x56 | 3609 |
+| [controlled-bar_zh-TW_dark_192dpi.png](controlled-bar_zh-TW_dark_192dpi.png) | 1104x112 | 9734 |
+| [controlled-bar_zh-TW_dark_96dpi.png](controlled-bar_zh-TW_dark_96dpi.png) | 552x56 | 3638 |
+| [controlled-bar_zh-TW_light_192dpi.png](controlled-bar_zh-TW_light_192dpi.png) | 1104x112 | 9713 |
+| [controlled-bar_zh-TW_light_96dpi.png](controlled-bar_zh-TW_light_96dpi.png) | 552x56 | 3611 |
 | [menu-app-more_en_light_96dpi.png](menu-app-more_en_light_96dpi.png) | 184x96 | 1408 |
 | [menu-app-more_zh-TW_dark_192dpi.png](menu-app-more_zh-TW_dark_192dpi.png) | 368x192 | 4424 |
 | [menu-app-more_zh-TW_dark_96dpi.png](menu-app-more_zh-TW_dark_96dpi.png) | 184x96 | 1763 |

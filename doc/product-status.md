@@ -1,7 +1,8 @@
 # Product status
 
-Updated 2026-11-15. LanPilot currently targets Windows-to-Mac LAN desktop access.
-Other host/client directions are not implemented. This page is the current
+Updated 2026-11-15; the supported directions were corrected on 2026-12-22. LanPilot
+controls Windows and Mac computers from Windows. The rest of this page still
+describes the Windows-to-Mac candidate of November. This page is the current
 documentation route; older dated reports describe their own source and runs.
 
 The product direction is **one remembered desktop connection, with optional SSH

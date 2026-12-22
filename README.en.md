@@ -4,11 +4,15 @@
 
 ![LanPilot — connected desktops over your local network](doc/assets/lanpilot-cover.png)
 
-LanPilot lets a Windows computer view and control a Mac over a local network.
-It combines native capture, persistent GPU framebuffers and custom snapshot/RECT
-transactions, while retaining hardware H.264. Other host/client combinations
-are not implemented. The cover is a conceptual illustration, not a claim of
-additional platform support.
+LanPilot lets a Windows computer view and control another Windows computer or
+a Mac, directly over a local network or a VPN. It combines native capture and
+persistent GPU framebuffers: hardware video while the picture moves, exact
+pixels once it stops. The controlling side is Windows only. The cover is a
+conceptual illustration, not a claim of additional platform support.
+
+**[Download the Windows installer](https://github.com/HayronHgh/LanPilot/releases/latest)**
+(`LanPilot-Setup-<version>.exe`; `SHA256SUMS.txt` on the same page verifies it).
+The controlling and the controlled computer use the same installer; update both.
 
 ## One entry point: LanPilot
 
@@ -40,13 +44,17 @@ area. There is one window per user session; closing it only hides it.
 - **Connection requests:** when a trusted device asks for control, a prompt
   appears (Deny / Accept, and *Always accept this device*) and declines by
   itself when its countdown ends. While this computer is controlled, a
-  *Being controlled by …* bar offers *Disconnect*. The prompt never takes the
+  *Being controlled by …* bar offers *Disconnect*, and *Hide*, which puts it
+  away for this connection only; the tray icon stays red. The prompt never takes the
   keyboard focus; keyboard users choose *Respond to connection request* in the
   tray menu, which puts the focus on *Deny*.
-- **Tray menu:** *Open LanPilot*, *Quit LanPilot*, and *Respond to connection
-  request* while a request is open.
+- **Tray menu:** *Open LanPilot*, *Quit LanPilot*, *Respond to connection
+  request* while a request is open, and *Show control bar* while the bar is
+  hidden.
 
 <img src="doc/assets/app-2026-12/consent-desktop-request_en_light_96dpi.png" width="432" alt="Connection request prompt">
+
+<img src="doc/assets/app-2026-12/controlled-bar_en_light_96dpi.png" width="552" alt="The being-controlled bar with Hide and Disconnect">
 
 **Optional unattended host in setup.** Setup installs into
 `%LOCALAPPDATA%\Programs\LanPilot` without administrator rights. With *Allow
@@ -78,24 +86,36 @@ and the manual run in the
 
 ## Current architecture
 
-**One desktop connection, two TLS channels, optional SSH workspace access.**
+**One desktop connection, two or three TLS channels, optional SSH workspace access.**
 
 | Channel | Payload | Product behavior |
 | --- | --- | --- |
-| Visual TLS | H.264 or exact snapshots/rectangles | One remote desktop view |
+| Visual TLS | H.265/H.264 video and exact pixels | One remote desktop view |
 | Control TLS | Input, framebuffer ACKs, recovery and opt-in text clipboard | Input and clipboard require separate grants |
+| Audio TLS | The controlled computer's system sound | Opened only when *Sound* is allowed |
 | Independent SSH | Commands, builds and file tools | Used when needed; desktop control does not imply shell access |
 
-Visual and control use separate sockets to the same service port, bound to one
-desktop session. Users do not configure three independent connection profiles.
+The channels use separate sockets to the same service port, bound to one
+desktop session. Users do not configure independent connection profiles.
 Updates preserve pairing, permissions and the selected visual mode; an existing
 Exact-only connection must not silently become H.264 or legacy SSH.
+
+**How the picture is sent.**
+
+| | Windows host | Mac host |
+| --- | --- | --- |
+| Moving | H.265 when the host has a hardware encoder and the Viewer decodes it, else H.264 | H.264 |
+| At rest | Patched to exact pixels block by block, the latest changes first | Lossless snapshots/RECT |
+| Scrolling, dragging a window | Only the move is sent, then what it uncovered | As any other change |
+| A new page, typing | Compressed exact pixels when they cost less than video | RECT for small changes |
+
+A controlled Windows computer adapts its update rate to what is being done.
 
 The Windows window can be resized from every edge or maximized. The remote image
 stays centered and proportional, with black bars in unused space. `Ctrl+F` selects
 Fit; `Ctrl+1` selects 1:1. Emergency input release: `Ctrl+Alt+Shift+F12`.
 Mac-native IME handles composition. Text clipboard synchronization requires
-explicit opt-in; image and file clipboard are not provided.
+explicit opt-in and a Mac host; image and file clipboard are not provided.
 
 Read the [architecture decision](doc/architecture.md) for tradeoffs. Separate
 connections do not eliminate all contention. A commit ACK confirms canonical
@@ -103,16 +123,21 @@ framebuffer state, not physical monitor scan-out.
 
 ## Installation and testing
 
-Installer builders and a personal route for already-paired computers exist.
-**There is no downloadable release that has passed all public-release acceptance
-gates yet.** Never distribute a developer's keys, certificates or personal profile
+The Windows installer is under [Releases](https://github.com/HayronHgh/LanPilot/releases/latest).
+**It is not code-signed and has not passed all public-release acceptance gates
+yet**; Windows may warn about an unknown publisher. There is no Mac download,
+only an installer builder and a personal route for already-paired computers. Never distribute a developer's keys, certificates or personal profile
 as another user's setup material.
 
+- **Two Windows computers:** run the installer on both, turn on *Allow remote
+  control* on the one to be controlled, then pair from *Connect to other
+  computers* on the other. Running a newer installer updates a paired computer
+  and keeps its pairing.
 - **An existing paired Windows/Mac installation:** use its
   [personal installers](doc/personal-installers.md), then open the single Windows
   **LanPilot** shortcut and choose *Connect* on the remembered computer. No certificate
   entry is needed; native OS consent may still be required.
-- **A new computer/account:** do not use someone else's personal package.
+- **A new Mac/account:** do not use someone else's personal package.
   Native pairing, installation and update code exists, but complete clean-account
   acceptance, production signing and notarization remain separate gates.
 - **macOS consent:** Screen Recording is needed for desktop capture and
@@ -129,9 +154,11 @@ as another user's setup material.
 | --- | --- | --- |
 | v0.1 | H.264 + SSH | Historical baseline |
 | v0.2 | Snapshots/RECT + SSH, with H.264 available | Historical evolution |
-| v0.3 | Visual TLS + control TLS; Agent SSH | Current development and product-convergence line |
+| v0.3 | Visual TLS + control TLS + audio TLS; Windows hosts, H.265 | Previous line |
+| v0.4 | Block-by-block exact pictures, move detection, exact pixel coding (Windows hosts) | Current line |
 
-These describe evolution, not three accepted release tags. The previous public
+These describe evolution, not completed acceptance. Changes per version are under
+[Releases](https://github.com/HayronHgh/LanPilot/releases). The previous public
 source remains in the [historical branch](https://github.com/HayronHgh/LanPilot/tree/legacy/pre-convergence-20261115)
 and existing commits. Private research history is not imported. The
 [legacy SSH installation guide](doc/desktop-preview-install.md) remains available

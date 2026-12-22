@@ -4,9 +4,13 @@
 
 ![LanPilot：區域網路上的跨裝置桌面](doc/assets/lanpilot-cover.png)
 
-在區域網路上，從 Windows 操作 Mac。LanPilot 使用原生桌面擷取、持久化 GPU
-framebuffer 與自研 snapshot／RECT 交易，並保留硬體 H.264。其他主機／用戶端
-方向尚未實作；封面是產品概念圖，不代表額外平台支援。
+從 Windows 操作另一台 Windows 電腦或 Mac，經由區域網路或 VPN 直接連線。LanPilot 使用
+原生桌面擷取、持久化 GPU framebuffer，畫面在動時送硬體影片，停下來就換成逐像素
+精確的畫面。控制端目前只有 Windows；封面是產品概念圖，不代表額外平台支援。
+
+**[下載 Windows 安裝程式](https://github.com/HayronHgh/LanPilot/releases/latest)**
+（`LanPilot-Setup-<版本>.exe`，同頁的 `SHA256SUMS.txt` 可核對檔案）。控制端和被控制的
+電腦都用同一個安裝程式，更新時兩台都要更新。
 
 ## 一個入口：LanPilot
 
@@ -31,12 +35,15 @@ Windows 上只有一個入口。開啟 **LanPilot**（桌面捷徑、開始功�
   管理管道；這個分頁不建立信任，也不顯示金鑰。
 - **連線要求：**信任的裝置要求控制時，畫面上會出現提示（拒絕／接受，以及
   「以後這台一律接受」），逾時自動拒絕；被控制期間顯示「正在被 … 控制」列，
-  可隨時「中斷」。提示不搶走鍵盤焦點；只用鍵盤時，從通知區域選單選
+  可隨時「中斷」，或按「隱藏」收起來。隱藏只對這次連線有效，通知區域的圖示仍會
+  保持紅色。提示不搶走鍵盤焦點；只用鍵盤時，從通知區域選單選
   「回應連線要求」，焦點會落在「拒絕」。
 - **通知區域選單：**「開啟 LanPilot」「結束 LanPilot」，有連線要求時多一項
-  「回應連線要求」。
+  「回應連線要求」，控制列隱藏時多一項「顯示控制列」。
 
 <img src="doc/assets/app-2026-12/consent-desktop-request_zh-TW_light_96dpi.png" width="432" alt="連線要求提示">
+
+<img src="doc/assets/app-2026-12/controlled-bar_zh-TW_light_96dpi.png" width="552" alt="正在被控制列：隱藏與中斷">
 
 **安裝時選用無人值守主機。**安裝程式安裝到 `%LOCALAPPDATA%\Programs\LanPilot`
 （不需系統管理員）。勾選「允許這台電腦被遠端控制（需要系統管理員）」後，
@@ -60,35 +67,52 @@ Tailscale，每條路線都用同一組配對驗證。
 
 ## 最新主線
 
-**一個桌面連線、兩條 TLS 通道，SSH 工作連線按需使用。**
+**一個桌面連線、兩到三條 TLS 通道，SSH 工作連線按需使用。**
 
 | 通道 | 用途 | 使用者操作 |
 | --- | --- | --- |
-| 畫面 TLS | H.264 或無損 snapshot／RECT | 在同一個 LanPilot 連線中呈現 |
+| 畫面 TLS | H.265／H.264 影片與精確畫面 | 在同一個 LanPilot 連線中呈現 |
 | 控制 TLS | 鍵鼠、framebuffer ACK、恢復訊息、選用文字剪貼簿 | 控制與剪貼簿分別授權 |
+| 聲音 TLS | 被控制電腦的系統聲音 | 允許「聲音」時才建立 |
 | 獨立 SSH | 命令、建置與檔案工具 | 有工作需求時才使用；不由桌面控制權限推導 shell 權限 |
 
-畫面與控制使用獨立 socket、共用服務埠與桌面 Session；不是三套供使用者填寫的
+各通道使用獨立 socket、共用服務埠與桌面 Session；不是多套供使用者填寫的
 連線設定。連線成功後記憶設定；更新必須保留既有配對、權限選項和畫面模式，
 不把已選用的 Exact-only 自動改回 H.264 或舊 SSH 路徑。
 
+**畫面怎麼送。**
+
+| | Windows 主機 | Mac 主機 |
+| --- | --- | --- |
+| 畫面在動 | H.265（主機有硬體編碼器、控制端能解碼時），否則 H.264 | H.264 |
+| 畫面停下 | 一塊一塊補成精確像素，先補剛變動的地方 | 無損 snapshot／RECT |
+| 捲動、拖曳視窗 | 只送「從哪裡搬到哪裡」，再補新露出的部分 | 與一般變動相同 |
+| 換頁、打字 | 比影片便宜時直接送壓縮後的精確像素 | 小範圍變動送 RECT |
+
+被控制的 Windows 會依操作狀況調整更新率。
+
 Windows 視窗可從四邊調整或最大化；影像等比例置中，剩餘空間留黑邊。
 `Ctrl+F` 選 Fit，`Ctrl+1` 選 1:1。緊急釋放輸入：`Ctrl+Alt+Shift+F12`。
-原生 Mac IME 由 Mac 處理；文字剪貼簿需明確開啟，不含圖片或檔案剪貼簿。
+原生 Mac IME 由 Mac 處理；文字剪貼簿需明確開啟，只有 Mac 主機支援，不含圖片或檔案剪貼簿。
 
 詳見 [架構與取捨](doc/architecture.md)。獨立通道不保證消除所有阻塞；
 ACK 代表 canonical framebuffer 已提交，不代表實體螢幕已完成顯示。
 
 ## 安裝與測試
 
-目前提供可建置的安裝器與既有配對的個人安裝路線，**尚無通過完整公開發布驗收的
-下載版**。不要把某台電腦的憑證、設定或私鑰當成一般使用者的安裝素材。
+Windows 安裝程式在 [Releases](https://github.com/HayronHgh/LanPilot/releases/latest)。
+**它還沒有程式碼簽章，也還沒有通過完整的公開發布驗收**，Windows 可能會顯示未知發行者的
+警告。Mac 沒有下載版，只有可建置的安裝器與既有配對的個人安裝路線。不要把某台電腦的
+憑證、設定或私鑰當成一般使用者的安裝素材。
 
-- **已配對的兩台電腦：**使用該組電腦的 [個人安裝器](doc/personal-installers.md)，
+- **兩台 Windows 電腦：**兩台都執行安裝程式，被控制的那台開啟「允許遠端控制」，
+  再到控制端的「連到其他電腦」配對。已配對的電腦直接執行新版安裝程式即可更新，
+  配對會保留。
+- **已配對的 Windows 與 Mac：**使用該組電腦的 [個人安裝器](doc/personal-installers.md)，
   安裝後從 Windows 的唯一 **LanPilot** 捷徑開啟，在「連到其他電腦」選記憶的
   電腦後按「連線」。
   不需要再貼憑證資料；OS 仍可能要求本機權限確認。
-- **新電腦／新帳號：**不要套用別人的個人安裝包。首次配對、原生安裝與更新
+- **新的 Mac／新帳號：**不要套用別人的個人安裝包。首次配對、原生安裝與更新
   程式已存在，但完整乾淨環境驗收、正式簽章與公證仍是獨立缺口。
 - **macOS 權限：**顯示桌面需要螢幕錄製，控制需要輔助使用；不能靜默代按允許。
   個人既有配對版不以購買 Apple Developer 會籍作為測試前提，也不關閉安全檢查。
@@ -102,9 +126,11 @@ ACK 代表 canonical framebuffer 已提交，不代表實體螢幕已完成顯�
 | --- | --- | --- |
 | v0.1 | H.264 + SSH | 歷史基線 |
 | v0.2 | snapshot／RECT + SSH | 歷史演進，保留 H.264 能力 |
-| v0.3 | 畫面 TLS + 控制 TLS；Agent SSH | 最新開發與產品收斂主線 |
+| v0.3 | 畫面 TLS + 控制 TLS + 聲音 TLS；Windows 主機、H.265 | 前一條主線 |
+| v0.4 | 逐塊精確畫面、搬移偵測、精確像素壓縮（Windows 主機） | 最新主線 |
 
-這些是演進路線，不代表三個已驗收的 Release 標籤。舊的公開來源保存在
+這些是演進路線，不代表已通過完整驗收。各版本變更見
+[Releases](https://github.com/HayronHgh/LanPilot/releases)。舊的公開來源保存在
 [歷史分支](https://github.com/HayronHgh/LanPilot/tree/legacy/pre-convergence-20261115)
 和既有 commit 中；私人研究歷史不匯入 GitHub。舊 SSH 預覽的
 [相容安裝說明](doc/desktop-preview-install.md) 保留供明確選用。
