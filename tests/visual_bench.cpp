@@ -300,6 +300,10 @@ std::vector<Scene> scenes() {
         {"scroll", 60, 2000, [](Desk& d, const std::uint32_t i) { return d.window(300, 140, static_cast<int>(i) * 6, 0); },
          [](std::uint32_t) { return std::optional{std::array<std::uint32_t, 4>{300, 140, 1100, 720}}; },
          SceneInput::wheel, {}},
+        // Notches of the wheel: a third of the window at a time.
+        {"notch", 10, 2000, [](Desk& d, const std::uint32_t i) { return d.window(300, 140, static_cast<int>(i) * 240, 0); },
+         [](std::uint32_t) { return std::optional{std::array<std::uint32_t, 4>{300, 140, 1100, 720}}; },
+         SceneInput::wheel, {}},
         {"hscroll", 60, 2000, [](Desk& d, const std::uint32_t i) { return d.window(300, 140, 0, 0, static_cast<int>(i) * 3); },
          [](std::uint32_t) { return std::optional{std::array<std::uint32_t, 4>{300, 140, 1100, 720}}; },
          SceneInput::wheel, {}},
@@ -560,6 +564,8 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
             const auto decode_us = wall_us(started);
             const auto ready_us = std::max(viewer_free_us, message.arrives_at_us);
             viewer_free_us = ready_us + decode_us;
+            if (decode_us > 200'000U)
+                std::fprintf(stderr, "disturbed: one decode took %llu ms\n", static_cast<unsigned long long>(decode_us / 1000U));
             // On screen: a commit only checks what is already there.
             const auto shown_us = message.type == VisualMessageType::frame_commit ? ready_us : viewer_free_us;
             if (auto ack = viewer.take_ack()) {
@@ -697,6 +703,9 @@ Result run(Desk& desk, const Scene& scene, const Link& link_shape, const VideoCo
         compute.stop();
         host_us += compute.total();
         ++passes;
+        if (compute.total() > 200'000U)
+            std::fprintf(stderr, "disturbed: one host pass took %llu ms\n",
+                         static_cast<unsigned long long>(compute.total() / 1000U));
         clock = std::max(clock, tick + 1'000);
     }
 

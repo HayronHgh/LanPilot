@@ -387,6 +387,10 @@ private:
     // Coded: whether a large change may go as exact pixels at once; counts it
     // as sent when it may.
     [[nodiscard]] bool affordable(const RawFrame& latest);
+    // Bytes a second, a guess while the link is not known; and what of it a
+    // change may spend on photographs (50 ms).
+    [[nodiscard]] std::uint64_t link_rate() const;
+    [[nodiscard]] std::uint64_t photograph_budget() const;
     void note_plan_pointer() noexcept;
     void sync_flow();
 

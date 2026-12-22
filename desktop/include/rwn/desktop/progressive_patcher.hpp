@@ -78,10 +78,12 @@ public:
     // destination are shown; the rest keep their state. Plan again after it.
     void apply_copy(const VisualSurfaceCopy& copy);
     // What this plan must still send for the blocks that changed since the
-    // last plan: their patch rectangles' pixels and LZ4 bytes.
+    // last plan: their patch rectangles' pixels and bytes (LZ4, or estimated
+    // when coded, then also the part in expensive blocks).
     struct Residual {
         std::uint64_t pixels{};
         std::size_t bytes{};
+        std::size_t expensive{};
     };
     [[nodiscard]] Residual residual() const;
     // Those blocks wait for release_deferred(); take_coarse() gives their

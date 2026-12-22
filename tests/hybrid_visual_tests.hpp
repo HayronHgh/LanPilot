@@ -1518,36 +1518,44 @@ inline void a_photo_page_still_goes_to_video() {
     RWN_CHECK(model.shows(next));
 }
 
-// Pages turned every `gap_us` on a link of 0.25 bytes a microsecond; whether
-// video ever took over.
-inline bool pages_reach_video(const std::uint64_t gap_us) {
-    Rig rig(coded_policy());
+// `frame` exact over a link of 0.25 bytes a microsecond, ACKs included; pass()
+// is a millisecond of it.
+struct SlowLinkRig {
+    Rig rig{coded_policy()};
     ProgressiveModel model;
-    rig.source.update(text_page(0));
-    rig.clock = 100'000;
-    RWN_CHECK(rig.step());
-    static_cast<void>(quiet_into_patching(rig));
-    static_cast<void>(model.apply(rig.wire));
-    // The link hands over at its rate, ACKs included.
-    const auto start = rig.clock;
-    const auto before = model.received;
+    std::uint64_t start{}, before{}, held_at{};
     std::optional<FrameCommitAck> held;
-    std::uint64_t held_at{};
-    const auto pass = [&] {
+
+    explicit SlowLinkRig(const RawFrame& frame) {
+        rig.source.update(frame);
+        rig.clock = 100'000;
+        RWN_CHECK(rig.step());
+        static_cast<void>(quiet_into_patching(rig));
+        static_cast<void>(model.apply(rig.wire));
+        start = rig.clock;
+        before = model.received;
+        for (int i = 0; i < 5'000 && rig->mode() != HybridVisualMode::exact; ++i) pass();
+        RWN_CHECK(rig->mode() == HybridVisualMode::exact);
+    }
+    void pass() {
         if (const auto ack = model.apply(rig.wire)) held = ack, held_at = model.received;
         const auto carried = std::min<std::uint64_t>(model.received, before + (rig.clock - start) / 4U);
         rig->receipt(carried);
         const auto due = held && carried >= held_at ? std::exchange(held, std::nullopt) : std::nullopt;
         rig.clock += 1'000;
         static_cast<void>(rig.step(false, due));
-    };
-    for (int i = 0; i < 5'000 && rig->mode() != HybridVisualMode::exact; ++i) pass();
-    RWN_CHECK(rig->mode() == HybridVisualMode::exact);
+    }
+};
+
+// Pages turned every `gap_us` on that link; whether video ever took over.
+inline bool pages_reach_video(const std::uint64_t gap_us) {
+    SlowLinkRig slow(text_page(0));
+    auto& rig = slow.rig;
     bool video{};
     for (std::uint32_t page = 1; page <= 30 && !video; ++page) {
         rig.source.update(text_page(page));
         for (std::uint64_t i = 0; i < gap_us / 1'000U && !video; ++i) {
-            pass();
+            slow.pass();
             video = rig->mode() == HybridVisualMode::video;
         }
     }
@@ -1635,6 +1643,50 @@ inline void eight_commits_wait_for_their_acks() {
     RWN_CHECK(commits() == before + 8);
     run_to_exact(rig, model);
     RWN_CHECK(model.shows(next));
+}
+
+// A text page scrolled by a third of its height: the new rows are over a
+// tenth of the screen, and cheap. No video.
+inline void a_long_scroll_of_text_stays_exact() {
+    const auto at = [](const std::uint32_t top) {
+        static const auto first = text_page(3);
+        static const auto second = text_page(4);
+        auto frame = first;
+        const auto stride = frame.row_stride;
+        for (std::uint32_t row = 0; row < 480U; ++row) {
+            const auto& page = row + top < 480U ? first : second;
+            std::copy_n(page.bgra.begin() + static_cast<std::ptrdiff_t>((row + top) % 480U * stride), stride,
+                        frame.bgra.begin() + static_cast<std::ptrdiff_t>(row * stride));
+        }
+        return frame;
+    };
+    for (const bool coded : {false, true}) {
+        Rig rig(coded ? coded_policy() : objects_policy());
+        ProgressiveModel model;
+        settle(rig, model, at(0));
+        rig.source.update(at(160));
+        rig.clock += 16'000;
+        static_cast<void>(rig.step());
+        RWN_CHECK((rig->mode() == HybridVisualMode::video) == !coded);
+        if (!coded) continue;
+        run_to_exact(rig, model);
+        RWN_CHECK(model.shows(at(160)) && model.copies == 1U);
+    }
+}
+
+// The same with a photograph in the new rows: video.
+inline void a_scroll_that_uncovers_a_photo_goes_to_video() {
+    SlowLinkRig slow(scroll_frame(0));
+    auto& rig = slow.rig;
+    auto& model = slow.model;
+    rig.source.update(scroll_frame(2, 120));
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(rig->mode() == HybridVisualMode::video);
+    static_cast<void>(model.apply(rig.wire));
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model, 2'000);
+    RWN_CHECK(model.shows(scroll_frame(2, 120)));
 }
 
 }  // namespace hybrid_visual_tests

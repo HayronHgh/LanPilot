@@ -772,11 +772,17 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
                     const auto rate = link_capacity_ != 0 ? link_capacity_ : flow_->rate_bytes_per_second();
                     // What the move does not explain (new rows, other changes) must
                     // be a small change: at most 10% of the surface (and the
-                    // selector's bytes while the link is not known). What waits from
-                    // earlier moves does not count: it is sent in turn.
+                    // selector's bytes while the link is not known). Coded: any
+                    // amount of text, and photographs the link carries in 50 ms.
+                    // What waits from earlier moves does not count: it is sent in
+                    // turn.
+                    const auto fresh = policy_.coded ? patcher_->residual() : ProgressivePatcher::Residual{};
                     const auto fresh_bytes =
-                        policy_.coded ? static_cast<std::uint64_t>(patcher_->residual().bytes) : moved_new_pixels_ * 4U;
-                    if (moved_new_pixels_ * 10U > surface_pixels || (rate == 0 && fresh_bytes > policy_.rect_bytes)) {
+                        policy_.coded ? static_cast<std::uint64_t>(fresh.bytes) : moved_new_pixels_ * 4U;
+                    const bool too_much = policy_.coded ? fresh.expensive > photograph_budget()
+                                                        : moved_new_pixels_ * 10U > surface_pixels ||
+                                                              (rate == 0 && fresh_bytes > policy_.rect_bytes);
+                    if (too_much) {
                         ++metrics_.rect_cancels;
                         resync(VisualStateResetReason::representation_transition,
                                VisualFallbackReason::dirty_ratio);
@@ -808,17 +814,23 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
     return true;
 }
 
-bool HybridVisualController::affordable(const RawFrame& latest) {
-    const auto now_us = now();
+std::uint64_t HybridVisualController::link_rate() const {
     const auto known = link_capacity_ != 0 ? link_capacity_ : flow_->rate_bytes_per_second();
     // Unknown: 128 KiB in 50 ms, about 20 Mbit/s.
-    const auto rate = known != 0 ? known : std::uint64_t{128U * 1024U * 20U};
+    return known != 0 ? known : std::uint64_t{128U * 1024U * 20U};
+}
+
+std::uint64_t HybridVisualController::photograph_budget() const { return link_rate() / 20U; }
+
+bool HybridVisualController::affordable(const RawFrame& latest) {
+    const auto now_us = now();
+    const auto rate = link_rate();
     const auto change = patcher_->change_cost(latest);
     const auto carried = (now_us - std::min(now_us, backlog_at_us_)) * rate / 1'000'000U;
     backlog_bytes_ -= std::min(backlog_bytes_, carried);
     backlog_at_us_ = now_us;
     // Photographs: only what the link carries in 50 ms.
-    if (change.expensive > rate / 20U) return false;
+    if (change.expensive > photograph_budget()) return false;
     // ... and not again and again: a picture that keeps changing is video.
     if (change.expensive != 0) {
         expensive_run_ = now_us - std::min(now_us, expensive_at_us_) <= 100'000U ? expensive_run_ + 1U : 1U;

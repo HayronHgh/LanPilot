@@ -59,10 +59,10 @@ namespace {
 constexpr std::size_t batch_bytes = 16U * 1024U;
 
 // The estimate counts what a pixel tells; packed pages of text take about half
-// as much again.
+// as much again, photographs about twice as much.
 [[nodiscard]] std::size_t coded_cost(const RawFrame& frame, const DirtyTileRect& rect) {
     const std::size_t estimate = estimate_coding_cost(frame, rect);
-    return estimate + estimate / 2U;
+    return estimate > expensive_block_cost ? estimate * 2U : estimate + estimate / 2U;
 }
 constexpr std::size_t expensive_coded_cost = expensive_block_cost + expensive_block_cost / 2U;
 
@@ -320,6 +320,7 @@ ProgressivePatcher::Residual ProgressivePatcher::residual() const {
         if (block.deferred) continue;
         result.pixels += static_cast<std::uint64_t>(block.patch.width) * block.patch.height;
         result.bytes += block.cost;
+        if (coded_ && block.cost > expensive_coded_cost) result.expensive += block.cost;
     }
     return result;
 }
