@@ -339,6 +339,9 @@ public:
             std::max<LONG>(1, client.right - client.left));
         const auto output_height = static_cast<std::uint32_t>(
             std::max<LONG>(1, client.bottom - client.top));
+        // The window may have been resized while the picture arrived.
+        ensure_swap_chain(output_width, output_height);
+        ensure_persistent_pipeline(surface_width_, surface_height_, output_width, output_height);
         return {
             .frame_id = frame_id,
             .framebuffer_committed_at_us = committed_at_us,
@@ -420,6 +423,9 @@ public:
             std::max<LONG>(1, client.right - client.left));
         const auto output_height = static_cast<std::uint32_t>(
             std::max<LONG>(1, client.bottom - client.top));
+        // The window may have been resized while the picture arrived.
+        ensure_swap_chain(output_width, output_height);
+        ensure_persistent_pipeline(surface_width_, surface_height_, output_width, output_height);
         const auto present_submitted_at_us =
             present_committed(output_width, output_height);
         return {

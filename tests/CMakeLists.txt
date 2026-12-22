@@ -291,6 +291,12 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-restore-resize)
   set_tests_properties(lanpilot-viewer-windows-restore-resize PROPERTIES
     LABELS "workflow" TIMEOUT 60 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_restore_resize=PASS")
+  # The window grows while an exact picture is on its way: the commit is
+  # presented at the new size, not refused.
+  add_test(NAME lanpilot-viewer-commit-after-resize
+    COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" commit-after-resize)
+  set_tests_properties(lanpilot-viewer-commit-after-resize PROPERTIES
+    LABELS "workflow" TIMEOUT 30 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_commit_after_resize=PASS")
   add_test(NAME lanpilot-schannel-label-address
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --label-mismatch)
   set_tests_properties(lanpilot-schannel-label-address PROPERTIES

@@ -436,6 +436,53 @@ int run_windows_h264_case(const bool offered, const bool hevc = false, const boo
     }
 }
 
+// `commit-after-resize`: the window grows (restore, maximise) while an exact
+// picture is on its way, so its commit is the first present at the new size.
+// The buffer must follow the window: a present past its edge is refused by
+// the driver, which ended the session with a frozen picture.
+int run_commit_after_resize_case() {
+    using namespace rwn::desktop;
+    HWND window{};
+    try {
+        window = CreateWindowExW(0, L"STATIC", L"RWN receiver probe", WS_POPUP,
+            0, 0, 320, 180, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!window) throw std::runtime_error("hidden window failed");
+        const auto resize = [&](const int width, const int height) {
+            if (!SetWindowPos(window, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+                throw std::runtime_error("hidden window resize failed");
+        };
+        rwn::viewer::D3D11Nv12Renderer renderer;
+        renderer.initialize(window);
+        constexpr std::uint32_t width = 640, height = 360;
+        const auto snapshot = [&](const std::uint32_t glyphs, const std::uint64_t frame_id, const auto& before_commit) {
+            const auto picture = probe_desktop(width, height, 40, 40, glyphs);
+            renderer.begin_full_snapshot(width, height);
+            constexpr std::size_t batch = width * 4U * 24U;
+            for (std::size_t offset = 0; offset < picture.bgra.size(); offset += batch)
+                renderer.write_full_snapshot_chunk(static_cast<std::uint32_t>(offset),
+                    std::span(picture.bgra).subspan(offset, std::min(batch, picture.bgra.size() - offset)));
+            before_commit();
+            static_cast<void>(renderer.commit_full_snapshot(window, frame_id));
+            if (renderer.committed_framebuffer_bgra() != picture.bgra)
+                throw std::runtime_error("the committed snapshot is not the picture sent");
+        };
+        snapshot(1, 1, [&] { resize(1280, 700); });
+        snapshot(2, 2, [&] { resize(200, 120); });
+        snapshot(3, 3, [&] { resize(1500, 800); });
+        // The same for a rectangle update.
+        renderer.begin_framebuffer_update();
+        resize(1700, 900);
+        static_cast<void>(renderer.commit_framebuffer(window, 4));
+        std::cout << "receiver_commit_after_resize=PASS\n";
+        DestroyWindow(window);
+        return 0;
+    } catch (const std::exception& error) {
+        if (window) DestroyWindow(window);
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
 // `windows-restore-resize`: video changes the surface size A -> B -> A with
 // no exact commit between, then a RAW_RECT restore against the exact frame
 // kept from before the video. The surface change dropped that frame, so the
@@ -673,8 +720,10 @@ int main(int argc, char** argv) {
         return run_link_case(std::string_view(argv[1]) == "resume");
     if (argc == 2 && (std::string_view(argv[1]) == "windows-h264" || std::string_view(argv[1]) == "windows-old-host" ||
                       std::string_view(argv[1]) == "windows-progressive" ||
+                      std::string_view(argv[1]) == "commit-after-resize" ||
                       std::string_view(argv[1]) == "windows-restore-resize")) {
-        if (const auto reason = windows_case_skip_reason(std::string_view(argv[1]) != "windows-old-host")) {
+        if (const auto reason = windows_case_skip_reason(std::string_view(argv[1]) != "windows-old-host" &&
+                                                         std::string_view(argv[1]) != "commit-after-resize")) {
             std::cout << "[SKIP] " << argv[1] << ": " << *reason << "\n";
             return 77;
         }
@@ -697,6 +746,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "windows-progressive-keeps-picture") return run_progressive_keeps_picture_case();
     if (argc == 2 && std::string_view(argv[1]) == "windows-receipt-order") return run_receipt_order_case();
     if (argc == 2 && std::string_view(argv[1]) == "windows-restore-resize") return run_restore_after_resize_case();
+    if (argc == 2 && std::string_view(argv[1]) == "commit-after-resize") return run_commit_after_resize_case();
     const bool timeout_case = argc == 2 && std::string_view(argv[1]) == "timeout";
     const bool malformed = argc == 2 && std::string_view(argv[1]) == "malformed";
     const bool uhd = argc == 2 && std::string_view(argv[1]) == "uhd";
