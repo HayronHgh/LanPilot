@@ -4,6 +4,7 @@ add_library(rwn_desktop
   src/lz4_block.cpp
   src/byte_packer.cpp
   src/pixel_batch.cpp
+  src/coding_cost.cpp
   src/visual_flow.cpp
   src/activity_mode.cpp
   src/progressive_patcher.cpp

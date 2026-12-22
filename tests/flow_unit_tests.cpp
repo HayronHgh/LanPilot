@@ -2,6 +2,7 @@
 #include "text_clipboard_tests.hpp"
 #include "pairing_consent_tests.hpp"
 #include "host_service_tests.hpp"
+#include "coding_cost_tests.hpp"
 #include "pixel_batch_tests.hpp"
 #include "progressive_patcher_tests.hpp"
 #include "hybrid_visual_tests.hpp"
@@ -8489,6 +8490,9 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("batch: bad geometry is rejected", pixel_batch_tests::bad_geometry_is_rejected);
     runner.run("batch: damaged batches are rejected", pixel_batch_tests::damaged_batches_are_rejected);
     runner.run("batch: batches need coded", pixel_batch_tests::batches_need_coded);
+    runner.run("cost: flat is free", coding_cost_tests::flat_is_free);
+    runner.run("cost: text is cheap, photographs are not", coding_cost_tests::text_is_cheap_and_photographs_are_not);
+    runner.run("cost: vector and scalar agree", coding_cost_tests::vector_and_scalar_agree);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);
