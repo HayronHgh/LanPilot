@@ -374,13 +374,14 @@ void native_shutdown() {
         Pending::busy_injection,Pending::broken_write,Pending::unwind}) {
         int ready[2], control[2], output[2];
         check(pipe(ready)==0 && pipe(control)==0 && pipe(output)==0);
+        // Before the fork: the child may write at once, and must find it broken.
+        if (pending==Pending::broken_write) { close(output[0]); output[0]=-1; }
         const auto pid=fork(); check(pid>=0);
         if (pid==0) {
-            close(ready[0]);close(control[1]);close(output[0]);
+            close(ready[0]);close(control[1]);if(output[0]>=0)close(output[0]);
             _exit(child(ready[1],control[0],output[1],pending));
         }
         close(ready[1]);close(control[0]);close(output[1]);
-        if (pending==Pending::broken_write) { close(output[0]); output[0]=-1; }
         rwn::agent::OnExit cleanup([&] {
             close(ready[0]);close(control[1]);if(output[0]>=0)close(output[0]);
             int status{};
