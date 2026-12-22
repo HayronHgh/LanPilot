@@ -1527,6 +1527,8 @@ struct SlowLinkRig {
     std::optional<FrameCommitAck> held;
 
     explicit SlowLinkRig(const RawFrame& frame) {
+        // Where a drag starts, if one follows.
+        rig->hint_pointer(250, 110, false);
         rig.source.update(frame);
         rig.clock = 100'000;
         RWN_CHECK(rig.step());
