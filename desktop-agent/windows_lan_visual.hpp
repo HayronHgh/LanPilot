@@ -56,7 +56,8 @@ using WindowsVideoEncoderFactory =
 // shared policy refreshes with a full snapshot.
 [[nodiscard]] inline std::uint32_t windows_host_visual_offer(const bool hevc_encoder) noexcept {
     return desktop::visual_capability_h264 | (hevc_encoder ? desktop::visual_capability_h265 : 0U) |
-           desktop::visual_capability_progressive | desktop::visual_capability_objects;
+           desktop::visual_capability_progressive | desktop::visual_capability_objects |
+           desktop::visual_capability_coded;
 }
 
 // A visual_receipt from the Viewer: only once it answered the offer with
@@ -84,7 +85,8 @@ using WindowsVideoEncoderFactory =
 // nothing to refine: the patches keep within the link's window instead.
 [[nodiscard]] inline desktop::HybridVisualPolicy windows_hybrid_policy(const bool h264,
                                                                     const bool progressive = false,
-                                                                    const bool objects = false) noexcept {
+                                                                    const bool objects = false,
+                                                                    const bool coded = false) noexcept {
     auto policy = desktop::HybridVisualPolicy::defaults(!h264, true);
     policy.rect_ack_timeout_us = 1'000'000U;
     policy.snapshot_ack_timeout_us = 4'000'000U;
@@ -99,6 +101,7 @@ using WindowsVideoEncoderFactory =
     if (progressive) {
         policy.progressive = true;
         policy.objects = objects;
+        policy.coded = coded;
         policy.snapshot_transfer_limit_us = 0;
     }
     return policy;
@@ -381,7 +384,7 @@ public:
         if (!factory) return;
         video_message_ = desktop::visual_video_message_type(codec);
         video_.use_encoder(std::move(factory));
-        controller_.set_policy(windows_hybrid_policy(true, progressive_, objects_));
+        controller_.set_policy(windows_hybrid_policy(true, progressive_, objects_, coded_));
         if (!started() && controller_.mode() == desktop::HybridVisualMode::video) {
             video_.set_submissions_enabled(true);
             video_.force_next_idr();
@@ -392,13 +395,20 @@ public:
     // exact pixels go out as LZ4 blocks against its retained picture.
     void use_progressive() {
         progressive_ = true;
-        controller_.set_policy(windows_hybrid_policy(video_.available(), true, objects_));
+        controller_.set_policy(windows_hybrid_policy(video_.available(), true, objects_, coded_));
     }
 
     // The Viewer took objects too (visual_capability_objects): moved blocks
     // are copied on its side, and commits do not wait for each ACK.
     void use_objects() {
         objects_ = true;
+        use_progressive();
+    }
+
+    // The Viewer took coded batches too (visual_capability_coded): exact
+    // pixels go as pixel_batch, a new page of text among them.
+    void use_coded() {
+        coded_ = true;
         use_progressive();
     }
 
@@ -533,7 +543,7 @@ private:
     void fall_back(const std::string_view reason) {
         std::cerr << "Windows video encoder unavailable, continuing with exact pixels: " << reason << '\n';
         if (!video_.failure()) video_.fail(reason);
-        controller_.set_policy(windows_hybrid_policy(false, progressive_, objects_));
+        controller_.set_policy(windows_hybrid_policy(false, progressive_, objects_, coded_));
         controller_.resync(desktop::VisualStateResetReason::snapshot_required,
                            desktop::VisualFallbackReason::feature_disabled);
     }
@@ -643,6 +653,7 @@ private:
     bool fresh_{};
     bool progressive_{};
     bool objects_{};
+    bool coded_{};
     desktop::ActivityClassifier activity_;
     desktop::ActivityMode mode_{desktop::ActivityMode::work};
     bool capture_on_input_{};

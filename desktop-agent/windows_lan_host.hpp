@@ -620,14 +620,17 @@ inline host::EndReason serve_windows_lan_connection(
                                      *codec);
                 const bool progressive = (negotiated & visual_capability_progressive) != 0U;
                 const bool objects = (negotiated & visual_capability_objects) != 0U;
+                const bool coded = (negotiated & visual_capability_coded) != 0U;
                 if (objects) stream.use_objects();
                 else if (progressive) stream.use_progressive();
+                if (coded) stream.use_coded();
                 std::cerr << "Windows desktop picture: "
                           << (!codec ? "exact pixels"
                               : *codec == desktop::VideoCodec::hevc ? "hybrid (H.265 and exact pixels)"
                                                                      : "hybrid (H.264 and exact pixels)")
                           << (progressive ? ", progressive patches" : "")
                           << (objects ? ", moved blocks" : "")
+                          << (coded ? ", coded batches" : "")
                           << '\n';
             }
             if (release_all) stream.note_release_all(*release_all);

@@ -12,6 +12,7 @@
 #include "rwn/platform/windows/video_encoder.hpp"
 #include "progressive_patcher_tests.hpp"
 #include "rwn/desktop/lz4_block.hpp"
+#include "rwn/desktop/pixel_batch.hpp"
 #include "simulated_link.hpp"
 #include "test_support.hpp"
 
@@ -112,6 +113,21 @@ public:
                 std::copy_n(from, block.width * 4U, shown_.begin() + static_cast<std::ptrdiff_t>(offset));
             }
             ++patches;
+            return;
+        }
+        case VisualMessageType::pixel_batch: {
+            rwn::test::require(progressive && coded && epoch == epoch_, "batches only with coded, in the epoch");
+            const auto batch = decode_visual_pixel_batch(payload);
+            ensure_progressive(batch.surface_width, batch.surface_height);
+            const auto pixels = decode_visual_pixel_batch_pixels(batch);
+            auto from = pixels.begin();
+            for (const auto& rect : batch.rects)
+                for (std::uint32_t row = 0; row < rect.height; ++row, from += rect.width * 4U) {
+                    const auto offset = (static_cast<std::size_t>(rect.y + row) * width_ + rect.x) * 4U;
+                    std::copy_n(from, rect.width * 4U, exact_.begin() + static_cast<std::ptrdiff_t>(offset));
+                    std::copy_n(from, rect.width * 4U, shown_.begin() + static_cast<std::ptrdiff_t>(offset));
+                }
+            ++batches;
             return;
         }
         case VisualMessageType::surface_copy: {
@@ -285,8 +301,11 @@ public:
     std::uint64_t patches{};
     // ... and objects (surface_copy, lz4_coarse_rect).
     bool objects{};
+    // ... and coded batches (pixel_batch).
+    bool coded{};
     std::uint64_t copies{};
     std::uint64_t coarse{};
+    std::uint64_t batches{};
     std::uint64_t patch_commits{};
 
 private:
@@ -835,12 +854,29 @@ inline rwn::preview::WindowsVideoEncoderFactory hevc_encoder() {
 }
 
 // A host offers H.265 only when it has a hardware H.265 encoder; H.264 always.
+inline void model_viewer_rejects_batches_without_coded() {
+    using namespace rwn::desktop;
+    ModelViewer viewer(false);
+    viewer.progressive = viewer.objects = true;
+    viewer.write(VisualMessageType::state_reset, 0, 1, 1, 1,
+                 encode_visual_state_reset({.reason = VisualStateResetReason::representation_transition}), true);
+    const std::vector<std::byte> pixel(4U, std::byte{0xFF});
+    rwn::test::require_throws<std::runtime_error>(
+        [&] {
+            viewer.write(VisualMessageType::pixel_batch, 0, 1, 2, 1,
+                         encode_visual_pixel_batch(make_visual_pixel_batch(8, 8, {{0, 0, 1, 1}}, pixel)), true);
+        },
+        "pixel_batch needs coded");
+}
+
 inline void host_without_hevc_offers_h264() {
     using namespace rwn::desktop;
     RWN_CHECK(rwn::preview::windows_host_visual_offer(false) ==
-              (visual_capability_h264 | visual_capability_progressive | visual_capability_objects));
+              (visual_capability_h264 | visual_capability_progressive | visual_capability_objects |
+               visual_capability_coded));
     RWN_CHECK(rwn::preview::windows_host_visual_offer(true) ==
-              (visual_capability_h264 | visual_capability_h265 | visual_capability_progressive | visual_capability_objects));
+              (visual_capability_h264 | visual_capability_h265 | visual_capability_progressive | visual_capability_objects |
+               visual_capability_coded));
 }
 
 // With H.265 negotiated every video message is an H.265 access unit, the
@@ -1318,5 +1354,24 @@ inline void back_pressure_returns_to_thirty() {
     RWN_CHECK(frames <= 31U);
     RWN_CHECK(session.stream.controller().link_capacity_bytes_per_second() == 0U);
 }
+
+// With coded batches a new page is sent exactly at once: no video, no
+// lz4_rect.
+inline void a_page_switch_is_sent_in_batches() {
+    LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+    with_objects(session);
+    session.viewer.coded = true;
+    session.stream.use_coded();
+    session.pass(page_frame(0));
+    RWN_CHECK(session.until_exact(page_frame(0), 10'000'000U).has_value());
+    const auto video = session.stream.counters().video_frames;
+    const auto batches = session.viewer.batches;
+    session.clock_us += 100'000U;
+    session.pass(page_frame(600));
+    RWN_CHECK(session.until_exact(page_frame(600), 200'000U).has_value());
+    RWN_CHECK(session.stream.counters().video_frames == video && session.viewer.batches > batches);
+    RWN_CHECK(session.viewer.patches == 0U);
+}
+
 
 }  // namespace windows_hybrid_stream_tests

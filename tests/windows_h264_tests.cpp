@@ -420,6 +420,8 @@ int main() {
     runner.run("objects: the model Viewer needs objects", exact::model_viewer_rejects_objects_messages_without_objects);
     runner.run("objects: a scroll sends copies", exact::objects_scroll_sends_copies);
     runner.run("objects: rapid mode skips detection", exact::rapid_mode_skips_detection);
+    runner.run("coded: a page switch is sent in batches", exact::a_page_switch_is_sent_in_batches);
+    runner.run("coded: the model Viewer needs coded", exact::model_viewer_rejects_batches_without_coded);
     runner.run("objects: the drag hint reaches the controller", exact::pointer_drag_hint_reaches_the_controller);
     if (runner.exit_code() != 0) return runner.exit_code();
     return missing ? skipped_exit_code : 0;

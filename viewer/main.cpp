@@ -1,4 +1,5 @@
 #include "rwn/desktop/desktop.hpp"
+#include "rwn/desktop/pixel_batch.hpp"
 #include "rwn/desktop/snapshot_upload.hpp"
 #include "rwn/desktop/visual_trace.hpp"
 #include "rwn/desktop/session_reconnect.hpp"
@@ -1987,7 +1988,7 @@ void frame_reader_loop(
                 }
             }
             const auto answer = rwn::desktop::negotiate_visual_capabilities(
-                offer, rwn::desktop::visual_answer_for(hevc_decoder != nullptr, h264_decoder != nullptr, true, true));
+                offer, rwn::desktop::visual_answer_for(hevc_decoder != nullptr, h264_decoder != nullptr, true, true, true));
             negotiated_visual = answer;
             progressive = (answer & rwn::desktop::visual_capability_progressive) != 0;
             const auto codec = rwn::desktop::negotiated_video_codec(answer);
@@ -2146,7 +2147,8 @@ void frame_reader_loop(
                 const bool progressive_step = header.type == rwn::desktop::VisualMessageType::lz4_rect ||
                                               header.type == rwn::desktop::VisualMessageType::exact_restore ||
                                               header.type == rwn::desktop::VisualMessageType::surface_copy ||
-                                              header.type == rwn::desktop::VisualMessageType::lz4_coarse_rect;
+                                              header.type == rwn::desktop::VisualMessageType::lz4_coarse_rect ||
+                                              header.type == rwn::desktop::VisualMessageType::pixel_batch;
                 // Anything else after patches: they are shown first, in order.
                 if (!progressive_step) flush_progressive();
                 if (!rwn::desktop::visual_message_allowed(
@@ -2299,12 +2301,32 @@ void frame_reader_loop(
                         step.width = rect.width;
                         step.height = rect.height;
                         step.bgra = rwn::desktop::upscale_coarse_pixels(rect, rwn::desktop::decode_visual_lz4_coarse_pixels(rect));
-                    } else                     if (header.type == rwn::desktop::VisualMessageType::exact_restore) {
+                    } else if (header.type == rwn::desktop::VisualMessageType::exact_restore) {
                         auto restore = rwn::desktop::decode_visual_exact_restore(payload);
                         step.surface_width = restore.surface_width;
                         step.surface_height = restore.surface_height;
                         step.restore = true;
                         step.rects = std::move(restore.rects);
+                    } else if (header.type == rwn::desktop::VisualMessageType::pixel_batch) {
+                        // One step for each rectangle; the last one is added below.
+                        const auto batch = rwn::desktop::decode_visual_pixel_batch(payload);
+                        const auto pixels = rwn::desktop::decode_visual_pixel_batch_pixels(batch);
+                        auto from = pixels.begin();
+                        for (std::size_t i = 0; i < batch.rects.size(); ++i) {
+                            const auto& rect = batch.rects[i];
+                            const auto to = from + static_cast<std::ptrdiff_t>(rect.width) * rect.height * 4;
+                            step = ProgressiveStep{};
+                            step.surface_width = batch.surface_width;
+                            step.surface_height = batch.surface_height;
+                            step.x = rect.x;
+                            step.y = rect.y;
+                            step.width = rect.width;
+                            step.height = rect.height;
+                            step.bgra.assign(from, to);
+                            from = to;
+                            if (i + 1U < batch.rects.size())
+                                progressive_pending.progressive.push_back(std::move(step));
+                        }
                     } else {
                         const auto block = rwn::desktop::decode_visual_lz4_rect(payload);
                         step.surface_width = block.surface_width;
