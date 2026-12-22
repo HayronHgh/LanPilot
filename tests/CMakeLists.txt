@@ -480,6 +480,12 @@ if(WIN32)
   add_executable(rwn_visual_bench visual_bench.cpp)
   target_link_libraries(rwn_visual_bench PRIVATE rwn::platform_windows rwn::desktop gdi32 rwn_project_options)
   add_test(NAME windows-h264 COMMAND rwn_windows_h264_tests)
+  # The real Windows clipboard, in a window station of the test's own: the
+  # user's clipboard is neither read nor written.
+  add_executable(rwn_windows_clipboard_tests windows_clipboard_tests.cpp)
+  target_link_libraries(rwn_windows_clipboard_tests PRIVATE rwn::platform_windows rwn::desktop rwn_project_options)
+  add_test(NAME windows-clipboard COMMAND rwn_windows_clipboard_tests)
+  set_tests_properties(windows-clipboard PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "windows_clipboard=PASS")
   # 77: no Media Foundation H.264 here (some Windows Server images); the
   # encoder tests were skipped, so CTest reports a skip, not a pass.
   set_tests_properties(windows-h264 PROPERTIES LABELS "unit" TIMEOUT 120 SKIP_RETURN_CODE 77)

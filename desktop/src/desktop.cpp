@@ -659,7 +659,7 @@ std::uint32_t negotiate_visual_capabilities(
     const std::uint32_t viewer_capabilities) noexcept {
     if (!offer) return 0;
     const auto both = offer->capabilities & viewer_capabilities &
-        visual_capabilities_known;
+        visual_capabilities_known & ~visual_capability_clipboard;
     // Progressive patches need no video; exact_restore does. Objects need
     // progressive patches.
     auto result = (both & (visual_capability_h264 | visual_capability_h265)) != 0

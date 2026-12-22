@@ -63,7 +63,8 @@ using HostEventSink = std::function<void(HostEvent event, std::string_view devic
 //   activity (4), expired (5), session_lost (7), secure_attention (12): empty
 //   session_end (6)             u8 EndReason (1..6)
 //   upsert_device (8)           tag[12] | u8 flags (bit 0 always_accept,
-//                               bit 1 allow_input, bit 2 allow_audio) |
+//                               bit 1 allow_input, bit 2 allow_audio,
+//                               bit 3 allow_clipboard) |
 //                               u64 paired_at seconds | u8 name length | name
 //   remember_always_accept (9)  tag[12]
 //   pairing_begin (10)          ipv4[4]
@@ -139,7 +140,7 @@ struct HelperReply {
 // spaces (a rename's name is the rest of the line, UTF-8), at most 512
 // bytes:
 //   list                                     -> JSON array of the devices
-//   set <id> always_accept|allow_input|allow_audio 0|1
+//   set <id> always_accept|allow_input|allow_audio|allow_clipboard 0|1
 //   remove <id>
 //   rename <id> <name>                       (valid_device_name rules)
 //   hosting                                  -> "1" or "0"

@@ -7,6 +7,8 @@
 #include "rwn/core/enrollment_status.hpp"
 #include "rwn/host/session_policy.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
+#include "rwn/audio/pcm_stream.hpp"
+#include "rwn/desktop/text_clipboard.hpp"
 #include "rwn/platform/windows/audio_runtime.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/enrollment_identity.hpp"
@@ -43,11 +45,13 @@ static_assert(desktop::visual_session_end_idle == static_cast<std::uint8_t>(host
                   static_cast<std::uint8_t>(host::EndReason::viewer_closed),
               "session_end wire bytes are host::EndReason values");
 
-// What one session may use: the device's stored allow_input and allow_audio.
-// This host never grants the text clipboard.
+// What one session may use: the device's stored allow_input, allow_audio and
+// allow_clipboard.
 struct SessionGrants {
     bool input{};
     bool audio{};
+    // Copied text, both ways. Only with input.
+    bool clipboard{};
     // The unattended host (SYSTEM): capture and input follow the input
     // desktop (Default, Winlogon, UAC).
     bool follow_input_desktop{};
@@ -145,8 +149,8 @@ private:
 // std::invalid_argument.
 //
 // on_activity runs for each granted control message that
-// host::counts_as_activity accepts (input_event and release_all_input;
-// text_clipboard, its third type, is never granted here) and for nothing
+// host::counts_as_activity accepts (input_event, release_all_input and
+// a copied text of the Viewer's) and for nothing
 // else, so keyboard_state reports, frame ACKs and snapshot requests never
 // extend the session, and input refused for a view-only device is not
 // activity. should_end is polled once before the first frame, then every
@@ -287,16 +291,15 @@ inline host::EndReason serve_windows_lan_connection(
     // The admission and, in the same TLS record, the visual offer: an older
     // Viewer reads the admission and never the rest of that record.
     // Caution: those 16 bytes then stay buffered, unread, on an older
-    // Viewer's control channel. Nothing is sent to it there today; if this
-    // host ever sends it anything on the control channel (a text clipboard
-    // grant to an older Viewer, say), that Viewer would read the offer as the
-    // start of the message. Send the offer only to Viewers that will read it
-    // before doing so.
+    // Viewer's control channel, and it would read them as the start of the
+    // next message there. The text clipboard is the only thing sent on it, and
+    // only after the Viewer turned it on, which takes having read the offer.
     // An injected encoder (tests) is H.264, so H.265 is offered only with the
     // default encoder and a hardware H.265 encoder on this machine.
     const std::uint32_t offered_visual = windows_host_visual_offer(
         !encoder_factory &&
-        platform::windows::windows_hardware_video_encoder_available(desktop::VideoCodec::hevc));
+            platform::windows::windows_hardware_video_encoder_available(desktop::VideoCodec::hevc),
+        interactive && session.clipboard);
     {
         const auto admitted = transport::encode_channel_admission({id, generation, grants});
         const auto offer = encode_visual_capability_offer({offered_visual});
@@ -325,14 +328,17 @@ inline host::EndReason serve_windows_lan_connection(
                 try {
                     core::CancellationCallback cancel_audio(host_stop, [channel] { channel->cancel(); });
                     std::stop_callback interrupt(stop, [channel] { channel->cancel(); });
-                    platform::windows::WindowsAudioLoopbackCapture audio_capture;
                     transport::TlsStreamIo audio_io(*channel);
-                    while (!stop.stop_requested() && !host_stop.stop_requested()) {
-                        if (const auto frame = audio_capture.capture(40ms)) {
-                            audio_io.write_all(audio::encode_desktop_pcm(frame->frame), 100ms);
+                    audio::stream_desktop_pcm(
+                        [] { return std::make_unique<platform::windows::WindowsAudioLoopbackCapture>(); },
+                        [&](const audio::PcmFrame& frame) {
+                            audio_io.write_all(audio::encode_desktop_pcm(frame), audio::desktop_pcm_io_timeout);
                             ++written;
-                        }
-                    }
+                        },
+                        [&] { return stop.stop_requested() || host_stop.stop_requested(); },
+                        [](const std::string_view reason) {
+                            std::cerr << "Windows system audio paused: " << reason << '\n';
+                        });
                 } catch (const std::exception& error) {
                     if (!stop.stop_requested() && !host_stop.stop_requested())
                         std::cerr << "Windows system audio stopped: " << error.what() << '\n';
@@ -384,6 +390,22 @@ inline host::EndReason serve_windows_lan_connection(
             throw std::invalid_argument("Windows desktop session can only end as idle, revoked or host_disconnect");
         return reason;
     };
+    // The text clipboard: its own thread reads and writes the Windows one, and
+    // is the only writer of the control channel from here on.
+    std::optional<platform::windows::WindowsClipboardOwner> clipboard_owner;
+    std::optional<platform::windows::WindowsClipboardBackend> clipboard_backend;
+    std::optional<desktop::TextClipboardPump> clipboard;
+    if (interactive && session.clipboard) {
+        clipboard_owner.emplace();
+        clipboard_backend.emplace(clipboard_owner->window());
+        clipboard.emplace(true, true, desktop::TextClipboardCallbacks{
+            [&] { return clipboard_backend->change_token(); },
+            [&] { return clipboard_backend->read_available_utf8_text(); },
+            [&](const std::string_view text) { clipboard_backend->write_utf8_text(text); },
+            [&](const desktop::TextClipboardMessage& message) {
+                control_io.write_all(desktop::encode_text_clipboard(message), 5s);
+            }}, true);
+    }
     std::jthread reader([&](const std::stop_token stop) {
         platform::windows::WindowsInputBackend backend(false, session.follow_input_desktop);
         InputReceiver input(backend);
@@ -436,9 +458,8 @@ inline host::EndReason serve_windows_lan_connection(
                     if (!interactive || MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) != primary)
                         throw std::invalid_argument("Windows desktop input unavailable");
                     // The only place the idle deadline moves: granted input
-                    // that counts_as_activity accepts. text_clipboard, the
-                    // allow-list's third type, is never granted here and ends
-                    // the session below; nothing else counts.
+                    // that counts_as_activity accepts, and a copied text
+                    // below; nothing else counts.
                     if (host::counts_as_activity(header.type)) note_activity();
                     const bool release = header.type == ReverseControlType::release_all_input;
                     if (!input.accept_input_epoch(header.input_epoch, release)) continue;
@@ -472,8 +493,18 @@ inline host::EndReason serve_windows_lan_connection(
                         std::cerr << "Windows secure attention refused by the host service\n";
                     continue;
                 }
-                if (header.type == ReverseControlType::text_clipboard)
-                    throw std::invalid_argument("Windows host clipboard was not granted");
+                if (header.type == ReverseControlType::text_clipboard) {
+                    if (!clipboard) throw std::invalid_argument("Windows host clipboard was not granted");
+                    auto message = desktop::decode_text_clipboard(payload);
+                    // A copy there is the user's; turning sharing on and the
+                    // acknowledgements of this side's texts are not.
+                    if ((message.kind == desktop::TextClipboardKind::text ||
+                         message.kind == desktop::TextClipboardKind::part) &&
+                        host::counts_as_activity(header.type))
+                        note_activity();
+                    clipboard->receive(std::move(message));
+                    continue;
+                }
                 {
                     std::lock_guard lock(mutex);
                     if (header.type == ReverseControlType::request_full_snapshot) {
@@ -681,7 +712,12 @@ inline host::EndReason serve_windows_lan_connection(
                   << " keyframes=" << counted.keyframes << " tail_repeats=" << counted.tail_repeats
                   << " dropped_before_idr=" << counted.dropped_before_idr << " video_bytes=" << counted.video_bytes
                   << " exact_bytes=" << counted.exact_bytes << " encoder_failed=" << counted.encoder_failed
-                  << " cursor_messages=" << cursor_messages << " received_acks=" << received_acks << '\n';
+                  << " cursor_messages=" << cursor_messages << " received_acks=" << received_acks;
+        // Counts only, never the text.
+        if (clipboard)
+            std::cerr << " clipboard_sent=" << clipboard->sent << " clipboard_received=" << clipboard->received
+                      << " clipboard_failed=" << clipboard->failed;
+        std::cerr << '\n';
     }
     if (ended) {
         std::cerr << (*ended == host::EndReason::revoked ? "Windows desktop session ended: device no longer trusted\n"

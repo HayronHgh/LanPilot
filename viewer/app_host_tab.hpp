@@ -51,9 +51,12 @@ struct HostTabShape {
 
 // One trusted device: its name and ⋯ on the first line, then 一律接受,
 // 鍵鼠 and 聲音, each a label with its switch on the right.
+// 一律接受, 鍵鼠, 聲音, 剪貼簿.
+inline constexpr std::size_t host_device_switches = 4;
+
 struct HostDeviceLayout {
     RECT block{}, name{}, more{};
-    std::array<RECT, 3> label{}, toggle{};
+    std::array<RECT, host_device_switches> label{}, toggle{};
 };
 
 struct HostTabLayout {
@@ -118,7 +121,7 @@ public:
     enum class View { checking, missing, stopped, unreadable, refused, off, on };
     enum class Panel { closed, edit, confirm };
     // A device's switches, in their visual order.
-    enum class Field { always_accept = 0, allow_input = 1, allow_audio = 2 };
+    enum class Field { always_accept = 0, allow_input = 1, allow_audio = 2, allow_clipboard = 3 };
 
     explicit HostTab(Options options);
     ~HostTab();
@@ -158,8 +161,8 @@ public:
     [[nodiscard]] std::wstring panel_message() const;
     [[nodiscard]] HWND control(int id) const;
     [[nodiscard]] std::size_t device_count() const;
-    // ⋯, 一律接受, 鍵鼠, 聲音 of a shown device.
-    [[nodiscard]] std::array<HWND, 4> device_controls(std::size_t device) const;
+    // ⋯, 一律接受, 鍵鼠, 聲音, 剪貼簿 of a shown device.
+    [[nodiscard]] std::array<HWND, 1 + host_device_switches> device_controls(std::size_t device) const;
     // Every control of the tab (for probes: names, texts, order).
     [[nodiscard]] std::vector<HWND> controls() const;
 
@@ -171,8 +174,9 @@ public:
                          remove_id = 1017, cancel_id = 1018, confirm_id = 1019,
                          // Final fix wave M6: 請更新主機服務 in the 分享系統聲音 card.
                          audio_update_id = 1020;
-    // A device's controls: device_first_id + 4 * index + (0 ⋯, 1..3 the switches).
+    // A device's controls: device_first_id + device_stride * index + (0 ⋯, then the switches).
     static constexpr int device_first_id = 1100;
+    static constexpr int device_stride = 1 + static_cast<int>(host_device_switches);
     // The worker's answers are waiting (posted to the viewport).
     static constexpr UINT result_message = WM_APP + 81;
     static constexpr UINT_PTR timer_id = 81;

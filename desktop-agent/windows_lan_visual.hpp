@@ -54,10 +54,11 @@ using WindowsVideoEncoderFactory =
 // What a Windows host offers the Viewer: H.264 always, H.265 when it has a
 // hardware H.265 encoder. exact_restore is not offered: after video the
 // shared policy refreshes with a full snapshot.
-[[nodiscard]] inline std::uint32_t windows_host_visual_offer(const bool hevc_encoder) noexcept {
+[[nodiscard]] inline std::uint32_t windows_host_visual_offer(const bool hevc_encoder,
+                                                                    const bool clipboard = false) noexcept {
     return desktop::visual_capability_h264 | (hevc_encoder ? desktop::visual_capability_h265 : 0U) |
            desktop::visual_capability_progressive | desktop::visual_capability_objects |
-           desktop::visual_capability_coded;
+           desktop::visual_capability_coded | (clipboard ? desktop::visual_capability_clipboard : 0U);
 }
 
 // A visual_receipt from the Viewer: only once it answered the offer with

@@ -12,19 +12,52 @@
 #include <thread>
 
 namespace rwn::desktop {
-// Text only, deliberately below the RWC1 payload cap. Never truncate Unicode.
+// Text only, one message deliberately below the RWC1 payload cap. Never
+// truncate Unicode.
 inline constexpr std::size_t text_clipboard_limit = 32U * 1024U;
+// Between two sides that take parts (a host whose offer has
+// visual_capability_clipboard, and the Viewer that turns it on), a longer text
+// goes as `part` messages, each acknowledged with `part_ack`. At most two are
+// on the way, so a key pressed meanwhile waits for 32 KiB at most, not for the
+// whole text.
+inline constexpr std::size_t text_clipboard_large_limit = maximum_clipboard_text_size;
+inline constexpr std::size_t text_clipboard_part_size = 16U * 1024U;
+inline constexpr std::size_t text_clipboard_part_window = 2;
+inline constexpr std::size_t text_clipboard_part_prefix = 8;  // u32 total | u32 offset
 inline constexpr std::size_t text_clipboard_header_size = 28;
-enum class TextClipboardKind : std::uint8_t { enable=1, disable=2, enabled=3, text=4 };
+enum class TextClipboardKind : std::uint8_t { enable=1, disable=2, enabled=3, text=4, part=5, part_ack=6 };
 struct TextClipboardMessage {
     TextClipboardKind kind{};
     std::uint64_t epoch{}, revision{};
     std::string text;
 };
-inline void validate_text_clipboard(const TextClipboardMessage& message) {
+inline std::uint32_t text_clipboard_u32(std::string_view bytes,std::size_t offset) {
+    std::uint32_t value{};
+    for(std::size_t i=0;i<4;++i)value=(value<<8)|static_cast<unsigned char>(bytes[offset+i]);
+    return value;
+}
+inline void append_text_clipboard_u32(std::string& out,std::uint32_t value) {
+    for(int shift=24;shift>=0;shift-=8)out.push_back(static_cast<char>((value>>shift)&0xffU));
+}
+// `limit`: of a whole text; only the two sides of a transfer in parts hold one
+// above text_clipboard_limit.
+inline void validate_text_clipboard(const TextClipboardMessage& message,std::size_t limit=text_clipboard_limit) {
     const auto kind=static_cast<unsigned>(message.kind);
+    if(message.kind==TextClipboardKind::part || message.kind==TextClipboardKind::part_ack){
+        // Raw bytes: the text is checked once it is whole.
+        bool valid=message.epoch && message.revision;
+        if(message.kind==TextClipboardKind::part_ack)valid=valid && message.text.size()==4;
+        else if(valid && message.text.size()>text_clipboard_part_prefix){
+            const std::size_t total=text_clipboard_u32(message.text,0),offset=text_clipboard_u32(message.text,4);
+            valid=total>text_clipboard_limit && total<=text_clipboard_large_limit && offset<total &&
+                offset%text_clipboard_part_size==0 &&
+                message.text.size()-text_clipboard_part_prefix==std::min(text_clipboard_part_size,total-offset);
+        }else valid=false;
+        if(!valid)throw std::invalid_argument("invalid text clipboard part");
+        return;
+    }
     if (kind<1 || kind>4 || !message.epoch ||
-        message.text.size()>text_clipboard_limit ||
+        message.text.size()>limit ||
         message.text.find('\0')!=std::string::npos || !valid_utf8(message.text) ||
         (message.kind==TextClipboardKind::text ? !message.revision :
             (message.revision!=0 || !message.text.empty())))
@@ -47,12 +80,12 @@ inline std::size_t text_clipboard_payload_size(std::span<const std::byte> header
     if(header.size()!=text_clipboard_header_size || header[0]!=std::byte{'L'} ||
        header[1]!=std::byte{'P'} || header[2]!=std::byte{'C'} || header[3]!=std::byte{'1'} ||
        header[4]!=std::byte{1} || header[6]!=std::byte{} || header[7]!=std::byte{} ||
-       std::to_integer<unsigned>(header[5])<1 || std::to_integer<unsigned>(header[5])>4)
+       std::to_integer<unsigned>(header[5])<1 || std::to_integer<unsigned>(header[5])>6)
         throw std::invalid_argument("invalid text clipboard header");
     std::size_t size{};
     for(std::size_t i=24;i<28;++i) size=(size<<8)|std::to_integer<unsigned>(header[i]);
     if(size>text_clipboard_limit) throw std::invalid_argument("text clipboard exceeds limit");
-    if(header[5]!=static_cast<std::byte>(TextClipboardKind::text) && size)
+    if(std::to_integer<unsigned>(header[5])<static_cast<unsigned>(TextClipboardKind::text) && size)
         throw std::invalid_argument("clipboard control contains data");
     return size;
 }
@@ -75,7 +108,8 @@ inline TextClipboardMessage decode_text_clipboard(std::span<const std::byte> wir
 // when both users copy concurrently. Content hashes suppress OS write echoes.
 class TextClipboardState {
 public:
-    TextClipboardState(bool server,bool allowed):server_(server),allowed_(allowed){}
+    TextClipboardState(bool server,bool allowed,std::size_t limit=text_clipboard_limit)
+        :server_(server),allowed_(allowed),limit_(limit){}
     TextClipboardMessage request(bool enabled) {
         if(server_ || !allowed_) throw std::logic_error("clipboard consent not granted");
         active_=false;pending_.reset();hash_.reset();
@@ -85,7 +119,9 @@ public:
         return {enabled?TextClipboardKind::enable:TextClipboardKind::disable,epoch_,0,{}};
     }
     std::optional<TextClipboardMessage> receive(const TextClipboardMessage& message) {
-        validate_text_clipboard(message);
+        if(message.kind==TextClipboardKind::part || message.kind==TextClipboardKind::part_ack)
+            throw std::invalid_argument("clipboard part outside a transfer");
+        validate_text_clipboard(message,limit_);
         if(message.kind==TextClipboardKind::enable){
             if(!server_ || !allowed_ || message.epoch<=epoch_)throw std::invalid_argument("clipboard enable denied");
             epoch_=message.epoch;clock_=version_=0;origin_=0;hash_.reset();pending_.reset();active_=true;
@@ -111,18 +147,23 @@ public:
     std::optional<TextClipboardMessage> local(std::string text) {
         if(!active_)return {};
         TextClipboardMessage message{TextClipboardKind::text,epoch_,1,std::move(text)};
-        validate_text_clipboard(message);
+        validate_text_clipboard(message,limit_);
         const auto hash=core::sha256_hex(message.text);
         if(hash_ && hash==*hash_)return {};
         if(clock_==UINT64_MAX)throw std::overflow_error("clipboard revision exhausted");
         message.revision=++clock_;version_=clock_;origin_=server_?2U:1U;
         hash_=hash;pending_.reset();return message;
     }
+    // The peer's text with `revision` is on the way: a copy made here meanwhile
+    // is the later one.
+    void observe(std::uint64_t revision)noexcept{clock_=std::max(clock_,revision);}
+    std::uint64_t epoch()const noexcept{return epoch_;}
     bool active()const noexcept{return active_;}
     const std::optional<TextClipboardMessage>& pending()const noexcept{return pending_;}
     void committed(){if(pending_){hash_=core::sha256_hex(pending_->text);pending_.reset();}}
 private:
     bool server_{},allowed_{},active_{},requested_{};
+    std::size_t limit_{};
     std::uint64_t epoch_{},clock_{},version_{};
     unsigned origin_{};
     std::optional<std::string> hash_;
@@ -137,10 +178,12 @@ struct TextClipboardCallbacks {
 };
 // OS operations are confined to this sidecar, never input/render/capture threads.
 // No initial clipboard read: only copies made after explicit enable are shared.
+// `parts`: the peer takes long texts in parts too (text_clipboard_large_limit).
 class TextClipboardPump {
 public:
-    TextClipboardPump(bool server,bool allowed,TextClipboardCallbacks callbacks)
-        :server_(server),state_(server,allowed),callbacks_(std::move(callbacks)),
+    TextClipboardPump(bool server,bool allowed,TextClipboardCallbacks callbacks,bool parts=false)
+        :server_(server),parts_(parts),
+         state_(server,allowed,parts?text_clipboard_large_limit:text_clipboard_limit),callbacks_(std::move(callbacks)),
          worker_([this]{run();}){}
     ~TextClipboardPump(){stopping_.store(true);ready_.notify_all();if(worker_.joinable())worker_.join();}
     void set_enabled(bool enabled){desired_.store(enabled);ready_.notify_all();}
@@ -151,7 +194,7 @@ public:
            incoming_.back().kind==TextClipboardKind::text && incoming_.back().epoch==message.epoch){
             if(message.revision>incoming_.back().revision)incoming_.back()=std::move(message);
         }else{
-            if(incoming_.size()>=8)throw std::runtime_error("clipboard inbox full");
+            if(incoming_.size()>=16)throw std::runtime_error("clipboard inbox full");
             incoming_.push_back(std::move(message));
         }
         ready_.notify_all();
@@ -160,6 +203,47 @@ public:
     std::atomic_uint64_t sent{},received{},os_retries{},local_rejected{};
     std::atomic_bool failed{};
 private:
+    struct Outgoing { std::uint64_t epoch{},revision{};std::string text;std::size_t sent{},acked{}; };
+    struct Incoming { std::uint64_t epoch{},revision{};std::size_t total{};std::string text; };
+    // A long text of the peer's, or its acknowledgement of one of ours.
+    void receive_part(const TextClipboardMessage& message){
+        if(!parts_)throw std::invalid_argument("clipboard parts were not agreed");
+        if(!state_.active() || message.epoch!=state_.epoch())return; // Sent before it was turned off.
+        if(message.kind==TextClipboardKind::part_ack){
+            if(!outgoing_ || message.revision!=outgoing_->revision)return; // Of a text given up since.
+            const std::size_t acked=text_clipboard_u32(message.text,0);
+            if(acked>outgoing_->sent || acked<=outgoing_->acked)throw std::invalid_argument("clipboard acknowledgement");
+            outgoing_->acked=acked;
+            if(acked==outgoing_->text.size()){outgoing_.reset();++sent;}
+            return;
+        }
+        const std::size_t total=text_clipboard_u32(message.text,0),offset=text_clipboard_u32(message.text,4);
+        if(offset==0){
+            assembling_=Incoming{message.epoch,message.revision,total,{}};
+            state_.observe(message.revision);
+        }else if(!assembling_ || assembling_->epoch!=message.epoch || assembling_->revision!=message.revision ||
+                 assembling_->total!=total || assembling_->text.size()!=offset)
+            throw std::invalid_argument("clipboard part out of order");
+        assembling_->text.append(message.text,text_clipboard_part_prefix);
+        TextClipboardMessage ack{TextClipboardKind::part_ack,message.epoch,message.revision,{}};
+        append_text_clipboard_u32(ack.text,static_cast<std::uint32_t>(assembling_->text.size()));
+        callbacks_.send(ack);
+        if(assembling_->text.size()!=total)return;
+        TextClipboardMessage whole{TextClipboardKind::text,message.epoch,message.revision,std::move(assembling_->text)};
+        assembling_.reset();
+        static_cast<void>(state_.receive(whole));
+    }
+    void send_parts(){
+        while(outgoing_ && outgoing_->sent<outgoing_->text.size() &&
+              outgoing_->sent-outgoing_->acked<text_clipboard_part_window*text_clipboard_part_size){
+            TextClipboardMessage part{TextClipboardKind::part,outgoing_->epoch,outgoing_->revision,{}};
+            append_text_clipboard_u32(part.text,static_cast<std::uint32_t>(outgoing_->text.size()));
+            append_text_clipboard_u32(part.text,static_cast<std::uint32_t>(outgoing_->sent));
+            part.text.append(outgoing_->text,outgoing_->sent,text_clipboard_part_size);
+            outgoing_->sent=std::min(outgoing_->sent+text_clipboard_part_size,outgoing_->text.size());
+            callbacks_.send(part);
+        }
+    }
     void run()noexcept{
         bool requested{};std::uint64_t token{};
         try{
@@ -170,19 +254,28 @@ private:
                 std::deque<TextClipboardMessage> messages;
                 {std::lock_guard lock(mutex_);messages.swap(incoming_);}
                 for(const auto& message:messages){
+                    if(message.kind==TextClipboardKind::part || message.kind==TextClipboardKind::part_ack){
+                        receive_part(message);continue;
+                    }
                     const auto was_active=state_.active();
                     const auto reply=state_.receive(message);
                     if(!was_active && state_.active())token=callbacks_.change_token();
                     if(reply)callbacks_.send(*reply);
                 }
+                // The peer's later text, a new start or the end of sharing: the
+                // rest of ours has no use.
+                if(outgoing_ && (!state_.active() || state_.epoch()!=outgoing_->epoch || state_.pending()))outgoing_.reset();
+                if(assembling_ && (!state_.active() || state_.epoch()!=assembling_->epoch))assembling_.reset();
                 active_.store(state_.active() && (server_ || desired_.load()));
                 if(active_.load()){
                     std::optional<TextClipboardMessage> outbound;
                     try{
                         const auto current=callbacks_.change_token();
                         if(current!=token){
-                            const auto value=callbacks_.read();
-                            if(current==callbacks_.change_token()){
+                            std::optional<std::string> value;
+                            // Longer than any text shared: not a busy clipboard, so no retry.
+                            try{value=callbacks_.read();}catch(const std::length_error&){token=current;++local_rejected;}
+                            if(token!=current && current==callbacks_.change_token()){
                                 token=current;
                                 if(value){
                                     try{outbound=state_.local(*value);}
@@ -194,7 +287,13 @@ private:
                             callbacks_.write(state_.pending()->text);state_.committed();++received;
                         }
                     }catch(const std::runtime_error&){++os_retries;}
-                    if(outbound){callbacks_.send(*outbound);++sent;}
+                    if(outbound){
+                        outgoing_.reset(); // An earlier text still going out.
+                        if(outbound->text.size()>text_clipboard_limit)
+                            outgoing_=Outgoing{outbound->epoch,outbound->revision,std::move(outbound->text)};
+                        else{callbacks_.send(*outbound);++sent;}
+                    }
+                    send_parts();
                 }
                 std::unique_lock lock(mutex_);
                 ready_.wait_for(lock,std::chrono::milliseconds(100),[&]{
@@ -203,9 +302,12 @@ private:
         }catch(...){failed.store(true);}
         active_.store(false);
     }
-    bool server_{};
+    bool server_{},parts_{};
     TextClipboardState state_;
     TextClipboardCallbacks callbacks_;
+    // The pump thread's.
+    std::optional<Outgoing> outgoing_;
+    std::optional<Incoming> assembling_;
     std::mutex mutex_;
     std::condition_variable_any ready_;
     std::deque<TextClipboardMessage> incoming_;

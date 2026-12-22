@@ -13,14 +13,19 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "rwn/audio/pcm_stream.hpp"
 #include "rwn/platform/windows/audio_runtime.hpp"
 
 namespace rwn::viewer {
 class TlsPreviewConnection {
     std::array<std::unique_ptr<transport::TlsByteChannel>,3> channels_;
     std::array<std::unique_ptr<transport::TlsStreamIo>,3> io_;
+    // Between the socket's thread and the speaker's.
+    audio::PcmPlayoutQueue audio_queue_;
+    std::jthread audio_player_;
     std::jthread audio_worker_;
     bool clipboard_allowed_{};
+    bool clipboard_parts_{};
     std::optional<desktop::VisualCapabilityOffer> visual_offer_;
 public:
     static std::string ascii(std::wstring_view value) {
@@ -100,7 +105,9 @@ public:
             visual_offer_ = desktop::read_visual_capability_offer(offer);
             if (!visual_offer_) std::cerr << "LanPilot: unreadable visual offer ignored; exact pixels\n";
         }
-        clipboard_allowed_ = request_input && admitted.grants.text_clipboard;
+        // A Mac host grants it in the admission, a Windows host offers it.
+        clipboard_parts_ = visual_offer_ && (visual_offer_->capabilities & desktop::visual_capability_clipboard) != 0;
+        clipboard_allowed_ = request_input && (admitted.grants.text_clipboard || clipboard_parts_);
         if (admitted.grants.system_audio) {
             try {
                 check_stop();
@@ -125,16 +132,21 @@ public:
         }
         check_stop();
         if (io_[2]) {
+            audio_player_ = std::jthread([this](std::stop_token stop) {
+                const auto played = audio::play_desktop_pcm(
+                    audio_queue_, [] { return std::make_unique<platform::windows::WindowsAudioPlayback>(); },
+                    [&] { return stop.stop_requested(); },
+                    [](const std::string_view reason) { std::cerr << "LanPilot audio paused: " << reason << '\n'; });
+                std::cerr << "LanPilot audio frames_played=" << played
+                          << " frames_skipped=" << audio_queue_.dropped() << '\n';
+            });
             audio_worker_ = std::jthread([this](std::stop_token stop) {
-                std::uint64_t played{};
                 try {
-                    platform::windows::WindowsAudioPlayback playback;
                     std::array<std::byte, audio::desktop_pcm_bytes> pcm{};
                     while (!stop.stop_requested()) {
                         if (!io_[2]->wait_message_start(100ms)) continue;
-                        io_[2]->read_exact(pcm, 100ms);
-                        playback.play(audio::decode_desktop_pcm(pcm), 100ms);
-                        ++played;
+                        io_[2]->read_exact(pcm, audio::desktop_pcm_io_timeout);
+                        audio_queue_.push(audio::decode_desktop_pcm(pcm));
                     }
                 } catch (const transport::TlsTransportInterrupted& error) {
                     if (!stop.stop_requested() &&
@@ -145,11 +157,14 @@ public:
                     if (!stop.stop_requested()) std::cerr << "LanPilot audio stopped: " << error.what() << '\n';
                 }
                 channels_[2]->cancel();
-                std::cerr << "LanPilot audio frames_played=" << played << '\n';
+                audio_player_.request_stop();
+                audio_queue_.close();
             });
         }
     }
     bool clipboard_allowed()const noexcept{return clipboard_allowed_;}
+    // Whether the host takes long texts in parts.
+    bool clipboard_parts()const noexcept{return clipboard_parts_;}
     // The host's visual offer, when it made one (only read when asked for).
     std::optional<desktop::VisualCapabilityOffer> visual_offer()const noexcept{return visual_offer_;}
     std::optional<desktop::TextClipboardMessage> read_clipboard(){

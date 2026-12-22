@@ -100,4 +100,69 @@ inline void pump_workflow(){
     std::this_thread::sleep_for(std::chrono::milliseconds(120));check(windows.reads==reads);
     check(!client->failed&&!server->failed);client.reset();server.reset();
 }
+// Long texts in parts, over a link that shows every message.
+inline void parts_workflow(){
+    FakeClipboard windows,host;
+    std::unique_ptr<TextClipboardPump> client,server;
+    std::atomic_uint64_t largest{},ahead{},most_ahead{},parts{};
+    std::atomic_bool stall{};
+    const auto callbacks=[&](FakeClipboard& local,std::unique_ptr<TextClipboardPump>& remote){
+        return TextClipboardCallbacks{[&local]{return local.revision.load();},
+            [&local]{return local.read();},[&local](std::string_view value){local.write(value);},
+            [&](const TextClipboardMessage& message){
+                const auto wire=encode_text_clipboard(message);
+                const ReverseControlHeader control{ReverseControlType::text_clipboard,0,static_cast<std::uint32_t>(wire.size()),1,1,1};
+                validate_reverse_control_payload(control,wire);
+                largest=std::max<std::uint64_t>(largest,wire.size());
+                if(message.kind==TextClipboardKind::part){++parts;most_ahead=std::max<std::uint64_t>(most_ahead,++ahead);
+                    if(stall)return;}
+                if(message.kind==TextClipboardKind::part_ack)--ahead;
+                if(remote)remote->receive(decode_text_clipboard(wire));}};
+    };
+    server=std::make_unique<TextClipboardPump>(true,true,callbacks(host,client),true);
+    client=std::make_unique<TextClipboardPump>(false,true,callbacks(windows,server),true);
+    client->set_enabled(true);eventually([&]{return client->active()&&server->active();});
+    // Characters lie across the parts' edges; both ways, up to the limit.
+    std::string text="x";while(text.size()+4<=1000000)text+="繁😀";
+    windows.copy(text);eventually([&]{return host.equals(text);});
+    std::string back(text_clipboard_large_limit,'y');
+    host.copy(back);eventually([&]{return windows.equals(back);});
+    check(largest<=text_clipboard_header_size+text_clipboard_part_prefix+text_clipboard_part_size);
+    check(most_ahead<=text_clipboard_part_window);
+    eventually([&]{return client->sent==1&&server->sent==1;});
+    // One byte more is not sent, and is not asked for again and again.
+    const auto before=parts.load();
+    windows.copy(std::string(text_clipboard_large_limit+1,'z'));eventually([&]{return client->local_rejected==1;});
+    check(parts==before&&host.equals(back));
+    // A short copy overtakes a long one that is still on its way.
+    stall=true;ahead=0;windows.copy(std::string(200000,'a'));
+    eventually([&]{return parts==before+text_clipboard_part_window;});
+    stall=false;windows.copy("later");eventually([&]{return host.equals("later");});
+    windows.copy(text);eventually([&]{return host.equals(text);});
+    check(!client->failed&&!server->failed);
+    client.reset();server.reset();
+}
+inline void parts_security(){
+    const auto part=[](std::uint32_t total,std::uint32_t offset,std::size_t size){
+        TextClipboardMessage message{TextClipboardKind::part,1,1,{}};
+        append_text_clipboard_u32(message.text,total);append_text_clipboard_u32(message.text,offset);
+        message.text.append(size,'x');return message;
+    };
+    constexpr auto size=static_cast<std::uint32_t>(text_clipboard_part_size);
+    static_cast<void>(encode_text_clipboard(part(3*size,size,size)));
+    rejects([&]{static_cast<void>(encode_text_clipboard(part(size,0,size)));});            // Fits one message.
+    rejects([&]{static_cast<void>(encode_text_clipboard(part(3*size,size+1,size)));});
+    rejects([&]{static_cast<void>(encode_text_clipboard(part(3*size,3*size,size)));});
+    rejects([&]{static_cast<void>(encode_text_clipboard(part(3*size,0,size-1)));});
+    rejects([&]{static_cast<void>(encode_text_clipboard(part(static_cast<std::uint32_t>(text_clipboard_large_limit)+1,0,size)));});
+    // Parts a side did not agree to, and parts out of order, end its sharing.
+    for(const bool agreed:{false,true}){
+        FakeClipboard host;std::atomic_uint64_t sent{};
+        TextClipboardPump server(true,true,{[&]{return host.revision.load();},[&]{return host.read();},
+            [&](std::string_view value){host.write(value);},[&](const TextClipboardMessage&){++sent;}},agreed);
+        server.receive({TextClipboardKind::enable,1,0,{}});eventually([&]{return server.active();});
+        server.receive(part(3*size,agreed?size:0,size));eventually([&]{return server.failed.load();});
+        check(sent==1&&host.writes==0);
+    }
+}
 } // namespace text_clipboard_tests

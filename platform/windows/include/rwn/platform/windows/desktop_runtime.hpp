@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <thread>
+
 namespace rwn::platform::windows {
 
 struct WindowsNv12Frame {
@@ -338,6 +340,21 @@ public:
     void write_utf8_text(std::string_view text) override;
 private:
     void* owner_{};
+};
+
+// A hidden window that can own the clipboard, for a program with no window of
+// its own. Its thread answers the messages Windows sends to the owner, so
+// another program's copy never waits for this one.
+class WindowsClipboardOwner {
+public:
+    WindowsClipboardOwner();
+    ~WindowsClipboardOwner();
+    WindowsClipboardOwner(const WindowsClipboardOwner&) = delete;
+    WindowsClipboardOwner& operator=(const WindowsClipboardOwner&) = delete;
+    [[nodiscard]] void* window() const noexcept { return window_; }
+private:
+    void* window_{};
+    std::thread thread_;
 };
 
 class WindowsDesktopPermissionBackend final : public desktop::DesktopPermissionBackend {

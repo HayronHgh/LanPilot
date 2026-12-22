@@ -1,5 +1,6 @@
 #include "channel_session_tests.hpp"
 #include "text_clipboard_tests.hpp"
+#include "pcm_stream_tests.hpp"
 #include "pairing_consent_tests.hpp"
 #include "host_service_tests.hpp"
 #include "coding_cost_tests.hpp"
@@ -1192,6 +1193,7 @@ void trust_registry_round_trips_devices() {
     office.allow_audio = true;
     auto laptop = trusted_device(2, "Caf\xC3\xA9 \xE7\xAD\x86\xE9\x9B\xBB \xF0\x9F\x98\x80");
     laptop.allow_input = false;
+    laptop.allow_clipboard = false;
     registry.upsert(office);
     registry.upsert(laptop);
     registry.save(directory.file());
@@ -1307,6 +1309,7 @@ void trust_registry_defaults_and_name_bounds() {
     RWN_CHECK(!fresh.always_accept);
     RWN_CHECK(fresh.allow_input);
     RWN_CHECK(!fresh.allow_audio);
+    RWN_CHECK(fresh.allow_clipboard);
 
     // R4.4 names on upsert: 1..64 bytes, well-formed UTF-8, no control chars.
     rwn::host::TrustRegistry registry;
@@ -8304,6 +8307,10 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
                pairing_consent_tests::interleaved_callers);
     runner.run("independent TCP channels bind and revoke together", channel_tests::workflow);
     runner.run("text clipboard epoch and concurrent copy convergence",text_clipboard_tests::workflow);
+    runner.run("long clipboard texts go in bounded parts",text_clipboard_tests::parts_workflow);
+    runner.run("desktop sound outlives a lost output device",pcm_stream_tests::capture_comes_back);
+    runner.run("desktop sound stays live after a stall",pcm_stream_tests::playout_stays_live);
+    runner.run("desktop sound returns with its speaker",pcm_stream_tests::speaker_comes_back);
     runner.run("bidirectional clipboard sidecars require opt in and suppress echoes",text_clipboard_tests::pump_workflow);
     runner.run("snapshot GPU batch remains row aligned independent of wire chunks", [] {
         constexpr std::size_t budget = 1024U * 1024U;

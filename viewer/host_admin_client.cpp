@@ -148,7 +148,8 @@ bool HostAdminClient::change(const std::string& command) {
 }
 
 bool HostAdminClient::set(const std::string& id, const std::string_view field, const bool on) {
-    if (!valid_id(id) || (field != "always_accept" && field != "allow_input" && field != "allow_audio")) return false;
+    if (!valid_id(id) || (field != "always_accept" && field != "allow_input" && field != "allow_audio" &&
+                          field != "allow_clipboard")) return false;
     return change("set " + id + " " + std::string(field) + (on ? " 1" : " 0"));
 }
 

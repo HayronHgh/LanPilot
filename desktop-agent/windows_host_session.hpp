@@ -1555,6 +1555,7 @@ private:
         if (broker_) broker_->notice({.device_name = device->name, .started = true});
         std::cerr << "LanPilot host: session started for " << device->name << '\n';
         SessionGrants grants{.input = device->allow_input, .audio = device->allow_audio,
+                             .clipboard = device->allow_input && device->allow_clipboard,
                              .follow_input_desktop = !settings_.fixture, .secure_attention = {}};
         if (device->allow_input) {
             grants.secure_attention = [this] {
@@ -1890,7 +1891,8 @@ private:
             .name = source ? paired_device_name(*source, tag) : "Device " + transport::pairing_id(tag).substr(0, 4),
             .always_accept = false,
             .allow_input = true,
-            .allow_audio = false,
+            // Sound and copied text come with control unless turned off for it.
+            .allow_audio = true,
             .paired_at = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()),
         };
         policy_->upsert_device(std::move(device));

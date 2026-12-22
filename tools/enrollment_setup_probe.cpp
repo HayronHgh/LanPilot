@@ -1144,7 +1144,7 @@ int host_session_loopback(const bool capture) {
             for (auto* controller : {&*a, &*b}) {
                 const auto* device = registry.find_by_tag(controller->tag());
                 check(device && rwn::host::valid_device_name(device->name) && !device->always_accept &&
-                      device->allow_input && !device->allow_audio);
+                      device->allow_input && device->allow_audio && device->allow_clipboard);
                 check(std::filesystem::is_directory(root / "pairings" / rwn::transport::pairing_id(device->tag)));
             }
         }

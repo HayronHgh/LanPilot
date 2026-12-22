@@ -5,6 +5,7 @@
 #include "rwn/desktop/text_clipboard.hpp"
 #include "rwn/platform/macos/desktop_runtime.hpp"
 #include "rwn/platform/macos/audio_runtime.hpp"
+#include "rwn/audio/pcm_stream.hpp"
 #include "shutdown.hpp"
 #include "run_audit.hpp"
 #include <charconv>
@@ -179,14 +180,17 @@ public:
         }
         if (channels_[2]) {
             audio_worker_ = std::make_unique<rwn::agent::StopThread>([this](core::CancellationToken stop) {
-                using namespace std::chrono_literals;
                 try {
-                    platform::macos::MacosSystemAudioCapture capture;
                     transport::TlsStreamIo io(*channels_[2]);
-                    while (!stop.stop_requested() && !cancelled_) {
-                        if (const auto frame = capture.capture(40ms))
-                            io.write_all(audio::encode_desktop_pcm(frame->frame), 100ms);
-                    }
+                    audio::stream_desktop_pcm(
+                        [] { return std::make_unique<platform::macos::MacosSystemAudioCapture>(); },
+                        [&](const audio::PcmFrame& frame) {
+                            io.write_all(audio::encode_desktop_pcm(frame), audio::desktop_pcm_io_timeout);
+                        },
+                        [&] { return stop.stop_requested() || cancelled_.load(); },
+                        [](const std::string_view reason) {
+                            std::cerr << "LanPilot audio paused: " << reason << '\n';
+                        });
                 } catch (const std::exception& error) {
                     if (!cancelled_) std::cerr << "LanPilot audio stopped: " << error.what() << '\n';
                 }

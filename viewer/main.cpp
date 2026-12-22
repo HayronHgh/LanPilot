@@ -749,11 +749,12 @@ struct ViewerState {
     std::unique_ptr<rwn::desktop::TextClipboardPump> clipboard;
     std::jthread clipboard_reader;
     bool clipboard_enabled{};
+    std::optional<bool>* clipboard_choice{};  // The window's, over its reconnects.
     std::mutex control_mutex;
     std::condition_variable_any control_ready;
     std::deque<PendingControlMessage> reliable_control;
     std::optional<PendingControlMessage> pointer_control;
-    std::optional<PendingControlMessage> clipboard_control;
+    std::deque<PendingControlMessage> clipboard_control;  // Low priority, in order.
     // The latest visual_receipt (progressive patches): only the newest counts.
     std::optional<PendingControlMessage> receipt_control;
     std::atomic_uint64_t progressive_patches{};
@@ -851,7 +852,13 @@ struct ViewerState {
             message.order = ++next_control_order;
             message.input_epoch = input_epoch;
             if(message.type==rwn::desktop::ReverseControlType::text_clipboard){
-                clipboard_control=std::move(message); // One low-priority latest clipboard state.
+                // Its pump holds few messages back at a time; of whole texts
+                // waiting here only the latest matters.
+                const auto text=[](const PendingControlMessage& value){
+                    return value.payload.size()>5 &&
+                        value.payload[5]==static_cast<std::byte>(rwn::desktop::TextClipboardKind::text);};
+                if(!clipboard_control.empty() && text(message) && text(clipboard_control.back()))clipboard_control.pop_back();
+                clipboard_control.push_back(std::move(message));
             } else if (message.type == rwn::desktop::ReverseControlType::visual_receipt) {
                 receipt_control = std::move(message);
             } else if (pointer_latest) {
@@ -1839,12 +1846,12 @@ void control_writer_loop(ViewerState& state) {
                 state.control_ready.wait(lock, [&] {
                     return state.control_closing ||
                         state.pointer_control.has_value() ||
-                        state.clipboard_control.has_value() ||
+                        !state.clipboard_control.empty() ||
                         state.receipt_control.has_value() ||
                         !state.reliable_control.empty();
                 });
                 if (!state.pointer_control &&
-                    state.reliable_control.empty() && !state.clipboard_control &&
+                    state.reliable_control.empty() && state.clipboard_control.empty() &&
                     !state.receipt_control) {
                     if (state.control_closing) break;
                     continue;
@@ -1868,9 +1875,9 @@ void control_writer_loop(ViewerState& state) {
                     message = std::move(state.reliable_control.front());
                     state.reliable_control.pop_front();
                 } else {
-                    message=std::move(*state.clipboard_control);
+                    message=std::move(state.clipboard_control.front());
                     message.input_epoch=state.input_epoch;
-                    state.clipboard_control.reset();
+                    state.clipboard_control.pop_front();
                 }
                 wire_sequence = ++state.next_wire_sequence;
             }
@@ -3639,6 +3646,7 @@ LRESULT CALLBACK window_procedure(
         case WM_SYSCOMMAND:
             if((wparam&0xfff0U)==text_clipboard_menu && state && state->clipboard){
                 state->clipboard_enabled=!state->clipboard_enabled;
+                if(state->clipboard_choice)*state->clipboard_choice=state->clipboard_enabled;
                 state->clipboard->set_enabled(state->clipboard_enabled);
                 CheckMenuItem(GetSystemMenu(window,FALSE),text_clipboard_menu,
                     MF_BYCOMMAND|(state->clipboard_enabled?MF_CHECKED:MF_UNCHECKED));
@@ -3707,7 +3715,8 @@ void discard_session_input(HWND window){
 }
 
 int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_command,HWND& window,bool resumed,
-    std::optional<rwn::desktop::SessionReconnectPolicy::Clock::time_point>& connected_at){
+    std::optional<rwn::desktop::SessionReconnectPolicy::Clock::time_point>& connected_at,
+    std::optional<bool>& clipboard_choice){
     constexpr wchar_t class_name[]=L"RwnPreviewWindow";
         ViewerState state;
         state.allow_reconnect=options.tls && !options.probe_seconds && !options.visual_trace;
@@ -3880,8 +3889,12 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                     [&](const rwn::desktop::TextClipboardMessage& update){state.enqueue_control({
                         .type=rwn::desktop::ReverseControlType::text_clipboard,
                         .payload=rwn::desktop::encode_text_clipboard(update),
-                        .occurred_at_us=steady_timestamp_us()},false);}});
-                state.clipboard_enabled=options.text_clipboard && !resumed;
+                        .occurred_at_us=steady_timestamp_us()},false);}},state.tls->clipboard_parts());
+                // On when the host shares it, and as the user left it after a
+                // reconnect. Never in a probe: it would touch the user's clipboard.
+                state.clipboard_choice=&clipboard_choice;
+                if(!clipboard_choice)clipboard_choice=options.text_clipboard || options.probe_seconds==0;
+                state.clipboard_enabled=*clipboard_choice;
                 state.clipboard->set_enabled(state.clipboard_enabled);
                 EnableMenuItem(GetSystemMenu(window,FALSE),text_clipboard_menu,MF_BYCOMMAND|MF_ENABLED);
                 CheckMenuItem(GetSystemMenu(window,FALSE),text_clipboard_menu,
@@ -4046,7 +4059,7 @@ int check_ui_kit() {
                     case Str::tab_connect: case Str::tab_this: spec = {240, 14, FW_SEMIBOLD, 1}; break;
                     case Str::section_my_devices: case Str::section_nearby: spec = {360, 16, FW_SEMIBOLD, 1}; break;
                     case Str::add_by_address: case Str::allow_remote: case Str::trusted_devices:
-                    case Str::always_accept: case Str::keyboard_mouse: case Str::sound:
+                    case Str::always_accept: case Str::keyboard_mouse: case Str::sound: case Str::clipboard:
                     case Str::share_system_audio: case Str::consent_always: spec = {360, 14, FW_NORMAL, 1}; break;
                     case Str::tray_quit: case Str::tray_open: case Str::tray_respond: case Str::tray_show_bar:
                     case Str::app_title:
@@ -4089,6 +4102,7 @@ int check_ui_kit() {
                     case Str::trusted_empty: case Str::trusted_unavailable: spec = {440, 14, FW_NORMAL, 2}; break;
                     case Str::audio_on_detail: case Str::audio_off_detail: spec = {360, 13, FW_NORMAL, 2}; break;
                     case Str::toggle_on: case Str::toggle_off: case Str::sound_off_qualifier:
+                    case Str::clipboard_off_qualifier:
                         spec = {400, 14, FW_NORMAL, 1}; break;  // accessible names only
                     case Str::host_state_refused: spec = {160, 13, FW_NORMAL, 1}; break;
                     case Str::host_refused: spec = {440, 14, FW_NORMAL, 4}; break;
@@ -4412,10 +4426,11 @@ int WINAPI wWinMain(
         struct WindowOwner {HWND& value;~WindowOwner(){if(IsWindow(value))DestroyWindow(value);}} owner{window};
         rwn::desktop::SessionReconnectPolicy reconnect;
         bool resumed{};
+        std::optional<bool> clipboard_choice;
         for(;;){
             std::optional<rwn::desktop::SessionReconnectPolicy::Clock::time_point> connected_at;
             int result{};
-            try{result=run_viewer_session(instance,options,show_command,window,resumed,connected_at);}
+            try{result=run_viewer_session(instance,options,show_command,window,resumed,connected_at,clipboard_choice);}
             catch(const rwn::transport::TlsTransportInterrupted& error){
                 if(!options.tls || !connected_at || options.probe_seconds || options.visual_trace ||
                    error.reason()==rwn::transport::TlsTransportInterrupted::Reason::cancelled)throw;

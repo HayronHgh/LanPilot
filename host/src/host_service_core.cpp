@@ -12,6 +12,7 @@ constexpr std::array<std::byte, 4> helper_magic{std::byte{'L'}, std::byte{'H'}, 
 constexpr std::uint8_t upsert_always_accept = 0x01;
 constexpr std::uint8_t upsert_allow_input = 0x02;
 constexpr std::uint8_t upsert_allow_audio = 0x04;
+constexpr std::uint8_t upsert_allow_clipboard = 0x08;
 
 [[noreturn]] void malformed(const char* what) { throw std::invalid_argument(what); }
 
@@ -211,7 +212,8 @@ std::vector<std::byte> encode_helper_request(const HelperRequest& request) {
             out.raw(device.tag);
             out.u8(static_cast<std::uint8_t>((device.always_accept ? upsert_always_accept : 0U) |
                                              (device.allow_input ? upsert_allow_input : 0U) |
-                                             (device.allow_audio ? upsert_allow_audio : 0U)));
+                                             (device.allow_audio ? upsert_allow_audio : 0U) |
+                                             (device.allow_clipboard ? upsert_allow_clipboard : 0U)));
             out.u64(static_cast<std::uint64_t>(seconds));
             out.u8(static_cast<std::uint8_t>(device.name.size()));
             out.raw(std::as_bytes(std::span(device.name)));
@@ -269,11 +271,12 @@ HelperRequest decode_helper_request(const std::span<const std::byte> frame) {
             auto& device = request.device;
             in.raw(device.tag);
             const auto flags = in.u8();
-            if ((flags & ~(upsert_always_accept | upsert_allow_input | upsert_allow_audio)) != 0U)
+            if ((flags & ~(upsert_always_accept | upsert_allow_input | upsert_allow_audio | upsert_allow_clipboard)) != 0U)
                 malformed("helper device flags");
             device.always_accept = (flags & upsert_always_accept) != 0U;
             device.allow_input = (flags & upsert_allow_input) != 0U;
             device.allow_audio = (flags & upsert_allow_audio) != 0U;
+            device.allow_clipboard = (flags & upsert_allow_clipboard) != 0U;
             const auto seconds = in.u64();
             if (seconds > static_cast<std::uint64_t>(maximum_paired_at_seconds)) malformed("helper device time");
             device.paired_at = std::chrono::sys_seconds{std::chrono::seconds{static_cast<std::int64_t>(seconds)}};
@@ -392,7 +395,8 @@ void HostServiceCore::on_session_start(const transport::PairingTag& tag, const t
     active_ = Active{tag, device.name, now};
     emit(HostEvent::session_started, device.name,
          std::string(device.allow_input ? "keyboard and mouse" : "view only") +
-             (device.allow_audio && registry.audio() ? ", sound" : ""));
+             (device.allow_audio && registry.audio() ? ", sound" : "") +
+             (device.allow_input && device.allow_clipboard ? ", clipboard" : ""));
 }
 
 void HostServiceCore::on_activity(const time_point now) {
@@ -643,6 +647,7 @@ std::string HostServiceCore::manage_locked(const std::string_view command, const
             out += device.allow_input ? "true" : "false";
             out += R"(,"allow_audio":)";
             out += device.allow_audio ? "true" : "false";
+            if (!device.allow_clipboard) out += R"(,"allow_clipboard":false)";
             out += R"(,"paired_at":)";
             out += std::to_string(device.paired_at.time_since_epoch().count());
             out.push_back('}');
@@ -712,7 +717,8 @@ std::string HostServiceCore::manage_locked(const std::string_view command, const
     if (args[0] == "set" && args.size() == 4U) {
         const auto tag = device_id(args[1]);
         const auto field = args[2];
-        if ((field != "always_accept" && field != "allow_input" && field != "allow_audio") ||
+        if ((field != "always_accept" && field != "allow_input" && field != "allow_audio" &&
+             field != "allow_clipboard") ||
             (args[3] != "0" && args[3] != "1"))
             throw unknown();
         const bool on = args[3] == "1";
@@ -722,7 +728,8 @@ std::string HostServiceCore::manage_locked(const std::string_view command, const
         auto device = *current;
         if (field == "always_accept") device.always_accept = on;
         else if (field == "allow_input") device.allow_input = on;
-        else device.allow_audio = on;
+        else if (field == "allow_audio") device.allow_audio = on;
+        else device.allow_clipboard = on;
         registry.upsert(device);
         registry.save(registry_path_);
         emit(HostEvent::trust_changed, device.name, std::string(field) + (on ? " on" : " off"));

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cwchar>
 #include <deque>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -1330,7 +1331,9 @@ std::optional<std::string> WindowsClipboardBackend::read_available_utf8_text() {
             return std::nullopt;
         }
         const auto bytes=GlobalSize(handle);
-        if(bytes<sizeof(wchar_t) || bytes>(desktop::maximum_clipboard_text_size+1)*sizeof(wchar_t) || bytes%sizeof(wchar_t))
+        if(bytes>(desktop::maximum_clipboard_text_size+1)*sizeof(wchar_t))
+            throw std::length_error("clipboard text longer than shared"); // Not worth a retry.
+        if(bytes<sizeof(wchar_t) || bytes%sizeof(wchar_t))
             throw std::runtime_error("clipboard text allocation outside bounds");
         const auto* text = static_cast<const wchar_t*>(GlobalLock(handle));
         if (text == nullptr) {
@@ -1377,6 +1380,33 @@ void WindowsClipboardBackend::write_utf8_text(const std::string_view text) {
         throw std::runtime_error("SetClipboardData failed");
     }
     CloseClipboard();
+}
+
+WindowsClipboardOwner::WindowsClipboardOwner() {
+    std::promise<HWND> created;
+    auto result = created.get_future();
+    thread_ = std::thread([created = std::move(created)]() mutable {
+        const HWND window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                                            GetModuleHandleW(nullptr), nullptr);
+        created.set_value(window);
+        if (window == nullptr) return;
+        MSG message{};
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            if (message.hwnd == window && message.message == WM_CLOSE) break;
+            DispatchMessageW(&message);
+        }
+        DestroyWindow(window);
+    });
+    window_ = result.get();
+    if (window_ == nullptr) {
+        thread_.join();
+        throw std::runtime_error("create clipboard owner window failed");
+    }
+}
+
+WindowsClipboardOwner::~WindowsClipboardOwner() {
+    PostMessageW(static_cast<HWND>(window_), WM_CLOSE, 0, 0);
+    thread_.join();
 }
 
 desktop::DesktopPermissionStatus WindowsDesktopPermissionBackend::status() const {

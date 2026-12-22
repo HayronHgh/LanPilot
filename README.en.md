@@ -38,7 +38,7 @@ area. There is one window per user session; closing it only hides it.
 - **This computer:** *Allow remote control* decides whether the LanPilotHost
   service accepts connections; when the service is missing, turning it on
   installs it (Windows asks once for administrator approval). *Trusted
-  devices* sets *Always accept*, *Keyboard and mouse* and *Sound* per device,
+  devices* sets *Always accept*, *Keyboard and mouse*, *Sound* and *Clipboard* per device,
   or renames and removes one. Every read and change goes through the host
   service's management pipe; this tab never creates trust or shows keys.
 - **Connection requests:** when a trusted device asks for control, a prompt
@@ -91,7 +91,7 @@ and the manual run in the
 | Channel | Payload | Product behavior |
 | --- | --- | --- |
 | Visual TLS | H.265/H.264 video and exact pixels | One remote desktop view |
-| Control TLS | Input, framebuffer ACKs, recovery and opt-in text clipboard | Input and clipboard require separate grants |
+| Control TLS | Input, framebuffer ACKs, recovery and text clipboard | Input and clipboard require separate grants |
 | Audio TLS | The controlled computer's system sound | Opened only when *Sound* is allowed |
 | Independent SSH | Commands, builds and file tools | Used when needed; desktop control does not imply shell access |
 
@@ -114,8 +114,11 @@ A controlled Windows computer adapts its update rate to what is being done.
 The Windows window can be resized from every edge or maximized. The remote image
 stays centered and proportional, with black bars in unused space. `Ctrl+F` selects
 Fit; `Ctrl+1` selects 1:1. Emergency input release: `Ctrl+Alt+Shift+F12`.
-Mac-native IME handles composition. Text clipboard synchronization requires
-explicit opt-in and a Mac host; image and file clipboard are not provided.
+Mac-native IME handles composition. Copied text is shared both ways; the
+controlled computer can turn it off per device, and the remote window's title bar
+menu turns it off there. Text copied before the connection, text a password
+manager marks as private, images and files are never sent. At most 8 MB at a
+time with a Windows host, 32 KB with a Mac host.
 
 Read the [architecture decision](doc/architecture.md) for tradeoffs. Separate
 connections do not eliminate all contention. A commit ACK confirms canonical

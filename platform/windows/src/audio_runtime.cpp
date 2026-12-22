@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -89,6 +90,33 @@ ComPtr<IMMDevice> default_render_device() {
     return device;
 }
 
+std::wstring device_id(IMMDevice& device) {
+    LPWSTR text{};
+    require_hresult(device.GetId(&text), "get WASAPI endpoint id");
+    std::wstring result(text);
+    CoTaskMemFree(text);
+    return result;
+}
+
+// Throws once the default output is another device than the one opened, so
+// that the caller opens the new one: a stream stays on its own device, and
+// after headphones are plugged in that one is silent.
+class DefaultDeviceWatch {
+public:
+    explicit DefaultDeviceWatch(IMMDevice& opened) : id_(device_id(opened)) {}
+    void check() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_) return;
+        next_ = now + std::chrono::seconds{1};
+        if (device_id(*default_render_device().Get()) != id_)
+            throw std::runtime_error("default output device changed");
+    }
+
+private:
+    std::wstring id_;
+    std::chrono::steady_clock::time_point next_{std::chrono::steady_clock::now() + std::chrono::seconds{1}};
+};
+
 void validate_timeout(const std::chrono::milliseconds timeout) {
     if (timeout <= std::chrono::milliseconds::zero() ||
         timeout > maximum_audio_wait) {
@@ -135,6 +163,7 @@ public:
                         "set WASAPI loopback event");
         require_hresult(client_->GetService(IID_PPV_ARGS(&capture_)),
                         "get WASAPI capture service");
+        watch_.emplace(*device.Get());
         require_hresult(client_->Start(), "start WASAPI loopback stream");
         started_ = true;
     }
@@ -146,6 +175,7 @@ public:
     [[nodiscard]] std::optional<audio::CapturedPcmFrame> capture(
         const std::chrono::milliseconds timeout) {
         validate_timeout(timeout);
+        watch_->check();
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         constexpr auto target_samples =
             static_cast<std::size_t>(audio::opus_channels) *
@@ -234,6 +264,7 @@ private:
     EventHandle event_;
     ComPtr<IAudioClient> client_;
     ComPtr<IAudioCaptureClient> capture_;
+    std::optional<DefaultDeviceWatch> watch_;
     std::vector<std::int16_t> pending_;
     std::uint64_t first_sample_at_us_{};
     bool started_{};
@@ -261,6 +292,7 @@ public:
                         "get WASAPI render buffer size");
         require_hresult(client_->GetService(IID_PPV_ARGS(&render_)),
                         "get WASAPI render service");
+        watch_.emplace(*device.Get());
         require_hresult(client_->Start(), "start WASAPI render stream");
         started_ = true;
     }
@@ -274,6 +306,7 @@ public:
         const std::chrono::milliseconds timeout) {
         validate_timeout(timeout);
         audio::validate_pcm_frame(frame);
+        watch_->check();
         std::vector<std::int16_t> stereo;
         const std::int16_t* samples = frame.interleaved_samples.data();
         if (frame.channels == 1) {
@@ -326,6 +359,7 @@ private:
     EventHandle event_;
     ComPtr<IAudioClient> client_;
     ComPtr<IAudioRenderClient> render_;
+    std::optional<DefaultDeviceWatch> watch_;
     UINT32 buffer_frames_{};
     bool started_{};
 };

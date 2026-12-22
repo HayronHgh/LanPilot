@@ -4531,6 +4531,7 @@ int main() {
     runner.run("transport verification rejects forged evidence", transport_verification_rejects_forged_or_malformed_evidence);
     runner.run("view-only session blocks input and clipboard", desktop_control_is_denied_before_platform_or_transport_access);
     runner.run("text clipboard policy framing size and replay boundaries",text_clipboard_tests::security);
+    runner.run("text clipboard parts bounds order and agreement",text_clipboard_tests::parts_security);
     runner.run("input order and clipboard integrity enforced", input_order_clipboard_hash_and_replay_are_enforced);
     runner.run("workspace traversal rejected", workspace_traversal_and_absolute_paths_are_rejected);
     runner.run("workspace sibling prefix rejected", sibling_prefix_is_not_treated_as_workspace_child);

@@ -56,6 +56,7 @@ constexpr std::array document_members{
 constexpr std::array device_members{
     Member{"id", true},           Member{"name", true},        Member{"always_accept", true},
     Member{"allow_input", true},  Member{"allow_audio", true}, Member{"paired_at", true},
+    Member{"allow_clipboard", false},
 };
 
 [[nodiscard]] transport::PairingTag parse_pairing_id(const std::string_view id) {
@@ -85,6 +86,8 @@ constexpr std::array device_members{
             device.allow_input = reader.boolean();
         } else if (member == "allow_audio") {
             device.allow_audio = reader.boolean();
+        } else if (member == "allow_clipboard") {
+            device.allow_clipboard = reader.boolean();
         } else {  // paired_at
             device.paired_at = std::chrono::sys_seconds{std::chrono::seconds{
                 static_cast<std::int64_t>(reader.unsigned_integer(
@@ -153,6 +156,7 @@ void read_devices(JsonReader& reader, std::vector<TrustedDevice>& devices) {
         out += device.allow_input ? "true" : "false";
         out += R"(,"allow_audio":)";
         out += device.allow_audio ? "true" : "false";
+        if (!device.allow_clipboard) out += R"(,"allow_clipboard":false)";
         out += R"(,"paired_at":)";
         out += std::to_string(device.paired_at.time_since_epoch().count());
         out.push_back('}');

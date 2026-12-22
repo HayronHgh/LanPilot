@@ -874,6 +874,11 @@ inline void host_without_hevc_offers_h264() {
     RWN_CHECK(rwn::preview::windows_host_visual_offer(false) ==
               (visual_capability_h264 | visual_capability_progressive | visual_capability_objects |
                visual_capability_coded));
+    // The clipboard is offered beside the picture and never negotiated with it.
+    RWN_CHECK(rwn::preview::windows_host_visual_offer(false, true) ==
+              (rwn::preview::windows_host_visual_offer(false) | visual_capability_clipboard));
+    RWN_CHECK(negotiate_visual_capabilities(VisualCapabilityOffer{rwn::preview::windows_host_visual_offer(false, true)},
+                                            visual_capabilities_known) == rwn::preview::windows_host_visual_offer(false));
     RWN_CHECK(rwn::preview::windows_host_visual_offer(true) ==
               (visual_capability_h264 | visual_capability_h265 | visual_capability_progressive | visual_capability_objects |
                visual_capability_coded));

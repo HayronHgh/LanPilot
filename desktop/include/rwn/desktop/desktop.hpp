@@ -22,7 +22,7 @@ inline constexpr std::uint16_t media_protocol_version = 1;
 inline constexpr std::size_t maximum_media_datagram_size = 1200;
 inline constexpr std::size_t maximum_encoded_frame_size = 8U * 1024U * 1024U;
 inline constexpr std::size_t maximum_input_text_size = 64U * 1024U;
-inline constexpr std::size_t maximum_clipboard_text_size = 1024U * 1024U;
+inline constexpr std::size_t maximum_clipboard_text_size = 8U * 1024U * 1024U;
 inline constexpr std::uint16_t preview_protocol_version = 1;
 inline constexpr std::uint16_t visual_protocol_version = 3;
 inline constexpr std::size_t preview_frame_header_size = 36;
@@ -490,9 +490,16 @@ inline constexpr std::uint32_t visual_capability_objects = 1U << 4U;
 // Coded batches (phase 3): pixel_batch in place of lz4_rect. Only with
 // visual_capability_progressive.
 inline constexpr std::uint32_t visual_capability_coded = 1U << 5U;
+// Not a picture capability: the host shares its text clipboard with this
+// session, long texts in parts (text_clipboard.hpp). Only offered; the Viewer
+// takes it by turning sharing on, never in its answer. In the offer and not
+// in the admission's grants, because a Viewer older than the offer would take
+// the offer's bytes for a clipboard message.
+inline constexpr std::uint32_t visual_capability_clipboard = 1U << 6U;
 inline constexpr std::uint32_t visual_capabilities_known =
     visual_capability_h264 | visual_capability_exact_restore | visual_capability_h265 |
-    visual_capability_progressive | visual_capability_objects | visual_capability_coded;
+    visual_capability_progressive | visual_capability_objects | visual_capability_coded |
+    visual_capability_clipboard;
 
 // VisualMessageType::lz4_rect: one block of at most 64x64 BGRA8 pixels as an
 // LZ4 block (packed rows, width * 4 bytes each).

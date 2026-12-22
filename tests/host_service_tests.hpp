@@ -222,7 +222,7 @@ inline void helper_wire_round_trips_and_is_strict() {
     consent.back() = std::byte{6};
     refused(consent, "consent outcome 6");
     auto upsert = rwn::host::encode_helper_request({.op = HelperOp::upsert_device, .device = device(5, "Name")});
-    upsert[4 + 3 + 12] = std::byte{8};
+    upsert[4 + 3 + 12] = std::byte{0x10};
     refused(upsert, "upsert unknown flag");
     upsert = rwn::host::encode_helper_request({.op = HelperOp::upsert_device, .device = device(5, "Name")});
     upsert.back() = std::byte{0x07};  // a control character in the name
@@ -420,7 +420,11 @@ inline void service_core_management_commands() {
     RWN_CHECK(core.manage("set " + id + " allow_audio 1") == "ok");
     {
         const auto stored = *rwn::host::TrustRegistry::load(directory.file()).find_by_tag(tag(1));
-        RWN_CHECK(stored.always_accept && !stored.allow_input && stored.allow_audio);
+        RWN_CHECK(stored.always_accept && !stored.allow_input && stored.allow_audio && stored.allow_clipboard);
+        RWN_CHECK(core.manage("set " + id + " allow_clipboard 0") == "ok");
+        RWN_CHECK(!rwn::host::TrustRegistry::load(directory.file()).find_by_tag(tag(1))->allow_clipboard);
+        RWN_CHECK(!rwn::host::parse_trusted_device_list(core.manage("list")).front().allow_clipboard);
+        RWN_CHECK(core.manage("set " + id + " allow_clipboard 1") == "ok");
     }
     RWN_CHECK(core.manage("rename " + id + " Front desk PC") == "ok");
     RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).find_by_tag(tag(1))->name == "Front desk PC");
@@ -436,7 +440,7 @@ inline void service_core_management_commands() {
     RWN_CHECK(!rwn::host::TrustRegistry::load(directory.file()).hosting());
     RWN_CHECK(core.manage("hosting 1") == "ok" && core.hosting());
     // Every change wrote one trust_changed event.
-    RWN_CHECK(events.count(HostEvent::trust_changed) == 7U);
+    RWN_CHECK(events.count(HostEvent::trust_changed) == 9U);
     const auto other = rwn::transport::pairing_id(tag(2));
     for (const auto& bad : std::vector<std::string>{std::string{}, std::string("LIST"), std::string("list "), std::string(" list"),
                             std::string("list extra"), "set " + other + " always_accept 2",
@@ -448,7 +452,7 @@ inline void service_core_management_commands() {
                             "set " + other + " always_accept 1\n",
                             std::string(rwn::host::maximum_management_command_bytes + 1, 'l')})
         RWN_CHECK(core.manage(bad).starts_with("error: "));
-    RWN_CHECK(events.count(HostEvent::trust_changed) == 7U);
+    RWN_CHECK(events.count(HostEvent::trust_changed) == 9U);
     // A corrupt registry is never overwritten by a change.
     {
         std::ofstream out(directory.file(), std::ios::binary | std::ios::trunc);
@@ -841,14 +845,14 @@ inline void service_core_audio_and_code_commands() {
     core.on_consent(tag(1), ConsentOutcome::accepted, now);
     core.on_session_start(tag(1), now);
     RWN_CHECK(events.list.back().event == HostEvent::session_started &&
-              events.list.back().detail == "keyboard and mouse");
+              events.list.back().detail == "keyboard and mouse, clipboard");
     core.on_session_end(EndReason::viewer_closed, now + 1s);
     RWN_CHECK(core.manage("audio 1") == "ok" && core.manage("audio") == "1");
     RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).audio());
     RWN_CHECK(core.decide(tag(1), true, now + 1min) == Admission::ask);
     core.on_consent(tag(1), ConsentOutcome::accepted, now + 1min);
     core.on_session_start(tag(1), now + 1min);
-    RWN_CHECK(events.list.back().detail == "keyboard and mouse, sound");
+    RWN_CHECK(events.list.back().detail == "keyboard and mouse, sound, clipboard");
     // `code`: the first 8 hex digits of the device id, never more.
     RWN_CHECK(core.manage("code") == "7f3a91c2");
     RWN_CHECK(core.manage("code 1").starts_with("error: "));

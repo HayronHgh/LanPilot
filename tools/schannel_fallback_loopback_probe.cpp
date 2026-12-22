@@ -918,9 +918,114 @@ int admission_delay_probe() {
     }
 }
 
+// The clipboard offer over a real session: a host that shares it says so, the
+// Viewer turns it on and off, and a host that does not share it is not asked
+// and ends a session that tries. No text is sent: this runs beside the user's
+// own clipboard. Captures the desktop; run it in an interactive session.
+int clipboard_session_probe() {
+    using namespace rwn;
+    using namespace rwn::platform::windows;
+    using namespace std::chrono_literals;
+    try {
+        static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+        const WinsockSession winsock;
+        const LoopbackPairing pairing;
+        const auto tag = transport::pairing_tag(pairing.root);
+        SchannelDesktopListener listener(std::vector{SchannelDesktopServerOptions{
+            .server_certificate_sha1 = pairing.server_sha1,
+            .paired_client_sha256 = pairing.client_sha256,
+            .root_der = pairing.root,
+            .crl_der = pairing.crl,
+        }}, "127.0.0.1", 0);
+        const transport::TransportEndpoint endpoint{
+            "127.0.0.1", listener.listen_port(), transport::NetworkPath::lan};
+        const auto check = [](const bool value, const char* what) {
+            if (!value) throw std::runtime_error(what);
+        };
+        const auto session = [&](const bool shared, const bool reads_offer) {
+            core::CancellationSource stop;
+            auto host = std::async(std::launch::async, [&] {
+                return preview::serve_windows_lan_connection(
+                    listener,
+                    [&](const transport::PairingTag&) -> preview::WindowsLanAdmission {
+                        return preview::SessionGrants{.input = true, .audio = true, .clipboard = shared};
+                    },
+                    stop.token(), 10s, [] {}, []() -> std::optional<host::EndReason> { return std::nullopt; });
+            });
+            try {
+                viewer::TlsPreviewConnection client(SchannelFallbackClientOptions{
+                    .client_certificate_sha1 = pairing.client_sha1,
+                    .allowed_server_certificate_sha256 = {pairing.server_sha256},
+                    .exclusive_root_der = pairing.root,
+                    .exclusive_crl_der = pairing.crl,
+                    .pairing_tag = tag,
+                }, endpoint, true, nullptr, reads_offer);
+                std::array<std::byte, desktop::visual_message_header_size> raw{};
+                client.read(raw, true);
+                check(client.clipboard_allowed() == (shared && reads_offer) &&
+                          client.clipboard_parts() == (shared && reads_offer),
+                      "clipboard offer mismatch");
+                std::uint64_t sequence{};
+                const auto send = [&](const desktop::TextClipboardMessage& message) {
+                    const auto payload = desktop::encode_text_clipboard(message);
+                    client.write(desktop::encode_reverse_control_header({
+                        .type = desktop::ReverseControlType::text_clipboard, .flags = 0,
+                        .payload_size = static_cast<std::uint32_t>(payload.size()),
+                        .input_epoch = 1, .sequence = ++sequence, .occurred_at_us = 1}));
+                    client.write(payload);
+                };
+                if (shared && reads_offer) {
+                    // Off and on again, as the window's menu does.
+                    for (std::uint64_t epoch = 1; epoch <= 2; ++epoch) {
+                        send({desktop::TextClipboardKind::enable, epoch, 0, {}});
+                        std::optional<desktop::TextClipboardMessage> reply;
+                        for (int wait = 0; !reply && wait < 6; ++wait) reply = client.read_clipboard();
+                        check(reply && reply->kind == desktop::TextClipboardKind::enabled && reply->epoch == epoch,
+                              "the host did not turn the clipboard on");
+                        send({desktop::TextClipboardKind::disable, epoch, 0, {}});
+                    }
+                    std::this_thread::sleep_for(300ms);
+                    check(host.wait_for(0s) == std::future_status::timeout, "the session ended");
+                    stop.request_stop();
+                    check(host.get() == host::EndReason::host_disconnect, "the session did not end by host stop");
+                    return;
+                }
+                if (shared) {  // A Viewer that never read the offer gets nothing and stays connected.
+                    std::this_thread::sleep_for(300ms);
+                    check(host.wait_for(0s) == std::future_status::timeout, "an older Viewer's session ended");
+                    stop.request_stop();
+                    static_cast<void>(host.get());
+                    return;
+                }
+                send({desktop::TextClipboardKind::enable, 1, 0, {}});
+                bool refused = false;
+                try { static_cast<void>(host.get()); }
+                catch (const std::invalid_argument& error) {
+                    refused = std::string_view(error.what()) == "Windows host clipboard was not granted";
+                }
+                check(refused, "an unshared clipboard was not refused");
+            } catch (...) {
+                stop.request_stop();
+                if (host.valid()) host.wait();
+                throw;
+            }
+        };
+        session(true, true);
+        session(true, false);
+        session(false, true);
+        std::cout << "clipboard_session=PASS\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "clipboard_session=FAIL " << error.what() << '\n';
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(const int argc, const char* const argv[]) {
+    if (argc == 2 && std::string_view(argv[1]) == "--clipboard-session")
+        return clipboard_session_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--label-mismatch")
         return label_address_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--admission-delay")

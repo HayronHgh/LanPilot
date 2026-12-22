@@ -2899,6 +2899,22 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
     const auto code = window_text(tab.control(HostTab::code_id));
     expect(shows(tab.control(HostTab::code_id)) && code == text(Str::info_code) + L" 7F3A-91C2",
            "the device code is XXXX-XXXX");
+    // 剪貼簿: on unless turned off, and only with 鍵鼠.
+    expect(window_text(tab.device_controls(0)[4]) == switch_name(Str::clipboard, L"Laptop", true) &&
+               IsWindowEnabled(tab.device_controls(0)[4]), "剪貼簿 is on for a device with 鍵鼠");
+    click(tab.device_controls(0)[4]);
+    expect(settle() && device(1) && !device(1)->allow_clipboard &&
+               window_text(tab.device_controls(0)[4]) == switch_name(Str::clipboard, L"Laptop", false),
+           "剪貼簿 is set through the pipe");
+    static_cast<void>(fake.core->manage("set " + rwn::transport::pairing_id(probe_tag(1)) + " allow_input 0"));
+    tab.refresh();
+    expect(settle() && !IsWindowEnabled(tab.device_controls(0)[4]) &&
+               window_text(tab.device_controls(0)[4]) ==
+                   switch_name(Str::clipboard, L"Laptop", false) + text(Str::clipboard_off_qualifier),
+           "剪貼簿 needs 鍵鼠, and says so");
+    static_cast<void>(fake.core->manage("set " + rwn::transport::pairing_id(probe_tag(1)) + " allow_input 1"));
+    tab.refresh();
+    settle();
     // Final fix wave M6: an older service without `audio` or `code` is not
     // unreadable: those two say 請更新主機服務, everything else stays.
     expect(!shows(tab.control(HostTab::audio_update_id)), "a current service: no 請更新主機服務");
@@ -3013,9 +3029,9 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
         item = GetNextDlgTabItem(window, item, FALSE);
         if (item == first || stops > 40) break;
     }
-    // 2 tabs and the window's ⋯ (I3); 允許遠端控制; one device's ⋯ and 3 switches;
+    // 2 tabs and the window's ⋯ (I3); 允許遠端控制; one device's ⋯ and 4 switches;
     // 分享系統聲音.
-    expect(stops == 9 && named && ordered, "this tab's controls are named tab stops in visual order");
+    expect(stops == 10 && named && ordered, "this tab's controls are named tab stops in visual order");
 
     // A long list scrolls; a focused switch comes into view.
     static_cast<void>(fake.core->manage("hosting 1"));
@@ -3033,7 +3049,7 @@ void probe_host_tab(AppWindow& app, FakeHost& fake, const std::wstring& long_nam
     GetClientRect(viewport, &client);
     expect(app.content_height() > client.bottom, "a long trusted list is taller than the content area");
     app.scroll_to(0);
-    const HWND last = tab.device_controls(6)[3];
+    const HWND last = tab.device_controls(6)[4];
     SendMessageW(viewport, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(last), BN_SETFOCUS), reinterpret_cast<LPARAM>(last));
     RECT at{};
     GetWindowRect(last, &at);
@@ -3189,7 +3205,7 @@ void check_host_layout(const HDC dc, const Scale scale, const Language language,
                         expect(contains(l.trusted_card, d.block) && (i == 0 || d.block.top >= l.devices[i - 1].block.bottom),
                                "host: device blocks stack inside the card");
                         std::vector<RECT> parts{d.name, ringed(d.more)};
-                        for (std::size_t k = 0; k < 3; ++k) {
+                        for (std::size_t k = 0; k < host_device_switches; ++k) {
                             parts.push_back(d.label[k]);
                             parts.push_back(ringed(d.toggle[k]));
                         }
@@ -3198,11 +3214,12 @@ void check_host_layout(const HDC dc, const Scale scale, const Language language,
                             for (std::size_t b = a + 1; b < parts.size(); ++b)
                                 expect(!overlaps(parts[a], parts[b]), "host: device parts never overlap");
                         }
-                        for (std::size_t k = 0; k < 3; ++k)
+                        for (std::size_t k = 0; k < host_device_switches; ++k)
                             expect(d.toggle[k].top >= d.more.bottom && (k == 0 || d.toggle[k].top >= d.toggle[k - 1].bottom),
                                    "host: ⋯ then the switches, top to bottom");
-                        const Str labels[3]{Str::always_accept, Str::keyboard_mouse, Str::sound};
-                        for (std::size_t k = 0; k < 3; ++k)
+                        const Str labels[host_device_switches]{Str::always_accept, Str::keyboard_mouse, Str::sound,
+                                                               Str::clipboard};
+                        for (std::size_t k = 0; k < host_device_switches; ++k)
                             expect(line_fits(body_font, text(labels[k]), d.label[k]), "host: switch label fits");
                         const auto shown = ellipsize(dc, row_name_font(scale), long_name, width_of(d.name));
                         expect(rwn::ui::measure_text(dc, row_name_font(scale), shown).cx <= width_of(d.name) &&

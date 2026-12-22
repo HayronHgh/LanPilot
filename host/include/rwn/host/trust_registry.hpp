@@ -28,6 +28,9 @@ struct TrustedDevice {
     bool always_accept{};           // default false
     bool allow_input{true};
     bool allow_audio{false};
+    // Copied text, both ways; applies only while allow_input is on. A file
+    // written before it existed shares it. Written only when false.
+    bool allow_clipboard{true};
     std::chrono::sys_seconds paired_at{};
 
     friend bool operator==(const TrustedDevice&, const TrustedDevice&) = default;

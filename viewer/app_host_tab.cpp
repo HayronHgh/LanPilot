@@ -147,11 +147,12 @@ void set_text(const HWND control, const std::wstring& text) {
     return path;
 }
 
-const Str field_label[3]{Str::always_accept, Str::keyboard_mouse, Str::sound};
-const std::string_view field_name[3]{"always_accept", "allow_input", "allow_audio"};
+const Str field_label[host_device_switches]{Str::always_accept, Str::keyboard_mouse, Str::sound, Str::clipboard};
+const std::string_view field_name[host_device_switches]{"always_accept", "allow_input", "allow_audio", "allow_clipboard"};
 
 [[nodiscard]] bool field_value(const rwn::host::TrustedDevice& device, const std::size_t field) {
-    return field == 0 ? device.always_accept : field == 1 ? device.allow_input : device.allow_audio;
+    return field == 0 ? device.always_accept : field == 1 ? device.allow_input
+           : field == 2 ? device.allow_audio : device.allow_clipboard;
 }
 
 // A switch's accessible name: what it sets, for which device, and its state
@@ -218,7 +219,7 @@ HostTabLayout layout_host_tab(const HostTabShape& shape, const Scale scale, cons
         y += scale.px(info_line_dip);
     }
     out.status_card = {left, card_top, right, y + scale.px(card_padding_dip)};
-    // 信任的裝置: per device its name and ⋯, then 一律接受, 鍵鼠, 聲音.
+    // 信任的裝置: per device its name and ⋯, then 一律接受, 鍵鼠, 聲音, 剪貼簿.
     y = out.status_card.bottom + scale.px(section_gap_dip);
     out.trusted_heading = {left, y, right, y + scale.px(heading_height_dip)};
     y = out.trusted_heading.bottom + scale.px(heading_gap_dip);
@@ -232,7 +233,7 @@ HostTabLayout layout_host_tab(const HostTabShape& shape, const Scale scale, cons
         d.name = {inner_left, name_top, std::max(inner_left + 1, static_cast<int>(d.more.left) - room - scale.px(8)),
                   name_top + scale.px(name_line_dip)};
         y = d.more.bottom + room;
-        for (std::size_t k = 0; k < 3; ++k) {
+        for (std::size_t k = 0; k < host_device_switches; ++k) {
             d.toggle[k] = {inner_right - room - toggle_w, y + room, inner_right - room, y + room + toggle_h};
             d.label[k] = {inner_left, y + room,
                           std::max(inner_left + 1, static_cast<int>(d.toggle[k].left) - room - scale.px(8)),
@@ -459,7 +460,7 @@ struct HostTab::State {
     struct DeviceControls {
         std::string id;
         HWND more{};
-        std::array<HWND, 3> toggle{};
+        std::array<HWND, host_device_switches> toggle{};
     };
     std::vector<DeviceControls> devices;
     HWND audio{};
@@ -592,13 +593,17 @@ struct HostTab::State {
             if (!found) continue;
             const auto shown_name = device_name(*found);
             set_text(controls.more, std::wstring(ui::text(Str::row_more_name)) + L" " + shown_name);
-            for (std::size_t k = 0; k < 3; ++k)
+            for (std::size_t k = 0; k < host_device_switches; ++k)
                 set_text(controls.toggle[k],
                          switch_name(field_label[k], shown_name, field_value(*found, k)) +
                              // M3: its own choice, and that it does not apply now.
-                             (k == 2 && !state->audio ? std::wstring(ui::text(Str::sound_off_qualifier)) : std::wstring()));
+                             (k == 2 && !state->audio ? std::wstring(ui::text(Str::sound_off_qualifier))
+                              : k == 3 && !found->allow_input ? std::wstring(ui::text(Str::clipboard_off_qualifier))
+                                                              : std::wstring()));
             // A device's 聲音 applies only while 分享系統聲音 is on.
             EnableWindow(controls.toggle[2], state->audio);
+            // Its 剪貼簿 only while it may use the keyboard and mouse.
+            EnableWindow(controls.toggle[3], found->allow_input);
         }
         set_text(audio, switch_name(Str::share_system_audio, L"", running() && state->audio));
         set_text(audio_update, std::wstring(ui::text(Str::host_update_service)));
@@ -623,13 +628,13 @@ struct HostTab::State {
             for (const auto& found : state->devices) ids.push_back(rwn::transport::pairing_id(found.tag));
         if (std::ranges::equal(ids, devices, {}, {}, &DeviceControls::id)) return;
         const HWND focused = GetFocus();
-        std::optional<std::pair<std::string, int>> focus;  // (device, slot: 0 ⋯, 1..3 switches)
+        std::optional<std::pair<std::string, int>> focus;  // (device, slot: 0 ⋯, then the switches)
         std::size_t focus_index{};
         for (std::size_t i = 0; i < devices.size(); ++i) {
             const bool here = devices[i].more == focused || std::ranges::find(devices[i].toggle, focused) != devices[i].toggle.end();
             if (!here) continue;
             int slot = 0;
-            for (std::size_t k = 0; k < 3; ++k)
+            for (std::size_t k = 0; k < host_device_switches; ++k)
                 if (devices[i].toggle[k] == focused) slot = static_cast<int>(k) + 1;
             focus = std::pair{devices[i].id, slot};
             focus_index = i;
@@ -648,10 +653,10 @@ struct HostTab::State {
         for (std::size_t i = 0; i < ids.size(); ++i) {
             DeviceControls controls;
             controls.id = ids[i];
-            const int base = device_first_id + 4 * static_cast<int>(i);
+            const int base = device_first_id + device_stride * static_cast<int>(i);
             controls.more = button(base);
             chain(controls.more);
-            for (std::size_t k = 0; k < 3; ++k) {
+            for (std::size_t k = 0; k < host_device_switches; ++k) {
                 controls.toggle[k] = button(base + 1 + static_cast<int>(k));
                 chain(controls.toggle[k]);
             }
@@ -909,7 +914,7 @@ int HostTab::layout(const Scale scale, const int width, const int scroll, const 
     for (std::size_t i = 0; i < s.devices.size(); ++i) {
         const bool row = i < l.devices.size();
         place(s.devices[i].more, row ? l.devices[i].more : nowhere, main && row, room);
-        for (std::size_t k = 0; k < 3; ++k)
+        for (std::size_t k = 0; k < host_device_switches; ++k)
             place(s.devices[i].toggle[k], row ? l.devices[i].toggle[k] : nowhere, main && row, room);
     }
     // M6: an older service without `audio`: no switch, 請更新主機服務 instead.
@@ -976,9 +981,10 @@ void HostTab::paint(const HDC dc, const Scale scale, const ui::Theme& theme, con
         }
         const auto name = device_name(s.state->devices[i]);
         ui::draw_text(dc, at(d.name), ellipsize(dc, name_font, name, d.name.right - d.name.left), name_font, theme.text);
-        for (std::size_t k = 0; k < 3; ++k)
+        for (std::size_t k = 0; k < host_device_switches; ++k)
             ui::draw_text(dc, at(d.label[k]), ui::text(field_label[k]), body_font,
-                          k == 2 && !s.state->audio ? theme.muted : theme.text);
+                          (k == 2 && !s.state->audio) || (k == 3 && !s.state->devices[i].allow_input) ? theme.muted
+                                                                                                       : theme.text);
     }
     if (shape.audio) {
         ui::draw_card(dc, at(l.audio_card), theme, scale);
@@ -1033,7 +1039,7 @@ bool HostTab::draw_item(const DRAWITEMSTRUCT& item, const Scale scale, const ui:
     InflateRect(&visual, -scale.px(focus_room_dip), -scale.px(focus_room_dip));
     const bool focused = (item.itemState & ODS_FOCUS) != 0 && (item.itemState & ODS_NOFOCUSRECT) == 0;
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
-    const bool device_control = id >= device_first_id && id < device_first_id + 4 * static_cast<int>(s.devices.size());
+    const bool device_control = id >= device_first_id && id < device_first_id + device_stride * static_cast<int>(s.devices.size());
     // The switches.
     std::optional<bool> on;
     COLORREF behind = theme.surface;
@@ -1042,9 +1048,9 @@ bool HostTab::draw_item(const DRAWITEMSTRUCT& item, const Scale scale, const ui:
         behind = theme.background;
     } else if (id == audio_id) {
         on = s.running() && s.state->audio;
-    } else if (device_control && (id - device_first_id) % 4 != 0) {
-        const auto* found = s.device(s.devices[static_cast<std::size_t>((id - device_first_id) / 4)].id);
-        on = found && field_value(*found, static_cast<std::size_t>((id - device_first_id) % 4 - 1));
+    } else if (device_control && (id - device_first_id) % device_stride != 0) {
+        const auto* found = s.device(s.devices[static_cast<std::size_t>((id - device_first_id) / device_stride)].id);
+        on = found && field_value(*found, static_cast<std::size_t>((id - device_first_id) % device_stride - 1));
     }
     if (on) {
         fill(item.hDC, item.rcItem, behind);
@@ -1094,7 +1100,7 @@ std::optional<RECT> HostTab::content_rect_of(const HWND child) const {
     for (std::size_t i = 0; i < s.devices.size() && i < l.devices.size(); ++i) {
         const auto& d = l.devices[i];
         if (child == s.devices[i].more) return joined(d.name, grown(d.more, room));
-        for (std::size_t k = 0; k < 3; ++k)
+        for (std::size_t k = 0; k < host_device_switches; ++k)
             if (child == s.devices[i].toggle[k]) return joined(d.label[k], grown(d.toggle[k], room));
     }
     return std::nullopt;
@@ -1117,9 +1123,9 @@ bool HostTab::handle(const UINT message, const WPARAM wparam, const LPARAM lpara
         else if (id == remove_id && from == s.remove) ask_remove();
         else if (id == cancel_id && from == s.cancel) close_panel();
         else if (id == confirm_id && from == s.confirm) confirm_remove();
-        else if (id >= device_first_id && id < device_first_id + 4 * static_cast<int>(s.devices.size())) {
-            const auto index = static_cast<std::size_t>((id - device_first_id) / 4);
-            const auto slot = (id - device_first_id) % 4;
+        else if (id >= device_first_id && id < device_first_id + device_stride * static_cast<int>(s.devices.size())) {
+            const auto index = static_cast<std::size_t>((id - device_first_id) / device_stride);
+            const auto slot = (id - device_first_id) % device_stride;
             const auto& controls = s.devices[index];
             if (slot == 0 && from == controls.more)
                 open_device(index);
@@ -1190,7 +1196,9 @@ void HostTab::toggle_device(const std::size_t index, const Field field) {
     auto& s = *state_;
     if (index >= s.devices.size()) return;
     const auto* found = s.device(s.devices[index].id);
-    if (!found || (field == Field::allow_audio && !s.state->audio)) return;
+    if (!found || (field == Field::allow_audio && !s.state->audio) ||
+        (field == Field::allow_clipboard && !found->allow_input))
+        return;
     const auto slot = static_cast<std::size_t>(field);
     const bool next = !field_value(*found, slot);
     s.change([id = s.devices[index].id, name = field_name[slot], next](HostAdminClient& client) {
@@ -1278,11 +1286,11 @@ HWND HostTab::control(const int id) const {
 
 std::size_t HostTab::device_count() const { return state_->devices.size(); }
 
-std::array<HWND, 4> HostTab::device_controls(const std::size_t device) const {
+std::array<HWND, 1 + host_device_switches> HostTab::device_controls(const std::size_t device) const {
     const auto& s = *state_;
     if (device >= s.devices.size()) return {};
     const auto& controls = s.devices[device];
-    return {controls.more, controls.toggle[0], controls.toggle[1], controls.toggle[2]};
+    return {controls.more, controls.toggle[0], controls.toggle[1], controls.toggle[2], controls.toggle[3]};
 }
 
 std::vector<HWND> HostTab::controls() const {

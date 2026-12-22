@@ -112,6 +112,9 @@ enum class Str : std::uint16_t {
     // The bar's own hide button, and the tray menu's way back to it.
     controlled_hide,
     tray_show_bar,
+    // A trusted device's switch for copied text.
+    clipboard,
+    clipboard_off_qualifier,
     // Task 6: setup (LanPilot-Setup.exe).
     setup_window_title,
     setup_edition,
@@ -341,6 +344,8 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::controlled_elapsed, L"已控制 {0}", L"Controlled for {0}"},
     {Str::controlled_hide, L"隱藏", L"Hide"},
     {Str::tray_show_bar, L"顯示控制列", L"Show control bar"},
+    {Str::clipboard, L"剪貼簿", L"Clipboard"},
+    {Str::clipboard_off_qualifier, L"（需要開啟鍵鼠）", L" (needs keyboard and mouse)"},
     // Task 6: setup. setup_version's slot is the product version;
     // setup_location's text is followed by the install folder with the
     // LocalAppData prefix written as %LOCALAPPDATA% (no user name shown).
