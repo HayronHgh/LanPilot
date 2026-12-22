@@ -1689,4 +1689,20 @@ inline void a_scroll_that_uncovers_a_photo_goes_to_video() {
     RWN_CHECK(model.shows(scroll_frame(2, 120)));
 }
 
+// A fast drag over a photograph on a slow link: the strip it uncovers is
+// more than 50 ms of the link, and still a small part of the screen.
+inline void a_fast_drag_over_a_photo_is_copied() {
+    SlowLinkRig slow(drag_frame(100, 100));
+    auto& rig = slow.rig;
+    rig->hint_pointer(250, 110, true);
+    rig->hint_pointer(280, 125, true);
+    const auto idrs = rig.video.idrs;
+    rig.source.update(drag_frame(130, 115));
+    slow.pass();
+    RWN_CHECK(rig->mode() != HybridVisualMode::video && rig.video.idrs == idrs);
+    for (int i = 0; i < 5'000 && rig->mode() != HybridVisualMode::exact; ++i) slow.pass();
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact && slow.model.shows(drag_frame(130, 115)));
+    RWN_CHECK(slow.model.copies == 1U && rig.video.idrs == idrs);
+}
+
 }  // namespace hybrid_visual_tests

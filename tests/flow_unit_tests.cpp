@@ -8527,6 +8527,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("coded: eight commits wait for their ACKs", hybrid_visual_tests::eight_commits_wait_for_their_acks);
     runner.run("coded: a long scroll of text stays exact", hybrid_visual_tests::a_long_scroll_of_text_stays_exact);
     runner.run("coded: a scroll that uncovers a photo goes to video", hybrid_visual_tests::a_scroll_that_uncovers_a_photo_goes_to_video);
+    runner.run("coded: a fast drag over a photo is copied", hybrid_visual_tests::a_fast_drag_over_a_photo_is_copied);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);

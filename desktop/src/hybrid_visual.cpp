@@ -772,16 +772,17 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
                     const auto rate = link_capacity_ != 0 ? link_capacity_ : flow_->rate_bytes_per_second();
                     // What the move does not explain (new rows, other changes) must
                     // be a small change: at most 10% of the surface (and the
-                    // selector's bytes while the link is not known). Coded: any
-                    // amount of text, and photographs the link carries in 50 ms.
+                    // selector's bytes while the link is not known). Coded: more
+                    // is fine too when it is text, or photographs the link
+                    // carries in 50 ms.
                     // What waits from earlier moves does not count: it is sent in
                     // turn.
                     const auto fresh = policy_.coded ? patcher_->residual() : ProgressivePatcher::Residual{};
                     const auto fresh_bytes =
                         policy_.coded ? static_cast<std::uint64_t>(fresh.bytes) : moved_new_pixels_ * 4U;
-                    const bool too_much = policy_.coded ? fresh.expensive > photograph_budget()
-                                                        : moved_new_pixels_ * 10U > surface_pixels ||
-                                                              (rate == 0 && fresh_bytes > policy_.rect_bytes);
+                    const bool large = moved_new_pixels_ * 10U > surface_pixels ||
+                                       (rate == 0 && fresh_bytes > policy_.rect_bytes);
+                    const bool too_much = large && (!policy_.coded || fresh.expensive > photograph_budget());
                     if (too_much) {
                         ++metrics_.rect_cancels;
                         resync(VisualStateResetReason::representation_transition,
