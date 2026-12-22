@@ -806,6 +806,7 @@ struct ProgressiveModel {
     std::size_t commits{};
     std::size_t copies{};
     std::size_t coarse{};
+    std::size_t batches{};
     std::optional<FrameCommitAck> ack;
 
     void ensure(const std::uint32_t w, const std::uint32_t h) {
@@ -847,6 +848,20 @@ struct ProgressiveModel {
                         std::copy_n(pixels.begin() + row * block.width * 4U, block.width * 4U, shown.begin() + offset);
                     }
                     ++patches;
+                    break;
+                }
+                case VisualMessageType::pixel_batch: {
+                    const auto batch = decode_visual_pixel_batch(message.payload);
+                    ensure(batch.surface_width, batch.surface_height);
+                    const auto pixels = decode_visual_pixel_batch_pixels(batch);
+                    auto from = pixels.begin();
+                    for (const auto& rect : batch.rects)
+                        for (std::uint32_t row = 0; row < rect.height; ++row, from += rect.width * 4U) {
+                            const auto offset = (static_cast<std::size_t>(rect.y + row) * width + rect.x) * 4U;
+                            std::copy_n(from, rect.width * 4U, exact.begin() + offset);
+                            std::copy_n(from, rect.width * 4U, shown.begin() + offset);
+                        }
+                    ++batches;
                     break;
                 }
                 case VisualMessageType::surface_copy: {
@@ -1440,4 +1455,163 @@ inline void a_sideways_scroll_with_late_acks_stays_exact() {
     run_to_exact(rig, model, 2'000);
     RWN_CHECK(model.shows(page_frame_at(shift)) && rig->metrics().surface_copies > 10U);
 }
+// ---- Coded batches (phase 3) ----------------------------------------------
+
+[[nodiscard]] inline HybridVisualPolicy coded_policy() {
+    auto policy = objects_policy();
+    policy.coded = true;
+    return policy;
+}
+
+// A 640 x 480 white page of strokes in a few shades; another `page` changes
+// every block.
+inline RawFrame text_page(const std::uint32_t page) {
+    auto frame = progressive_patcher_tests::noise_frame(640, 480, 3);
+    std::ranges::fill(frame.bgra, std::byte{0xFF});
+    std::uint32_t random = page * 7919U + 1U;
+    for (std::uint32_t line = 6; line + 14U < 480U; line += 22U)
+        for (std::uint32_t cell = 8; cell + 8U < 640U; cell += 8U) {
+            random = random * 1664525U + 1013904223U;
+            const auto shape = random >> 8U;
+            for (std::uint32_t y = 0; y < 14U; ++y)
+                for (std::uint32_t x = 0; x < 6U; ++x) {
+                    if (((shape >> ((x / 2U) + (y / 5U) * 3U)) & 1U) == 0) continue;
+                    const auto shade = static_cast<std::byte>(x % 2U == 0 ? 0x20U : 0x90U);
+                    std::fill_n(frame.bgra.begin() + static_cast<std::ptrdiff_t>((line + y) * frame.row_stride + (cell + x) * 4U),
+                                3U, shade);
+                }
+        }
+    return frame;
+}
+
+inline void a_text_page_switch_stays_exact() {
+    for (const bool coded : {false, true}) {
+        Rig rig(coded ? coded_policy() : objects_policy());
+        ProgressiveModel model;
+        settle(rig, model, text_page(0));
+        const auto idrs = rig.video.idrs;
+        const auto first = rig.wire.messages.size();
+        const auto next = text_page(1);
+        rig.source.update(next);
+        rig.clock += 16'000;
+        static_cast<void>(rig.step());
+        RWN_CHECK((rig->mode() == HybridVisualMode::video) == !coded);
+        if (!coded) continue;
+        RWN_CHECK(wrote_any(rig.wire, first, VisualMessageType::pixel_batch));
+        RWN_CHECK(!wrote_any(rig.wire, 0, VisualMessageType::lz4_rect));
+        run_to_exact(rig, model);
+        RWN_CHECK(model.shows(next) && rig.video.idrs == idrs && rig->metrics().exact_changes == 1U);
+    }
+}
+
+inline void a_photo_page_still_goes_to_video() {
+    Rig rig(coded_policy());
+    ProgressiveModel model;
+    settle(rig, model, text_page(0));
+    const auto next = progressive_patcher_tests::noise_frame(640, 480, 21);
+    rig.source.update(next);
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(rig->mode() == HybridVisualMode::video);
+    static_cast<void>(quiet_into_patching(rig));
+    run_to_exact(rig, model, 2'000);
+    RWN_CHECK(model.shows(next));
+}
+
+// Pages turned every `gap_us` on a link of 0.25 bytes a microsecond; whether
+// video ever took over.
+inline bool pages_reach_video(const std::uint64_t gap_us) {
+    Rig rig(coded_policy());
+    ProgressiveModel model;
+    rig.source.update(text_page(0));
+    rig.clock = 100'000;
+    RWN_CHECK(rig.step());
+    static_cast<void>(quiet_into_patching(rig));
+    static_cast<void>(model.apply(rig.wire));
+    // The link hands over at its rate, ACKs included.
+    const auto start = rig.clock;
+    const auto before = model.received;
+    std::optional<FrameCommitAck> held;
+    std::uint64_t held_at{};
+    const auto pass = [&] {
+        if (const auto ack = model.apply(rig.wire)) held = ack, held_at = model.received;
+        const auto carried = std::min<std::uint64_t>(model.received, before + (rig.clock - start) / 4U);
+        rig->receipt(carried);
+        const auto due = held && carried >= held_at ? std::exchange(held, std::nullopt) : std::nullopt;
+        rig.clock += 1'000;
+        static_cast<void>(rig.step(false, due));
+    };
+    for (int i = 0; i < 5'000 && rig->mode() != HybridVisualMode::exact; ++i) pass();
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact);
+    bool video{};
+    for (std::uint32_t page = 1; page <= 30 && !video; ++page) {
+        rig.source.update(text_page(page));
+        for (std::uint64_t i = 0; i < gap_us / 1'000U && !video; ++i) {
+            pass();
+            video = rig->mode() == HybridVisualMode::video;
+        }
+    }
+    return video;
+}
+
+inline void pages_turned_faster_than_the_link_go_to_video() {
+    RWN_CHECK(!pages_reach_video(500'000));
+    RWN_CHECK(pages_reach_video(16'000));
+}
+
+inline void a_scroll_is_still_copied_when_coded() {
+    Rig rig(coded_policy());
+    ProgressiveModel model;
+    settle(rig, model, scroll_frame(0));
+    const auto next = scroll_frame(2);
+    rig.source.update(next);
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    RWN_CHECK(rig->mode() != HybridVisualMode::video);
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(next) && model.copies == 1U && model.batches >= 1U);
+}
+
+// A picture playing in part of the page: exact for a moment, then video.
+inline void a_playing_picture_goes_to_video() {
+    Rig rig(coded_policy());
+    ProgressiveModel model;
+    settle(rig, model, text_page(0));
+    int frames = 0;
+    for (; frames < 10 && rig->mode() != HybridVisualMode::video; ++frames) {
+        auto next = text_page(0);
+        const auto picture = progressive_patcher_tests::noise_frame(200, 200, 100U + static_cast<std::uint32_t>(frames));
+        for (std::uint32_t row = 0; row < 200; ++row)
+            std::copy_n(picture.bgra.begin() + static_cast<std::ptrdiff_t>(row * picture.row_stride), 800U,
+                        next.bgra.begin() + static_cast<std::ptrdiff_t>((100U + row) * next.row_stride + 400U));
+        rig.source.update(next);
+        for (int i = 0; i < 33; ++i) {
+            const auto ack = model.apply(rig.wire);
+            rig->receipt(model.received);
+            rig.clock += 1'000;
+            static_cast<void>(rig.step(false, ack));
+        }
+    }
+    RWN_CHECK(frames >= 2 && frames <= 5 && rig->mode() == HybridVisualMode::video);
+}
+
+inline void one_character_is_one_small_batch() {
+    Rig rig(coded_policy());
+    ProgressiveModel model;
+    settle(rig, model, text_page(0));
+    auto next = text_page(0);
+    std::fill_n(next.bgra.begin() + static_cast<std::ptrdiff_t>(200U * next.row_stride + 300U * 4U), 20U, std::byte{0x20});
+    for (std::size_t i = 3; i < 20U; i += 4U) next.bgra[200U * next.row_stride + 300U * 4U + i] = std::byte{0xFF};
+    const auto first = rig.wire.messages.size();
+    rig.source.update(next);
+    rig.clock += 16'000;
+    static_cast<void>(rig.step());
+    std::size_t bytes{};
+    for (auto i = first; i < rig.wire.messages.size(); ++i)
+        if (rig.wire.messages[i].type == VisualMessageType::pixel_batch) bytes += rig.wire.messages[i].payload.size();
+    RWN_CHECK(bytes > 0U && bytes < 64U);
+    run_to_exact(rig, model);
+    RWN_CHECK(model.shows(next));
+}
+
 }  // namespace hybrid_visual_tests

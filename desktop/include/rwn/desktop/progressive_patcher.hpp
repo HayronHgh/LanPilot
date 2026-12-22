@@ -14,6 +14,7 @@
 
 #include "rwn/core/content_hash.hpp"
 #include "rwn/desktop/hybrid_visual.hpp"
+#include "rwn/desktop/pixel_batch.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,21 @@ public:
     [[nodiscard]] std::vector<DirtyTileRect> take_restores();
     // The next patch; its pixels are in the mirror from now on.
     [[nodiscard]] std::optional<VisualLz4Rect> take_patch();
+    // The next patches as one batch: at most 16 blocks and about 16 KiB, so
+    // a slow link is not held long; blocks of the latest change are not mixed
+    // with older ones. Their pixels are in the mirror from now on.
+    [[nodiscard]] std::optional<VisualPixelBatch> take_batch();
+    // Patches will go as batches: blocks are ordered and counted by their
+    // estimated cost and not packed as LZ4 while planning.
+    void set_coded(bool coded) noexcept { coded_ = coded; }
+    // What `latest` changes against the last planned frame, as exact pixels
+    // (estimated bytes), and the part of it in expensive blocks. No plan or
+    // another size: everything.
+    struct ChangeCost {
+        std::uint64_t bytes{};
+        std::uint64_t expensive{};
+    };
+    [[nodiscard]] ChangeCost change_cost(const RawFrame& latest) const;
     // Video covered the whole picture.
     void video_shown() noexcept;
     // Every block is in the mirror as planned and shown exactly.
@@ -87,9 +103,13 @@ private:
         bool urgent{};
         // The pixels of the block that differ from the mirror (the whole block
         // when the mirror is unknown there), and their LZ4 (valid while
-        // `differs`; empty when a copy changed the mirror under it).
+        // `differs`; coded: made only when taken).
         DirtyTileRect patch;
         std::vector<std::byte> lz4;
+        // `patch` and `cost` hold for the plan and the mirror as they are.
+        bool ready{};
+        // Bytes to send: the LZ4's, or the estimate when coded.
+        std::size_t cost{};
         // Waits for release_deferred(); its 1/4 picture was sent.
         bool deferred{};
         bool coarse_sent{};
@@ -97,6 +117,8 @@ private:
 
     // The block's patch rectangle and its LZ4 against the mirror now.
     void refresh(Block& block, const RawFrame& frame) const;
+    // The block's patch enters the mirror; it is known and shown.
+    void take(Block& block, const RawFrame& frame);
 
     std::uint32_t width_{};
     std::uint32_t height_{};
@@ -107,6 +129,7 @@ private:
     std::uint64_t planned_frame_id_{};
     std::vector<std::size_t> order_;
     std::size_t next_{};
+    bool coded_{};
 };
 
 }  // namespace rwn::desktop

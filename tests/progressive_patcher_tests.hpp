@@ -364,4 +364,49 @@ inline void deferred_blocks_go_coarse_then_exact() {
     static_cast<void>(patcher.take_restores());
     RWN_CHECK(patcher.complete() && patcher.mirror() == next.bgra);
 }
+inline void batches_are_bounded_and_not_mixed() {
+    ProgressivePatcher patcher;
+    patcher.set_coded(true);
+    auto flat = noise_frame(1920, 1080);
+    std::ranges::fill(flat.bgra, std::byte{0xFF});
+    patcher.plan(shared(flat), 1);
+    std::size_t rects{};
+    while (const auto batch = patcher.take_batch()) {
+        RWN_CHECK(!batch->rects.empty() && batch->rects.size() <= 16U);
+        rects += batch->rects.size();
+    }
+    RWN_CHECK(rects == 30U * 17U && patcher.complete());
+    // Noise: a block is over 4 KiB, so a batch is a few.
+    const auto noise = noise_frame(1920, 1080);
+    patcher.plan(shared(noise), 2);
+    const auto batch = patcher.take_batch();
+    RWN_CHECK(batch && batch->rects.size() <= 4U);
+    // A small change overtakes the rest, in a batch of its own.
+    auto typed = noise;
+    typed.bgra[(500U * 1920U + 700U) * 4U] ^= std::byte{0x40};
+    patcher.plan(shared(typed), 3);
+    const auto first = patcher.take_batch();
+    RWN_CHECK(first && first->rects.size() == 1U && first->rects[0].x <= 700U && first->rects[0].y <= 500U);
+    while (patcher.take_batch()) {
+    }
+    RWN_CHECK(patcher.complete());
+    RWN_CHECK(patcher.mirror() == typed.bgra);
+}
+
+inline void change_cost_counts_what_changed() {
+    ProgressivePatcher patcher;
+    patcher.set_coded(true);
+    auto flat = noise_frame(640, 480);
+    std::ranges::fill(flat.bgra, std::byte{0xFF});
+    patcher.plan(shared(flat), 1);
+    RWN_CHECK(patcher.change_cost(flat).bytes == 0U);
+    const auto noise = noise_frame(640, 480);
+    auto part = flat;
+    for (std::uint32_t y = 64; y < 128; ++y)
+        std::copy_n(noise.bgra.begin() + y * noise.row_stride + 64U * 4U, 256U,
+                    part.bgra.begin() + y * part.row_stride + 64U * 4U);
+    const auto cost = patcher.change_cost(part);
+    RWN_CHECK(cost.bytes > 4'000U && cost.bytes < 10'000U && cost.expensive == cost.bytes);
+}
+
 }  // namespace progressive_patcher_tests

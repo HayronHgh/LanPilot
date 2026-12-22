@@ -8493,6 +8493,14 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("cost: flat is free", coding_cost_tests::flat_is_free);
     runner.run("cost: text is cheap, photographs are not", coding_cost_tests::text_is_cheap_and_photographs_are_not);
     runner.run("cost: vector and scalar agree", coding_cost_tests::vector_and_scalar_agree);
+    runner.run("coded: batches are bounded and not mixed", progressive_patcher_tests::batches_are_bounded_and_not_mixed);
+    runner.run("coded: the cost of a change", progressive_patcher_tests::change_cost_counts_what_changed);
+    runner.run("coded: a text page switch stays exact", hybrid_visual_tests::a_text_page_switch_stays_exact);
+    runner.run("coded: a photo page still goes to video", hybrid_visual_tests::a_photo_page_still_goes_to_video);
+    runner.run("coded: pages faster than the link go to video", hybrid_visual_tests::pages_turned_faster_than_the_link_go_to_video);
+    runner.run("coded: a scroll is still copied", hybrid_visual_tests::a_scroll_is_still_copied_when_coded);
+    runner.run("coded: a playing picture goes to video", hybrid_visual_tests::a_playing_picture_goes_to_video);
+    runner.run("coded: one character is one small batch", hybrid_visual_tests::one_character_is_one_small_batch);
     runner.run("reverse control secure_attention round-trips",
                host_service_tests::reverse_control_secure_attention_round_trips);
     runner.run("trust registry hosting round-trips", host_service_tests::trust_registry_hosting_round_trips);

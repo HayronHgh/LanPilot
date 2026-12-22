@@ -218,6 +218,10 @@ struct HybridVisualPolicy {
     // turning the change into video, a slow link gets coarse patches while
     // things move, and commits do not wait for the previous ACK.
     bool objects{};
+    // Coded batches (the Viewer negotiated visual_capability_coded; needs
+    // progressive): patches go as pixel_batch, and a large change goes as
+    // video only when its exact pixels would cost the link too much.
+    bool coded{};
     std::uint32_t rect_ratio_ppm{default_raw_rect_selector_ratio_ppm};
     std::uint32_t rect_count{default_raw_rect_selector_count};
     std::size_t rect_bytes{default_raw_rect_selector_bytes};
@@ -278,6 +282,9 @@ struct HybridVisualMetrics {
     // Objects.
     std::uint64_t surface_copies{};
     std::uint64_t coarse_blocks{};
+    // Coded batches, and large changes sent as exact pixels.
+    std::uint64_t patch_batches{};
+    std::uint64_t exact_changes{};
     std::vector<double> patch_quiet_to_exact_ms;
 };
 
@@ -377,6 +384,9 @@ private:
     // Objects: a move of the latest picture found, written and applied to
     // the mirror.
     [[nodiscard]] bool copy_moved_block(const RawFrame& latest, std::uint64_t frame_id);
+    // Coded: whether a large change may go as exact pixels at once; counts it
+    // as sent when it may.
+    [[nodiscard]] bool affordable(const RawFrame& latest);
     void note_plan_pointer() noexcept;
     void sync_flow();
 
@@ -447,6 +457,12 @@ private:
     std::optional<std::pair<std::int32_t, std::int32_t>> plan_pointer_;
     std::optional<std::pair<std::int32_t, std::int32_t>> last_move_;
     std::uint64_t last_move_at_us_{};
+    // Coded: exact pixels sent and, at the link's rate, not yet carried.
+    std::uint64_t backlog_bytes_{};
+    std::uint64_t backlog_at_us_{};
+    // Large changes with expensive blocks, one right after the other.
+    unsigned expensive_run_{};
+    std::uint64_t expensive_at_us_{};
 };
 
 // 16 px dirty tiles (row-major, non-zero = dirty) merged into rectangles:

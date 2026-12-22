@@ -45,9 +45,14 @@ void HybridVisualController::set_policy(const HybridVisualPolicy& policy) {
 }
 
 void HybridVisualController::ensure_progressive() {
-    if (!policy_.progressive || patcher_) return;
+    if (!policy_.progressive) return;
+    if (patcher_) {
+        patcher_->set_coded(policy_.coded);
+        return;
+    }
     if (!ports_.bytes_written) throw std::invalid_argument("progressive patches need the bytes_written port");
     patcher_ = std::make_unique<ProgressivePatcher>();
+    patcher_->set_coded(policy_.coded);
     flow_ = std::make_unique<VisualFlowWindow>();
 }
 
@@ -740,12 +745,15 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
                                decision == HybridRectDecision::rectangle_count_exceeded ||
                                decision == HybridRectDecision::byte_limit_exceeded;
         bool moved{};
+        bool exact_change{};
         // Objects with every commit still waiting: the next pass judges again
         // once ACKs make room (a move may be found then), rather than video.
         const bool wait = too_large && !may_plan && policy_.objects && object_detection_;
         if (too_large && !wait) {
             moved = may_plan && copy_moved_block(*latest, exact_state->frame_id);
-            if (!moved) {
+            // Coded: a new page of text is cheaper exact than as a key frame.
+            exact_change = !moved && may_plan && policy_.coded && object_detection_ && affordable(*latest);
+            if (!moved && !exact_change) {
                 ++metrics_.rect_cancels;
                 resync(VisualStateResetReason::representation_transition, fallback_for_decision(decision));
                 return false;
@@ -753,10 +761,11 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
         }
         // A small change (or what a move left): its blocks go first.
         if (may_plan) {
-            if (moved || decision == HybridRectDecision::selected) {
+            if (moved || exact_change || decision == HybridRectDecision::selected) {
                 const auto surface_pixels = static_cast<std::uint64_t>(latest->width) * latest->height;
                 patcher_->plan(std::move(latest), exact_state->frame_id);
                 note_plan_pointer();
+                if (exact_change) ++metrics_.exact_changes;
                 if (moved) {
                     // The link: its learned capacity (the flow's rate is what was
                     // sent, small while only copies go), else the flow's rate.
@@ -765,7 +774,8 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
                     // be a small change: at most 10% of the surface (and the
                     // selector's bytes while the link is not known). What waits from
                     // earlier moves does not count: it is sent in turn.
-                    const auto fresh_bytes = moved_new_pixels_ * 4U;
+                    const auto fresh_bytes =
+                        policy_.coded ? static_cast<std::uint64_t>(patcher_->residual().bytes) : moved_new_pixels_ * 4U;
                     if (moved_new_pixels_ * 10U > surface_pixels || (rate == 0 && fresh_bytes > policy_.rect_bytes)) {
                         ++metrics_.rect_cancels;
                         resync(VisualStateResetReason::representation_transition,
@@ -795,6 +805,30 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
     }
     if (mode_ == HybridVisualMode::awaiting_patch_ack) return true;
     if (mode_ == HybridVisualMode::patching) pump_patches();
+    return true;
+}
+
+bool HybridVisualController::affordable(const RawFrame& latest) {
+    const auto now_us = now();
+    const auto known = link_capacity_ != 0 ? link_capacity_ : flow_->rate_bytes_per_second();
+    // Unknown: 128 KiB in 50 ms, about 20 Mbit/s.
+    const auto rate = known != 0 ? known : std::uint64_t{128U * 1024U * 20U};
+    const auto change = patcher_->change_cost(latest);
+    const auto carried = (now_us - std::min(now_us, backlog_at_us_)) * rate / 1'000'000U;
+    backlog_bytes_ -= std::min(backlog_bytes_, carried);
+    backlog_at_us_ = now_us;
+    // Photographs: only what the link carries in 50 ms.
+    if (change.expensive > rate / 20U) return false;
+    // ... and not again and again: a picture that keeps changing is video.
+    if (change.expensive != 0) {
+        expensive_run_ = now_us - std::min(now_us, expensive_at_us_) <= 100'000U ? expensive_run_ + 1U : 1U;
+        expensive_at_us_ = now_us;
+        if (expensive_run_ > 3U) return false;
+    }
+    // Pages turned faster than the link carries them: with an earlier one
+    // still on its way, at most a quarter of a second in all.
+    if (backlog_bytes_ != 0 && backlog_bytes_ + change.bytes > rate / 4U) return false;
+    backlog_bytes_ += change.bytes;
     return true;
 }
 
@@ -877,7 +911,18 @@ void HybridVisualController::pump_patches() {
     // Patches while the window allows: video and the cursor written after
     // them wait at most about 30 ms on the link.
     sync_flow();
-    while (flow_->may_write()) {
+    while (policy_.coded && flow_->may_write()) {
+        const auto batch = patcher_->take_batch();
+        if (!batch) break;
+        const auto payload = encode_visual_pixel_batch(*batch);
+        write(VisualMessageType::pixel_batch, 0, patch_epoch_, frame_id, captured_at_us, payload, false);
+        ++metrics_.patch_batches;
+        metrics_.patch_blocks += batch->rects.size();
+        metrics_.patch_bytes += payload.size();
+        wrote = true;
+        sync_flow();
+    }
+    while (!policy_.coded && flow_->may_write()) {
         const auto patch = patcher_->take_patch();
         if (!patch) break;
         const auto payload = encode_visual_lz4_rect(*patch);
