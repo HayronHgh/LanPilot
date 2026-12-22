@@ -462,8 +462,8 @@ inline void coarse_rect_round_trips_and_upscales() {
     // The host's 1/4 picture of a block: the average of each 4 x 4.
     RawFrame frame{.width = 8, .height = 4, .row_stride = 32, .bgra = std::vector<std::byte>(128)};
     for (std::uint32_t x = 0; x < 4; ++x) frame.bgra[x * 4U] = std::byte{40};
-    const auto small = downscale_coarse_block(frame, {0, 0, 8, 4}, 4);
-    RWN_CHECK(small.size() == 2U * 4U && small[0] == std::byte{10} && small[4] == std::byte{0});
+    const auto reduced = downscale_coarse_block(frame, {0, 0, 8, 4}, 4);
+    RWN_CHECK(reduced.size() == 2U * 4U && reduced[0] == std::byte{10} && reduced[4] == std::byte{0});
 }
 
 inline void objects_need_progressive() {

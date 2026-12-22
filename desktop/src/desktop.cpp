@@ -969,15 +969,15 @@ std::vector<std::byte> decode_visual_lz4_coarse_pixels(const VisualLz4CoarseRect
                                               coarse_side(rect.height, rect.scale) * 4U);
 }
 
-std::vector<std::byte> upscale_coarse_pixels(const VisualLz4CoarseRect& rect, const std::span<const std::byte> small) {
+std::vector<std::byte> upscale_coarse_pixels(const VisualLz4CoarseRect& rect, const std::span<const std::byte> reduced) {
     const auto sw = coarse_side(rect.width, rect.scale);
     const auto sh = coarse_side(rect.height, rect.scale);
-    if (small.size() != static_cast<std::size_t>(sw) * sh * 4U)
+    if (reduced.size() != static_cast<std::size_t>(sw) * sh * 4U)
         throw std::invalid_argument("coarse pixels of another size");
     std::vector<std::byte> out(static_cast<std::size_t>(rect.width) * rect.height * 4U);
     const double scale = rect.scale;
     for (std::uint32_t y = 0; y < rect.height; ++y) {
-        // Sample at the pixel centre, between the small pixels' centres.
+        // Sample at the pixel centre, between the reduced pixels' centres.
         const double fy = std::clamp((y + 0.5) / scale - 0.5, 0.0, static_cast<double>(sh - 1U));
         const auto y0 = static_cast<std::uint32_t>(fy);
         const auto y1 = std::min(y0 + 1U, sh - 1U);
@@ -989,7 +989,7 @@ std::vector<std::byte> upscale_coarse_pixels(const VisualLz4CoarseRect& rect, co
             const double wx = fx - x0;
             for (std::uint32_t c = 0; c < 4; ++c) {
                 const auto at = [&](const std::uint32_t px, const std::uint32_t py) {
-                    return static_cast<double>(small[(static_cast<std::size_t>(py) * sw + px) * 4U + c]);
+                    return static_cast<double>(reduced[(static_cast<std::size_t>(py) * sw + px) * 4U + c]);
                 };
                 const double v = (at(x0, y0) * (1 - wx) + at(x1, y0) * wx) * (1 - wy) +
                                  (at(x0, y1) * (1 - wx) + at(x1, y1) * wx) * wy;
@@ -1009,7 +1009,7 @@ std::vector<std::byte> downscale_coarse_block(const RawFrame& frame, const Dirty
         throw std::invalid_argument("invalid coarse block");
     const auto sw = coarse_side(rect.width, scale);
     const auto sh = coarse_side(rect.height, scale);
-    std::vector<std::byte> small(static_cast<std::size_t>(sw) * sh * 4U);
+    std::vector<std::byte> reduced(static_cast<std::size_t>(sw) * sh * 4U);
     for (std::uint32_t sy = 0; sy < sh; ++sy)
         for (std::uint32_t sx = 0; sx < sw; ++sx) {
             std::array<std::uint32_t, 4> sum{};
@@ -1022,10 +1022,10 @@ std::vector<std::byte> downscale_coarse_block(const RawFrame& frame, const Dirty
                     ++count;
                 }
             for (std::size_t c = 0; c < 4; ++c)
-                small[(static_cast<std::size_t>(sy) * sw + sx) * 4U + c] =
+                reduced[(static_cast<std::size_t>(sy) * sw + sx) * 4U + c] =
                     static_cast<std::byte>((sum[c] + count / 2U) / count);
         }
-    return small;
+    return reduced;
 }
 std::vector<std::byte> encode_visual_exact_restore(const VisualExactRestore& restore) {
     if (restore.rects.empty() || restore.rects.size() > visual_exact_restore_maximum_rects) {

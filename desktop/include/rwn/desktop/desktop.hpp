@@ -572,7 +572,7 @@ struct VisualLz4CoarseRect {
 [[nodiscard]] std::vector<std::byte> decode_visual_lz4_coarse_pixels(const VisualLz4CoarseRect& rect);
 // The small pixels drawn at full size (bilinear): width x height BGRA8.
 [[nodiscard]] std::vector<std::byte> upscale_coarse_pixels(const VisualLz4CoarseRect& rect,
-                                                         std::span<const std::byte> small);
+                                                         std::span<const std::byte> reduced);
 // The host side: `rect` of `frame` at 1/scale per side, each pixel the
 // average of its scale x scale square (clipped at the edge).
 [[nodiscard]] std::vector<std::byte> downscale_coarse_block(const RawFrame& frame, const DirtyTileRect& rect,

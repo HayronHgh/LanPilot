@@ -1024,9 +1024,9 @@ inline void an_old_viewer_gets_no_progressive_messages() {
 // patched, and the picture ends exact.
 inline void a_new_desktop_size_restarts_progressive() {
     LinkedSession session({.bytes_per_second = 10'000'000U, .round_trip_us = 2'000U}, failing_encoder());
-    const auto small = desktop_frame(640, 360, 40, 30, 0);
-    session.pass(small);
-    rwn::test::require(session.until_exact(opaque(small), 2'000'000U).has_value(), "exact at 640x360");
+    const auto reduced = desktop_frame(640, 360, 40, 30, 0);
+    session.pass(reduced);
+    rwn::test::require(session.until_exact(opaque(reduced), 2'000'000U).has_value(), "exact at 640x360");
     const auto patches = session.viewer.patches;
     const auto large = desktop_frame(800, 600, 60, 50, 2);
     session.pass(large);

@@ -160,9 +160,9 @@ inline void judge_matches_the_selector() {
     auto frame = noise_frame(1920, 1080);
     patcher.plan(shared(frame), 1);
     RWN_CHECK(patcher.judge(frame, 10'000, 8, 128U * 1024U) == HybridRectDecision::unchanged);
-    auto small = frame;
-    fill(small, 100, 100, 10, 10, std::byte{0});
-    RWN_CHECK(patcher.judge(small, 10'000, 8, 128U * 1024U) == HybridRectDecision::selected);
+    auto reduced = frame;
+    fill(reduced, 100, 100, 10, 10, std::byte{0});
+    RWN_CHECK(patcher.judge(reduced, 10'000, 8, 128U * 1024U) == HybridRectDecision::selected);
     auto large = frame;
     fill(large, 0, 0, 1920, 400, std::byte{0});
     RWN_CHECK(patcher.judge(large, 10'000, 8, 128U * 1024U) == HybridRectDecision::ratio_exceeded);
