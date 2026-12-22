@@ -104,7 +104,7 @@ using PairingEngine = std::function<int(Ipv4, const PairingEvents&, const std::a
 
 // The tray icon's menu (Task 7: 回應連線要求 is the keyboard route to an open
 // consent prompt, which never takes the keyboard by itself).
-enum class TrayCommand : UINT { separator = 0, open = 1, quit = 2, respond = 3 };
+enum class TrayCommand : UINT { separator = 0, open = 1, quit = 2, respond = 3, show_bar = 4 };
 struct TrayMenuItem {
     TrayCommand command{};
     rwn::ui::Str label{};  // unused for a separator
@@ -113,8 +113,9 @@ struct TrayMenuItem {
     friend bool operator==(const TrayMenuItem&, const TrayMenuItem&) = default;
 };
 // Top to bottom. 回應連線要求 comes first, and is the default, only while a
-// consent prompt is open; otherwise 開啟 LanPilot is the default.
-std::vector<TrayMenuItem> tray_menu_items(bool prompt_open);
+// consent prompt is open; otherwise 開啟 LanPilot is the default. 顯示控制列
+// follows it only while the "being controlled" bar is hidden.
+std::vector<TrayMenuItem> tray_menu_items(bool prompt_open, bool bar_hidden = false);
 
 // The consent client's open prompt, as the tray menu sees it (the app sets
 // it from EmbeddedHostTray; probes set fakes). Empty = no consent client.
@@ -124,6 +125,8 @@ struct ConsentRoute {
     // Final fix wave I2: EmbeddedHostTray::end_session / session_ending.
     std::function<bool()> end_session;
     std::function<bool()> session_ending;
+    std::function<bool()> bar_hidden{};  // EmbeddedHostTray::bar_hidden
+    std::function<bool()> show_bar{};    // EmbeddedHostTray::show_bar
 };
 
 struct AppNames {

@@ -53,6 +53,10 @@ public:
     // helper's end notice arrives (or its pipe drops).
     bool end_session();
     [[nodiscard]] bool session_ending() const;
+    // The bar's 隱藏 took it off the screen for the rest of the connection (the
+    // tray icon still shows the controlled state); show_bar brings it back.
+    [[nodiscard]] bool bar_hidden() const;
+    bool show_bar();
 
 private:
     struct Impl;
@@ -115,7 +119,7 @@ int run_host_tray_fixture(const HostTrayFixture& fixture);
 // `body`: a point on neither a button nor the checkbox (the prompt's title,
 // the bar's label). A click there gives the window the keyboard; on the bar
 // a press there that moves drags it.
-enum class HostTrayTarget { accept, decline, always_accept, disconnect, body };
+enum class HostTrayTarget { accept, decline, always_accept, disconnect, hide, body };
 // Client-area centre of `target` in a prompt or bar window, for the probe's
 // synthetic clicks.
 POINT host_tray_fixture_point(HWND window, HostTrayTarget target);
@@ -130,4 +134,6 @@ inline constexpr wchar_t host_tray_fixture_respond_message[] = L"LanPilot.Probe.
 // 中斷 was sent) and session_ending (1 until the helper's end notice).
 inline constexpr wchar_t host_tray_fixture_end_session_message[] = L"LanPilot.Probe.EndSession";
 inline constexpr wchar_t host_tray_fixture_session_ending_message[] = L"LanPilot.Probe.SessionEnding";
+// show_bar (the app's tray menu item; 1 when a hidden bar was shown).
+inline constexpr wchar_t host_tray_fixture_show_bar_message[] = L"LanPilot.Probe.ShowBar";
 #endif

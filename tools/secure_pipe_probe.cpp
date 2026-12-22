@@ -1222,6 +1222,30 @@ int tray_prompt_probe(const bool visible) {
                           IsWindowVisible(bar),
                       "a drag never takes the bar off the work area");
             }
+            // 隱藏 takes the bar off the screen and sends nothing: the session
+            // goes on. The tray menu's 顯示控制列 brings the same bar back.
+            {
+                const auto show_bar = [&] {
+                    DWORD_PTR result{};
+                    check(SendMessageTimeoutW(tray_message_window(tray.pid()),
+                                              RegisterWindowMessageW(host_tray_fixture_show_bar_message), 0, 0,
+                                              SMTO_ABORTIFHUNG, 3000, &result) != 0,
+                          "the tray answers");
+                    return result;
+                };
+                check(show_bar() == 0, "a bar on the screen has nothing to bring back");
+                click(bar, HostTrayTarget::hide);
+                check(wait_gone(host_tray_bar_class, tray.pid(), 3s), "隱藏 hides the bar");
+                check(!next_reply(*pipe, 300ms).has_value() && IsWindow(bar), "hiding the bar ends nothing");
+                check(show_bar() == 1 && wait_window(host_tray_bar_class, tray.pid(), 3s).window == bar,
+                      "the hidden bar comes back");
+                // The next connection shows its bar whatever the last one did.
+                click(bar, HostTrayTarget::hide);
+                check(wait_gone(host_tray_bar_class, tray.pid(), 3s), "隱藏 hides it again");
+                pipe->write(
+                    host::encode_consent_message(host::SessionNotice{.device_name = "Probe Laptop", .started = true}));
+                check(wait_window(host_tray_bar_class, tray.pid(), 3s).window == bar, "a new connection shows the bar");
+            }
             // R5.2: 中斷 ends the session within 1 s.
             const auto pressed = std::chrono::steady_clock::now();
             click(bar, HostTrayTarget::disconnect);
@@ -1242,12 +1266,13 @@ int tray_prompt_probe(const bool visible) {
                 check(!next_reply(*pipe, 300ms).has_value(), "keys before a click on the bar do nothing");
                 // I1: 中斷 is a push button for MSAA, the texts static text.
                 const auto controls = label_windows(again);
-                check(controls.size() == 3U && accessible_info(controls[0]).role == ROLE_SYSTEM_STATICTEXT &&
+                check(controls.size() == 4U && accessible_info(controls[0]).role == ROLE_SYSTEM_STATICTEXT &&
                           accessible_info(controls[1]).role == ROLE_SYSTEM_STATICTEXT &&
-                          accessible_info(controls[2]).role == ROLE_SYSTEM_PUSHBUTTON,
+                          accessible_info(controls[2]).role == ROLE_SYSTEM_PUSHBUTTON &&
+                          accessible_info(controls[3]).role == ROLE_SYSTEM_PUSHBUTTON,
                       "the bar's labels have their MSAA roles");
                 click(again, HostTrayTarget::body);
-                check(wait_state(controls[2], [](const LONG state) { return (state & STATE_SYSTEM_FOCUSED) != 0; }),
+                check(wait_state(controls[3], [](const LONG state) { return (state & STATE_SYSTEM_FOCUSED) != 0; }),
                       "MSAA: 中斷 is focused after a click on the bar");
                 // Fix round 1 (M4): only Space presses 中斷.
                 key(again, VK_RETURN);

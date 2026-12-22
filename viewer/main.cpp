@@ -4041,12 +4041,15 @@ int check_ui_kit() {
                     case Str::controlled_disconnect: case Str::pairing_cancel:
                         spec = {80, 14, FW_SEMIBOLD, 1}; break;
                     case Str::pairing_match: spec = {144, 14, FW_SEMIBOLD, 1}; break;
+                    // The bar's 64 DIP button.
+                    case Str::controlled_hide: spec = {48, 14, FW_SEMIBOLD, 1}; break;
                     case Str::tab_connect: case Str::tab_this: spec = {240, 14, FW_SEMIBOLD, 1}; break;
                     case Str::section_my_devices: case Str::section_nearby: spec = {360, 16, FW_SEMIBOLD, 1}; break;
                     case Str::add_by_address: case Str::allow_remote: case Str::trusted_devices:
                     case Str::always_accept: case Str::keyboard_mouse: case Str::sound:
                     case Str::share_system_audio: case Str::consent_always: spec = {360, 14, FW_NORMAL, 1}; break;
-                    case Str::tray_quit: case Str::tray_open: case Str::tray_respond: case Str::app_title:
+                    case Str::tray_quit: case Str::tray_open: case Str::tray_respond: case Str::tray_show_bar:
+                    case Str::app_title:
                         spec = {240, 14, FW_NORMAL, 1}; break;
                     // Row status labels: app_window.cpp's 64 DIP status box, small (13 px) font.
                     case Str::status_online: case Str::status_offline: case Str::status_error:

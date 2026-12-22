@@ -196,12 +196,13 @@ void fill(const HDC dc, const RECT& rect, const COLORREF color) {
 
 }  // namespace
 
-std::vector<TrayMenuItem> tray_menu_items(const bool prompt_open) {
+std::vector<TrayMenuItem> tray_menu_items(const bool prompt_open, const bool bar_hidden) {
     std::vector<TrayMenuItem> items;
     // Task 7: the keyboard route to an open consent prompt, first and default
     // while one waits.
     if (prompt_open) items.push_back({.command = TrayCommand::respond, .label = Str::tray_respond, .is_default = true});
     items.push_back({.command = TrayCommand::open, .label = Str::tray_open, .is_default = !prompt_open});
+    if (bar_hidden) items.push_back({.command = TrayCommand::show_bar, .label = Str::tray_show_bar, .is_default = false});
     items.push_back({.command = TrayCommand::separator, .label = {}, .is_default = false});
     items.push_back({.command = TrayCommand::quit, .label = Str::tray_quit, .is_default = false});
     return items;
@@ -1480,7 +1481,7 @@ void AppWindow::set_consent_route(ConsentRoute route) { state_->consent = std::m
 
 std::vector<TrayMenuItem> AppWindow::tray_menu() const {
     const auto& consent = state_->consent;
-    return tray_menu_items(consent.prompt_open && consent.prompt_open());
+    return tray_menu_items(consent.prompt_open && consent.prompt_open(), consent.bar_hidden && consent.bar_hidden());
 }
 
 void AppWindow::quit() {
@@ -1529,6 +1530,9 @@ void AppWindow::tray_command(const TrayCommand command) {
         if (state.consent.prompt_open && state.consent.respond && state.consent.prompt_open())
             static_cast<void>(state.consent.respond());
         break;
+    case TrayCommand::show_bar:
+        if (state.consent.show_bar) static_cast<void>(state.consent.show_bar());
+        break;
     case TrayCommand::separator:
         break;
     }
@@ -1574,7 +1578,9 @@ int run_app_instance(const AppNames& names, const AppLaunch& launch) {
                                        .respond = [&consent] { return consent->respond_to_prompt(); },
                                        // I2: the quit ends a session first.
                                        .end_session = [&consent] { return consent->end_session(); },
-                                       .session_ending = [&consent] { return consent->session_ending(); }});
+                                       .session_ending = [&consent] { return consent->session_ending(); },
+                                       .bar_hidden = [&consent] { return consent->bar_hidden(); },
+                                       .show_bar = [&consent] { return consent->show_bar(); }});
             if (!start_hidden) app.activate();
             MSG message{};
             while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -1827,6 +1833,20 @@ void probe_tray_menu(AppWindow& app, const Expect& expect) {
     expect(app.tray_menu() == closed, "the prompt is answered: the item goes");
     app.tray_command(TrayCommand::open);
     expect(app.activation_count() == activations + 1, "開啟 LanPilot still opens the window");
+    bool hidden = true;
+    app.set_consent_route({.prompt_open = [] { return false; },
+                           .respond = [] { return false; },
+                           .end_session = {},
+                           .session_ending = {},
+                           .bar_hidden = [&] { return hidden; },
+                           .show_bar = [&] { return std::exchange(hidden, false); }});
+    const auto with_bar = app.tray_menu();
+    expect(with_bar.size() == 4U && with_bar[0].command == TrayCommand::open && with_bar[0].is_default &&
+               with_bar[1] == TrayMenuItem{.command = TrayCommand::show_bar, .label = Str::tray_show_bar, .is_default = false} &&
+               with_bar[3].command == TrayCommand::quit,
+           "a hidden bar: the menu offers 顯示控制列");
+    app.tray_command(TrayCommand::show_bar);
+    expect(!hidden && app.tray_menu() == closed, "choosing it shows the bar and the item goes");
     app.set_consent_route({});
     expect(app.tray_menu() == closed, "the route can be cleared");
 }

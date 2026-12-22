@@ -109,6 +109,9 @@ enum class Str : std::uint16_t {
     pairing_request_title,
     consent_countdown,
     controlled_elapsed,
+    // The bar's own hide button, and the tray menu's way back to it.
+    controlled_hide,
+    tray_show_bar,
     // Task 6: setup (LanPilot-Setup.exe).
     setup_window_title,
     setup_edition,
@@ -336,6 +339,8 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::pairing_request_title, L"{0} 想要和這台電腦配對", L"{0} wants to pair with this computer"},
     {Str::consent_countdown, L"{0} 秒後自動拒絕", L"Declines in {0} s"},
     {Str::controlled_elapsed, L"已控制 {0}", L"Controlled for {0}"},
+    {Str::controlled_hide, L"隱藏", L"Hide"},
+    {Str::tray_show_bar, L"顯示控制列", L"Show control bar"},
     // Task 6: setup. setup_version's slot is the product version;
     // setup_location's text is followed by the install folder with the
     // LocalAppData prefix written as %LOCALAPPDATA% (no user name shown).

@@ -103,20 +103,21 @@ struct TrayOptions {
 };
 
 // `body`: inside the window, on neither a button nor the checkbox.
-enum class Hit { none, body, accept, decline, always_accept, disconnect };
+enum class Hit { none, body, accept, decline, always_accept, hide, disconnect };
 
 // ---- layout (DIP on the kit's 8 DIP grid, scaled by the window's DPI) -------
 
 constexpr int prompt_width = 432;
 constexpr int prompt_height = 160;
 constexpr int pairing_prompt_height = 208;
-constexpr int bar_width = 480;
+constexpr int bar_width = 552;
 constexpr int bar_height = 56;
 constexpr int screen_margin = 16;
 constexpr int padding = 16;
 constexpr int button_width = 112;
 constexpr int button_height = 32;
 constexpr int bar_button_width = 96;
+constexpr int bar_hide_width = 64;
 constexpr int elapsed_width = 72;
 constexpr int title_font = 16;   // semibold
 constexpr int label_font = 14;
@@ -157,7 +158,7 @@ PromptLayout layout_prompt(const RECT client, const Scale s, const bool pairing)
 }
 
 struct BarLayout {
-    RECT dot{}, label{}, elapsed{}, disconnect{};
+    RECT dot{}, label{}, elapsed{}, hide{}, disconnect{};
 };
 
 BarLayout layout_bar(const RECT client, const Scale s) {
@@ -165,8 +166,9 @@ BarLayout layout_bar(const RECT client, const Scale s) {
     const LONG right = client.right - s.px(12);
     const LONG top = client.top + (client.bottom - client.top - s.px(button_height)) / 2;
     l.disconnect = {right - s.px(bar_button_width), top, right, top + s.px(button_height)};
-    l.elapsed = {l.disconnect.left - s.px(padding) - s.px(elapsed_width), client.top, l.disconnect.left - s.px(padding),
-                 client.bottom};
+    l.hide = {l.disconnect.left - s.px(ui::grid_dip) - s.px(bar_hide_width), top, l.disconnect.left - s.px(ui::grid_dip),
+              l.disconnect.bottom};
+    l.elapsed = {l.hide.left - s.px(padding) - s.px(elapsed_width), client.top, l.hide.left - s.px(padding), client.bottom};
     const LONG middle = (client.top + client.bottom) / 2;
     l.dot = {client.left + s.px(16), middle - s.px(4), client.left + s.px(24), middle + s.px(4)};
     l.label = {client.left + s.px(32), client.top, l.elapsed.left - s.px(ui::grid_dip), client.bottom};
@@ -438,6 +440,7 @@ struct BarView {
     long long seconds{};
     bool pressed{};
     bool keyboard{};
+    bool hide_pressed{};
 };
 
 void paint_bar(const HDC dc, const RECT client, const BarView& v, const Scale s, const Theme& theme,
@@ -451,6 +454,8 @@ void paint_bar(const HDC dc, const RECT client, const BarView& v, const Scale s,
     const auto runs = layout_runs(dc, l.label, before, v.name, after, label_face(s), name_face(s));
     draw_runs(dc, runs, before, after, label_face(s), name_face(s), theme.text);
     ui::draw_text(dc, l.elapsed, clock_text(v.seconds), label_face(s), theme.muted);
+    ui::draw_button(dc, l.hide, ui::text(Str::controlled_hide, language), ui::ButtonKind::secondary,
+                    {.hot = false, .pressed = v.hide_pressed, .disabled = false, .focused = false}, theme, s);
     ui::draw_button(dc, l.disconnect, ui::text(Str::controlled_disconnect, language), ui::ButtonKind::danger,
                     {.hot = false, .pressed = v.pressed, .disabled = false, .focused = v.keyboard}, theme, s);
 }
@@ -505,6 +510,8 @@ std::vector<Label> prompt_labels(const PromptView& v, const PromptLayout& l, con
 std::vector<Label> bar_labels(const BarView& v, const BarLayout& l, const Language language) {
     return {{fill_slot(Str::controlled_bar, language, v.name), {l.dot.left, l.label.top, l.label.right, l.label.bottom}},
             {fill_slot(Str::controlled_elapsed, language, clock_text(v.seconds)), l.elapsed},
+            // The mouse's; Esc hides the bar from the keyboard.
+            {std::wstring(ui::text(Str::controlled_hide, language)), l.hide, ROLE_SYSTEM_PUSHBUTTON, 0},
             {std::wstring(ui::text(Str::controlled_disconnect, language)), l.disconnect, ROLE_SYSTEM_PUSHBUTTON,
              control_state(v.keyboard)}};
 }
@@ -846,6 +853,20 @@ public:
     bool end_session() { return disconnect(); }
     [[nodiscard]] bool session_ending() const { return ending_.has_value(); }
 
+    // 隱藏: the bar out of the way for the rest of this connection. The tray
+    // icon stays in its controlled state, its menu brings the bar back, and
+    // the next connection shows its bar again.
+    [[nodiscard]] bool bar_hidden() const { return bar_ && bar_->hidden; }
+    bool show_hidden_bar() {
+        if (!bar_hidden()) return false;
+        bar_->hidden = false;
+        RECT bounds{};
+        GetWindowRect(bar_->window, &bounds);
+        place_bar(bar_->window, bounds.left, bounds.top);  // the displays may have changed
+        ShowWindow(bar_->window, SW_SHOWNOACTIVATE);
+        return true;
+    }
+
 private:
     struct Posted {
         std::uint64_t generation{};
@@ -878,6 +899,7 @@ private:
         bool key_pressed{};
         bool keyboard{};
         bool dragging{};
+        bool hidden{};
         POINT drag_from{};    // screen point of the press
         POINT window_from{};  // window origin at the press
         Theme theme;
@@ -1004,6 +1026,8 @@ private:
         static const UINT ending_message = RegisterWindowMessageW(host_tray_fixture_session_ending_message);
         if (tray && end_message != 0 && message == end_message) return tray->end_session() ? 1 : 0;
         if (tray && ending_message != 0 && message == ending_message) return tray->session_ending() ? 1 : 0;
+        static const UINT bar_message = RegisterWindowMessageW(host_tray_fixture_show_bar_message);
+        if (tray && bar_message != 0 && message == bar_message) return tray->show_hidden_bar() ? 1 : 0;
 #endif
         return DefWindowProcW(window, message, wparam, lparam);
     }
@@ -1389,7 +1413,14 @@ private:
         return {.name = b.name,
                 .seconds = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - b.started).count(),
                 .pressed = b.pressed == Hit::disconnect || b.key_pressed,
-                .keyboard = b.keyboard};
+                .keyboard = b.keyboard,
+                .hide_pressed = b.pressed == Hit::hide};
+    }
+
+    void hide_bar() {
+        if (!bar_) return;
+        bar_->hidden = true;
+        ShowWindow(bar_->window, SW_HIDE);
     }
 
     void sync_bar() {
@@ -1411,6 +1442,7 @@ private:
             SetWindowTextW(bar_->window, fill_slot(Str::controlled_bar, ui::current_language(), bar_->name).c_str());
             sync_bar();
             repaint(bar_->window);
+            show_hidden_bar();
             notify_session(true, bar_->name);
             return;
         }
@@ -1453,7 +1485,9 @@ private:
     [[nodiscard]] Hit bar_hit(const POINT point) const {
         RECT client{};
         GetClientRect(bar_->window, &client);
-        if (inside(layout_bar(client, Scale::for_window(bar_->window)).disconnect, point)) return Hit::disconnect;
+        const auto l = layout_bar(client, Scale::for_window(bar_->window));
+        if (inside(l.disconnect, point)) return Hit::disconnect;
+        if (inside(l.hide, point)) return Hit::hide;
         return inside(client, point) ? Hit::body : Hit::none;
     }
 
@@ -1502,7 +1536,7 @@ private:
         case WM_ERASEBKGND:
             return 1;
         case WM_SETCURSOR:
-            // Off 中斷 the bar is a drag handle.
+            // Off its buttons the bar is a drag handle.
             if (LOWORD(lparam) == HTCLIENT) {
                 POINT cursor{};
                 GetCursorPos(&cursor);
@@ -1548,6 +1582,8 @@ private:
             const auto hit = tray->bar_hit(lparam_point(lparam));
             if (pressed == Hit::disconnect && hit == Hit::disconnect)
                 tray->disconnect();
+            else if (pressed == Hit::hide && hit == Hit::hide)
+                tray->hide_bar();
             else if (pressed == Hit::body && hit == Hit::body)
                 take_keyboard(window);  // a click on the label, not a drag
             return 0;
@@ -1562,8 +1598,8 @@ private:
             bar.keyboard = true;
             tray->sync_bar();
             repaint(window);
-            if (bar.labels.size() == 3U && bar.labels[2].window)  // 中斷
-                NotifyWinEvent(EVENT_OBJECT_FOCUS, bar.labels[2].window, OBJID_CLIENT, CHILDID_SELF);
+            if (bar.labels.size() == 4U && bar.labels[3].window)  // 中斷
+                NotifyWinEvent(EVENT_OBJECT_FOCUS, bar.labels[3].window, OBJID_CLIENT, CHILDID_SELF);
             return 0;
         case WM_KILLFOCUS:
             bar.keyboard = false;
@@ -1576,6 +1612,8 @@ private:
             if (GetFocus() == window && wparam == VK_SPACE && (lparam & (1L << 30)) == 0) {
                 bar.key_pressed = true;
                 repaint(window);
+            } else if (GetFocus() == window && wparam == VK_ESCAPE) {
+                tray->hide_bar();
             }
             return 0;
         case WM_KEYUP:
@@ -1907,8 +1945,13 @@ void check_bar(const HDC dc, const Scale s, const Language language, const Theme
     for (const auto& part : {l.dot, l.label, l.elapsed}) {
         expect(contains(client, part), "bar: parts inside the bar");
         expect(!overlaps(part, inflated(l.disconnect, ring)), "bar: 中斷 never covers text");
+        expect(!overlaps(part, l.hide), "bar: 隱藏 never covers text");
     }
     expect(contains(client, inflated(l.disconnect, ring)), "bar: room for 中斷's focus ring");
+    expect(contains(client, l.hide) && !overlaps(l.hide, inflated(l.disconnect, ring)), "bar: 隱藏 clear of 中斷");
+    expect(ui::measure_text(dc, ui::font(s, label_font, FW_SEMIBOLD), ui::text(Str::controlled_hide, language)).cx <=
+               l.hide.right - l.hide.left - 2 * s.px(ui::grid_dip),
+           "bar: 隱藏 fits its button");
     expect(l.dot.right <= l.label.left && l.label.right <= l.elapsed.left, "bar: dot, label and time side by side");
     expect(ui::measure_text(dc, label_face(s), clock_text(99 * 3600 + 59 * 60 + 59)).cx <= l.elapsed.right - l.elapsed.left,
            "bar: the elapsed time fits (99:59:59)");
@@ -1928,10 +1971,11 @@ void check_bar(const HDC dc, const Scale s, const Language language, const Theme
         expect(runs.name.right == runs.after.left && runs.after.right <= l.label.right, "bar: the words follow the name");
         const BarView view{.name = name, .seconds = 12 * 60 + 34, .pressed = false, .keyboard = true};
         const auto labels = bar_labels(view, l, language);
-        expect(labels.size() == 3U && labels[0].text == fill_slot(Str::controlled_bar, language, name) &&
+        expect(labels.size() == 4U && labels[0].text == fill_slot(Str::controlled_bar, language, name) &&
                    labels[1].text == fill_slot(Str::controlled_elapsed, language, L"00:12:34") &&
-                   labels[2].text == ui::text(Str::controlled_disconnect, language),
-               "bar: names who controls, for how long, and 中斷");
+                   labels[2].text == ui::text(Str::controlled_hide, language) &&
+                   labels[3].text == ui::text(Str::controlled_disconnect, language),
+               "bar: names who controls, for how long, 隱藏 and 中斷");
         expect(reading_order(labels), "bar: labels follow the visual order");
         Canvas canvas(dc, client.right, client.bottom);
         expect(canvas.ready(), "bar: off-screen bitmap");
@@ -2108,6 +2152,8 @@ bool EmbeddedHostTray::prompt_open() const { return impl_->tray && impl_->tray->
 bool EmbeddedHostTray::respond_to_prompt() { return impl_->tray && impl_->tray->respond_to_prompt(); }
 bool EmbeddedHostTray::end_session() { return impl_->tray && impl_->tray->end_session(); }
 bool EmbeddedHostTray::session_ending() const { return impl_->tray && impl_->tray->session_ending(); }
+bool EmbeddedHostTray::bar_hidden() const { return impl_->tray && impl_->tray->bar_hidden(); }
+bool EmbeddedHostTray::show_bar() { return impl_->tray && impl_->tray->show_hidden_bar(); }
 
 #if defined(LANPILOT_TEST_FIXTURES)
 int run_host_tray_fixture(const HostTrayFixture& fixture) {
@@ -2128,7 +2174,9 @@ POINT host_tray_fixture_point(const HWND window, const HostTrayTarget target) {
     GetClassNameW(window, name, 64);
     if (std::wstring_view(name) == host_tray_bar_class) {
         const auto l = layout_bar(client, s);
-        return target == HostTrayTarget::disconnect ? centre(l.disconnect) : centre(l.label);
+        return target == HostTrayTarget::disconnect ? centre(l.disconnect)
+               : target == HostTrayTarget::hide     ? centre(l.hide)
+                                                    : centre(l.label);
     }
     // Accept, decline and the title sit alike in both kinds of prompt; on a
     // pairing prompt the checkbox's place is plain text (body).
@@ -2142,6 +2190,7 @@ POINT host_tray_fixture_point(const HWND window, const HostTrayTarget target) {
         return centre(l.always_box);
     case HostTrayTarget::body:
         return centre(l.title);
+    case HostTrayTarget::hide:
     case HostTrayTarget::disconnect:
         break;
     }
