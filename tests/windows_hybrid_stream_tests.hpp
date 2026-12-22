@@ -939,9 +939,13 @@ struct LinkedSession {
     ModelViewer viewer;
     rwn::test::SimulatedLink link;
     WindowsHybridVisualStream stream;
-    LinkedSession(const rwn::test::LinkShape shape, rwn::preview::WindowsVideoEncoderFactory factory)
+    // With `negotiated` false the Viewer's answer is still on its way: the
+    // stream starts exact-only, as every session does.
+    LinkedSession(const rwn::test::LinkShape shape, rwn::preview::WindowsVideoEncoderFactory factory,
+                  const bool negotiated = true)
         : viewer(false), link(shape, clock_us), stream(link, 1, [this] { return clock_us; }) {
         viewer.progressive = true;
+        if (!negotiated) return;
         stream.use_progressive();
         stream.use_video(std::move(factory), rwn::desktop::VideoCodec::h264);
     }
@@ -1371,6 +1375,38 @@ inline void a_page_switch_is_sent_in_batches() {
     RWN_CHECK(session.until_exact(page_frame(600), 200'000U).has_value());
     RWN_CHECK(session.stream.counters().video_frames == video && session.viewer.batches > batches);
     RWN_CHECK(session.viewer.patches == 0U);
+}
+
+// The answer arrives while the first picture is still going out as a full
+// snapshot (every session on a real link). The changes after it are patches in
+// the epoch that picture ended in; without one the host refused its own
+// message and dropped the connection.
+inline void an_answer_during_the_first_snapshot_keeps_the_session() {
+    LinkedSession session({.bytes_per_second = 4'000'000U, .round_trip_us = 20'000U}, software_encoder(), false);
+    auto shown = desktop_frame(640, 360, 40, 30, 0);
+    session.pass(shown);
+    for (int i = 0; i < 3; ++i) {
+        session.clock_us += 5'000U;
+        session.pass(std::nullopt);
+    }
+    RWN_CHECK(std::ranges::count(session.viewer.messages, VisualMessageType::full_snapshot) != 0);
+    RWN_CHECK(session.viewer.snapshot_commits == 0U);
+    session.stream.use_video(software_encoder(), rwn::desktop::VideoCodec::h264);
+    with_objects(session);
+    session.viewer.coded = true;
+    session.stream.use_coded();
+    RWN_CHECK(session.until_exact(opaque(shown), 5'000'000U).has_value());
+    RWN_CHECK(session.viewer.snapshot_commits == 1U);
+    for (int i = 0; i < 40; ++i) {
+        session.clock_us += 5'000U;
+        session.pass(std::nullopt);
+    }
+    for (const std::uint32_t glyphs : {1U, 2U, 3U}) {
+        shown = desktop_frame(640, 360, 40, 30, glyphs);
+        session.pass(shown);
+        RWN_CHECK(session.until_exact(opaque(shown), 2'000'000U).has_value());
+    }
+    RWN_CHECK(session.stream.controller().metrics().patch_digest_mismatches == 0U);
 }
 
 

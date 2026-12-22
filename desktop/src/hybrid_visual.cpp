@@ -732,6 +732,9 @@ void HybridVisualController::begin_patching() {
 
 bool HybridVisualController::step_progressive(const std::optional<HybridSourceState>& exact_state) {
     auto& source = *ports_.source;
+    // Exact pixels may have come as a full snapshot or RAW_RECT, sent before the
+    // Viewer took patches: the patches that follow belong to that epoch.
+    if (mode_ == HybridVisualMode::exact) patch_epoch_ = rect_epoch_;
     if (exact_state && exact_state->content_frame_id != patch_content_frame_id_) {
         auto latest = source.latest_frame();
         if (!latest) throw std::logic_error("progressive patches without a latest capture");
