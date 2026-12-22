@@ -76,76 +76,78 @@ The bench now moves the clock as the host computes and queues the Viewer's
 decoding. Before, a message left at the start of the pass that made it, so the
 phase-2 numbers (drag on the LAN "2 ms", 60 fps) were too good. Measured again,
 0.5p2 as it was drew a drag at about 36 fps, 5 ms to the first part of it.
-Both versions below have the faster SHA-256 and eight commits in flight.
+`first part` counts from the input to the first changed pixels, `whole` to all of
+them (a video picture, or the exact commit); medians and maxima. Both versions
+below have the faster SHA-256 and eight commits in flight.
 
 ```
-scene      link             ver      fps  latms in-show p50/max   whole p50/main  exact m ms       MB  vide
-drag       LAN 100M/1ms     0.5p2   59.5  59.2         6/   12        10/   19        10 -     2.72     0.0
-drag       LAN 100M/1ms     0.5p3   55.0  60.4         6/   24         9/   33         9 -     1.92     0.0
-drag       direct 14M/16ms  0.5p2   60.0  60.2        25/   30        36/   40        27 -     2.72     0.0
-drag       direct 14M/16ms  0.5p3   58.5  60.9        23/   37        33/   55        27 -     1.96     0.0
-drag       relay 8M/85ms    0.5p2   26.0  14.6       128/  159      2768/ 3493      1529 -     2.66     0.0
-drag       relay 8M/85ms    0.5p3   60.0  60.4       101/  107       111/  117        66 -     1.97     0.0
-scroll     LAN 100M/1ms     0.5p2   60.0  60.0         6/   11         8/   13         7 -     0.59     0.0
-scroll     LAN 100M/1ms     0.5p3   60.0  60.0         6/   10         7/   15         6 -     0.17     0.0
-scroll     direct 14M/16ms  0.5p2   60.0  60.6        20/   24        25/   29        18 -     0.59     0.0
-scroll     direct 14M/16ms  0.5p3   60.0  60.6        20/   24        22/   29        16 -     0.17     0.0
-scroll     relay 8M/85ms    0.5p2   47.0  34.9        90/  131        97/  146        72 -     0.52     0.0
-scroll     relay 8M/85ms    0.5p3   60.0  59.8        90/  101        92/  109        51 -     0.17     0.0
-notch      LAN 100M/1ms     0.5p2   10.0  10.9         5/    9         8/   12         6 -     0.36     0.0
-notch      LAN 100M/1ms     0.5p3   10.0  10.8         5/    9         7/   19        19 -     0.10     0.0
-notch      direct 14M/16ms  0.5p2   10.0  10.6        21/   24        33/   37        26 -     0.36     0.0
-notch      direct 14M/16ms  0.5p3   10.0  10.5        20/   23        24/   27        17 -     0.10     0.0
-notch      relay 8M/85ms    0.5p2   10.0  10.2        89/   95       108/  116        68 -     0.36     0.0
-notch      relay 8M/85ms    0.5p3   10.0  10.9        89/   92        95/   98        55 -     0.10     0.0
-hscroll    LAN 100M/1ms     0.5p2   60.0  60.8         5/    9         6/   10         6 -     0.02     0.0
-hscroll    LAN 100M/1ms     0.5p3   60.0  60.9         6/    9         7/   13         9 -     0.02     0.0
-hscroll    direct 14M/16ms  0.5p2   58.0  56.1        21/   39        23/   44        34 -     0.02     0.0
-hscroll    direct 14M/16ms  0.5p3   56.5  60.5        21/   43        22/   49        14 -     0.02     0.0
-hscroll    relay 8M/85ms    0.5p2   60.0  60.2        90/   95        91/   99        49 -     0.02     0.0
-hscroll    relay 8M/85ms    0.5p3   60.0  60.0        89/   93        90/   94        50 -     0.02     0.0
-typing     LAN 100M/1ms     0.5p2    6.8   2.6         5/  131         5/  131         0 6     0.01     0.0
-typing     LAN 100M/1ms     0.5p3    6.8   0.4         4/  130         4/  130         0 4     0.00     0.0
-typing     direct 14M/16ms  0.5p2    6.8   2.2        20/  145        20/  145         0 3     0.01     0.0
-typing     direct 14M/16ms  0.5p3    6.8   0.2        19/  145        19/  145         0 2     0.00     0.0
-typing     relay 8M/85ms    0.5p2    6.8   2.7        88/  215        88/  215         0 7     0.01     0.0
-typing     relay 8M/85ms    0.5p3    6.8   0.7        89/  215        89/  215         0 7     0.00     0.0
-pages      LAN 100M/1ms     0.5p2    2.0   2.4        18/   25        18/   25       197 -     2.83     0.6
-pages      LAN 100M/1ms     0.5p3    2.0   2.7        16/   18        25/   28        27 -     1.07     0.0
-pages      direct 14M/16ms  0.5p2    2.0   2.4        68/  132        68/  132       453 -     3.00     0.8
-pages      direct 14M/16ms  0.5p3    2.0   2.3        31/   41       100/  116       108 -     1.07     0.0
-pages      relay 8M/85ms    0.5p2    2.0   2.4       216/  286       216/  286       828 -     2.98     1.1
-pages      relay 8M/85ms    0.5p3    2.0   2.2       101/  104       215/  245       193 -     1.07     0.0
-photo      LAN 100M/1ms     0.5p2    2.0   2.3        21/   44        21/   44       259 -     6.44     0.6
-photo      LAN 100M/1ms     0.5p3    2.0   2.2        21/   32        64/   79        78 -     5.39     0.0
-photo      direct 14M/16ms  0.5p2    2.0   2.7        71/  135        71/  135       867 -     4.59     0.8
-photo      direct 14M/16ms  0.5p3    2.0   2.2        75/  140        75/  140       478 -     3.51     0.7
-photo      relay 8M/85ms    0.5p2    2.0   2.2       208/  285       208/  285      1548 -     3.72     1.1
-photo      relay 8M/85ms    0.5p3    2.0   2.1       208/  283       208/  283       868 -     3.06     1.1
-flip       LAN 100M/1ms     0.5p2   20.0  20.2        13/   23        13/   23       201 -     1.84     1.2
-flip       LAN 100M/1ms     0.5p3   20.0  20.5        13/   16        22/   27        27 -     4.32     0.0
-flip       direct 14M/16ms  0.5p2   20.0  20.7        39/   65        39/   65       479 -     1.86     1.3
-flip       direct 14M/16ms  0.5p3   20.0  20.0        40/   88        41/  288       241 -     1.84     1.0
-flip       relay 8M/85ms    0.5p2   20.0  20.1       150/  223       150/  223       751 -     1.81     1.2
-flip       relay 8M/85ms    0.5p3   20.0  20.0       148/  242       150/  293       350 -     1.44     1.2
-clip       LAN 100M/1ms     0.5p2   30.0  30.4         0/    0         0/    0       219 -     1.81     1.0
-clip       LAN 100M/1ms     0.5p3   30.0  30.7         0/    0         0/    0       191 -     2.78     1.0
-clip       direct 14M/16ms  0.5p2   30.0  30.9         0/    0         0/    0       604 -     1.81     1.0
-clip       direct 14M/16ms  0.5p3   30.0  30.0         0/    0         0/    0       413 -     1.48     1.0
-clip       relay 8M/85ms    0.5p2   29.7  29.5         0/    0         0/    0       981 -     2.07     1.3
-clip       relay 8M/85ms    0.5p3   29.7  29.6         0/    0         0/    0       658 -     1.75     1.3
-animation  LAN 100M/1ms     0.5p2   48.3  58.2         0/    0         0/    0       375 -     4.60     1.9
-animation  LAN 100M/1ms     0.5p3   48.3  57.1         0/    0         0/    0       193 -     2.42     1.9
-animation  direct 14M/16ms  0.5p2   48.7  58.5         0/    0         0/    0      1683 -     4.63     1.9
-animation  direct 14M/16ms  0.5p3   48.3  58.6         0/    0         0/    0       430 -     2.43     1.9
-animation  relay 8M/85ms    0.5p2   29.7  29.8         0/    0         0/    0      2861 -     4.64     1.9
-animation  relay 8M/85ms    0.5p3   29.7  29.0         0/    0         0/    0       671 -     2.44     1.9
-game       LAN 100M/1ms     0.5p2   59.0  60.1        15/   38        15/   38       372 -     4.69     2.0
-game       LAN 100M/1ms     0.5p3   59.0  60.6        15/   43        15/   43       192 -     2.54     2.0
-game       direct 14M/16ms  0.5p2   59.0  60.4        35/   69        35/   69      1662 -     4.70     2.0
-game       direct 14M/16ms  0.5p3   49.7  46.4        37/   77        37/   77       426 -     2.49     2.0
-game       relay 8M/85ms    0.5p2   29.7  30.0       137/  163       137/  163      2817 -     4.61     2.0
-game       relay 8M/85ms    0.5p3   29.7  30.8       137/  155       137/  155       659 -     2.46     2.0
+scene, link                 ver      fps   first part ms        whole ms exact ms         key ms       MB
+drag       LAN 100M/1ms     0.5p2   59.5         6/   12        10/   19        10              -     2.72
+drag       LAN 100M/1ms     0.5p3   55.0         6/   24         9/   33         9              -     1.92
+drag       direct 14M/16ms  0.5p2   60.0        25/   30        36/   40        27              -     2.72
+drag       direct 14M/16ms  0.5p3   58.5        23/   37        33/   55        27              -     1.96
+drag       relay 8M/85ms    0.5p2   26.0       128/  159      2768/ 3493      1529              -     2.66
+drag       relay 8M/85ms    0.5p3   60.0       101/  107       111/  117        66              -     1.97
+scroll     LAN 100M/1ms     0.5p2   60.0         6/   11         8/   13         7              -     0.59
+scroll     LAN 100M/1ms     0.5p3   60.0         6/   10         7/   15         6              -     0.17
+scroll     direct 14M/16ms  0.5p2   60.0        20/   24        25/   29        18              -     0.59
+scroll     direct 14M/16ms  0.5p3   60.0        20/   24        22/   29        16              -     0.17
+scroll     relay 8M/85ms    0.5p2   47.0        90/  131        97/  146        72              -     0.52
+scroll     relay 8M/85ms    0.5p3   60.0        90/  101        92/  109        51              -     0.17
+notch      LAN 100M/1ms     0.5p2   10.0         5/    9         8/   12         6              -     0.36
+notch      LAN 100M/1ms     0.5p3   10.0         5/    9         7/   19        19              -     0.10
+notch      direct 14M/16ms  0.5p2   10.0        21/   24        33/   37        26              -     0.36
+notch      direct 14M/16ms  0.5p3   10.0        20/   23        24/   27        17              -     0.10
+notch      relay 8M/85ms    0.5p2   10.0        89/   95       108/  116        68              -     0.36
+notch      relay 8M/85ms    0.5p3   10.0        89/   92        95/   98        55              -     0.10
+hscroll    LAN 100M/1ms     0.5p2   60.0         5/    9         6/   10         6              -     0.02
+hscroll    LAN 100M/1ms     0.5p3   60.0         6/    9         7/   13         9              -     0.02
+hscroll    direct 14M/16ms  0.5p2   58.0        21/   39        23/   44        34              -     0.02
+hscroll    direct 14M/16ms  0.5p3   56.5        21/   43        22/   49        14              -     0.02
+hscroll    relay 8M/85ms    0.5p2   60.0        90/   95        91/   99        49              -     0.02
+hscroll    relay 8M/85ms    0.5p3   60.0        89/   93        90/   94        50              -     0.02
+typing     LAN 100M/1ms     0.5p2    6.8         5/  131         5/  131         0            5/6     0.01
+typing     LAN 100M/1ms     0.5p3    6.8         4/  130         4/  130         0            4/4     0.00
+typing     direct 14M/16ms  0.5p2    6.8        20/  145        20/  145         0          12/13     0.01
+typing     direct 14M/16ms  0.5p3    6.8        19/  145        19/  145         0          11/12     0.00
+typing     relay 8M/85ms    0.5p2    6.8        88/  215        88/  215         0          46/47     0.01
+typing     relay 8M/85ms    0.5p3    6.8        89/  215        89/  215         0          46/47     0.00
+pages      LAN 100M/1ms     0.5p2    2.0        18/   25        18/   25       197              -     2.83
+pages      LAN 100M/1ms     0.5p3    2.0        16/   18        25/   28        27              -     1.07
+pages      direct 14M/16ms  0.5p2    2.0        68/  132        68/  132       453              -     3.00
+pages      direct 14M/16ms  0.5p3    2.0        31/   41       100/  116       108              -     1.07
+pages      relay 8M/85ms    0.5p2    2.0       216/  286       216/  286       828              -     2.98
+pages      relay 8M/85ms    0.5p3    2.0       101/  104       215/  245       193              -     1.07
+photo      LAN 100M/1ms     0.5p2    2.0        21/   44        21/   44       259              -     6.44
+photo      LAN 100M/1ms     0.5p3    2.0        21/   32        64/   79        78              -     5.39
+photo      direct 14M/16ms  0.5p2    2.0        71/  135        71/  135       867              -     4.59
+photo      direct 14M/16ms  0.5p3    2.0        75/  140        75/  140       478              -     3.51
+photo      relay 8M/85ms    0.5p2    2.0       208/  285       208/  285      1548              -     3.72
+photo      relay 8M/85ms    0.5p3    2.0       208/  283       208/  283       868              -     3.06
+flip       LAN 100M/1ms     0.5p2   20.0        13/   23        13/   23       201              -     1.84
+flip       LAN 100M/1ms     0.5p3   20.0        13/   16        22/   27        27              -     4.32
+flip       direct 14M/16ms  0.5p2   20.0        39/   65        39/   65       479              -     1.86
+flip       direct 14M/16ms  0.5p3   20.0        40/   88        41/  288       241              -     1.84
+flip       relay 8M/85ms    0.5p2   20.0       150/  223       150/  223       751              -     1.81
+flip       relay 8M/85ms    0.5p3   20.0       148/  242       150/  293       350              -     1.44
+clip       LAN 100M/1ms     0.5p2   30.0         0/    0         0/    0       219              -     1.81
+clip       LAN 100M/1ms     0.5p3   30.0         0/    0         0/    0       191              -     2.78
+clip       direct 14M/16ms  0.5p2   30.0         0/    0         0/    0       604              -     1.81
+clip       direct 14M/16ms  0.5p3   30.0         0/    0         0/    0       413              -     1.48
+clip       relay 8M/85ms    0.5p2   29.7         0/    0         0/    0       981              -     2.07
+clip       relay 8M/85ms    0.5p3   29.7         0/    0         0/    0       658              -     1.75
+animation  LAN 100M/1ms     0.5p2   48.3         0/    0         0/    0       375              -     4.60
+animation  LAN 100M/1ms     0.5p3   48.3         0/    0         0/    0       193              -     2.42
+animation  direct 14M/16ms  0.5p2   48.7         0/    0         0/    0      1683              -     4.63
+animation  direct 14M/16ms  0.5p3   48.3         0/    0         0/    0       430              -     2.43
+animation  relay 8M/85ms    0.5p2   29.7         0/    0         0/    0      2861              -     4.64
+animation  relay 8M/85ms    0.5p3   29.7         0/    0         0/    0       671              -     2.44
+game       LAN 100M/1ms     0.5p2   59.0        15/   38        15/   38       372              -     4.69
+game       LAN 100M/1ms     0.5p3   59.0        15/   43        15/   43       192              -     2.54
+game       direct 14M/16ms  0.5p2   59.0        35/   69        35/   69      1662              -     4.70
+game       direct 14M/16ms  0.5p3   49.7        37/   77        37/   77       426              -     2.49
+game       relay 8M/85ms    0.5p2   29.7       137/  163       137/  163      2817              -     4.61
+game       relay 8M/85ms    0.5p3   29.7       137/  155       137/  155       659              -     2.46
 ```
 
 ## Rulings
