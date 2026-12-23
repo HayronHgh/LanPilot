@@ -16,6 +16,7 @@
 #include <ncrypt.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -81,6 +82,16 @@ public:
     }
     [[nodiscard]] rwn::core::enrollment::PublicKey server_key() const { return server_.signer->public_key(); }
 
+    // Both ends' certificates again, now naming `url` for their issuer and its
+    // revocation list, as certificates of public authorities do.
+    void name_address(std::wstring url) {
+        const auto server = naming(installed_.at(0), url), client = naming(installed_.at(1), url);
+        server_sha256 = std::bit_cast<std::array<std::uint8_t, 32>>(rwn::core::sha256(server));
+        client_sha256 = std::bit_cast<std::array<std::uint8_t, 32>>(rwn::core::sha256(client));
+        server_sha1 = install(server, server_);
+        client_sha1 = install(client, client_);
+    }
+
 private:
     struct Key {
         rwn::core::enrollment::KeyReference reference{};
@@ -124,6 +135,44 @@ private:
         key.reference.purpose = purpose;
         rwn::platform::enrollment::secure_random(key.reference.id);
         key.signer = keys_->create_new(key.reference);
+    }
+
+    static std::vector<std::byte> encoded(const LPCSTR type, const void* const value) {
+        DWORD size{};
+        std::vector<std::byte> bytes;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (!CryptEncodeObjectEx(X509_ASN_ENCODING, type, value, CRYPT_ENCODE_NO_SIGNATURE_BYTE_REVERSAL_FLAG,
+                                     nullptr, pass == 0 ? nullptr : reinterpret_cast<BYTE*>(bytes.data()), &size))
+                throw std::runtime_error("probe certificate was not encoded");
+            bytes.resize(size);
+        }
+        return bytes;
+    }
+
+    std::vector<std::byte> naming(const PCCERT_CONTEXT certificate, std::wstring& url) {
+        const auto blob = [](std::vector<std::byte>& bytes) {
+            return CRYPT_OBJID_BLOB{static_cast<DWORD>(bytes.size()), reinterpret_cast<BYTE*>(bytes.data())};
+        };
+        CERT_ACCESS_DESCRIPTION issuer{const_cast<LPSTR>(szOID_PKIX_CA_ISSUERS), {}};
+        issuer.AccessLocation.dwAltNameChoice = CERT_ALT_NAME_URL;
+        issuer.AccessLocation.pwszURL = url.data();
+        const CERT_AUTHORITY_INFO_ACCESS access{1, &issuer};
+        CRL_DIST_POINT point{};
+        point.DistPointName.dwDistPointNameChoice = CRL_DIST_POINT_FULL_NAME;
+        point.DistPointName.FullName = {1, &issuer.AccessLocation};
+        const CRL_DIST_POINTS_INFO points{1, &point};
+        auto issuer_at = encoded(X509_AUTHORITY_INFO_ACCESS, &access), list_at = encoded(X509_CRL_DIST_POINTS, &points);
+        CERT_INFO info = *certificate->pCertInfo;
+        std::vector<CERT_EXTENSION> extensions(info.rgExtension, info.rgExtension + info.cExtension);
+        extensions.push_back({const_cast<LPSTR>(szOID_AUTHORITY_INFO_ACCESS), FALSE, blob(issuer_at)});
+        extensions.push_back({const_cast<LPSTR>(szOID_CRL_DIST_POINTS), FALSE, blob(list_at)});
+        info.cExtension = static_cast<DWORD>(extensions.size());
+        info.rgExtension = extensions.data();
+        auto body = encoded(X509_CERT_TO_BE_SIGNED, &info);
+        auto signature = authority_.signer->sign_sha256(body);
+        const CERT_SIGNED_CONTENT_INFO whole{blob(body), info.SignatureAlgorithm,
+            {static_cast<DWORD>(signature.size()), reinterpret_cast<BYTE*>(signature.data()), 0}};
+        return encoded(X509_CERT, &whole);
     }
 
     std::vector<std::byte> server_certificate(const rwn::core::enrollment::PublicKey& key) {
@@ -1325,7 +1374,134 @@ int server_key_probe() {
     }
 }
 
+// A web server on this computer that takes every connection and never says
+// anything, like a network that has gone quiet.
+class SilentWebServer final {
+public:
+    SilentWebServer() : listener_(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) {
+        auto address = loopback(0);
+        int length = sizeof(address);
+        if (::bind(listener_.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+            ::listen(listener_.get(), SOMAXCONN) != 0 ||
+            getsockname(listener_.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0)
+            throw std::runtime_error("silent web server unavailable");
+        // Never the same address twice: Windows remembers those that failed.
+        url_ = L"http://127.0.0.1:" + std::to_wstring(ntohs(address.sin_port)) + L"/" + std::to_wstring(GetTickCount64());
+        thread_ = std::thread([this, listener = listener_.get()] {
+            std::vector<RawSocket> held;
+            for (;;) {
+                RawSocket peer(::accept(listener, nullptr, nullptr));
+                if (peer.get() == INVALID_SOCKET) return;
+                held.push_back(std::move(peer));
+                ++connections_;
+            }
+        });
+    }
+    ~SilentWebServer() {
+        // Closing it ends the accept.
+        listener_.reset();
+        thread_.join();
+    }
+    SilentWebServer(const SilentWebServer&) = delete;
+    SilentWebServer& operator=(const SilentWebServer&) = delete;
+
+    [[nodiscard]] const std::wstring& url() const noexcept { return url_; }
+    [[nodiscard]] unsigned connections() const noexcept { return connections_; }
+
+private:
+    RawSocket listener_;
+    std::wstring url_;
+    std::atomic_uint connections_{};
+    std::thread thread_;
+};
+
+// The certificates are LanPilot's own and each end brings all that proves
+// them. Windows must not look on the network for more: one that is slow or
+// silent holds up each end by 15 s for its own certificate and 5 s for the
+// other's, longer than anybody waits for a connection.
+int offline_probe() {
+    using namespace rwn;
+    using namespace rwn::platform::windows;
+    using namespace std::chrono_literals;
+    try {
+        const WinsockSession winsock;
+        const SilentWebServer web;
+        LoopbackPairing pairing;
+        pairing.name_address(web.url());
+        const SchannelDesktopServerOptions host{.server_certificate_sha1 = pairing.server_sha1,
+            .paired_client_sha256 = pairing.client_sha256, .root_der = pairing.root, .crl_der = pairing.crl};
+        const SchannelFallbackClientOptions viewer{
+            .client_certificate_sha1 = pairing.client_sha1,
+            .allowed_server_certificate_sha256 = {pairing.server_sha256},
+            .exclusive_root_der = pairing.root,
+            .exclusive_crl_der = pairing.crl,
+            .pairing_tag = transport::pairing_tag(pairing.root),
+        };
+        // Why the connection was not made; empty: it was, and carried a byte.
+        const auto connect = [&](const SchannelFallbackClientOptions& options) -> std::string {
+            SchannelDesktopListener listener(host, "127.0.0.1", 0);
+            auto server = std::async(std::launch::async, [&] {
+                try {
+                    auto channel = listener.accept(60s);
+                    transport::TlsStreamIo io(*channel);
+                    std::array<std::byte, 1> request{};
+                    io.read_exact(request, 10s);
+                    io.write_all(request, 2s);
+                } catch (const std::exception&) {
+                    // What the one who connects makes of it is checked.
+                }
+            });
+            std::string why;
+            try {
+                auto channel = connect_dedicated_tls_channel(options,
+                    {"127.0.0.1", listener.listen_port(), transport::NetworkPath::lan});
+                constexpr std::array ping{std::byte{0x4b}};
+                std::array<std::byte, 1> answer{};
+                transport::TlsStreamIo io(*channel);
+                io.write_all(ping, 2s);
+                io.read_exact(answer, 10s);
+            } catch (const std::exception& error) {
+                why = error.what();
+                if (why.empty()) why = "unknown";
+            }
+            server.wait();
+            return why;
+        };
+        unsigned asked{};
+        const auto step = [&](const char* const what, const auto& run) {
+            const auto from = std::chrono::steady_clock::now();
+            const auto before = web.connections();
+            run();
+            const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from);
+            std::this_thread::sleep_for(100ms);  // for one still on its way
+            const auto times = web.connections() - before;
+            asked += times;
+            std::cout << "  " << what << ": " << took.count() << " ms, asked the network " << times << " times\n";
+        };
+        step("the host's own certificate", [&] { check_desktop_server_credentials(host); });
+        step("a connection", [&] {
+            if (const auto why = connect(viewer); !why.empty()) throw std::runtime_error("not connected: " + why);
+        });
+        // Nothing says whether the host's certificate was revoked: refused, and
+        // still without a look at the address the certificate names.
+        auto without_list = viewer;
+        without_list.exclusive_crl_der.clear();
+        step("a host whose revocation is unknown", [&] {
+            if (const auto why = connect(without_list); !why.starts_with("Schannel certificate policy failed"))
+                throw std::runtime_error("a certificate without its revocation list: " + (why.empty() ? "accepted" : why));
+        });
+        if (asked != 0) throw std::runtime_error("Windows looked for LanPilot's certificates on the network");
+        std::cout << "schannel_offline=PASS own=1 connected=1 unknown_revocation_refused=1 network=0\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "schannel_offline=FAIL " << error.what() << '\n';
+        return 1;
+    }
+}
+
 int main(const int argc, const char* const argv[]) {
+    if (argc == 2 && std::string_view(argv[1]) == "--offline")
+        return offline_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--server-key")
         return server_key_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--clipboard-session")

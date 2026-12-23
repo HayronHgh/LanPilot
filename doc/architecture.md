@@ -263,8 +263,10 @@ certificate under the pairing's exclusive root, with the paired address as
 the certificate label, and the host checks the Viewer's pinned client
 certificate. A tampered selector makes the host present another pairing's
 certificate, which the Viewer's pin rejects (`TlsPeerNotPinned`; the
-Viewer then asks for a new pairing). Credentials are renewed before expiry
-between sessions. A failed renewal is retried sooner and logged.
+Viewer then asks for a new pairing). Both checks use only what the two
+computers hold and never look anything up on the network. Credentials are
+renewed before expiry between sessions. A failed renewal is retried sooner and
+logged.
 
 **Consent and always-accept.** After TLS and the selector lookup, the
 service's `SessionPolicy` decides, in this order:

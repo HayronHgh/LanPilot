@@ -798,6 +798,10 @@ private:
                                                  : SCH_CRED_MANUAL_CRED_VALIDATION) |
             SCH_CRED_NO_DEFAULT_CREDS |
             SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT |
+            // This computer's own certificate, whose root Windows does not
+            // know. It would look for one on the network, and a network that
+            // does not answer held up the connection by 15 s.
+            SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE |
             SCH_USE_STRONG_CRYPTO;
         if (inbound_) credentials.dwFlags |= SCH_CRED_NO_SYSTEM_MAPPER | SCH_CRED_DISABLE_RECONNECTS;
         if (datagram_) credentials.dwFlags |= SCH_USE_DTLS_ONLY;
@@ -1130,7 +1134,6 @@ private:
                 throw std::runtime_error("application TLS revocation list rejected");
             config.cbSize = sizeof(config);
             config.hExclusiveRoot = roots.value_;
-            config.dwUrlRetrievalTimeout = 5000;
             if (!CertCreateCertificateChainEngine(&config, &engine.value))
                 throw std::runtime_error("application TLS chain engine failed");
         }
@@ -1141,11 +1144,17 @@ private:
             chain_parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
             chain_parameters.RequestedUsage.Usage.rgpszUsageIdentifier = &client_auth;
         }
+        // With LanPilot's own root everything that counts is here, and a
+        // revocation list that is missing or too old refuses the peer. Nothing
+        // on the network could change that, only hold up the connection.
+        const DWORD offline = options_.exclusive_root_der.empty() ? 0UL
+            : CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY |
+              CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE;
         PCCERT_CHAIN_CONTEXT chain{};
         if (!CertGetCertificateChain(
                 engine.value, remote, nullptr, remote->hCertStore,
                 &chain_parameters,
-                CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+                CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | offline,
                 nullptr, &chain) || chain == nullptr) {
             throw std::runtime_error(
                 "Schannel certificate chain failed; win32=" +

@@ -319,6 +319,12 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --server-key)
   set_tests_properties(lanpilot-schannel-server-key PROPERTIES
     LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "schannel_server_key=PASS")
+  # Neither end looks for LanPilot's own certificates on the network, where a
+  # silent one would hold up the connection.
+  add_test(NAME lanpilot-schannel-offline
+    COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --offline)
+  set_tests_properties(lanpilot-schannel-offline PROPERTIES
+    LABELS "workflow;security" TIMEOUT 120 PASS_REGULAR_EXPRESSION "schannel_offline=PASS")
   add_test(NAME lanpilot-secure-pipe COMMAND "$<TARGET_FILE:rwn-secure-pipe-probe>")
   set_tests_properties(lanpilot-secure-pipe PROPERTIES
     LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "secure_pipe=PASS")
