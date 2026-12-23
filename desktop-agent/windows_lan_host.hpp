@@ -417,6 +417,11 @@ inline host::EndReason serve_windows_lan_connection(
             [&](const std::string_view text) { clipboard_backend->write_utf8_text(text); },
             [&](const desktop::TextClipboardMessage& message) {
                 control_io.write_all(desktop::encode_text_clipboard(message), transport::connection_stall_limit);
+            },
+            [](const std::string_view why) {
+                if (why.empty()) std::cerr << "Windows clipboard can be used again\n";
+                else std::cerr << "Windows clipboard cannot be used, trying on: "
+                               << platform::windows::windows_clipboard_refusal() << "; " << why << '\n';
             }}, true);
     }
     std::jthread reader([&](const std::stop_token stop) {

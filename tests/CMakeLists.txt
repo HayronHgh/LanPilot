@@ -499,7 +499,9 @@ if(WIN32)
   add_executable(rwn_windows_clipboard_tests windows_clipboard_tests.cpp)
   target_link_libraries(rwn_windows_clipboard_tests PRIVATE rwn::platform_windows rwn::desktop rwn_project_options)
   add_test(NAME windows-clipboard COMMAND rwn_windows_clipboard_tests)
-  set_tests_properties(windows-clipboard PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "windows_clipboard=PASS")
+  # 77: Windows lets no program open a clipboard while the screen is locked.
+  set_tests_properties(windows-clipboard PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+    PASS_REGULAR_EXPRESSION "windows_clipboard=PASS")
   add_executable(rwn_windows_debug_log_tests windows_debug_log_tests.cpp)
   target_link_libraries(rwn_windows_debug_log_tests PRIVATE rwn::platform_windows rwn_project_options)
   add_test(NAME windows-debug-log COMMAND rwn_windows_debug_log_tests)

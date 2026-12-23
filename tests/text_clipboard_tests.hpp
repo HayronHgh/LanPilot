@@ -100,6 +100,39 @@ inline void pump_workflow(){
     std::this_thread::sleep_for(std::chrono::milliseconds(120));check(windows.reads==reads);
     check(!client->failed&&!server->failed);client.reset();server.reset();
 }
+// While the screen is locked, or while another program has it open, a computer's
+// clipboard cannot be used. That is told once, as is its end.
+inline void refused_workflow(){
+    FakeClipboard windows,host;
+    std::atomic_bool locked{};
+    std::mutex mutex;std::vector<std::string> told;
+    const auto told_count=[&]{std::lock_guard lock(mutex);return told.size();};
+    std::unique_ptr<TextClipboardPump> client,server;
+    server=std::make_unique<TextClipboardPump>(true,true,TextClipboardCallbacks{
+        [&]{return host.revision.load();},
+        [&]{if(locked)throw std::runtime_error("OpenClipboard failed");return host.read();},
+        [&](std::string_view value){if(locked)throw std::runtime_error("OpenClipboard failed");host.write(value);},
+        [&](const TextClipboardMessage& message){client->receive(message);},
+        [&](std::string_view why){std::lock_guard lock(mutex);told.emplace_back(why);},
+        std::chrono::milliseconds(250)});
+    client=std::make_unique<TextClipboardPump>(false,true,TextClipboardCallbacks{
+        [&]{return windows.revision.load();},[&]{return windows.read();},
+        [&](std::string_view value){windows.write(value);},
+        [&](const TextClipboardMessage& message){server->receive(message);}});
+    client->set_enabled(true);eventually([&]{return client->active()&&server->active();});
+    host.busy_once.store(true); // Only for a moment: nothing to tell.
+    windows.copy("first");eventually([&]{return host.equals("first");});
+    check(told_count()==0 && server->os_retries==1);
+    locked.store(true);
+    windows.copy("while locked");eventually([&]{return told_count()==1;});
+    const auto retries=server->os_retries.load();check(retries>=3);
+    eventually([&]{return server->os_retries>=retries+3;});
+    check(told_count()==1 && told[0]=="OpenClipboard failed" && host.equals("first"));
+    locked.store(false); // What waited arrives.
+    eventually([&]{return host.equals("while locked");});eventually([&]{return told_count()==2;});
+    check(told[1].empty() && !client->failed && !server->failed);
+    client.reset();server.reset();
+}
 // Long texts in parts, over a link that shows every message.
 inline void parts_workflow(){
     FakeClipboard windows,host;

@@ -8609,6 +8609,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("desktop sound stays live after a stall",pcm_stream_tests::playout_stays_live);
     runner.run("desktop sound returns with its speaker",pcm_stream_tests::speaker_comes_back);
     runner.run("bidirectional clipboard sidecars require opt in and suppress echoes",text_clipboard_tests::pump_workflow);
+    runner.run("a clipboard that cannot be used is told once",text_clipboard_tests::refused_workflow);
     runner.run("snapshot GPU batch remains row aligned independent of wire chunks", [] {
         constexpr std::size_t budget = 1024U * 1024U;
         for (const std::size_t width : {1920U, 1919U, 1280U, 1U}) {

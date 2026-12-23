@@ -4145,7 +4145,12 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                     [&](const rwn::desktop::TextClipboardMessage& update){state.enqueue_control({
                         .type=rwn::desktop::ReverseControlType::text_clipboard,
                         .payload=rwn::desktop::encode_text_clipboard(update),
-                        .occurred_at_us=steady_timestamp_us()},false);}},state.tls->clipboard_parts());
+                        .occurred_at_us=steady_timestamp_us()},false);},
+                    [](std::string_view why){
+                        debug_log(why.empty()?std::string("clipboard: this computer's can be used again"):
+                            "clipboard: this computer's cannot be used, trying on: "+
+                            rwn::platform::windows::windows_clipboard_refusal()+"; "+std::string(why));
+                    }},state.tls->clipboard_parts());
                 // On when the host shares it, and as the user left it after a
                 // reconnect. Never in a probe: it would touch the user's clipboard.
                 state.clipboard_choice=&kept.clipboard_choice;

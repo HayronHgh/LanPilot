@@ -32,6 +32,7 @@ The Viewer, in the order of a connection:
 | `picture channel: round trip … ms, sent …, sent again …` | once a minute, for each channel |
 | `pictures shown whole=… unfinished=… longest_wait_ms=…` | in that minute; `unfinished` were shown before all of them had arrived |
 | `tls_reconnect attempt=… delay_ms=…` | waits, then connects again |
+| `clipboard: this computer's cannot be used, trying on: …` | the screen is locked, or which program has the clipboard open; what waits is shared once it `can be used again` |
 
 The host, for the same connection:
 
@@ -48,6 +49,7 @@ The host, for the same connection:
 | `Windows video encoder ready after … ms` | until then the picture went as exact blocks |
 | `sent in 10 s: video_frames=… kbps=… whole=… unfinished=… link_kbps=…` | what the picture was made of; `unfinished` pictures gave way to a newer one |
 | `picture channel: round trip … ms, …` | how the connection fared in those 10 s |
+| `Windows clipboard cannot be used, trying on: …` | the same as in `viewer.log`, for this computer's clipboard |
 | `Windows desktop session ended: …` | the reason |
 
 Each process also writes its version, the Windows build, and where it crashed

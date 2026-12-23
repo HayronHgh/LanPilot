@@ -372,6 +372,10 @@ private:
     void* owner_{};
 };
 
+// Why no clipboard can be opened now, for a log: "the screen is locked", or the
+// program that has it open. Never what is on it.
+[[nodiscard]] std::string windows_clipboard_refusal();
+
 // A hidden window that can own the clipboard, for a program with no window of
 // its own. Its thread answers the messages Windows sends to the owner, so
 // another program's copy never waits for this one.

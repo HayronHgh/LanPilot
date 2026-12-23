@@ -10,6 +10,7 @@
 #include <mftransform.h>
 #include <wmcodecdsp.h>
 #include <wrl/client.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1373,9 +1374,36 @@ std::uint64_t WindowsClipboardBackend::change_token() const {
     return GetClipboardSequenceNumber();
 }
 
+std::string windows_clipboard_refusal() {
+    LPWSTR answer{};
+    DWORD size{};
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &answer, &size)) {
+        const auto* session = reinterpret_cast<const WTSINFOEXW*>(answer);
+        const bool locked = size >= sizeof(*session) && session->Level == 1 &&
+            session->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK;
+        WTSFreeMemory(answer);
+        if (locked) return "the screen is locked";
+    }
+    std::string program = "another program";
+    DWORD process{};
+    const auto window = GetOpenClipboardWindow(); // None when it was opened without one.
+    if (window != nullptr) static_cast<void>(GetWindowThreadProcessId(window, &process));
+    if (process == 0) return program + " has it open";
+    if (const auto handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process)) {
+        wchar_t path[MAX_PATH]{};
+        DWORD length = MAX_PATH;
+        if (QueryFullProcessImageNameW(handle, 0, path, &length)) {
+            const std::wstring_view full(path, length);
+            program = utf16_to_utf8(std::wstring(full.substr(full.find_last_of(L'\\') + 1U)));
+        }
+        CloseHandle(handle);
+    }
+    return program + " has it open";
+}
+
 std::optional<std::string> WindowsClipboardBackend::read_available_utf8_text() {
     if (!OpenClipboard(nullptr)) {
-        throw std::runtime_error("OpenClipboard failed");
+        throw std::runtime_error("OpenClipboard failed (error " + std::to_string(GetLastError()) + ")");
     }
     try {
         const auto excluded=RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
@@ -1428,8 +1456,9 @@ void WindowsClipboardBackend::write_utf8_text(const std::string_view text) {
     destination[wide.size()] = L'\0';
     GlobalUnlock(handle);
     if (!OpenClipboard(static_cast<HWND>(owner_))) {
+        const auto error = GetLastError();
         GlobalFree(handle);
-        throw std::runtime_error("OpenClipboard failed");
+        throw std::runtime_error("OpenClipboard failed (error " + std::to_string(error) + ")");
     }
     if (!EmptyClipboard() || SetClipboardData(CF_UNICODETEXT, handle) == nullptr) {
         CloseClipboard();

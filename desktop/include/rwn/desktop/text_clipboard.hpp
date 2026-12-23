@@ -175,6 +175,10 @@ struct TextClipboardCallbacks {
     std::function<std::optional<std::string>()> read;
     std::function<void(std::string_view)> write;
     std::function<void(const TextClipboardMessage&)> send;
+    // For a log: every try to use this computer's clipboard has failed for
+    // `refused_after`, and why the last one did; empty once it works again.
+    std::function<void(std::string_view)> refused{};
+    std::chrono::milliseconds refused_after{3000};
 };
 // OS operations are confined to this sidecar, never input/render/capture threads.
 // No initial clipboard read: only copies made after explicit enable are shared.
@@ -244,6 +248,17 @@ private:
             callbacks_.send(part);
         }
     }
+    void os_refused(std::string_view why){
+        ++os_retries;
+        const auto now=std::chrono::steady_clock::now();
+        if(!refused_since_)refused_since_=now;
+        if(refusal_told_ || !callbacks_.refused || now-*refused_since_<callbacks_.refused_after)return;
+        refusal_told_=true;callbacks_.refused(why);
+    }
+    void os_answered(){
+        refused_since_.reset();
+        if(refusal_told_){refusal_told_=false;callbacks_.refused({});}
+    }
     void run()noexcept{
         bool requested{};std::uint64_t token{};
         try{
@@ -271,10 +286,12 @@ private:
                     std::optional<TextClipboardMessage> outbound;
                     try{
                         const auto current=callbacks_.change_token();
+                        bool used=false;
                         if(current!=token){
                             std::optional<std::string> value;
                             // Longer than any text shared: not a busy clipboard, so no retry.
                             try{value=callbacks_.read();}catch(const std::length_error&){token=current;++local_rejected;}
+                            used=true;
                             if(token!=current && current==callbacks_.change_token()){
                                 token=current;
                                 if(value){
@@ -284,9 +301,10 @@ private:
                             }
                         }
                         if(state_.pending() && (server_ || desired_.load())){
-                            callbacks_.write(state_.pending()->text);state_.committed();++received;
+                            callbacks_.write(state_.pending()->text);state_.committed();++received;used=true;
                         }
-                    }catch(const std::runtime_error&){++os_retries;}
+                        if(used)os_answered();
+                    }catch(const std::runtime_error& error){os_refused(error.what());}
                     if(outbound){
                         outgoing_.reset(); // An earlier text still going out.
                         if(outbound->text.size()>text_clipboard_limit)
@@ -308,6 +326,8 @@ private:
     // The pump thread's.
     std::optional<Outgoing> outgoing_;
     std::optional<Incoming> assembling_;
+    std::optional<std::chrono::steady_clock::time_point> refused_since_;
+    bool refusal_told_{};
     std::mutex mutex_;
     std::condition_variable_any ready_;
     std::deque<TextClipboardMessage> incoming_;

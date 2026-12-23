@@ -11,6 +11,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace {
 using namespace rwn::desktop;
@@ -41,6 +42,14 @@ void copy(WindowsClipboardOwner& program, const std::string_view text) {
 int inside() {
     const auto station = station_name(GetProcessWindowStation());
     check(!station.empty() && _wcsicmp(station.c_str(), L"WinSta0") != 0, "not in the test's window station");
+    // Nobody else is in it, so only Windows itself can refuse.
+    if (!OpenClipboard(nullptr)) {
+        const auto why = windows_clipboard_refusal();
+        if (why != "the screen is locked") throw std::runtime_error("this station's clipboard: " + why);
+        std::cout << "windows_clipboard=SKIP " << why << '\n';
+        return 77;
+    }
+    CloseClipboard();
     WindowsClipboardOwner owner, program;
     WindowsClipboardBackend host(owner.window());
     // Round trip, up to the largest text shared.
@@ -60,6 +69,16 @@ int inside() {
     try { static_cast<void>(host.read_available_utf8_text()); }
     catch (const std::length_error&) { refused = true; }
     check(refused, "an oversized text was not refused");
+    // Another program has it open: that is what is said, and who.
+    check(OpenClipboard(static_cast<HWND>(program.window())) != 0, "open");
+    std::string failure, holder;
+    std::thread([&] {
+        try { static_cast<void>(host.read_available_utf8_text()); }
+        catch (const std::runtime_error& error) { failure = error.what(); holder = windows_clipboard_refusal(); }
+    }).join();
+    CloseClipboard();
+    check(failure == "OpenClipboard failed (error 5)" && holder == "rwn_windows_clipboard_tests.exe has it open",
+          "a clipboard held open");
     // What a password manager marks is not read.
     check(OpenClipboard(static_cast<HWND>(program.window())) && EmptyClipboard(), "open");
     const auto secret = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 8 * sizeof(wchar_t));

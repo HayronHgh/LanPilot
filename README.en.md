@@ -41,6 +41,8 @@ area. There is one window per user session; closing it only hides it.
   devices* sets *Always accept*, *Keyboard and mouse*, *Sound* and *Clipboard* per device,
   or renames and removes one. Every read and change goes through the host
   service's management pipe; this tab never creates trust or shows keys.
+  Windows lets no program use the clipboard while the screen is locked: text
+  copied meanwhile arrives once it is unlocked.
 - **Connection requests:** when a trusted device asks for control, a prompt
   appears (Deny / Accept, and *Always accept this device*) and declines by
   itself when its countdown ends. While this computer is controlled, a
