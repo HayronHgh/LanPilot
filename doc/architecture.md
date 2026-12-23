@@ -112,8 +112,22 @@ The caller then starts it with `runas` (`--install-service` /
 `--uninstall-service`) and keeps the handle open until the elevated process
 ends. That agent copies itself into `%ProgramFiles%\LanPilot\host`. A
 development build outside an installed runtime elevates nothing, so never run
-the agent elevated from a build folder. `rwn-desktop-agent.exe`, `rwn-viewer.exe` and
-`LanPilot-Setup.exe` load their DLL imports from System32 only (PE DependentLoadFlags).
+the agent elevated from a build folder.
+
+`rwn-desktop-agent.exe`, `rwn-viewer.exe` and `LanPilot-Setup.exe` take no DLL
+from the folder they run from (`platform/windows/System32Only.cmake`). Windows
+looks there first for every DLL it does not keep for itself, so a file planted
+in a downloads folder beside the installer would otherwise run inside it. Three
+rules together prevent it: what the program imports comes from System32 (PE
+DependentLoadFlags); every DLL Windows does not keep for itself is loaded late,
+when one of its functions is first called; and before any other code of the
+program runs, Windows is told to look in System32 only. The first rule alone is
+not enough: what an imported DLL needs in turn (`secur32.dll` brings
+`sspicli.dll`) is still taken from the program's folder.
+
+No program needs a DLL that Windows does not bring. The Visual C++ runtime is
+part of each program: a new computer does not have it, and the installer could
+not start there to install it.
 
 ## One hybrid visual algorithm for both hosts
 

@@ -52,11 +52,11 @@ target_compile_definitions(LanPilot-Setup PRIVATE LANPILOT_SETUP_VERSION=L"${PRO
 if(NOT LANPILOT_SETUP_EXISTING_VIEWER STREQUAL "")
   target_compile_definitions(LanPilot-Setup PRIVATE LANPILOT_PERSONAL_SETUP=1)
 endif()
+# Task 7 (Task 6 fix I2(b)): setup starts the elevated agent too, from a
+# downloads folder: its DLLs come from System32 only.
+lanpilot_system32_only(LanPilot-Setup)
 if(MINGW)
   target_link_options(LanPilot-Setup PRIVATE -municode)
-  # Task 7 (Task 6 fix I2(b)): setup starts the elevated agent too, from a
-  # downloads folder: its DLL imports load from System32 only.
-  target_sources(LanPilot-Setup PRIVATE "${PROJECT_SOURCE_DIR}/platform/windows/src/system32_dependent_loads.cpp")
 elseif(MSVC)
-  target_link_options(LanPilot-Setup PRIVATE /MANIFEST:NO /DEPENDENTLOADFLAG:0x800)
+  target_link_options(LanPilot-Setup PRIVATE /MANIFEST:NO)
 endif()

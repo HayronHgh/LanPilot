@@ -17,6 +17,9 @@ option(RWN_VIEWER_PROCESS_PROBES "Also build rwn-viewer-probes, a test-only view
 # runner's ANSI code page and turns those narrow literals into '?' (C4566).
 if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+  # The programs bring the Visual C++ runtime with them: Windows does not come
+  # with it, so a new computer could not even start setup.
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
 add_library(rwn_project_options INTERFACE)
@@ -31,6 +34,10 @@ else()
 endif()
 if(MINGW)
   target_link_options(rwn_project_options INTERFACE -static)
+endif()
+
+if(WIN32)
+  include(platform/windows/System32Only.cmake)
 endif()
 
 add_subdirectory(protocol)

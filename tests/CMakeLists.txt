@@ -400,10 +400,11 @@ if(WIN32)
   set_tests_properties(lanpilot-installed-runtime PROPERTIES
     LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "installed_runtime=PASS")
   endif()
-  # Task 6 fix I2(b): the elevated agent and the viewer that starts it load
-  # their DLL imports from System32 only (PE DependentLoadFlags). Task 7: so
-  # does LanPilot-Setup.exe, which also starts the elevated agent and runs
-  # from a downloads folder, beside whatever else was downloaded there.
+  # Task 6 fix I2(b): the elevated agent and the viewer that starts it take
+  # their DLLs from System32 only. Task 7: so does LanPilot-Setup.exe, which
+  # also starts the elevated agent and runs from a downloads folder, beside
+  # whatever else was downloaded there. No installed program needs a DLL that
+  # Windows does not bring.
   set(_dependent_load_images "$<TARGET_FILE:rwn-desktop-agent>|$<TARGET_FILE:rwn-viewer>")
   set(_dependent_load_count 2)
   if(RWN_BUILD_PACKAGING)
@@ -414,10 +415,10 @@ if(WIN32)
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/dependent_load_flags.ps1"
       -Images "${_dependent_load_images}"
-      -Viewer "$<TARGET_FILE:rwn-viewer>")
+      -Others "$<TARGET_FILE:LanPilot>|$<TARGET_FILE:rwn-maintenance-launcher>")
   set_tests_properties(lanpilot-dependent-load-flags PROPERTIES
-    LABELS "packaging;security" TIMEOUT 30
-    PASS_REGULAR_EXPRESSION "dependent_load_flags=PASS images=${_dependent_load_count} planted_dll_ignored=1")
+    LABELS "packaging;security" TIMEOUT 90
+    PASS_REGULAR_EXPRESSION "dependent_load_flags=PASS images=${_dependent_load_count} others=2 planted_dll_ignored=${_dependent_load_count}")
   add_test(NAME lanpilot-ui-kit-layout
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-ui-kit)
   set_tests_properties(lanpilot-ui-kit-layout PROPERTIES
