@@ -126,25 +126,32 @@ private:
             if (store_ == nullptr)
                 throw std::runtime_error("label probe certificate store unavailable");
         }
-        PCCERT_CONTEXT added{};
-        if (!CertAddEncodedCertificateToStore(store_, X509_ASN_ENCODING,
-                reinterpret_cast<const BYTE*>(der.data()),
-                static_cast<DWORD>(der.size()), CERT_STORE_ADD_NEW, &added))
-            throw std::runtime_error("label probe certificate install failed");
-        installed_.push_back(added);
         const auto name = rwn::core::enrollment::key_reference_name(key.reference);
         std::wstring container(name.begin(), name.end());
         CRYPT_KEY_PROV_INFO info{};
         info.pwszContainerName = container.data();
         info.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
+        // Where the key is goes in with the certificate, in one write, as the
+        // app itself does it. Written afterwards it got lost now and then: a
+        // program that makes a secure connection just then writes back the
+        // certificate as it had read it, without the key.
+        const auto local = CertCreateCertificateContext(X509_ASN_ENCODING,
+            reinterpret_cast<const BYTE*>(der.data()), static_cast<DWORD>(der.size()));
+        PCCERT_CONTEXT added{};
+        const bool installed = local != nullptr &&
+            CertSetCertificateContextProperty(
+                local, CERT_KEY_PROV_INFO_PROP_ID, 0, &info) &&
+            CertAddCertificateContextToStore(store_, local, CERT_STORE_ADD_NEW, &added);
+        if (local != nullptr) CertFreeCertificateContext(local);
+        if (!installed)
+            throw std::runtime_error("label probe certificate install failed");
+        installed_.push_back(added);
         std::array<std::uint8_t, 20> thumbprint{};
         DWORD size = static_cast<DWORD>(thumbprint.size());
-        if (!CertSetCertificateContextProperty(
-                added, CERT_KEY_PROV_INFO_PROP_ID, 0, &info) ||
-            !CertGetCertificateContextProperty(
+        if (!CertGetCertificateContextProperty(
                 added, CERT_HASH_PROP_ID, thumbprint.data(), &size) ||
             size != thumbprint.size())
-            throw std::runtime_error("label probe certificate binding failed");
+            throw std::runtime_error("label probe certificate has no thumbprint");
         return thumbprint;
     }
 
