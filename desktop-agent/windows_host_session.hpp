@@ -1080,6 +1080,9 @@ private:
     // How long a device that connects again waits for its own old session to
     // end: a second to interrupt a blocked write, and the linger.
     static constexpr std::chrono::seconds replaced_session_wait{5};
+    // How long a device waits for another device's session to be over before
+    // it reads busy.
+    static constexpr std::chrono::seconds closing_session_wait{1};
     // "LPQ1" and the pairing scope: the only status request a controller sends.
     static constexpr std::size_t status_request_bytes = 164;
 
@@ -1505,7 +1508,7 @@ private:
         // session starts, on any path (always-accept and grace included), so
         // a controller's input can never reach the pairing comparison.
         if (pairing_running_) return host::EndReason::busy;
-        replace_own_session(*device, session_stop.token());
+        wait_for_earlier_session(*device, session_stop.token());
         const bool tray = tray_available();
         auto admission = policy_->decide(*device, tray);
         platform::windows::debug_log("admission for " + device->name + ": " + std::string(admission_text(admission)) +
@@ -1633,13 +1636,20 @@ private:
     // it; the device keeps its grace, so nobody is asked. An old Viewer that
     // still lives (a second window) reads busy, which it does not follow with
     // a reconnect. One that does not end in time leaves the new one busy.
-    void replace_own_session(const host::TrustedDevice& device, const core::CancellationToken stop) {
+    //
+    // Another device's session is left alone, but it may be over already and
+    // only be closing its devices here (some 300 ms): the policy says busy
+    // only when it is still there after a moment.
+    void wait_for_earlier_session(const host::TrustedDevice& device, const core::CancellationToken stop) {
         std::unique_lock lock(state_mutex_);
-        if (!active_ || active_->tag != device.tag) return;
+        if (!active_) return;
         const auto number = active_->number;
-        active_->replaced = true;
-        platform::windows::debug_log(device.name + " connected again: its session here ends first");
-        const auto until = Clock::now() + replaced_session_wait;
+        const bool own = active_->tag == device.tag;
+        if (own) {
+            active_->replaced = true;
+            platform::windows::debug_log(device.name + " connected again: its session here ends first");
+        }
+        const auto until = Clock::now() + (own ? replaced_session_wait : closing_session_wait);
         while (active_ && active_->number == number && !stop.stop_requested() && Clock::now() < until)
             session_over_.wait_for(lock, std::chrono::milliseconds{100});
     }

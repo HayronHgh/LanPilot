@@ -58,6 +58,10 @@ computer does the same; the older window then says that it was replaced and
 does not reconnect, so that two windows never take the session from each
 other in turn.
 
+Another device never ends a session; it reads "busy". A session that is over
+may still be closing its devices for some 300 ms, so the host looks again for
+a second before it says so.
+
 ## What no longer ends a session on the host
 
 - **15 minutes without input** end only the session of a device that has to
