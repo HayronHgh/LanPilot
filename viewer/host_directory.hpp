@@ -141,14 +141,16 @@ private:
 // with another identity than the pairing's (transport::TlsPeerNotPinned)
 // wins over the others (final review m7), and what a host answered over an
 // address that was not reached (transport::TlsTransportInterrupted), which
-// says nothing about the pairing and is the only one worth another try.
-// Among equals the last.
+// says nothing about the pairing and is the only one worth another try. Of
+// those, a computer that took the connection and closed it (not_secured) wins
+// over one that was never there. Among equals the last.
 // more() is asked, once, for further routes when none of `routes` reached the
 // host: finding them takes a moment, which a dropped session whose host still
 // has its address need not wait for. A route is never tried twice.
 template <typename More, typename Stopped, typename Attempt>
 auto connect_first_route(std::vector<std::string> routes, More&& more, Stopped&& stopped, Attempt&& attempt) {
     std::exception_ptr unreached;
+    std::exception_ptr not_secured;
     std::exception_ptr answered;
     std::exception_ptr not_pinned;
     std::size_t index = 0;
@@ -160,9 +162,10 @@ auto connect_first_route(std::vector<std::string> routes, More&& more, Stopped&&
             } catch (const transport::TlsPeerNotPinned&) {
                 if (verified || stopped()) throw;
                 if (!not_pinned) not_pinned = std::current_exception();
-            } catch (const transport::TlsTransportInterrupted&) {
+            } catch (const transport::TlsTransportInterrupted& error) {
                 if (verified || stopped()) throw;
-                unreached = std::current_exception();
+                (error.reason() == transport::TlsTransportInterrupted::Reason::not_secured ? not_secured : unreached) =
+                    std::current_exception();
             } catch (const std::exception&) {
                 if (verified || stopped()) throw;
                 answered = std::current_exception();
@@ -173,7 +176,7 @@ auto connect_first_route(std::vector<std::string> routes, More&& more, Stopped&&
             if (std::ranges::find(routes, route) == routes.end()) routes.push_back(std::move(route));
     }
     if (routes.empty()) throw std::runtime_error("No address is known for this Windows host.");
-    std::rethrow_exception(not_pinned ? not_pinned : answered ? answered : unreached);
+    std::rethrow_exception(not_pinned ? not_pinned : answered ? answered : not_secured ? not_secured : unreached);
 }
 template <typename Stopped, typename Attempt>
 auto connect_first_route(const std::vector<std::string>& routes, Stopped&& stopped, Attempt&& attempt) {

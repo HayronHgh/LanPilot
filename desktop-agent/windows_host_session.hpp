@@ -1300,6 +1300,24 @@ private:
         }
         const bool failed = !failures.empty() || !failure.empty();
         renewal_failures_ = std::move(failures);
+        // A key Windows will not serve with (one an earlier version made in
+        // the TPM) lets nobody connect, and no retry changes that. Served all
+        // the same: the other computer then learns that this one is there and
+        // that the two have to pair again.
+        std::map<transport::PairingTag, std::string> unusable;
+        for (const auto& pairing : served) {
+            const auto tag = pairing.device.tag;
+            try {
+                platform::windows::check_desktop_server_credentials(pairing.credentials);
+            } catch (const std::exception& error) {
+                if (const auto logged = unusable_.find(tag); logged == unusable_.end() || logged->second != error.what())
+                    std::cerr << "LanPilot host: pairing " << transport::pairing_id(tag)
+                              << " cannot be connected with, remove the device and pair it again: " << error.what()
+                              << '\n';
+                unusable.emplace(tag, error.what());
+            }
+        }
+        unusable_ = std::move(unusable);
         try {
             listener_->update_credentials(std::move(credentials));
         } catch (const std::exception& error) {
@@ -1999,6 +2017,7 @@ private:
     std::mutex reload_mutex_;
     std::string registry_failure_;
     std::map<transport::PairingTag, std::string> renewal_failures_;  // under reload_mutex_
+    std::map<transport::PairingTag, std::string> unusable_;          // under reload_mutex_
     host::RenewalBackoff renewal_backoff_;  // the run loop's only
     std::mutex reload_signal_mutex_;
     std::condition_variable reload_signal_;

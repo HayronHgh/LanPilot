@@ -205,7 +205,7 @@
   - 存在 `%ProgramData%\LanPilot\host\trusted-devices.json`；每筆配對的 journal 存在 `%ProgramData%\LanPilot\host\pairings\<配對 ID>\`。DACL 只允許 SYSTEM 與 Administrators。
   - 撤銷：刪除該筆配對的 journal、憑證與金鑰，並從清單移除。之後該選擇碼直接被關閉。
 - **控制端也要多台（建構者檢查後決定）：** 現有 `windows_client`、`mac_client` 單一 slot 改為每台被控端一筆，各自保存配對 journal、選擇碼、名稱、被控端裝置 ID 和位址歷史。現有 Mac 連線匯入為其中一筆。
-- 被控端身分金鑰改存 machine-scope CNG（`NCRYPT_MACHINE_KEY_FLAG`，不可匯出）。有 TPM 時優先用 `MS_PLATFORM_CRYPTO_PROVIDER`，否則用軟體 KSP。
+- 被控端身分金鑰改存 machine-scope CNG（`NCRYPT_MACHINE_KEY_FLAG`，不可匯出）。有 TPM 時優先用 `MS_PLATFORM_CRYPTO_PROVIDER`，否則用軟體 KSP。（2026-12-24 更正：只有簽發憑證的金鑰可以放 TPM；TLS 伺服器金鑰一律用軟體 KSP，因為 Schannel 不接受 TPM 裡的伺服器金鑰，見 `doc/native-enrollment-certificates.md`。）
 - **從現有預覽版升級（建構者檢查後決定）：** 預覽版的金鑰存在使用者範圍、不可匯出，SYSTEM 服務搬不走，憑證也綁了 IP。所以 Windows 被控端升級後**重新配對一次**，不保留舊 v1 路徑。舊的 `windows_host` 資料在升級時移除。Mac 配對不受影響。
 - **何時接受配對（使用者決定）：** 控制端是主動方，所以被控端的 45444 隨時受理配對 hello，不需要先在被控端開啟配對模式。被控端仍要有人比對配對碼並按允許（協定本身要求雙方確認）。防洗視窗：同時只處理一個配對；被拒或 120 秒逾時後，同一來源位址 60 秒內的配對 hello 直接關閉；無人登入（沒有系統匣）時直接拒絕配對。
 - 配對碼顯示：完整綁定值以 16 組、每組 4 位十六進位顯示，兩邊並排比對。不縮短成 6 位數。

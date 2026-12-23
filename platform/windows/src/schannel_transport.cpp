@@ -531,9 +531,15 @@ public:
             options_.connect_timeout,options_.establishment_stop);
         core::CancellationCallback cancellation(options_.establishment_stop,[this]()noexcept{cancel_io();});
         if(options_.establishment_stop.stop_requested())throw rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::cancelled,"TLS handshake cancelled");
-        if (dedicated_tcp) configure_dedicated_tcp();
-        if (options_.pairing_tag) send_pairing_selector(dedicated_tcp);
-        handshake();
+        try {
+            if (dedicated_tcp) configure_dedicated_tcp();
+            if (options_.pairing_tag) send_pairing_selector(dedicated_tcp);
+            handshake();
+        } catch (const rwn::transport::TlsTransportInterrupted& error) {
+            using Reason = rwn::transport::TlsTransportInterrupted::Reason;
+            if (error.reason() != Reason::closed && error.reason() != Reason::unavailable) throw;
+            throw rwn::transport::TlsTransportInterrupted(Reason::not_secured, error.what());
+        }
         validate_context();
         query_sizes();
         if(options_.establishment_stop.stop_requested())throw rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::cancelled,"TLS handshake cancelled");
@@ -551,6 +557,16 @@ public:
         handshake();
         validate_context();
         query_sizes();
+    }
+
+    // All that a server's channel needs before anyone connects.
+    struct CredentialsOnly {
+        explicit CredentialsOnly() = default;
+    };
+    NativeSchannelChannel(CredentialsOnly, const SchannelFallbackClientOptions& credentials)
+        : options_(credentials), inbound_(true) {
+        open_certificate();
+        acquire_credentials();
     }
 
     [[nodiscard]] const EncryptedPlaneEvidence& evidence() const noexcept {
@@ -793,9 +809,26 @@ private:
             inbound_ ? SECPKG_CRED_INBOUND : SECPKG_CRED_OUTBOUND, nullptr, &credentials,
             nullptr, nullptr, credential_.output(), &expiry);
         if (status != SEC_E_OK) {
-            fail_status("Schannel credential acquisition", status);
+            throw std::runtime_error("Schannel credential acquisition failed; status=" +
+                std::to_string(static_cast<std::int32_t>(status)) + "; key in " + key_provider());
         }
         credential_.activate();
+    }
+
+    // Where the certificate says its key is, for the log: Windows refuses a
+    // server's key in some places (the TPM) with a status that names none.
+    [[nodiscard]] std::string key_provider() const {
+        DWORD size{};
+        if (!CertGetCertificateContextProperty(certificate_.value_, CERT_KEY_PROV_INFO_PROP_ID, nullptr, &size))
+            return "no known place";
+        std::vector<std::byte> storage(size);
+        if (!CertGetCertificateContextProperty(certificate_.value_, CERT_KEY_PROV_INFO_PROP_ID, storage.data(), &size))
+            return "no known place";
+        const auto* const place = reinterpret_cast<const CRYPT_KEY_PROV_INFO*>(storage.data());
+        std::string name;
+        for (const auto* letter = place->pwszProvName; letter != nullptr && *letter != L'\0'; ++letter)
+            name += *letter >= L' ' && *letter <= L'~' ? static_cast<char>(*letter) : '?';
+        return name.empty() ? "the default provider" : name;
     }
 
     void handshake() {
@@ -2261,6 +2294,15 @@ SchannelDesktopListener::~SchannelDesktopListener() = default;
 std::unique_ptr<SchannelDesktopChannel> SchannelDesktopListener::accept(
     const std::chrono::milliseconds timeout, core::CancellationToken stop) {
     return impl_->accept(timeout, std::move(stop));
+}
+
+void check_desktop_server_credentials(const SchannelDesktopServerOptions& options) {
+    SchannelFallbackClientOptions credentials;
+    credentials.client_certificate_sha1 = options.server_certificate_sha1;
+    credentials.certificate_in_machine_store = options.certificate_in_machine_store;
+    credentials.exclusive_root_der = options.root_der;
+    credentials.exclusive_crl_der = options.crl_der;
+    const NativeSchannelChannel usable(NativeSchannelChannel::CredentialsOnly{}, credentials);
 }
 
 std::uint16_t SchannelDesktopListener::listen_port() const noexcept {

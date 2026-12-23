@@ -69,6 +69,18 @@ public:
     std::array<std::uint8_t, 20> server_sha1{}, client_sha1{};
     std::array<std::uint8_t, 32> server_sha256{}, client_sha256{};
 
+    // Another server certificate of this pairing, for a key held elsewhere;
+    // `place` is where that key is, null for a certificate without one.
+    struct Installed {
+        std::array<std::uint8_t, 20> sha1{};
+        std::array<std::uint8_t, 32> sha256{};
+    };
+    Installed add_server(const rwn::core::enrollment::PublicKey& key, CRYPT_KEY_PROV_INFO* const place) {
+        const auto der = server_certificate(key);
+        return {install(der, place), std::bit_cast<std::array<std::uint8_t, 32>>(rwn::core::sha256(der))};
+    }
+    [[nodiscard]] rwn::core::enrollment::PublicKey server_key() const { return server_.signer->public_key(); }
+
 private:
     struct Key {
         rwn::core::enrollment::KeyReference reference{};
@@ -82,26 +94,22 @@ private:
         create(server_, e::KeyPurpose::server);
         create(client_, e::KeyPurpose::client);
         const auto now = floor<seconds>(system_clock::now());
-        const e::Validity issuer{now - minutes{5}, now + days{30}};
-        const e::Validity leaf{issuer.before, now + days{7}};
-        const e::Validity status{issuer.before, now + hours{23}};
-        const e::AlternativeName loopback{
-            {std::byte{127}, std::byte{0}, std::byte{0}, std::byte{1}}, {}};
-        root = e::root_certificate(*authority_.signer, serial(), issuer);
-        const auto server = e::leaf_certificate(*authority_.signer, serial(),
-            server_.signer->public_key(), e::Role::server, leaf, issuer,
-            std::span{&loopback, 1});
+        issuer_ = {now - minutes{5}, now + days{30}};
+        leaf_ = {issuer_.before, now + days{7}};
+        const e::Validity status{issuer_.before, now + hours{23}};
+        root = e::root_certificate(*authority_.signer, serial(), issuer_);
+        const auto server = server_certificate(server_.signer->public_key());
         const auto client = e::leaf_certificate(*authority_.signer, serial(),
-            client_.signer->public_key(), e::Role::client, leaf, issuer);
-        crl = e::revocation_list(*authority_.signer, 1, status, issuer, {});
+            client_.signer->public_key(), e::Role::client, leaf_, issuer_);
+        crl = e::revocation_list(*authority_.signer, 1, status, issuer_, {});
         // An unrelated authority for the exclusive-root negative case.
-        other_root = e::root_certificate(*client_.signer, serial(), issuer);
-        other_crl = e::revocation_list(*client_.signer, 1, status, issuer, {});
+        other_root = e::root_certificate(*client_.signer, serial(), issuer_);
+        other_crl = e::revocation_list(*client_.signer, 1, status, issuer_, {});
         server_sha256 = std::bit_cast<std::array<std::uint8_t, 32>>(
             rwn::core::sha256(server));
         client_sha256 = std::bit_cast<std::array<std::uint8_t, 32>>(
             rwn::core::sha256(client));
-        installed_.reserve(2);
+        installed_.reserve(4);
         server_sha1 = install(server, server_);
         client_sha1 = install(client, client_);
     }
@@ -118,19 +126,32 @@ private:
         key.signer = keys_->create_new(key.reference);
     }
 
+    std::vector<std::byte> server_certificate(const rwn::core::enrollment::PublicKey& key) {
+        namespace e = rwn::core::enrollment;
+        const e::AlternativeName loopback{
+            {std::byte{127}, std::byte{0}, std::byte{0}, std::byte{1}}, {}};
+        return e::leaf_certificate(*authority_.signer, serial(), key, e::Role::server, leaf_, issuer_,
+            std::span{&loopback, 1});
+    }
+
     std::array<std::uint8_t, 20> install(
         const std::vector<std::byte>& der, const Key& key) {
+        const auto name = rwn::core::enrollment::key_reference_name(key.reference);
+        std::wstring container(name.begin(), name.end());
+        CRYPT_KEY_PROV_INFO info{};
+        info.pwszContainerName = container.data();
+        info.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
+        return install(der, &info);
+    }
+
+    std::array<std::uint8_t, 20> install(
+        const std::vector<std::byte>& der, CRYPT_KEY_PROV_INFO* const place) {
         if (store_ == nullptr) {
             store_ = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
                 CERT_SYSTEM_STORE_CURRENT_USER, L"MY");
             if (store_ == nullptr)
                 throw std::runtime_error("label probe certificate store unavailable");
         }
-        const auto name = rwn::core::enrollment::key_reference_name(key.reference);
-        std::wstring container(name.begin(), name.end());
-        CRYPT_KEY_PROV_INFO info{};
-        info.pwszContainerName = container.data();
-        info.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
         // Where the key is goes in with the certificate, in one write, as the
         // app itself does it. Written afterwards it got lost now and then: a
         // program that makes a secure connection just then writes back the
@@ -139,8 +160,8 @@ private:
             reinterpret_cast<const BYTE*>(der.data()), static_cast<DWORD>(der.size()));
         PCCERT_CONTEXT added{};
         const bool installed = local != nullptr &&
-            CertSetCertificateContextProperty(
-                local, CERT_KEY_PROV_INFO_PROP_ID, 0, &info) &&
+            (place == nullptr || CertSetCertificateContextProperty(
+                local, CERT_KEY_PROV_INFO_PROP_ID, 0, place)) &&
             CertAddCertificateContextToStore(store_, local, CERT_STORE_ADD_NEW, &added);
         if (local != nullptr) CertFreeCertificateContext(local);
         if (!installed)
@@ -178,6 +199,7 @@ private:
     std::unique_ptr<rwn::core::enrollment::KeyStore> keys_ =
         rwn::platform::windows::enrollment_key_store();
     Key authority_, server_, client_;
+    rwn::core::enrollment::Validity issuer_{}, leaf_{};
     HCERTSTORE store_{};
     std::vector<PCCERT_CONTEXT> installed_;
 };
@@ -1150,7 +1172,162 @@ int first_picture_probe() {
 
 }  // namespace
 
+// A signing key of this user in the TPM, removed again at the end.
+class TpmKey final {
+public:
+    TpmKey() {
+        NCRYPT_PROV_HANDLE provider{};
+        if ((status_ = NCryptOpenStorageProvider(&provider, MS_PLATFORM_CRYPTO_PROVIDER, 0)) != ERROR_SUCCESS) return;
+        status_ = NCryptCreatePersistedKey(provider, &key_, BCRYPT_ECDSA_P256_ALGORITHM, name_.c_str(), 0, 0);
+        if (status_ == ERROR_SUCCESS) status_ = NCryptFinalizeKey(key_, 0);
+        std::array<BYTE, sizeof(BCRYPT_ECCKEY_BLOB) + 64> blob{};
+        DWORD size{};
+        if (status_ == ERROR_SUCCESS)
+            status_ = NCryptExportKey(key_, 0, BCRYPT_ECCPUBLIC_BLOB, nullptr, blob.data(),
+                                      static_cast<DWORD>(blob.size()), &size, 0);
+        if (status_ == ERROR_SUCCESS) std::memcpy(point_.data(), blob.data() + sizeof(BCRYPT_ECCKEY_BLOB), point_.size());
+        else if (key_) NCryptFreeObject(std::exchange(key_, 0));
+        NCryptFreeObject(provider);
+    }
+    ~TpmKey() {
+        if (key_ && NCryptDeleteKey(key_, 0) != ERROR_SUCCESS) std::cerr << "server key probe: a TPM key was left behind\n";
+    }
+    TpmKey(const TpmKey&) = delete;
+    TpmKey& operator=(const TpmKey&) = delete;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return key_ != 0; }
+    [[nodiscard]] const rwn::core::enrollment::PublicKey& point() const noexcept { return point_; }
+    [[nodiscard]] CRYPT_KEY_PROV_INFO place() {
+        CRYPT_KEY_PROV_INFO info{};
+        info.pwszContainerName = name_.data();
+        info.pwszProvName = const_cast<LPWSTR>(MS_PLATFORM_CRYPTO_PROVIDER);
+        return info;
+    }
+
+private:
+    std::wstring name_ = L"LanPilot.Probe.ServerKey." + std::to_wstring(GetCurrentProcessId());
+    SECURITY_STATUS status_{};
+    NCRYPT_KEY_HANDLE key_{};
+    rwn::core::enrollment::PublicKey point_{};
+};
+
+// A host whose key Windows will not use for a server's connections (it is
+// gone, or in the TPM) can tell so before anyone connects; whoever connects
+// learns that the computer answered, unlike one that is off or silent.
+int server_key_probe() {
+    using namespace rwn;
+    using namespace rwn::platform::windows;
+    using namespace std::chrono_literals;
+    using Reason = transport::TlsTransportInterrupted::Reason;
+    try {
+        const WinsockSession winsock;
+        TpmKey tpm;
+        LoopbackPairing pairing;
+        const auto host = [&](const std::array<std::uint8_t, 20>& certificate) {
+            return SchannelDesktopServerOptions{.server_certificate_sha1 = certificate,
+                .paired_client_sha256 = pairing.client_sha256, .root_der = pairing.root, .crl_der = pairing.crl};
+        };
+        const auto usable = [&](const std::array<std::uint8_t, 20>& certificate) {
+            try { check_desktop_server_credentials(host(certificate)); }
+            catch (const std::exception& error) {
+                std::cout << "  " << error.what() << '\n';
+                return false;
+            }
+            return true;
+        };
+        // How the connection ends for the one who connects; nullopt: it is made.
+        const auto connect = [&](const std::uint16_t to, const std::array<std::uint8_t, 32>& pin) -> std::optional<Reason> {
+            const SchannelFallbackClientOptions options{
+                .client_certificate_sha1 = pairing.client_sha1,
+                .allowed_server_certificate_sha256 = {pin},
+                .connect_timeout = 2s,
+                .exclusive_root_der = pairing.root,
+                .exclusive_crl_der = pairing.crl,
+                .pairing_tag = transport::pairing_tag(pairing.root),
+            };
+            try {
+                auto channel = connect_dedicated_tls_channel(options, {"127.0.0.1", to, transport::NetworkPath::lan});
+                constexpr std::array ping{std::byte{0x4b}};
+                std::array<std::byte, 1> answer{};
+                transport::TlsStreamIo io(*channel);
+                io.write_all(ping, 2s);
+                io.read_exact(answer, 2s);
+                return std::nullopt;
+            } catch (const transport::TlsTransportInterrupted& error) {
+                return error.reason();
+            }
+        };
+        const auto connect_to_host = [&](const LoopbackPairing::Installed& certificate) {
+            SchannelDesktopListener listener(host(certificate.sha1), "127.0.0.1", 0);
+            auto server = std::async(std::launch::async, [&] {
+                try {
+                    auto channel = listener.accept(5s);
+                    transport::TlsStreamIo io(*channel);
+                    std::array<std::byte, 1> request{};
+                    io.read_exact(request, 2s);
+                    io.write_all(request, 2s);
+                } catch (const std::exception&) {
+                    // What the one who connects makes of it is checked.
+                }
+            });
+            const auto end = connect(listener.listen_port(), certificate.sha256);
+            server.wait();
+            return end;
+        };
+        const auto require = [](const bool ok, const char* what) {
+            if (!ok) throw std::runtime_error(what);
+        };
+
+        const LoopbackPairing::Installed good{pairing.server_sha1, pairing.server_sha256};
+        require(usable(good.sha1) && !connect_to_host(good), "a usable key was refused");
+        const auto without = pairing.add_server(pairing.server_key(), nullptr);
+        require(!usable(without.sha1), "a certificate without its key passed");
+        require(connect_to_host(without) == Reason::not_secured, "a computer that answered looks unreachable");
+        std::array<std::uint8_t, 20> missing{};
+        missing.fill(0x5a);
+        require(!usable(missing), "a certificate that is gone passed");
+
+        // What Windows makes of a TPM's key is its own business; the check has
+        // to say the same as the connection.
+        const char* held_by_tpm = "no_tpm";
+        if (tpm) {
+            auto place = tpm.place();
+            const auto certificate = pairing.add_server(tpm.point(), &place);
+            const bool passes = usable(certificate.sha1);
+            const auto end = connect_to_host(certificate);
+            require(passes ? !end : end == Reason::not_secured, "the check and the connection disagree about a TPM key");
+            held_by_tpm = passes ? "accepted" : "refused";
+        }
+
+        // Something that closes at once, nobody, and somebody who stays silent.
+        RawSocket raw(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        auto address = loopback(0);
+        int length = sizeof(address);
+        require(::bind(raw.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 &&
+                ::listen(raw.get(), 1) == 0 &&
+                getsockname(raw.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0, "raw listener failed");
+        const auto raw_port = ntohs(address.sin_port);
+        {
+            auto closes = std::async(std::launch::async, [&] { const RawSocket peer(::accept(raw.get(), nullptr, nullptr)); });
+            require(connect(raw_port, good.sha256) == Reason::not_secured, "a computer that closed at once looks unreachable");
+        }
+        require(connect(raw_port, good.sha256) == Reason::timeout, "a silent computer is not a timeout");
+        raw = RawSocket{};
+        const auto nobody = connect(raw_port, good.sha256);
+        require(nobody == Reason::unavailable || nobody == Reason::timeout, "nobody there looks like an answer");
+
+        std::cout << "schannel_server_key=PASS usable=1 unusable_told_before=3 answered_not_secured=2 silent=1 nobody=1 "
+                     "tpm_held_key=" << held_by_tpm << '\n';
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "schannel_server_key=FAIL " << error.what() << '\n';
+        return 1;
+    }
+}
+
 int main(const int argc, const char* const argv[]) {
+    if (argc == 2 && std::string_view(argv[1]) == "--server-key")
+        return server_key_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--clipboard-session")
         return clipboard_session_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--first-picture")

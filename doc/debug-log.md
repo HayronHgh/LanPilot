@@ -26,7 +26,7 @@ The Viewer, in the order of a connection:
 | `session: connecting` | an attempt starts; `connecting again` after a drop |
 | `connect <address>: status checked after … ms` | the pairing port answered |
 | `connect <address>: admitted after … ms` | the host let it in |
-| `connect <address> failed after … ms while …: …` | the step that failed, and why |
+| `connect <address> failed after … ms while …: …` | the step that failed, and why. `opening the secure channels: … wsa=10054` means that the host took the connection and closed it: its `host.log` says why |
 | `session: first picture shown after … ms` | since the host let it in |
 | `network: nothing sent has been acknowledged for … ms` | the network stands still |
 | `picture channel: round trip … ms, sent …, sent again …` | once a minute, for each channel |
@@ -39,6 +39,7 @@ The host, for the same connection:
 | --- | --- |
 | `desktop connection from <address>, pairing <id>: secure channel ready in … ms` | one of the session's channels |
 | `desktop connection from <address>, pairing <id> failed after … ms: …` | the secure channel could not be set up |
+| `pairing <id> cannot be connected with, …` | Windows does not serve with that pairing's key: `key in Microsoft Platform Crypto Provider` is the TPM, where 0.4.2 and earlier put it. Pair again |
 | `desktop connection from <address> refused: …` | not a pairing it knows, or too many at once |
 | `admission for <name>: …` | let in, asking the user, or refused and why |
 | `Windows video encoder ready after … ms` | until then the picture went as exact blocks |

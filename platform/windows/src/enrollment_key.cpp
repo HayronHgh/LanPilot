@@ -152,9 +152,11 @@ public:
         // Never create beside an existing key in either provider.
         require(!locate(label));
         std::unique_ptr<e::Signer> created;
-        auto status=tpm_status_;
-        if(tpm_usable_ && (status=create_in(tpm_.value,true,label,created))==ERROR_SUCCESS)return created;
-        log_software_fallback(status);
+        if(machine_key_may_use_tpm(reference.purpose)){
+            auto status=tpm_status_;
+            if(tpm_usable_ && (status=create_in(tpm_.value,true,label,created))==ERROR_SUCCESS)return created;
+            log_software_fallback(status);
+        }
         require(create_in(software_.value,false,label,created)==ERROR_SUCCESS);
         return created;
     }
@@ -233,6 +235,9 @@ std::unique_ptr<core::enrollment::KeyStore> enrollment_key_store(EnrollmentScope
     return std::make_unique<Store>();
 }
 std::unique_ptr<core::enrollment::PairProofVerifier> enrollment_pairing_verifier(){return std::make_unique<ProofVerifier>();}
+bool machine_key_may_use_tpm(const core::enrollment::KeyPurpose purpose)noexcept{
+    return purpose==core::enrollment::KeyPurpose::authority;
+}
 std::wstring enrollment_key_provider(const core::enrollment::KeyReference& reference,EnrollmentScope scope){
     if(scope==EnrollmentScope::machine)return MachineStore().provider(reference);
     require(Store().open(reference)!=nullptr);

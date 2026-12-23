@@ -163,7 +163,7 @@ The reviewer fails the task if any of these is not true:
     - `std::filesystem::path pairing_directory(const transport::PairingTag&);`
     - `std::string host_device_id();` creates the value on first call.
   - `bool admissible_source_ipv4(std::array<std::byte,4>) noexcept;` in `platform/common/include/rwn/platform/enrollment_tcp.hpp`. It uses the Global Constraints list.
-- Machine scope: try `MS_PLATFORM_CRYPTO_PROVIDER` (TPM) first. If opening it or creating a P-256 key fails, use `MS_KEY_STORAGE_PROVIDER`. Either way, `NCryptCreatePersistedKey(..., NCRYPT_MACHINE_KEY_FLAG)` with the `LanPilot.` key-name prefix and `CERT_SYSTEM_STORE_LOCAL_MACHINE`. The listener applies `admissible_source_ipv4` to the peer address before reading the selector.
+- (Corrected 2026-12-24: only the authority key may be in the TPM. Schannel refuses a TPM-held key of a TLS server.) Machine scope: try `MS_PLATFORM_CRYPTO_PROVIDER` (TPM) first. If opening it or creating a P-256 key fails, use `MS_KEY_STORAGE_PROVIDER`. Either way, `NCryptCreatePersistedKey(..., NCRYPT_MACHINE_KEY_FLAG)` with the `LanPilot.` key-name prefix and `CERT_SYSTEM_STORE_LOCAL_MACHINE`. The listener applies `admissible_source_ipv4` to the peer address before reading the selector.
 
 **Review criteria:**
 - R3.1 Machine-scope keys are created with `NCRYPT_MACHINE_KEY_FLAG`, and the export policy is never set to allow export. The TPM-to-software fallback is logged once, without key names.

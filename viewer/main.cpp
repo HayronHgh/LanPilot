@@ -161,9 +161,12 @@ std::wstring session_failure_text(const std::exception& error) {
     using rwn::ui::Str;
     const auto detail = utf8_to_utf16(error.what());
     if (dynamic_cast<const ViewerExplained*>(&error)) return detail;
-    const auto key = dynamic_cast<const rwn::transport::TlsTransportInterrupted*>(&error) ? Str::session_unreachable
-                   : dynamic_cast<const ViewerPictureLost*>(&error)                       ? Str::session_picture_failed
-                                                                                          : Str::session_failed;
+    using Interrupted = rwn::transport::TlsTransportInterrupted;
+    const auto* const interrupted = dynamic_cast<const Interrupted*>(&error);
+    const auto key = interrupted && interrupted->reason() == Interrupted::Reason::not_secured ? Str::session_not_secured
+                   : interrupted                                                              ? Str::session_unreachable
+                   : dynamic_cast<const ViewerPictureLost*>(&error)                           ? Str::session_picture_failed
+                                                                                              : Str::session_failed;
     return std::wstring(rwn::ui::text(key)) + L"\n\n" + rwn::ui::format(Str::session_failed_detail, detail);
 }
 
@@ -4410,7 +4413,8 @@ int check_ui_kit() {
                     // The viewer's message boxes (the system wraps them).
                     case Str::session_ended_host: case Str::session_ended_idle: case Str::session_ended_busy:
                     case Str::session_ended_replaced: case Str::session_ended_rejected: case Str::session_ended_revoked:
-                    case Str::session_ended_other: case Str::session_unreachable: case Str::session_picture_failed:
+                    case Str::session_ended_other: case Str::session_unreachable: case Str::session_not_secured:
+                    case Str::session_picture_failed:
                     case Str::session_failed: case Str::session_failed_detail: spec = {400, 14, FW_NORMAL, 6}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }

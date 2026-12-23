@@ -130,3 +130,12 @@ actual private-export denial and cleanup. These tests do not enroll an installed
 identity or claim TPM/Secure Enclave protection. Software KSP/Keychain policy is
 not hardware nonextractability, and code-signing/Keychain authorization continuity
 across production upgrades still requires the real publisher identity.
+
+An unattended Windows host keeps its keys at machine scope. Only the key that
+signs its certificates may be in the TPM. The TLS server's own key is always in
+the software KSP: Schannel uses that key itself and refuses every TPM-held key of
+a server (`SEC_E_UNKNOWN_CREDENTIALS`, System event 36870), although it takes one
+from a client. `rwn-schannel-fallback-loopback-probe --server-key` shows both on a
+computer with a TPM. Versions up to 0.4.2 put the server's key in the TPM when
+there was one, so nobody could connect to such a host; its pairings pin that key
+and have to be made again.

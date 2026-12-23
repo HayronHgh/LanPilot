@@ -66,6 +66,12 @@ struct SchannelDesktopServerOptions {
     bool legacy_no_selector{};
 };
 
+// Whether Windows will use this certificate and its key for a server's
+// connections. Throws with what Schannel says when it will not: a key that is
+// gone or that the TPM holds. Nobody has to connect to find out, and nothing
+// is sent.
+void check_desktop_server_credentials(const SchannelDesktopServerOptions& options);
+
 // A desktop TLS channel accepted by SchannelDesktopListener. pairing_tag()
 // names the credential set whose server certificate and client pin completed
 // the handshake.

@@ -28,7 +28,10 @@ inline constexpr std::chrono::milliseconds connection_stall_limit{20'000};
 // this type. Cancellation of a sibling worker is not a new failure.
 class TlsTransportInterrupted final : public std::runtime_error {
 public:
-    enum class Reason { closed, timeout, unavailable, cancelled };
+    // not_secured: the other computer took the connection, then closed it
+    // before it was secure. It is on and reachable: what is wrong is there or
+    // in the pairing, not in the network.
+    enum class Reason { closed, timeout, unavailable, cancelled, not_secured };
     TlsTransportInterrupted(Reason reason,std::string message)
         :std::runtime_error(std::move(message)),reason_(reason){}
     Reason reason()const noexcept{return reason_;}

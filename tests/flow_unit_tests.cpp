@@ -3478,6 +3478,22 @@ void connect_first_route_prefers_what_a_host_answered() {
     };
     for (const auto& route : routes) RWN_CHECK(error_of(route) == "certificate expired");
     RWN_CHECK(error_of("none") == "network: unreachable 10.0.0.3");
+    // So does a computer that answered but made no secure connection: the
+    // person is not sent to look for a network problem there is not.
+    const auto reason_of = [&](const std::string& closing) {
+        try {
+            static_cast<void>(rwn::viewer::connect_first_route(
+                routes, [] { return false; }, [&](const std::string& route, bool&) -> std::string {
+                    throw Interrupted(route == closing ? Interrupted::Reason::not_secured : Interrupted::Reason::timeout,
+                                      route);
+                }));
+        } catch (const Interrupted& error) {
+            return error.reason();
+        }
+        return Interrupted::Reason::cancelled;
+    };
+    for (const auto& route : routes) RWN_CHECK(reason_of(route) == Interrupted::Reason::not_secured);
+    RWN_CHECK(reason_of("none") == Interrupted::Reason::timeout);
 }
 
 // Fix r1 M5: the routes come from hosts.json as it is at each connect.
@@ -4577,6 +4593,16 @@ void machine_scope_saves_keep_protection() {
     static_cast<void>(rwn::platform::windows::enrollment_journal_at(moved, EnrollmentScope::machine));
 }
 
+// Windows refuses a TLS server's key that the TPM holds (the loopback probe's
+// --server-key shows it on a computer that has one).
+void only_the_issuing_key_may_be_in_the_tpm() {
+    using rwn::core::enrollment::KeyPurpose;
+    using rwn::platform::windows::machine_key_may_use_tpm;
+    RWN_CHECK(machine_key_may_use_tpm(KeyPurpose::authority));
+    RWN_CHECK(!machine_key_may_use_tpm(KeyPurpose::server));
+    RWN_CHECK(!machine_key_may_use_tpm(KeyPurpose::client));
+}
+
 // Elevated only (`rwn_flow_unit_tests --machine-scope`).
 void enrollment_journal_at_machine_scope_dacl() {
     using rwn::platform::windows::EnrollmentScope;
@@ -4663,7 +4689,8 @@ void enrollment_journal_at_machine_scope_dacl() {
         try { static_cast<void>(keys->remove_if_matches(reference, public_key)); } catch (...) {}
     }};
     const auto provider = rwn::platform::windows::enrollment_key_provider(reference, EnrollmentScope::machine);
-    RWN_CHECK(provider == MS_PLATFORM_CRYPTO_PROVIDER || provider == MS_KEY_STORAGE_PROVIDER);
+    // Never the TPM: Windows would refuse every connection to this computer.
+    RWN_CHECK(provider == MS_KEY_STORAGE_PROVIDER);
     {
         NCRYPT_PROV_HANDLE storage{};
         RWN_CHECK(NCryptOpenStorageProvider(&storage, provider.c_str(), 0) == ERROR_SUCCESS);
@@ -4681,6 +4708,57 @@ void enrollment_journal_at_machine_scope_dacl() {
         NCryptFreeObject(storage);
         RWN_CHECK(typed && (type & NCRYPT_MACHINE_KEY_FLAG) != 0);
         RWN_CHECK(exported && policy == 0);
+    }
+    // Windows serves with it: a certificate of this computer on this key, from
+    // a machine-scope authority (whose key may be in the TPM).
+    {
+        namespace e = rwn::core::enrollment;
+        using namespace std::chrono;
+        e::KeyReference issuing{e::KeyPurpose::authority, {}};
+        rwn::platform::enrollment::secure_random(issuing.id);
+        const auto authority = keys->create_new(issuing);
+        const auto authority_key = authority->public_key();
+        const ScopeExit remove_authority{[&] {
+            try { static_cast<void>(keys->remove_if_matches(issuing, authority_key)); } catch (...) {}
+        }};
+        const auto serial = [] {
+            e::Serial value{};
+            rwn::platform::enrollment::secure_random(value);
+            value[0] = (value[0] & std::byte{0x7f}) | std::byte{0x01};
+            return value;
+        };
+        const auto now = floor<seconds>(system_clock::now());
+        const e::Validity valid{now - minutes{5}, now + days{2}};
+        const e::AlternativeName loopback{{std::byte{127}, std::byte{0}, std::byte{0}, std::byte{1}}, {}};
+        const auto der = e::leaf_certificate(*authority, serial(), public_key, e::Role::server, valid, valid,
+                                             std::span{&loopback, 1});
+        const auto label = e::key_reference_name(reference);
+        std::wstring container(label.begin(), label.end());
+        auto storage = provider;
+        CRYPT_KEY_PROV_INFO place{};
+        place.pwszContainerName = container.data();
+        place.pwszProvName = storage.data();
+        place.dwFlags = CRYPT_MACHINE_KEYSET;
+        const HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"MY");
+        PCCERT_CONTEXT installed{};
+        const auto local = CertCreateCertificateContext(X509_ASN_ENCODING, reinterpret_cast<const BYTE*>(der.data()),
+                                                        static_cast<DWORD>(der.size()));
+        const bool added = store && local && CertSetCertificateContextProperty(local, CERT_KEY_PROV_INFO_PROP_ID, 0, &place) &&
+            CertAddCertificateContextToStore(store, local, CERT_STORE_ADD_NEW, &installed);
+        const ScopeExit remove_certificate{[&] {
+            if (installed) CertDeleteCertificateFromStore(installed);  // frees it
+            if (local) CertFreeCertificateContext(local);
+            if (store) CertCloseStore(store, 0);
+        }};
+        RWN_CHECK(added);
+        rwn::platform::windows::SchannelDesktopServerOptions host_options{
+            .root_der = e::root_certificate(*authority, serial(), valid),
+            .crl_der = e::revocation_list(*authority, 1, {valid.before, now + hours{20}}, valid, {}),
+            .certificate_in_machine_store = true};
+        DWORD hash_size = static_cast<DWORD>(host_options.server_certificate_sha1.size());
+        RWN_CHECK(CertGetCertificateContextProperty(installed, CERT_SHA1_HASH_PROP_ID,
+                                                    host_options.server_certificate_sha1.data(), &hash_size));
+        rwn::platform::windows::check_desktop_server_credentials(host_options);
     }
     RWN_CHECK(rwn::platform::windows::enrollment_key_store()->open(reference) == nullptr);
     auto reopened = keys->open(reference);
@@ -8719,6 +8797,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
                connect_first_route_looks_for_others_only_when_needed);
     runner.run("connect first route reports a changed identity", connect_first_route_reports_a_changed_identity);
     runner.run("connect first route prefers what a host answered", connect_first_route_prefers_what_a_host_answered);
+    runner.run("only the issuing key may be in the TPM", only_the_issuing_key_may_be_in_the_tpm);
     runner.run("a failed attempt is followed by the next",
                session_loop_tests::a_failed_attempt_is_followed_by_the_next);
     runner.run("a first connection that fails is final", session_loop_tests::a_first_connection_that_fails_is_final);
