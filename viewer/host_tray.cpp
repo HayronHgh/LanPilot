@@ -13,7 +13,7 @@
 // Accept needs a press and release on it. The only children are STATIC
 // labels (no WS_TABSTOP, no SS_NOTIFY) that name what the window draws for
 // assistive technology; they cannot take the focus and clicks fall through
-// them (HTTRANSPARENT). Presses in the first 750 ms after a prompt appears
+// them (HTTRANSPARENT). Presses in the first 750 ms after a prompt is drawn
 // are ignored (stray clicks).
 //
 // Keyboard (Task 5, G5): a window takes the keyboard only when the user
@@ -879,7 +879,7 @@ private:
         std::array<std::wstring, 2> code;  // pairing: the comparison, 8 groups per line
         std::uint64_t generation{};
         Clock::time_point deadline{};
-        DWORD armed_tick{};  // GetTickCount() from which presses count
+        std::optional<DWORD> armed_tick;  // GetTickCount() from which presses count; none until it is drawn
         bool always_accept{};
         bool answered{};
         Hit pressed{Hit::none};      // by the mouse
@@ -1028,6 +1028,14 @@ private:
         if (tray && ending_message != 0 && message == ending_message) return tray->session_ending() ? 1 : 0;
         static const UINT bar_message = RegisterWindowMessageW(host_tray_fixture_show_bar_message);
         if (tray && bar_message != 0 && message == bar_message) return tray->show_hidden_bar() ? 1 : 0;
+        static const UINT slow_message = RegisterWindowMessageW(host_tray_fixture_slow_prompt_message);
+        static const UINT armed_message = RegisterWindowMessageW(host_tray_fixture_armed_message);
+        if (tray && slow_message != 0 && message == slow_message) {
+            tray->slow_drawing_ms_ = static_cast<DWORD>(wparam);
+            return 1;
+        }
+        if (tray && armed_message != 0 && message == armed_message)
+            return tray->prompt_ && tray->armed(GetTickCount()) ? 1 : 0;
 #endif
         return DefWindowProcW(window, message, wparam, lparam);
     }
@@ -1151,7 +1159,6 @@ private:
         prompt_->window = window;
         const auto s = Scale::for_window(window);
         prompt_->deadline = Clock::now() + (pairing ? options_.pairing_countdown : options_.countdown);
-        prompt_->armed_tick = GetTickCount() + prompt_arm_delay_ms;
         prompt_->shown_seconds = seconds_left();
         const auto width = s.px(prompt_width);
         const auto height = s.px(pairing ? pairing_prompt_height : prompt_height);
@@ -1163,6 +1170,11 @@ private:
         place_hidden(window, x, y, width, height);
         sync_prompt();
         show_overlay(window, x, y, width, height);
+        // Drawn here and now, and only then does the stray-click guard start:
+        // it is about how long the user has seen the prompt, and a busy
+        // computer can take longer than the guard to get this far.
+        RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+        prompt_->armed_tick = GetTickCount() + prompt_arm_delay_ms;
     }
 
     void answer(const bool accept) {
@@ -1224,7 +1236,9 @@ private:
         return inside(client, point) ? Hit::body : Hit::none;
     }
 
-    [[nodiscard]] bool armed(const DWORD at) const { return static_cast<LONG>(at - prompt_->armed_tick) >= 0; }
+    [[nodiscard]] bool armed(const DWORD at) const {
+        return prompt_->armed_tick && static_cast<LONG>(at - *prompt_->armed_tick) >= 0;
+    }
 
     static LRESULT CALLBACK prompt_procedure(const HWND window, const UINT message, const WPARAM wparam,
                                              const LPARAM lparam) {
@@ -1241,6 +1255,9 @@ private:
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_PAINT: {
+#if defined(LANPILOT_TEST_FIXTURES)
+            if (const auto wait = std::exchange(tray->slow_drawing_ms_, DWORD{}); wait != 0) Sleep(wait);
+#endif
             PAINTSTRUCT ps{};
             const auto dc = BeginPaint(window, &ps);
             RECT client{};
@@ -1680,6 +1697,9 @@ private:
     std::uint64_t generation_{};
     IAccPropServices* accessibility_{};  // MSAA annotations of the labels (UI thread)
     bool com_{};                         // this thread's COM, released in stop()
+#if defined(LANPILOT_TEST_FIXTURES)
+    DWORD slow_drawing_ms_{};  // how much longer the prompt's next drawing takes
+#endif
 };
 
 #if defined(LANPILOT_TEST_FIXTURES)

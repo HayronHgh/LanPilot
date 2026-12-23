@@ -533,16 +533,22 @@ std::size_t tray_windows_on_default_desktop(const DWORD pid) {
     return search.found;
 }
 
+// The fixture's prompts reject by themselves after this long, a pairing's
+// after a little longer (30 s and 120 s in the product). An answer sooner
+// than that after asking is this check's own.
+constexpr std::chrono::seconds fixture_countdown{5};
+constexpr std::chrono::seconds fixture_pairing_countdown = fixture_countdown + 3s;
+
 struct Shown {
     HWND window{};
-    std::chrono::steady_clock::time_point seen{};
+    std::chrono::steady_clock::time_point asked{};  // the prompt is no older than this
 };
 
 Shown wait_window(const wchar_t* class_name, const DWORD pid, const std::chrono::milliseconds limit) {
     const auto until = std::chrono::steady_clock::now() + limit;
     while (std::chrono::steady_clock::now() < until) {
         const auto windows = visible_windows(class_name, pid);
-        if (!windows.empty()) return {windows.front(), std::chrono::steady_clock::now()};
+        if (!windows.empty()) return {.window = windows.front()};
         std::this_thread::sleep_for(10ms);
     }
     return {};
@@ -572,17 +578,6 @@ void release(const HWND window, const HostTrayTarget target) {
 void click(const HWND window, const HostTrayTarget target) {
     press(window, target);
     release(window, target);
-}
-
-// Waits until the prompt is armed. The window appeared no later than it was
-// seen, so this is always past the guard.
-void wait_armed(const Shown& shown) {
-    std::this_thread::sleep_until(shown.seen + std::chrono::milliseconds{host_tray_prompt_arm_ms} + 150ms);
-}
-
-void armed_click(const Shown& shown, const HostTrayTarget target) {
-    wait_armed(shown);
-    click(shown.window, target);
 }
 
 std::optional<host::ConsentReply> next_reply(win::SecurePipe& pipe, const std::chrono::milliseconds limit) {
@@ -655,6 +650,31 @@ HWND tray_message_window(const DWORD pid) {
         if (owner == pid) return window;
     }
     return nullptr;
+}
+
+// What the fixture's tray answers to one of the messages of host_tray.hpp.
+DWORD_PTR ask_tray(const DWORD pid, const wchar_t* name, const WPARAM value = 0) {
+    DWORD_PTR result{};
+    check(SendMessageTimeoutW(tray_message_window(pid), RegisterWindowMessageW(name), value, 0, SMTO_ABORTIFHUNG, 5000,
+                              &result) != 0,
+          "the tray answers its fixture message");
+    return result;
+}
+
+// Waits until a press on the prompt counts, or the prompt is gone.
+void wait_armed(const Shown& shown) {
+    DWORD pid{};
+    const auto until = std::chrono::steady_clock::now() + 10s;
+    while (GetWindowThreadProcessId(shown.window, &pid) != 0 &&
+           ask_tray(pid, host_tray_fixture_armed_message) != 1U) {
+        check(std::chrono::steady_clock::now() < until, "the stray-click guard ends");
+        std::this_thread::sleep_for(10ms);
+    }
+}
+
+void armed_click(const Shown& shown, const HostTrayTarget target) {
+    wait_armed(shown);
+    click(shown.window, target);
 }
 
 // The child labels, in creation (reading) order.
@@ -737,8 +757,13 @@ int tray_prompt_probe(const bool visible) {
         const auto me = win::OwnedSid::current_user();
         const auto pipe_name = unique_pipe_name(L"Tray");
         const auto mutex_name = L"Local\\LanPilot.ProbeTray." + std::to_wstring(GetCurrentProcessId());
+        const auto fixture_arguments = [](const std::wstring& pipe_and_mutex, const wchar_t* server) {
+            return L"--fixture-tray " + pipe_and_mutex + L" " + std::to_wstring(fixture_countdown.count()) + L" " +
+                   server;
+        };
+        const auto tray_arguments = fixture_arguments(pipe_name + L" " + mutex_name, L"match");
         win::SecurePipeServer server(pipe_name, {me.get()});
-        Child tray(L"--fixture-tray " + pipe_name + L" " + mutex_name + L" 3 match", child_desktop);
+        Child tray(tray_arguments, child_desktop);
         auto pipe = server.accept(15s);
         check(pipe != nullptr, "fixture tray connects to the consent pipe");
         check(pipe->client_session_id() == own_session(), "tray runs in this session");
@@ -746,7 +771,7 @@ int tray_prompt_probe(const bool visible) {
 
         // R7.6 a second tray in the same session exits at once.
         {
-            Child second(L"--fixture-tray " + pipe_name + L" " + mutex_name + L" 3 match", child_desktop);
+            Child second(tray_arguments, child_desktop);
             const auto code = second.exit_within(5000);
             check(code.has_value() && *code == 0, "second tray instance exits immediately");
         }
@@ -762,22 +787,73 @@ int tray_prompt_probe(const bool visible) {
         };
         const auto ask = [&](const host::ConsentRequest& request) {
             const auto foreground = GetForegroundWindow();
+            const auto asked = std::chrono::steady_clock::now();
             pipe->write(host::encode_consent_message(request));
-            const auto shown = wait_window(host_tray_prompt_class, tray.pid(), 5s);
+            const Shown shown{.window = wait_window(host_tray_prompt_class, tray.pid(), 5s).window, .asked = asked};
             unobtrusive(shown, foreground, "prompt appears as a no-activate, topmost tool window");
             return shown;
         };
 
+        // Asks, and does `early` as soon as the prompt is drawn: certainly
+        // inside the stray-click guard, which starts no sooner than that. A
+        // busy computer can be too late for it; then this prompt is declined
+        // and the question asked again. Drawing it takes `slow_ms` more.
+        const auto ask_early = [&](const host::ConsentRequest& request, const auto& early, const WPARAM slow_ms = 0) {
+            for (int attempt = 1;; ++attempt) {
+                check(ask_tray(tray.pid(), host_tray_fixture_slow_prompt_message, slow_ms) == 1U,
+                      "the fixture draws slowly when told to");
+                const auto foreground = GetForegroundWindow();
+                const auto asked = std::chrono::steady_clock::now();
+                pipe->write(host::encode_consent_message(request));
+                const Shown shown{.window = wait_window(host_tray_prompt_class, tray.pid(), 5s).window, .asked = asked};
+                check(shown.window != nullptr, "the prompt appears");
+                auto undrawn = asked;  // the last time it certainly was not drawn yet
+                for (auto now = std::chrono::steady_clock::now();
+                     GetPropW(shown.window, host_tray_paint_count_property) == nullptr;
+                     now = std::chrono::steady_clock::now()) {
+                    check(now - asked < fixture_countdown, "the prompt is drawn");
+                    undrawn = now;
+                    std::this_thread::sleep_for(5ms);
+                }
+                early(shown.window);
+                if (std::chrono::steady_clock::now() - undrawn < std::chrono::milliseconds{host_tray_prompt_arm_ms}) {
+                    check(!next_reply(*pipe, 300ms).has_value(),
+                          "a click as soon as the prompt is drawn answers nothing");
+                    unobtrusive(shown, foreground, "a click as soon as the prompt is drawn activates nothing");
+                    return shown;
+                }
+                check(attempt < 10, "this computer is too busy to click inside the stray-click guard");
+                wait_armed(shown);
+                if (IsWindow(shown.window)) click(shown.window, HostTrayTarget::decline);
+                check(next_reply(*pipe, 3s).has_value() && wait_gone(host_tray_prompt_class, tray.pid(), 3s),
+                      "a question asked again was answered first");
+            }
+        };
+
+        // A busy computer can take long to draw the prompt. The guard is
+        // about how long the user has seen it, so it starts only then.
+        {
+            const auto shown = ask_early(
+                {.id = 20, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}},
+                [](const HWND window) { click(window, HostTrayTarget::accept); }, host_tray_prompt_arm_ms + 250U);
+            armed_click(shown, HostTrayTarget::accept);
+            const auto reply = next_reply(*pipe, 3s);
+            check(reply && *reply == host::ConsentReply{.id = 20, .accept = true, .always_accept = false},
+                  "a click after its guard accepts");
+            check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
+        }
+
         // Stray-click guard, then R7.4 keys never accept; Accept takes a click.
         {
-            const auto shown =
-                ask({.id = 1, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
+            // A click as soon as the prompt appears is ignored, and so is a
+            // press made then and released later.
+            const auto shown = ask_early(
+                {.id = 1, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}},
+                [](const HWND window) {
+                    click(window, HostTrayTarget::accept);
+                    press(window, HostTrayTarget::accept);
+                });
             const auto prompt = shown.window;
-            // A click as soon as the prompt appears (well inside 750 ms) is
-            // ignored, and so is a press made then and released later.
-            click(prompt, HostTrayTarget::accept);
-            press(prompt, HostTrayTarget::accept);
-            check(std::chrono::steady_clock::now() - shown.seen < 500ms, "early clicks were sent before arming");
             wait_armed(shown);
             release(prompt, HostTrayTarget::accept);
             check(!next_reply(*pipe, 300ms).has_value(), "clicks before the arm time do nothing");
@@ -804,8 +880,9 @@ int tray_prompt_probe(const bool visible) {
                                           }) &&
                       std::ranges::any_of(labels,
                                           [](const std::wstring& label) {
-                                              for (const auto* seconds : {L"3", L"2", L"1"})
-                                                  if (label == ui::format(ui::Str::consent_countdown, seconds))
+                                              for (auto left = fixture_countdown.count(); left > 0; --left)
+                                                  if (label == ui::format(ui::Str::consent_countdown,
+                                                                          std::to_wstring(left)))
                                                       return true;
                                               return false;
                                           }),
@@ -849,9 +926,9 @@ int tray_prompt_probe(const bool visible) {
         }
         // An early click on the checkbox is ignored as well.
         {
-            const auto shown =
-                ask({.id = 10, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
-            click(shown.window, HostTrayTarget::always_accept);
+            const auto shown = ask_early(
+                {.id = 10, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}},
+                [](const HWND window) { click(window, HostTrayTarget::always_accept); });
             armed_click(shown, HostTrayTarget::accept);
             const auto reply = next_reply(*pipe, 3s);
             check(reply && *reply == host::ConsentReply{.id = 10, .accept = true, .always_accept = false},
@@ -894,9 +971,9 @@ int tray_prompt_probe(const bool visible) {
         // click on it. Its focus starts on 拒絕, Enter never answers, Space
         // presses the focused control.
         {
-            const auto shown =
-                ask({.id = 11, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
-            click(shown.window, HostTrayTarget::body);  // inside the stray-click guard: no keyboard
+            const auto shown = ask_early(
+                {.id = 11, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}},
+                [](const HWND window) { click(window, HostTrayTarget::body); });  // no keyboard for it
             wait_armed(shown);
             key(shown.window, VK_SPACE);
             check(!next_reply(*pipe, 500ms).has_value(), "keys after an early click do nothing");
@@ -908,7 +985,7 @@ int tray_prompt_probe(const bool visible) {
             key(shown.window, VK_SPACE);
             const auto reply = next_reply(*pipe, 3s);
             check(reply && *reply == host::ConsentReply{.id = 11, .accept = false, .always_accept = false} &&
-                      std::chrono::steady_clock::now() - shown.seen < 2500ms,
+                      std::chrono::steady_clock::now() - shown.asked < fixture_countdown,
                   "the focus starts on 拒絕: Space declines");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
@@ -949,10 +1026,10 @@ int tray_prompt_probe(const bool visible) {
             click(shown.window, HostTrayTarget::body);
             key(shown.window, VK_ESCAPE);
             const auto reply = next_reply(*pipe, 3s);
-            // The fixture's prompts reject by themselves after 3 s: the reply
-            // must come well before that to be Escape's.
+            // The fixture's prompts reject by themselves: the reply must come
+            // well before that to be Escape's.
             check(reply && *reply == host::ConsentReply{.id = 15, .accept = false, .always_accept = false} &&
-                      std::chrono::steady_clock::now() - shown.seen < 2500ms,
+                      std::chrono::steady_clock::now() - shown.asked < fixture_countdown,
                   "Escape declines (not the timeout)");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
@@ -978,7 +1055,7 @@ int tray_prompt_probe(const bool visible) {
             key(shown.window, VK_SPACE);
             const auto reply = next_reply(*pipe, 3s);
             check(reply && *reply == host::ConsentReply{.id = 16, .accept = false, .always_accept = false} &&
-                      std::chrono::steady_clock::now() - shown.seen < 2500ms,
+                      std::chrono::steady_clock::now() - shown.asked < fixture_countdown,
                   "Space after the focus came back declines (not the timeout)");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
@@ -1039,7 +1116,7 @@ int tray_prompt_probe(const bool visible) {
             key(shown.window, VK_SPACE);
             const auto reply = next_reply(*pipe, 3s);
             check(reply && *reply == host::ConsentReply{.id = 18, .accept = false, .always_accept = false} &&
-                      std::chrono::steady_clock::now() - shown.seen < 2500ms,
+                      std::chrono::steady_clock::now() - shown.asked < fixture_countdown,
                   "Space after the route declines (not the timeout)");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
             check(respond() == 0U, "after the answer the route does nothing");
@@ -1089,17 +1166,16 @@ int tray_prompt_probe(const bool visible) {
                   "Space on 取消 declines the pairing");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
-        // R7.5 countdown (3 s in this fixture, 30 s in the product): reject
-        // and close.
+        // R7.5 countdown (fixture_countdown here, 30 s in the product):
+        // reject and close.
         {
-            static_cast<void>(
-                ask({.id = 4, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}}));
-            const auto shown = std::chrono::steady_clock::now();
-            const auto reply = next_reply(*pipe, 8s);
-            const auto waited = std::chrono::steady_clock::now() - shown;
+            const auto shown =
+                ask({.id = 4, .device_name = "Probe Laptop", .wants_input = true, .pairing = false, .comparison = {}});
+            const auto reply = next_reply(*pipe, 2 * fixture_countdown);
+            const auto waited = std::chrono::steady_clock::now() - shown.asked;
             check(reply && *reply == host::ConsentReply{.id = 4, .accept = false, .always_accept = false},
                   "timeout sends a reject");
-            check(waited >= 2s && waited < 6s, "timeout follows the countdown");
+            check(waited >= fixture_countdown && waited < fixture_pairing_countdown, "timeout follows the countdown");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes on timeout");
         }
         // Pairing: comparison shown, no always-accept, still a click.
@@ -1129,19 +1205,19 @@ int tray_prompt_probe(const bool visible) {
                   "pairing approval never sets always_accept");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes");
         }
-        // A pairing comparison counts down the pairing timeout, four times
-        // the desktop prompt's (12 s in this fixture, 120 s in the product).
+        // A pairing comparison counts down the pairing timeout, longer than
+        // the desktop prompt's.
         {
             host::PairingBinding binding{};
             for (std::size_t i = 0; i < binding.size(); ++i) binding[i] = static_cast<std::uint8_t>(0xb0U + i);
-            static_cast<void>(ask({.id = 6, .device_name = "New Laptop", .wants_input = false, .pairing = true,
-                                   .comparison = host::format_pairing_comparison(binding)}));
-            const auto shown = std::chrono::steady_clock::now();
-            const auto reply = next_reply(*pipe, 20s);
-            const auto waited = std::chrono::steady_clock::now() - shown;
+            const auto shown = ask({.id = 6, .device_name = "New Laptop", .wants_input = false, .pairing = true,
+                                    .comparison = host::format_pairing_comparison(binding)});
+            const auto reply = next_reply(*pipe, 2 * fixture_pairing_countdown);
+            const auto waited = std::chrono::steady_clock::now() - shown.asked;
             check(reply && *reply == host::ConsentReply{.id = 6, .accept = false, .always_accept = false},
                   "pairing timeout sends a reject");
-            check(waited >= 11s && waited < 15s, "pairing timeout follows the pairing countdown");
+            check(waited >= fixture_pairing_countdown && waited < 2 * fixture_pairing_countdown,
+                  "pairing timeout follows the pairing countdown");
             check(wait_gone(host_tray_prompt_class, tray.pid(), 3s), "prompt closes on timeout");
         }
         // One prompt at a time: a second request is refused, not stacked.
@@ -1157,7 +1233,7 @@ int tray_prompt_probe(const bool visible) {
             // Review focus 5: a second launch while the prompt is open adds
             // no tray, so no second prompt.
             {
-                Child second(L"--fixture-tray " + pipe_name + L" " + mutex_name + L" 3 match", child_desktop);
+                Child second(tray_arguments, child_desktop);
                 const auto code = second.exit_within(5000);
                 check(code.has_value() && *code == 0, "a second tray started while a prompt is open exits");
                 check(visible_windows(host_tray_prompt_class, second.pid()).empty() &&
@@ -1344,7 +1420,7 @@ int tray_prompt_probe(const bool visible) {
             const auto strict_pipe = unique_pipe_name(L"TrayStrict");
             const auto strict_mutex = L"Local\\LanPilot.ProbeTrayStrict." + std::to_wstring(GetCurrentProcessId());
             win::SecurePipeServer strict_server(strict_pipe, {me.get()});
-            Child strict(L"--fixture-tray " + strict_pipe + L" " + strict_mutex + L" 3 system", child_desktop);
+            Child strict(fixture_arguments(strict_pipe + L" " + strict_mutex, L"system"), child_desktop);
             auto strict_connection = strict_server.accept(15s);
             check(strict_connection != nullptr, "strict tray connects");
             strict_connection->write(host::encode_consent_message(host::ConsentRequest{
@@ -1363,6 +1439,7 @@ int tray_prompt_probe(const bool visible) {
                      "keyboard_after_click=1 default_focus=decline enter_accept=0 pairing_keys_approve=0 "
                      "bar_drag=1 bar_disconnect_under_1s=1 second_tray_during_prompt=0 msaa_roles=1 "
                      "msaa_checked=1 escape_declines=1 focus_reset_on_entry=1 idle_repaint_per_second=1 "
+                     "slow_prompt_guarded=1 "
                      "bar_enter_ignored=1 menu_route_focus=decline quit_ends_session=1\n";
         return 0;
     } catch (const std::exception& error) {
@@ -1378,7 +1455,7 @@ int fixture_tray(const std::wstring& pipe, const std::wstring& mutex, const std:
     if (seconds < 1 || seconds > 60) return 64;
     // No input method here: on a fresh desktop with no text-input host,
     // the IME makes each SetFocus wait about 2 s, which would let the
-    // fixture's 3 s countdown answer before a key does. (The product runs
+    // fixture's short countdown answer before a key does. (The product runs
     // on the user's desktop, where that host runs.)
     static_cast<void>(ImmDisableIME(static_cast<DWORD>(-1)));
     const auto image = own_image();
@@ -1388,8 +1465,8 @@ int fixture_tray(const std::wstring& pipe, const std::wstring& mutex, const std:
         .server = {image.filename().wstring(), image.parent_path(),
                    mode == L"match" ? win::OwnedSid::current_user() : win::OwnedSid::well_known(WinLocalSystemSid)},
         .countdown = std::chrono::seconds{seconds},
-        // As in the product (30 s and 120 s): four times the desktop prompt.
-        .pairing_countdown = std::chrono::seconds{4 * seconds},
+        // 30 s and 120 s in the product.
+        .pairing_countdown = std::chrono::seconds{seconds} + (fixture_pairing_countdown - fixture_countdown),
     };
     return run_host_tray_fixture(fixture);
 }

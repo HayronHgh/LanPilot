@@ -75,7 +75,7 @@ inline constexpr wchar_t host_tray_prompt_class[] = L"LanPilot.ConsentPrompt.v1"
 inline constexpr wchar_t host_tray_bar_class[] = L"LanPilot.ControlledBar.v1";
 inline constexpr wchar_t host_tray_message_class[] = L"LanPilot.TrayMessages.v1";
 // A press on the prompt counts only if it starts at least this long after
-// the prompt appeared (stray-click guard).
+// the prompt was drawn (stray-click guard).
 inline constexpr unsigned long host_tray_prompt_arm_ms = 750;
 
 // The pairing comparison as the prompt shows it (and names it for assistive
@@ -136,4 +136,9 @@ inline constexpr wchar_t host_tray_fixture_end_session_message[] = L"LanPilot.Pr
 inline constexpr wchar_t host_tray_fixture_session_ending_message[] = L"LanPilot.Probe.SessionEnding";
 // show_bar (the app's tray menu item; 1 when a hidden bar was shown).
 inline constexpr wchar_t host_tray_fixture_show_bar_message[] = L"LanPilot.Probe.ShowBar";
+// The next drawing of the prompt takes wparam milliseconds more, as on a busy
+// computer (result 1).
+inline constexpr wchar_t host_tray_fixture_slow_prompt_message[] = L"LanPilot.Probe.SlowPrompt";
+// 1 when a press on the open prompt counts by now.
+inline constexpr wchar_t host_tray_fixture_armed_message[] = L"LanPilot.Probe.PromptArmed";
 #endif
