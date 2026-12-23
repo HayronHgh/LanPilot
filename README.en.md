@@ -159,7 +159,9 @@ only, which Windows 10 does not have. The installer checks this first and says s
 - **Two Windows computers:** run the installer on both, turn on *Allow remote
   control* on the one to be controlled, then pair from *Connect to other
   computers* on the other. Running a newer installer updates a paired computer
-  and keeps its pairing.
+  and keeps its pairing. A Windows computer that was paired by 0.4.2 or earlier
+  and could never be connected to: update both, then choose *⋯* → *Pair again* for
+  it on the other one ([why](doc/debug-log.md)).
 - **An existing paired Windows/Mac installation:** use its
   [personal installers](doc/personal-installers.md), then open the single Windows
   **LanPilot** shortcut and choose *Connect* on the remembered computer. No certificate

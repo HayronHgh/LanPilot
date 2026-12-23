@@ -124,7 +124,8 @@ Windows 安裝程式在 [Releases](https://github.com/HayronHgh/LanPilot/release
 
 - **兩台 Windows 電腦：**兩台都執行安裝程式，被控制的那台開啟「允許遠端控制」，
   再到控制端的「連到其他電腦」配對。已配對的電腦直接執行新版安裝程式即可更新，
-  配對會保留。
+  配對會保留。用 0.4.2 或更早的版本配對、卻一直連不上的 Windows 電腦，請先更新兩台，
+  再到控制端按該電腦的「⋯」→「重新配對」（[原因](doc/debug-log.md)）。
 - **已配對的 Windows 與 Mac：**使用該組電腦的 [個人安裝器](doc/personal-installers.md)，
   安裝後從 Windows 的唯一 **LanPilot** 捷徑開啟，在「連到其他電腦」選記憶的
   電腦後按「連線」。
