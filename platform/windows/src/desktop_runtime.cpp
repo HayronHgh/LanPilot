@@ -700,10 +700,12 @@ public:
                 static_cast<DWORD>(frame.encoded.size())),
             "set H.264 input length");
         require_hresult(input->AddBuffer(input_buffer.Get()), "add H.264 input");
-        require_hresult(
-            input->SetSampleTime(
-                static_cast<LONGLONG>(frame.captured_at_us * 10U)),
-            "set H.264 input time");
+        // A time of its own for every input, not the capture's: it comes back
+        // with the picture and tells which input that was. The host sends a
+        // capture more than once.
+        const auto sample_time = next_sample_time_;
+        next_sample_time_ += sample_interval;
+        require_hresult(input->SetSampleTime(sample_time), "set H.264 input time");
         auto input_result = decoder_->ProcessInput(0, input.Get(), 0);
         while (input_result == MF_E_NOTACCEPTING) {
             auto decoded = take_output();
@@ -716,14 +718,17 @@ public:
         }
         require_hresult(input_result, "decode H.264 input");
         pending_.push_back({
-            .frame_id = frame.frame_id,
-            .representation_epoch = frame.representation_epoch,
-            .captured_at_us = frame.captured_at_us,
-            .width = frame.width,
-            .height = frame.height,
-            .codec = frame.codec,
-            .keyframe = frame.keyframe,
-            .encoded = {},
+            .sample_time = sample_time,
+            .frame = {
+                .frame_id = frame.frame_id,
+                .representation_epoch = frame.representation_epoch,
+                .captured_at_us = frame.captured_at_us,
+                .width = frame.width,
+                .height = frame.height,
+                .codec = frame.codec,
+                .keyframe = frame.keyframe,
+                .encoded = {},
+            },
         });
         if (auto decoded = take_output()) {
             ready_.push_back(std::move(*decoded));
@@ -772,8 +777,7 @@ public:
         require_hresult(
             decoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0),
             "flush H.264 representation");
-        pending_.clear();
-        ready_.clear();
+        forget_inputs();
         require_hresult(
             decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0),
             "restart H.264 representation stream");
@@ -889,8 +893,15 @@ private:
         require_hresult(
             decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0),
             "start H.264 decoder stream");
+        forget_inputs();
+    }
+
+    // What was submitted so far is over: its pictures are dropped, also the
+    // ones the decoder still hands out later.
+    void forget_inputs() noexcept {
         pending_.clear();
         ready_.clear();
+        first_sample_time_ = next_sample_time_;
     }
 
     void select_nv12_output() {
@@ -932,7 +943,7 @@ private:
     }
 
     std::optional<WindowsNv12Frame> take_output() {
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        for (int type_changes = 0; type_changes < 3;) {
             MFT_OUTPUT_STREAM_INFO stream_info{};
             require_hresult(
                 decoder_->GetOutputStreamInfo(0, &stream_info),
@@ -966,6 +977,7 @@ private:
                 0, 1, &output, &status);
             if (output.pEvents != nullptr) output.pEvents->Release();
             if (result == MF_E_TRANSFORM_STREAM_CHANGE) {
+                ++type_changes;
                 select_nv12_output();
                 continue;
             }
@@ -984,24 +996,23 @@ private:
             if (decoded == nullptr) {
                 throw std::runtime_error("H.264 decoder returned no sample");
             }
+            LONGLONG output_time{};
+            const bool timed = SUCCEEDED(decoded->GetSampleTime(&output_time));
+            // From before a flush.
+            if (timed && output_time < first_sample_time_) continue;
             if (pending_.empty()) {
                 throw std::runtime_error(
                     "H.264 decoder output has no input lineage");
             }
             auto matched = pending_.begin();
-            LONGLONG output_time{};
-            if (SUCCEEDED(decoded->GetSampleTime(&output_time))) {
-                matched = std::ranges::find_if(
-                    pending_, [&](const desktop::VideoFrame& candidate) {
-                        return output_time == static_cast<LONGLONG>(
-                            candidate.captured_at_us * 10U);
-                    });
+            if (timed) {
+                matched = std::ranges::find(pending_, output_time, &PendingInput::sample_time);
                 if (matched == pending_.end()) {
                     throw std::runtime_error(
                         "H.264 decoder output timestamp has no input lineage");
                 }
             }
-            auto frame = std::move(*matched);
+            const auto frame = std::move(matched->frame);
             pending_.erase(pending_.begin(), std::next(matched));
             return copy_nv12(frame, decoded.Get());
         }
@@ -1136,8 +1147,17 @@ private:
     std::uint32_t output_stride_{};
     UINT32 nominal_range_{};
     UINT32 yuv_matrix_{};
-    std::deque<desktop::VideoFrame> pending_;
+    // Submitted and not returned yet, in order.
+    struct PendingInput {
+        LONGLONG sample_time{};
+        desktop::VideoFrame frame;
+    };
+    std::deque<PendingInput> pending_;
     std::deque<WindowsNv12Frame> ready_;
+    static constexpr LONGLONG sample_interval = 166'667;
+    LONGLONG next_sample_time_{};
+    // The first input since the last flush.
+    LONGLONG first_sample_time_{};
     bool com_initialized_{};
     bool media_foundation_started_{};
     bool low_latency_enabled_{};

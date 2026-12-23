@@ -10,12 +10,17 @@
 #include "windows_hybrid_stream_tests.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -285,6 +290,86 @@ void hevc_round_trips_through_the_viewer_decoder() {
         [&] { static_cast<void>(hevc_decoder.submit_nv12(h264_unit)); }, "an H.264 unit at the H.265 decoder");
 }
 
+// Without a GPU the H.265 decoder works on threads of its own: on a busy
+// computer pictures come out late, after a flush too, and captures sent twice
+// (the host sharpens a picture that no longer changes) were taken for one
+// another. That was an error, and it ended the session.
+void a_flushed_decoder_returns_only_what_follows() {
+    if (!hevc_round_trip_possible()) return;
+    const VideoSettings settings{.width = 1920, .height = 1080, .frames_per_second = 60,
+                                 .bitrate_kbps = 8000, .keyframe_interval = 600};
+    std::vector<VideoFrame> units;
+    {
+        win::WindowsMediaFoundationH264Encoder encoder(
+            settings, {.allow_hardware = true, .allow_software = false, .codec = rwn::desktop::VideoCodec::hevc});
+        // Noise: pictures that take long to decode.
+        auto frame = synthetic_frame(settings.width, settings.height, 0);
+        std::mt19937 noise(1);
+        for (auto& byte : frame.bgra) byte = static_cast<std::byte>(noise() >> 26U);
+        for (std::uint32_t step = 0; units.size() < 8U && step < 40U; ++step) {
+            frame.frame_id = step + 1U;
+            frame.captured_at_us = 1'000U + step * 16'000U;
+            std::fill_n(frame.bgra.begin() + static_cast<std::ptrdiff_t>(step * 40U * frame.row_stride), 8U * frame.row_stride,
+                        static_cast<std::byte>(step));
+            auto unit = encoder.encode(frame, settings, step == 0);
+            if (!unit.encoded.empty()) units.push_back(std::move(unit));
+        }
+    }
+    rwn::test::require(units.size() == 8U && units.front().keyframe, "a stream that starts with an IDR");
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2'500);
+    std::mutex mutex;
+    std::string failure;
+    std::atomic<std::uint64_t> pictures{};
+    const auto decode = [&] {
+        try {
+            win::WindowsMediaFoundationH264Decoder decoder(nullptr, rwn::desktop::VideoCodec::hevc);
+            std::uint64_t captured_at_us = 1'000'000;
+            bool last{};
+            for (std::uint64_t run = 1; !last; ++run) {
+                last = std::chrono::steady_clock::now() >= end;
+                for (std::size_t i = 0; i < (last ? units.size() : 1U + run % units.size()); ++i) {
+                    auto unit = units[i];
+                    // The host repeats a capture that no longer changes.
+                    if (i == 0 || run % 2U == 0) captured_at_us += 16'000U;
+                    unit.captured_at_us = captured_at_us;
+                    unit.representation_epoch = run;
+                    const auto picture = decoder.submit_nv12(unit);
+                    if (!picture) continue;
+                    ++pictures;
+                    rwn::test::require(picture->representation_epoch == run, "a picture of this stream");
+                    rwn::test::require(picture->captured_at_us <= captured_at_us, "a picture that was submitted");
+                }
+                if (!last) decoder.flush_representation();
+            }
+            // The last run's pictures come out, late or not (without a GPU the
+            // decoder keeps the last one until it gets another input).
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (decoder.queue_depths().compressed_lineage > 1U && std::chrono::steady_clock::now() < limit) {
+                if (decoder.poll_nv12()) ++pictures;
+                else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            rwn::test::require(decoder.queue_depths().compressed_lineage <= 1U, "every picture comes out in the end");
+        } catch (const std::exception& error) {
+            std::lock_guard lock(mutex);
+            failure = error.what();
+        }
+    };
+    {
+        std::vector<std::jthread> threads;
+        // Busy: every core has something else to do as well.
+        for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i)
+            threads.emplace_back([&] {
+                volatile std::uint64_t work{};
+                while (std::chrono::steady_clock::now() < end)
+                    for (int k = 0; k < 10'000; ++k) work = work + 1U;
+            });
+        for (int i = 0; i < 4; ++i) threads.emplace_back(decode);
+    }
+    std::cout << "  pictures " << pictures << '\n';
+    rwn::test::require(failure.empty(), failure);
+    rwn::test::require(pictures >= 4U * (units.size() - 1U), "it decodes");
+}
+
 // Same frames, same bitrate, hardware H.264 against hardware H.265: printed
 // for the release note, not asserted (the ratio depends on the GPU).
 void h264_and_h265_sizes_compared() {
@@ -376,6 +461,7 @@ int main() {
         runner.run("keyframes on demand and a live bitrate change", keyframe_on_demand_and_bitrate_change);
         runner.run("hardware H.264 encoder round-trips when present", [] { static_cast<void>(hardware_encoder_round_trips()); });
         runner.run("H.265 round-trips through the Viewer decoder", hevc_round_trips_through_the_viewer_decoder);
+        runner.run("a flushed H.265 decoder returns only what follows", a_flushed_decoder_returns_only_what_follows);
         runner.run("H.264 and H.265 at the same bitrate", h264_and_h265_sizes_compared);
         namespace stream = windows_hybrid_stream_tests;
         runner.run("host: motion, then quiet, ends bit-exact", stream::motion_then_quiet_ends_bit_exact);
