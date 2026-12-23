@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -13,6 +14,13 @@ inline constexpr int socket_interrupted = 10004;
 // Internal runtime probe, fixed loopback/ephemeral port only. No TLS identities,
 // public listener, desktop access or input. Exercises the actual native helpers.
 void probe_connection_cancellation(core::CancellationToken,const std::function<void()>& on_wait);
+
+// Lets Windows notice that the other computer is gone (switched off, asleep,
+// off the network) although nothing is being sent: an idle connection is
+// probed after 10 s and given up 10 s later, and unanswered data is given up
+// after transport::connection_stall_limit as well. `socket` is a connected
+// TCP socket. False when Windows refused; the connection works without.
+bool watch_connection(std::uintptr_t socket) noexcept;
 
 [[noreturn]] inline void throw_socket_error(std::string_view name,int error){
     const auto message=std::string(name)+" failed; wsa="+std::to_string(error);

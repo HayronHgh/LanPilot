@@ -262,8 +262,9 @@ between sessions. A failed renewal is retried sooner and logged.
 **Consent and always-accept.** After TLS and the selector lookup, the
 service's `SessionPolicy` decides, in this order:
 
-1. another session is active → refused as busy ("another device is in
-   control");
+1. another device's session is active → refused as busy ("another device is
+   in control"); its own old session, which the host has not yet seen drop,
+   ends first;
 2. this device was refused less than 10 s ago → refused;
 3. `always_accept` is set, or the device's own session dropped less than
    2 min ago → admitted without a prompt;
@@ -280,14 +281,16 @@ Audio is granted only with `allow_audio`.
 
 **Session policy.** One session at a time. While it runs, the tray shows a
 "being controlled" bar with **Disconnect**. A tray that starts during a
-session is shown the bar too. The session ends, and the Viewer is told why
-and does not reconnect, when:
+session is shown the bar too. The computer and its display stay awake during
+a session. The session ends, and the Viewer is told why and does not
+reconnect, when:
 
 - 15 minutes pass without activity (input, release-all-input or text
-  clipboard; nothing else counts);
+  clipboard; nothing else counts), unless the device is always accepted;
 - the device is removed from the trust list (a registry that cannot be
   read is not a removal);
 - the Viewer closes;
+- the same device connects again: the new session takes the old one's place;
 - the person at the host presses **Disconnect**.
 
 **Disconnect** is final. The device gets no grace and is refused for 10 s,
@@ -341,7 +344,8 @@ and 32 on 45443; when it is full, a newcomer evicts the oldest connection in
 it (reset), so a few sources holding silent connections cannot refuse
 everyone. One source may hold 4 of them at once and open 10 connections per
 10 s on 45444 and 30 on 45443 (a session opens three channels); a connection
-over a per-source limit is reset at once, unread and unlogged. The 15 s
+over a per-source limit is reset at once, unread (the [debug
+log](debug-log.md) counts them, in one line per 5 s). The 15 s
 reachability probe and a normal connect stay far below.
 
 **DNS-SD.** While hosting is on, the service registers
@@ -368,6 +372,8 @@ not stop hosting, and what it reports never changes trust.
 Entries hold the device name and a short reason, such as "no activity for
 15 minutes", "disconnected on this computer" or "rate-limited: rejected
 less than 10 seconds ago". They hold no keys, certificates or other secrets.
+The same lines, and how each connection went, are in the [debug
+log](debug-log.md).
 
 ### Interactive preview host
 

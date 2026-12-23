@@ -2,7 +2,11 @@
 #include "rwn/transport/channel_session.hpp"
 #include "rwn/audio/audio.hpp"
 #include "rwn/transport/tls_stream_io.hpp"
+#include <array>
+#include <chrono>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace channel_tests {
 using namespace rwn::transport;
@@ -199,6 +203,74 @@ inline void security() {
     try { oversized_io.read_exact(destination, std::chrono::seconds(1)); }
     catch (const std::runtime_error&) { bounded = true; }
     check(bounded && oversized_channel.cancelled);
+    // Standing still is told from slow: acknowledgements that keep coming, or
+    // nothing to acknowledge, are progress; more to send and sending it again
+    // are not, whichever way the system counts the bytes sent again.
+    for (const bool counts_again : {false, true}) {
+        AcknowledgementWatch watch;
+        const auto start = AcknowledgementWatch::Clock::time_point{};
+        ConnectionHealth health{.sent_bytes = 1000};
+        check(watch.silent_for(health, start) == std::chrono::milliseconds(0));
+        check(watch.silent_for(health, start + std::chrono::hours(1)) == std::chrono::milliseconds(0));
+        health.sent_bytes += 50; // From nothing to answer: counted from the reading before.
+        health.unanswered_bytes = 50;
+        check(watch.silent_for(health, start + std::chrono::hours(1) + std::chrono::milliseconds(100)) ==
+              std::chrono::milliseconds(100));
+        for (int tick = 1; tick <= 40; ++tick) { // A slow link: always 50 bytes on their way.
+            health.sent_bytes += 50;
+            check(watch.silent_for(health, start + std::chrono::hours(1) + tick * std::chrono::milliseconds(250)) ==
+                  std::chrono::milliseconds(0));
+        }
+        const auto stopped = start + std::chrono::hours(2);
+        health.unanswered_bytes = 0;
+        check(watch.silent_for(health, stopped) == std::chrono::milliseconds(0));
+        for (int tick = 1; tick <= 20; ++tick) {
+            health.sent_bytes += 50;
+            health.unanswered_bytes += 50;
+            if (tick % 4 == 0) {
+                health.resent_bytes += 50;
+                if (counts_again) health.sent_bytes += 50;
+            }
+            check(watch.silent_for(health, stopped + tick * std::chrono::milliseconds(250)) ==
+                  tick * std::chrono::milliseconds(250));
+        }
+        health.unanswered_bytes = 0;
+        check(watch.silent_for(health, stopped + std::chrono::seconds(6)) == std::chrono::milliseconds(0));
+    }
+    check(describe({.round_trip_us = 12'340, .resent_bytes = 3000, .resend_timeouts = 2, .sent_bytes = 2048, .received_bytes = 5 * 1024 * 1024},
+                   {.resent_bytes = 1000, .resend_timeouts = 1, .sent_bytes = 1024}) ==
+          "round trip 12.3 ms, sent 1 KB, received 5120 KB, sent again 2000 bytes, 1 timeouts");
+    // A message that keeps trickling in but is not whole at its deadline is a
+    // stalled network, which a new session may follow, not a protocol error.
+    struct Trickle final : TlsByteChannel {
+        AuthenticatedPeerEvidence evidence = channel_tests::peer();
+        bool cancelled{};
+        const AuthenticatedPeerEvidence& peer() const noexcept override { return evidence; }
+        void write(std::span<const std::byte>, std::chrono::milliseconds) override {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::vector<std::byte> read_some(std::chrono::milliseconds) override {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return {std::byte{1}};
+        }
+        void cancel() noexcept override { cancelled = true; }
+    };
+    const auto stalled = [](const auto& operation) {
+        try { operation(); }
+        catch (const TlsTransportInterrupted& error) {
+            return error.reason() == TlsTransportInterrupted::Reason::timeout;
+        }
+        catch (const std::exception&) {}
+        return false;
+    };
+    Trickle slow_read;
+    TlsStreamIo slow_reader(slow_read);
+    std::array<std::byte, 64> whole{};
+    check(stalled([&] { slow_reader.read_exact(whole, std::chrono::milliseconds(60)); }) && slow_read.cancelled);
+    Trickle slow_write;
+    TlsStreamIo slow_writer(slow_write);
+    const std::vector<std::byte> large(tls_channel_write_limit * 32U);
+    check(stalled([&] { slow_writer.write_all(large, std::chrono::milliseconds(60)); }) && slow_write.cancelled);
     rejects([&] { oversized_io.read_exact(destination, std::chrono::milliseconds(0)); });
     const auto now = TcpChannelSession::Clock::now();
     const auto expires = now + std::chrono::seconds(30);

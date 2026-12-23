@@ -20,6 +20,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
 #include <wincrypt.h>
 #include <winternl.h>
@@ -670,6 +671,24 @@ public:
         }
     }
 
+    [[nodiscard]] std::optional<rwn::transport::ConnectionHealth> health() const noexcept {
+        DWORD version{};
+        TCP_INFO_v0 info{};
+        DWORD returned{};
+        if (WSAIoctl(socket_.get(), SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &returned, nullptr,
+                     nullptr) != 0 ||
+            returned < sizeof(info))
+            return std::nullopt;
+        return rwn::transport::ConnectionHealth{
+            .round_trip_us = info.RttUs,
+            .unanswered_bytes = info.BytesInFlight,
+            .resent_bytes = info.BytesRetrans,
+            .resend_timeouts = info.TimeoutEpisodes,
+            .sent_bytes = info.BytesOut,
+            .received_bytes = info.BytesIn,
+        };
+    }
+
     [[nodiscard]] std::size_t maximum_plaintext() const noexcept {
         return sizes_.cbMaximumMessage;
     }
@@ -695,6 +714,8 @@ public:
         if (setsockopt(socket_.get(), IPPROTO_TCP, TCP_NODELAY,
                        reinterpret_cast<const char*>(&enabled), sizeof(enabled)) != 0)
             fail_winsock("dedicated TCP_NODELAY");
+        if (!detail::watch_connection(socket_.get()))
+            debug_log("this connection has no keepalive: a lost peer is noticed late");
         // Keep I/O nonblocking and retry readiness races within the original
         // deadline; WSAEWOULDBLOCK does not imply a failed TLS session.
         u_long nonblocking = 1;
@@ -1781,7 +1802,9 @@ public:
                 const auto size = std::min(bytes.size(), native_->maximum_plaintext());
                 const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
                     deadline - std::chrono::steady_clock::now());
-                if (remaining.count() <= 0) throw std::runtime_error("dedicated TLS write timeout");
+                if (remaining.count() <= 0)
+                    throw rwn::transport::TlsTransportInterrupted(
+                        rwn::transport::TlsTransportInterrupted::Reason::timeout, "dedicated TLS write timeout");
                 native_->send_plain({reinterpret_cast<const std::uint8_t*>(bytes.data()), size}, remaining);
                 bytes = bytes.subspan(size);
             }
@@ -1810,6 +1833,7 @@ public:
     void cancel() noexcept override {
         if (!cancelled_.exchange(true) && native_) native_->cancel_io();
     }
+    std::optional<rwn::transport::ConnectionHealth> health() const noexcept override { return native_->health(); }
 private:
     static QuicTransportSettings settings() {
         QuicTransportSettings result;
@@ -1853,6 +1877,7 @@ public:
         return channel_.wait_readable(timeout);
     }
     void cancel() noexcept override { channel_.cancel(); }
+    std::optional<rwn::transport::ConnectionHealth> health() const noexcept override { return channel_.health(); }
     transport::PairingTag pairing_tag() const noexcept override { return tag_; }
 
 private:
@@ -2248,6 +2273,24 @@ void SchannelDesktopListener::update_credentials(std::vector<SchannelDesktopServ
 
 void SchannelDesktopListener::update_credentials(const SchannelDesktopServerOptions& options) {
     update_credentials(std::vector{options});
+}
+
+bool detail::watch_connection(const std::uintptr_t socket) noexcept {
+    // Windows sends ten probes: 10 s of silence and ten seconds without an
+    // answer are the stall limit.
+    constexpr auto limit = std::chrono::duration_cast<std::chrono::seconds>(transport::connection_stall_limit).count();
+    static_assert(limit > 10);
+    tcp_keepalive probes{};
+    probes.onoff = 1;
+    probes.keepalivetime = static_cast<ULONG>((limit - 10) * 1000);
+    probes.keepaliveinterval = 1000;
+    DWORD returned{};
+    const bool asked = WSAIoctl(static_cast<SOCKET>(socket), SIO_KEEPALIVE_VALS, &probes, sizeof(probes), nullptr, 0,
+                                &returned, nullptr, nullptr) == 0;
+    const auto seconds = static_cast<DWORD>(limit);
+    const bool bounded = setsockopt(static_cast<SOCKET>(socket), IPPROTO_TCP, TCP_MAXRT,
+                                    reinterpret_cast<const char*>(&seconds), sizeof(seconds)) == 0;
+    return asked && bounded;
 }
 
 void detail::probe_connection_cancellation(core::CancellationToken stop,const std::function<void()>& on_wait){

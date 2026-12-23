@@ -195,6 +195,23 @@ enum class Str : std::uint16_t {
     update_download,
     update_skip,
     update_auto_check,
+    // The viewer's window: over the picture, and why it closed.
+    session_connecting,
+    session_reconnecting,
+    session_reconnected,
+    session_reconnected_click,
+    session_network_silent,
+    session_ended_host,
+    session_ended_idle,
+    session_ended_busy,
+    session_ended_replaced,
+    session_ended_rejected,
+    session_ended_revoked,
+    session_ended_other,
+    session_unreachable,
+    session_picture_failed,
+    session_failed,
+    session_failed_detail,
     count_
 };
 
@@ -444,6 +461,31 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::update_download, L"下載", L"Download"},
     {Str::update_skip, L"略過這個版本", L"Skip this version"},
     {Str::update_auto_check, L"自動檢查更新", L"Check for updates automatically"},
+    // The viewer's window (main.cpp): over the picture (session_notice.hpp) ...
+    {Str::session_connecting, L"正在連線…", L"Connecting…"},
+    {Str::session_reconnecting, L"連線中斷，正在重新連線（第 {0} 次）。\n關閉這個視窗就會停止。",
+     L"Connection lost. Reconnecting (attempt {0}).\nClose this window to stop."},
+    {Str::session_reconnected, L"已重新連線。", L"Reconnected."},
+    {Str::session_reconnected_click, L"已重新連線，點一下畫面就能繼續控制。",
+     L"Reconnected. Click the picture to resume control."},
+    {Str::session_network_silent, L"網路沒有回應，正在等它恢復…", L"The network is not responding. Waiting for it to recover…"},
+    // ... and why it closed, in a message box.
+    {Str::session_ended_host, L"遠端電腦的使用者已中斷連線。", L"The person at the remote computer ended the session."},
+    {Str::session_ended_idle, L"15 分鐘沒有操作，連線已結束。", L"Disconnected after 15 minutes without activity."},
+    {Str::session_ended_busy, L"遠端電腦正由另一台裝置控制。", L"The remote computer is being controlled by another device."},
+    {Str::session_ended_replaced, L"這台電腦從另一個視窗連線到同一台遠端電腦，這個視窗的連線已結束。",
+     L"This computer connected to the same remote computer from another window, so this session ended."},
+    {Str::session_ended_rejected, L"遠端電腦拒絕了連線。", L"The remote computer declined the connection."},
+    {Str::session_ended_revoked, L"遠端電腦已經不再信任這台裝置。請重新配對後再連線。",
+     L"The remote computer no longer trusts this device. Pair again to connect."},
+    {Str::session_ended_other, L"遠端電腦結束了連線。", L"The remote computer ended the session."},
+    {Str::session_unreachable, L"連不到遠端電腦。請確認它已開機、沒有睡眠，並和這台電腦在同一個網路或 VPN。",
+     L"The remote computer could not be reached. Check that it is on, awake, and on the same network or VPN as this computer."},
+    {Str::session_picture_failed, L"這台電腦的顯示卡無法顯示遠端畫面，連線已結束。",
+     L"This computer's graphics card cannot show the remote picture, so the session ended."},
+    {Str::session_failed, L"連線失敗。", L"The connection failed."},
+    // Under each of the last three: what exactly failed (English), and where the log is.
+    {Str::session_failed_detail, L"詳細資訊：{0}", L"Details: {0}"},
 }};
 
 // A missing translation (empty text) or a table out of enum order fails to compile.

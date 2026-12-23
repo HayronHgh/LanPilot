@@ -80,6 +80,19 @@ the install folder's `runtime\`). *Connect* then tries the address LAN
 discovery reports and the recorded addresses, other addresses before Tailscale, each
 verified with the same pairing.
 
+**A dropped connection comes back by itself.** After a network outage, sleep or
+a changed IP address, the remote window stays where it is and keeps connecting
+until it succeeds or you close it; then click the picture to go on. A computer
+does not go to sleep while it is controlled, and a device set to *Always
+accept* is not disconnected after 15 minutes without input. See
+[when a connection drops](doc/session-reconnect.md).
+
+**When it does not connect, read the logs.** Both computers record how far each
+connection got and why it failed. In LanPilot choose ⋯, *Open logs*: the folder
+holds `viewer.log` (the controlling side) and `host.log` (the controlled side).
+They hold no keys, pairing codes, typed text or clipboard text, but they do
+hold computer names and IP addresses. See [how to read them](doc/debug-log.md).
+
 See every screen in the [screenshot index](doc/assets/app-2026-12/README.md)
 and the manual run in the
 [LanPilot app checklist](doc/verification/unified-app-checklist.md).

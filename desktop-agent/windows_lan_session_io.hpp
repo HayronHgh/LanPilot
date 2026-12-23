@@ -3,21 +3,29 @@
 // Bounds on how long a Windows host session can be held by its Viewer:
 // each visual message must go out within its own deadline, and the owner's
 // end decision (idle, revoked, the host's Disconnect) is watched on its own
-// thread, so that it takes effect even while a write is blocked.
+// thread, so that it takes effect even while a write is blocked. And what a
+// session needs of this computer: that it stays awake, and that input meets
+// the monitor the Viewer is shown.
 
+#include "rwn/desktop/desktop.hpp"
 #include "rwn/transport/tls_stream_io.hpp"
+
+#include <windows.h>
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <stop_token>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -25,11 +33,11 @@ namespace rwn::preview {
 
 struct VisualWriteBudget {
     // No message, however small, may take longer than this...
-    std::chrono::milliseconds minimum{10'000};
+    std::chrono::milliseconds minimum{transport::connection_stall_limit};
     // ...or than its size at this rate, whichever is longer.
     std::size_t floor_bytes_per_second{32U * 1024U};
     // The longest a single piece of at most 64 KiB may wait.
-    std::chrono::milliseconds piece_timeout{5'000};
+    std::chrono::milliseconds piece_timeout{transport::connection_stall_limit};
 };
 
 [[nodiscard]] inline std::chrono::milliseconds visual_message_deadline(const std::size_t bytes,
@@ -62,6 +70,51 @@ inline void write_windows_visual_message(transport::TlsStreamIo& io, const std::
     write(header);
     write(payload);
 }
+
+// The computer and its display stay on for as long as this lives; for the
+// thread that made it, which has to be the one that ends it.
+class KeepAwake {
+public:
+    KeepAwake() noexcept {
+        static_cast<void>(SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED));
+    }
+    ~KeepAwake() { static_cast<void>(SetThreadExecutionState(ES_CONTINUOUS)); }
+    KeepAwake(const KeepAwake&) = delete;
+    KeepAwake& operator=(const KeepAwake&) = delete;
+};
+
+// Input meant for the monitor in the picture. For a moment after a monitor
+// was plugged in, unplugged or switched off, the primary one is another than
+// the one the Viewer is shown (`shown` says so): a position or a press would
+// land where the user does not see it and is dropped, a press together with
+// its release. Keys go to the focused window whatever the monitor.
+class ShownMonitorInput final : public desktop::InputBackend {
+public:
+    ShownMonitorInput(desktop::InputBackend& next, std::function<bool()> shown)
+        : next_(next), shown_(std::move(shown)) {}
+
+    void raw_key(const std::uint32_t hid_usage, const bool pressed) override { next_.raw_key(hid_usage, pressed); }
+    void text_commit(const std::string_view utf8) override { next_.text_commit(utf8); }
+    void pointer_move(const std::uint16_t x, const std::uint16_t y) override {
+        if (shown_()) next_.pointer_move(x, y);
+    }
+    void pointer_button(const std::uint8_t button, const bool pressed) override {
+        if (pressed && !shown_()) {
+            dropped_.insert(button);
+            return;
+        }
+        if (dropped_.erase(button) != 0 && !pressed) return;
+        next_.pointer_button(button, pressed);
+    }
+    void pointer_wheel(const std::int32_t delta, const bool horizontal) override {
+        if (shown_()) next_.pointer_wheel(delta, horizontal);
+    }
+
+private:
+    desktop::InputBackend& next_;
+    std::function<bool()> shown_;
+    std::set<std::uint8_t> dropped_;
+};
 
 // Polls the owner's end decision every `interval` on its own thread. When it
 // returns a reason (or throws), `wake` runs so that the session loop takes

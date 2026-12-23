@@ -1087,6 +1087,11 @@ D3D11PresentMode D3D11Nv12Renderer::present_mode() const noexcept {
 void D3D11Nv12Renderer::initialize(const HWND window) {
     impl_->initialize(window);
 }
+bool D3D11Nv12Renderer::device_lost() const noexcept {
+    auto* const device = native_device();
+    return device != nullptr && device->GetDeviceRemovedReason() != S_OK;
+}
+
 ID3D11Device* D3D11Nv12Renderer::native_device() const noexcept {
     return impl_->native_device();
 }

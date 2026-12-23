@@ -13,6 +13,7 @@
 #include "rwn/host/host_service_core.hpp"
 #include "host_tray.hpp"
 #include "installed_runtime.hpp"
+#include "session_notice.hpp"
 #include "rwn/host/consent_wire.hpp"
 #include "ui/render.hpp"
 
@@ -4292,6 +4293,28 @@ struct MenuLine {
     return canvas.bitmap();
 }
 
+// The messages over the remote picture, one under the other as they appear.
+[[nodiscard]] rwn::ui::Bitmap render_notice_picture(const std::vector<std::wstring>& texts, const UINT dpi) {
+    const Scale scale{dpi};
+    const int width = scale.px(560), margin = scale.px(16);
+    std::vector<SIZE> sizes;
+    int height = margin;
+    for (const auto& text : texts) {
+        sizes.push_back(rwn::viewer::session_notice_size(text, scale, width));
+        height += sizes.back().cy + margin;
+    }
+    rwn::ui::MemoryCanvas canvas(width, height);
+    if (!canvas.ready()) return {};
+    fill(canvas.dc(), RECT{0, 0, width, height}, RGB(96, 125, 139));  // some remote desktop
+    int y = margin;
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+        const int x = (width - sizes[i].cx) / 2;
+        rwn::viewer::paint_session_notice(canvas.dc(), RECT{x, y, x + sizes[i].cx, y + sizes[i].cy}, texts[i], scale);
+        y += sizes[i].cy + margin;
+    }
+    return canvas.bitmap();
+}
+
 // The sample release the update banner's picture shows: one minor version
 // past this build.
 [[nodiscard]] std::string render_release_json() {
@@ -4596,6 +4619,12 @@ int render_screens(const std::wstring& directory) {
                                  variant.dark));
         save(L"menu-row-mac", render_menu_picture(labels_of(row_menu_items(DeviceEntry::Kind::mac), row_command_label),
                                                   variant.dpi, variant.dark));
+        // They look the same in both themes.
+        save(L"session-notices",
+             render_notice_picture({rwn::ui::format(Str::session_reconnecting, L"3"),
+                                    std::wstring(rwn::ui::text(Str::session_network_silent)),
+                                    std::wstring(rwn::ui::text(Str::session_reconnected_click))},
+                                   variant.dpi));
         // The consent prompt and the controlled bar.
         for (auto& picture : render_host_tray_screens(variant.dpi, variant.dark))
             save(picture.name, {.width = picture.width, .height = picture.height, .pixels = std::move(picture.pixels)});

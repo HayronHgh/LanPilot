@@ -13,10 +13,11 @@ if(WIN32)
   # local_addresses.cpp with windows_lan_ui.cpp. ui/render.cpp draws them
   # off screen for --render-screens (Task 7, WIC: windowscodecs).
   # update_check.cpp is the update reminder (its one request: WinHTTP).
+  # session_notice.cpp is the message over the remote picture.
   set(_viewer_entry_sources app_window.cpp app_connect_tab.cpp app_host_tab.cpp device_list_model.cpp
     installed_runtime.cpp installed_runtime_check.cpp preview_host_cleanup.cpp
     host_admin_client.cpp host_directory.cpp host_reachability.cpp host_tray.cpp local_addresses.cpp pairing_client.cpp
-    windows_lan_ui.cpp ui/ui_kit.cpp ui/theme.cpp ui/render.cpp update_check.cpp)
+    session_notice.cpp windows_lan_ui.cpp ui/ui_kit.cpp ui/theme.cpp ui/render.cpp update_check.cpp)
   # Final fix wave I3: the window's 版本 line shows the product version.
   set_source_files_properties(app_window.cpp PROPERTIES COMPILE_DEFINITIONS LANPILOT_APP_VERSION=L"${PROJECT_VERSION}")
   add_executable(LanPilot WIN32 product_launcher.cpp)

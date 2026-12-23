@@ -49,6 +49,9 @@ public:
     [[nodiscard]] D3D11PresentMode present_mode() const noexcept;
     void initialize(HWND window);
     [[nodiscard]] ID3D11Device* native_device() const noexcept;
+    // The graphics device is gone for good: its driver restarted or its
+    // adapter went away. Only another renderer gets a new one. Any thread.
+    [[nodiscard]] bool device_lost() const noexcept;
 
     void render(
         HWND window,

@@ -69,10 +69,11 @@ static int reconnect_workflow(){
     struct Cleanup{HWND value;~Cleanup(){if(IsWindow(value)){SetWindowLongPtrW(value,GWLP_USERDATA,0);DestroyWindow(value);}MSG m{};while(PeekMessageW(&m,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE)){};}} cleanup{window};
     const rwn::transport::TlsTransportInterrupted interrupted(rwn::transport::TlsTransportInterrupted::Reason::closed,"fixture EOF");
     old.next_wire_sequence=42;old.input_epoch=9;old.pointer_control=PendingControlMessage{};old.reliable_control.push_back({});
-    old.report_tls_failure(interrupted);
+    old.report_tls_failure("fixture",interrupted);
     MSG message{};
     while(GetMessageW(&message,nullptr,0,0)>0)DispatchMessageW(&message);
     check(message.wParam==reconnect_session_exit && old.stopping && IsWindow(window));
+    old.throw_failure(); // The network alone is no failure to report.
     SetWindowLongPtrW(window,GWLP_USERDATA,0);
     check(wait_for_reconnect(window,std::chrono::milliseconds{1}));
     ViewerState fresh;fresh.window=window;fresh.allow_reconnect=true;fresh.resume_control_required=true;
@@ -81,13 +82,113 @@ static int reconnect_workflow(){
           fresh.snapshot_commands.empty() && !fresh.frame && fresh.cursor_cache.empty() && !fresh.clipboard_enabled);
     SendMessageW(window,reconnect_requested_message,old.connection_instance,0);
     check(!fresh.stopping); // An old worker cannot restart a new session.
-    fresh.report_tls_failure(interrupted);fresh.report_tls_failure(std::runtime_error("fixture malformed protocol"));
-    while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){check(message.message!=WM_QUIT);DispatchMessageW(&message);}
-    check(fresh.retry_forbidden && !fresh.stopping); // Fatal cause dominates transport closure.
+    // What the workers of one session report, in any order: the session ends
+    // at once, and an error no new session may follow outranks a lost
+    // picture, which outranks the network.
+    const auto reported=[&](const std::function<void(ViewerState&)>& report)->std::string{
+        ViewerState state;state.window=window;state.allow_reconnect=true;
+        SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&state));
+        report(state);
+        while(GetMessageW(&message,nullptr,0,0)>0)DispatchMessageW(&message);
+        check(state.stopping && !state.connection_usable && IsWindow(window));
+        SetWindowLongPtrW(window,GWLP_USERDATA,0);
+        while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){}
+        try{state.throw_failure();}
+        catch(const ViewerPictureLost& error){return std::string("picture: ")+error.what();}
+        catch(const rwn::transport::TlsTransportInterrupted&){return "network";}
+        catch(const std::runtime_error& error){return error.what();}
+        return "retry";
+    };
+    const std::runtime_error malformed("fixture malformed protocol"),removed("fixture device removed");
+    check(reported([&](auto& s){s.report_tls_failure("a",interrupted);})=="retry");
+    check(reported([&](auto& s){s.report_tls_failure("a",interrupted);s.report_tls_failure("b",malformed);})==malformed.what());
+    check(reported([&](auto& s){s.report_tls_failure("a",removed,true);s.report_tls_failure("b",interrupted);})=="picture: fixture device removed");
+    check(reported([&](auto& s){s.report_tls_failure("a",removed,true);s.report_tls_failure("b",malformed);})==malformed.what());
+    check(reported([&](auto& s){s.report_tls_failure("a",malformed);s.report_tls_failure("b",removed,true);})==malformed.what());
+    // A network error met while drawing is still the network's.
+    check(reported([&](auto& s){s.report_tls_failure("a",interrupted,true);})=="retry");
+
+    // The message over the picture belongs to a window that is shown; here
+    // none is. It says what it was told, and goes away with the window.
+    rwn::viewer::SessionNotice notice;
+    notice.show(window,L"fixture notice");
+    check(notice.window() && notice.text()==L"fixture notice" && !IsWindowVisible(notice.window()));
+    check(GetWindow(notice.window(),GW_OWNER)==window);
+    notice.hide();check(!notice.window() && notice.text().empty());
+    ViewerState told;told.window=window;told.notice=&notice;told.interactive=true;told.resume_control_required=true;
+    SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&told));
+    SendMessageW(window,network_silent_message,told.connection_instance,1);
+    check(notice.text()==rwn::ui::text(rwn::ui::Str::session_network_silent));
+    SendMessageW(window,network_silent_message,told.connection_instance,0);
+    check(notice.text()==rwn::ui::text(rwn::ui::Str::session_reconnected_click));
+    told.resume_control_required=false;
+    SendMessageW(window,network_silent_message,old.connection_instance,1); // An old session's.
+    check(notice.text()==rwn::ui::text(rwn::ui::Str::session_reconnected_click));
+    SendMessageW(window,network_silent_message,told.connection_instance,0);
+    check(notice.text().empty());
+    notice.show(window,L"fixture notice");
     SetWindowLongPtrW(window,GWLP_USERDATA,0);
     PostMessageW(window,WM_CLOSE,0,0);
     check(!wait_for_reconnect(window,std::chrono::seconds{8}));
-    std::cout<<"viewer_reconnect=PASS same_window=1 old_session_stopped=1 old_state_not_reused=1 stale_notification_rejected=1 fatal_no_retry=1 cancel_wait=1 input_injected=0 network=0 shown_ui=0\n";
+    check(!notice.window() && notice.text().empty());
+    std::cout<<"viewer_reconnect=PASS same_window=1 old_session_stopped=1 old_state_not_reused=1 stale_notification_rejected=1 fatal_no_retry=1 failure_ends_session=1 notice=1 cancel_wait=1 input_injected=0 network=0 shown_ui=0\n";
+    return 0;
+}
+
+// The Viewer's own queues while the connection or the picture is behind.
+static int queue_workflow(){
+    using namespace rwn::desktop;
+    using namespace std::chrono_literals;
+    const auto check=[](bool okay,const char* detail){if(!okay)throw std::runtime_error(detail);};
+    const auto control=[](ReverseControlType type){return PendingControlMessage{.type=type,.payload={},.occurred_at_us=1};};
+    ViewerState state;state.interactive=true;
+    HANDLE reader{};
+    check(CreatePipe(&reader,&state.input_write,nullptr,0)!=FALSE,"queue fixture pipe failed");
+    struct Close{HANDLE value;~Close(){CloseHandle(value);}} close{reader};
+    // One heartbeat waits, never a second one behind it.
+    state.enqueue_heartbeat();state.enqueue_heartbeat();
+    check(state.reliable_control.size()==1,"heartbeats pile up");
+    // Of keyboard states in a row only the latest counts; another message
+    // between two keeps both.
+    const auto keyboard=control(ReverseControlType::keyboard_state);
+    for(int i=0;i<3;++i)state.enqueue_control(keyboard,false);
+    check(state.reliable_control.size()==2,"keyboard states pile up");
+    state.enqueue_control(control(ReverseControlType::request_full_snapshot),false);
+    state.enqueue_control(keyboard,false);
+    check(state.reliable_control.size()==4,"keyboard state lost its place");
+    // Input stops being taken first, the session's own messages later, and
+    // then as a network failure, which a new session may follow.
+    while(state.reliable_control.size()<maximum_waiting_input)
+        state.enqueue_control(control(ReverseControlType::request_full_snapshot),false);
+    bool refused{};
+    try{state.enqueue_control(control(ReverseControlType::input_event),false);}
+    catch(const rwn::transport::TlsTransportInterrupted&){throw std::runtime_error("full input queue ends the session");}
+    catch(const std::runtime_error&){refused=true;}
+    check(refused,"input queue has no bound");
+    while(state.reliable_control.size()<maximum_waiting_control)
+        state.enqueue_control(control(ReverseControlType::request_full_snapshot),false);
+    refused=false;
+    try{state.enqueue_control(control(ReverseControlType::request_full_snapshot),false);}
+    catch(const rwn::transport::TlsTransportInterrupted&){refused=true;}
+    check(refused,"control queue has no bound");
+    state.reliable_control.clear();
+    // The reader waits for a compositor that is behind, and for nothing once
+    // the session stops.
+    const auto command=[]{return SnapshotCommand{.kind=SnapshotCommandKind::cancel,.rectangles={},.bytes={}};};
+    for(int i=0;i<256;++i)state.enqueue_snapshot_command(command());
+    std::atomic_int through{};
+    std::jthread behind([&]{state.enqueue_snapshot_command(command());++through;state.enqueue_snapshot_command(command());++through;});
+    std::this_thread::sleep_for(50ms);
+    check(through==0,"reader did not wait for the compositor");
+    {std::lock_guard lock(state.mutex);state.snapshot_commands.pop_front();}
+    state.snapshot_room.notify_one();
+    const auto until=std::chrono::steady_clock::now()+2s;
+    while(through==0 && std::chrono::steady_clock::now()<until)std::this_thread::sleep_for(1ms);
+    check(through==1,"reader did not go on");
+    state.stop();
+    behind.join();
+    check(through==2 && state.snapshot_commands.size()==256,"stopping left the reader waiting");
+    std::cout<<"viewer_queues=PASS heartbeat_waits_once=1 keyboard_latest=1 input_bound=1 control_bound_retryable=1 reader_waits=1 stop_releases=1\n";
     return 0;
 }
 
@@ -179,6 +280,7 @@ int main(int argc, char** argv) {
     try {
         if(argc==2 && std::string_view(argv[1])=="--check-startup")return startup_workflow();
         if(argc==2 && std::string_view(argv[1])=="--check-reconnect")return reconnect_workflow();
+        if(argc==2 && std::string_view(argv[1])=="--check-queues")return queue_workflow();
         if(argc==2 && std::string_view(argv[1])=="--check-pointer-routing")return pointer_routing_workflow();
         // Exercise the real heartbeat producer, scheduler and wire encoder.
         // A default PendingControlMessage had timestamp=0 and disconnected

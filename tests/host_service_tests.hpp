@@ -323,6 +323,38 @@ inline void service_core_keeps_grace_across_a_helper_restart() {
     RWN_CHECK(core.decide(tag(1), false, now + 27min + 1s) == Admission::reject_no_tray);
 }
 
+// 永遠允許 devices may come back at any time without a prompt, so ending
+// their session for lack of input protects nothing: it stays until one side
+// ends it. Decided when the 15 minutes are over, from the list as it is then.
+inline void service_core_keeps_an_always_accept_session() {
+    const Directory directory("always-idle");
+    save(directory.file(), {device(1, "Own", true), device(2, "Guest")});
+    HostServiceCore core(directory.file());
+    const auto now = t0();
+    RWN_CHECK(core.decide(tag(1), false, now) == Admission::admit);
+    core.on_session_start(tag(1), now);
+    for (int hours = 1; hours <= 48; ++hours) RWN_CHECK(!core.expired(now + std::chrono::hours{hours}));
+    // Switched off while it runs: 15 minutes from the last look.
+    save(directory.file(), {device(1, "Own"), device(2, "Guest")});
+    RWN_CHECK(!core.expired(now + 48h + 14min) && core.expired(now + 48h + 15min));
+    core.on_session_end(EndReason::idle, now + 48h + 15min);
+    // No session: nothing to keep.
+    RWN_CHECK(core.expired(now + 48h + 16min));
+    // A device that asks keeps the 15 minutes; an unreadable list keeps nothing.
+    RWN_CHECK(core.decide(tag(2), true, now + 49h) == Admission::ask);
+    core.on_consent(tag(2), ConsentOutcome::accepted, now + 49h);
+    core.on_session_start(tag(2), now + 49h);
+    RWN_CHECK(!core.expired(now + 49h + 14min) && core.expired(now + 49h + 15min));
+    // 永遠允許 chosen at the prompt counts from then on.
+    RWN_CHECK(core.remember_always_accept(tag(2)));
+    RWN_CHECK(!core.expired(now + 49h + 16min));
+    {
+        std::ofstream out(directory.file(), std::ios::binary | std::ios::trunc);
+        out << R"({"version":1,"devices":[)";
+    }
+    RWN_CHECK(core.expired(now + 50h));
+}
+
 inline void service_core_pairing_gate_survives_and_resets_on_helper_loss() {
     const Directory directory("gate");
     HostServiceCore core(directory.file());

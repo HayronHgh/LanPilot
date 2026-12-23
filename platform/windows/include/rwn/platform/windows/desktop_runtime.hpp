@@ -255,14 +255,42 @@ private:
     bool release_owed_{};
 };
 
+// When a desktop duplication that was lost is made again; GDI shows the
+// screen until then. At first at every capture, because a mode change or a
+// desktop switch is over within a second. After 10 s only every 2 s: each try
+// costs a Direct3D device, and what keeps it away may last (a display driver
+// being updated, a monitor turned to portrait).
+class DuplicationRetry {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::seconds eager{10};
+    static constexpr std::chrono::seconds patient_interval{2};
+
+    [[nodiscard]] bool due(const Clock::time_point now) const noexcept { return !next_ || now >= *next_; }
+    void failed(const Clock::time_point now) noexcept {
+        if (!since_) since_ = now;
+        next_ = now - *since_ < eager ? now : now + patient_interval;
+    }
+    void recovered() noexcept {
+        since_.reset();
+        next_.reset();
+    }
+
+private:
+    std::optional<Clock::time_point> since_;
+    std::optional<Clock::time_point> next_;
+};
+
 class WindowsDesktopCaptureBackend final : public desktop::CaptureBackend {
 public:
     // With follow_input_desktop, every capture first checks (at most every
     // 100 ms) whether the input desktop changed; on a change the capturing
-    // thread moves to it and the duplication is recreated. DXGI_ERROR_ACCESS_LOST
-    // is handled the same way. A desktop other than Default (Winlogon, UAC) is
-    // captured with GDI BitBlt; on Default, GDI also bridges a duplication that
-    // cannot be recreated yet, for at most 10 s.
+    // thread moves to it and the duplication is recreated. A duplication that
+    // was lost or failed (a mode change, a full-screen app, a display driver
+    // that restarted) is handled the same way. A desktop other than Default
+    // (Winlogon, UAC) is captured with GDI BitBlt; on Default, GDI also
+    // bridges a duplication that cannot be recreated yet (DuplicationRetry).
+    // Only a display that gave no picture at all for 10 s is an error.
     explicit WindowsDesktopCaptureBackend(bool follow_input_desktop = false);
     ~WindowsDesktopCaptureBackend() override;
     WindowsDesktopCaptureBackend(const WindowsDesktopCaptureBackend&) = delete;
@@ -272,6 +300,8 @@ public:
         std::chrono::milliseconds timeout) override;
     // The latest separate DXGI pointer on the captured primary output.
     [[nodiscard]] std::optional<desktop::VisualCursorPosition> separate_pointer() const noexcept;
+    // The monitor in the pictures. Any thread.
+    [[nodiscard]] HMONITOR captured_monitor() const noexcept;
 
 private:
     class Impl;

@@ -2,7 +2,6 @@
 #include "rwn/platform/windows/socket_io_retry.hpp"
 #include "test_support.hpp"
 #include <array>
-#include "rwn/desktop/session_reconnect.hpp"
 
 inline void socket_retry_preserves_progress_and_deadline() {
     using rwn::platform::windows::detail::retry_nonblocking_socket_io;
@@ -42,19 +41,7 @@ inline void socket_retry_preserves_progress_and_deadline() {
     catch(const rwn::transport::TlsTransportInterrupted&){retried_security=true;}
     catch(const std::runtime_error&){}
     require(!retried_security,"access denial must not be a reconnect signal");
-    using namespace std::chrono;
-    using Policy=rwn::desktop::SessionReconnectPolicy;
     require(!rwn::core::CancellationToken{}.stop_possible(),"default token has no cancellation observer");
     rwn::core::CancellationSource connection_stop;
     require(connection_stop.token().stop_possible(),"native establishment has observable cancellation state");
-    const auto start=Policy::Clock::time_point{};Policy policy;
-    policy.connected(start);
-    require(policy.interrupted(start+minutes{30})==seconds{1},"expiry reconnect starts fresh bounded window");
-    policy.connected(start+minutes{30}+seconds{1});
-    require(policy.interrupted(start+minutes{30}+seconds{2})==seconds{2},"short lived session cannot erase retry budget");
-    for(unsigned i=0;i<4;++i)require(policy.interrupted(start+minutes{30}+seconds{3}).has_value(),"bounded retries available");
-    require(!policy.interrupted(start+minutes{30}+seconds{4}),"attempt limit terminates background retries");
-    policy.connected(start+minutes{31});
-    require(policy.interrupted(start+minutes{32})==seconds{1},"stable session resets retry budget");
-    require(!policy.interrupted(start+minutes{33}),"wall clock budget cannot be extended by polling");
 }

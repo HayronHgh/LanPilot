@@ -863,10 +863,14 @@ int host_session_loopback(const bool capture) {
     struct RemoveRoot {
         std::filesystem::path root;
         ~RemoveRoot() {
+            // What the host and the Viewers here logged last, when a check failed.
+            if (std::uncaught_exceptions() > 0)
+                std::cout << win::read_log_part(root / "probe.log", 0, 6000).text << std::flush;
             std::error_code error;
             std::filesystem::remove_all(root, error);
         }
     } remove_root{root};
+    static_cast<void>(win::start_debug_log(root, L"probe"));
     // Fix M4: remembering Always accept writes only that flag, into the
     // registry as it is now. An entry edited meanwhile keeps the edits, and
     // one removed meanwhile stays removed.
@@ -1097,6 +1101,7 @@ int host_session_loopback(const bool capture) {
     std::atomic_bool stop{};
     std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
     std::size_t forgotten{}, tray_disconnect_final{}, prompt_cancelled_by_session{}, unreadable_registry_dropped{};
+    std::size_t own_session_replaced{};
     std::size_t locked_refused{}, pairing_port_gated{};
     try {
         check(ports_ready.wait_for(15s) == std::future_status::ready);
@@ -1217,7 +1222,22 @@ int host_session_loopback(const bool capture) {
         check(rwn::host::TrustRegistry::load(registry_path).devices().size() == 2);
 
         rwn::core::CancellationSource session;
+        // The host takes 30 connections per 10 s from one address, and a
+        // session opens three: waits until one more fits.
+        std::mutex pace_mutex;
+        std::deque<std::chrono::steady_clock::time_point> sessions_opened;
+        const auto pace = [&] {
+            std::lock_guard lock(pace_mutex);
+            if (sessions_opened.size() < 9) return;
+            std::this_thread::sleep_until(sessions_opened.front() + 10100ms);
+            sessions_opened.pop_front();
+        };
         const auto connect = [&](HostSessionController& controller, const bool request_input) {
+            pace();
+            {
+                std::lock_guard lock(pace_mutex);
+                sessions_opened.push_back(std::chrono::steady_clock::now());
+            }
             controller.ids = win::enrollment_identity_store();
             const auto connection = win::saved_windows_lan_connection(*controller.file, *controller.ids,
                                                                       *controller.verifier);
@@ -1378,6 +1398,36 @@ int host_session_loopback(const bool capture) {
                 send_windows_control(*again, again_wire, ReverseControlType::session_close);
                 reject([&] { static_cast<void>(pump_windows_stream(*again, again_wire, false)); });
                 ++tray_disconnect_final;
+            }
+            // The device connects again while the host still holds its
+            // session, as after a network change the host has not noticed:
+            // the new session takes the old one's place, unasked. An old
+            // Viewer that is still there reads busy, which ends it for good
+            // (two windows never take the session from each other in turn);
+            // one that is gone reads nothing.
+            for (const bool still_there : {true, false}) {
+                const auto before = scripted.count();
+                auto held = connect(*a, true);
+                ProbeStream held_wire;
+                check(!pump_windows_stream(*held, held_wire, true));
+                pace();
+                std::future<std::optional<std::uint8_t>> told;
+                if (still_there)
+                    told = std::async(std::launch::async,
+                                      [&] { return pump_windows_stream(*held, held_wire, false); });
+                const auto began = std::chrono::steady_clock::now();
+                auto next = connect(*a, true);
+                ProbeStream next_wire;
+                check(!pump_windows_stream(*next, next_wire, true));
+                check(std::chrono::steady_clock::now() - began < 5s);
+                snapshots += 2;
+                if (still_there) check(told.get() == visual_session_end_busy);
+                check(scripted.count() == before);
+                // Another device still finds the host busy.
+                if (still_there) expect_end(*b, visual_session_end_busy);
+                send_windows_control(*next, next_wire, ReverseControlType::session_close);
+                reject([&] { static_cast<void>(pump_windows_stream(*next, next_wire, false)); });
+                ++own_session_replaced;
             }
             // Final review m1: a session that starts while another device's
             // prompt is open cancels that prompt: the other device gets busy
@@ -1707,7 +1757,9 @@ int host_session_loopback(const bool capture) {
             tray2->answer = ScriptedTray::Answer::reject;
             const auto before = tray2->count();
             auto routed = rwn::viewer::connect_paired_windows_host(pinned, connection.endpoint,
-                                                                   {"127.0.0.9", "localhost"}, true, refresh);
+                                                                   {"127.0.0.9"}, [] {
+                                                                       return std::vector<std::string>{"127.0.0.9", "localhost"};
+                                                                   }, true, refresh);
             check(routed.address == "localhost" &&
                   routes == std::vector<std::string>{"127.0.0.9", "localhost"});
             ProbeStream wire;
@@ -1827,6 +1879,7 @@ int host_session_loopback(const bool capture) {
                   << " removed_pairing_forgotten=" << forgotten
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
                   << " tray_disconnect_final=" << tray_disconnect_final
+                  << " own_session_replaced=" << own_session_replaced
                   << " bar_replayed_to_late_tray=" << bar_replayed
                   << " disconnect_survives_throw=" << disconnect_survives_throw
                   << " prompt_cancelled_by_session=" << prompt_cancelled_by_session

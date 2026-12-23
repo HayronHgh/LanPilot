@@ -1,85 +1,90 @@
-# Remembered TLS connection recovery
+# When a connection drops
 
-Normal Windows TLS viewing now retains the same window across a temporary
-transport interruption. Each retry creates a new ViewerState, native TLS sockets,
-admission/session identity, decoder, D3D framebuffer, cursor cache, input epoch,
-control sequences and clipboard pump. It repeats native credential refresh when
-the saved profile requires it; original bootstrap anchors are not overwritten.
-The Mac's existing 30-minute session expiry remains unchanged.
+A Viewer window that had a session keeps itself connected until the user
+closes it or the other computer ends the session for a reason. This covers
+the paired TLS connections (Windows and Mac hosts); `--trace` and
+`--probe-seconds` runs keep single-session semantics.
 
-## Retry boundaries
+## What counts as a drop
 
-Only typed TCP closure, timeout or explicitly classified temporary Winsock network
-errors can request a new session. TLS integrity, certificate/pin/revocation,
-admission, protocol parsing, framebuffer and rendering errors cannot request
-automatic retry. Sibling-worker cancellation is not a new connection failure.
-An error observed while old workers drain prevents a pending retry as well.
+| What happened | The window |
+| --- | --- |
+| The connection broke, timed out or cannot be made | tries again without end |
+| This computer lost its graphics device (driver restart, sleep) | tries again, at most 3 times in a row |
+| The host still holds the session that was lost ("busy") | tries again for 60 s, then it is another device's |
+| The host ended the session: Disconnect, revoked, idle, busy, rejected | says so and stops |
+| An untrusted certificate, a protocol or decoding error | says so and stops |
+| The very first connection fails | says so and stops |
 
-Retries use 1,2,4,8,8,8-second backoff, at most six attempts in a 60-second
-scheduling window. Each native connection attempt retains its own bounded I/O
-deadline; that time is additional to a scheduled backoff. A session that remained
-authenticated for 30 seconds resets the budget. Rapidly flapping sessions do not.
-An exhausted budget preserves the saved pairing and asks the user to retry from
-LanPilot after checking the Mac and LAN; it never resets identity or trust.
+`transport::TlsTransportInterrupted` is the only network error that is
+retried, and `cancelled` is not one. When several workers fail together, an
+error that may not be retried wins over a lost picture, and that over the
+network.
 
-The original window remains in place, shows a reconnecting title during backoff,
-does not reactivate itself on reconnection, and can be closed to cancel backoff.
-Credential refresh,native TLS establishment and channel admission run on an owned
-worker while the UI continues processing messages. Closing the window cancels that
-worker and joins it before retiring the session. Input is disabled before admission,
-including sequence allocation. A fully verified result is published only while the
-window and initialization are still valid;cancellation destroys late results.
+The waits are 1, 2, 4 and then 5 s. A session that held for 30 s starts again
+at 1 s; one that dropped sooner does not. The rules are in
+`desktop/session_reconnect.hpp` and `viewer/session_loop.hpp`, apart from the
+window.
 
-DNS uses the documented asynchronous GetAddrInfoExW completion event and cancellation
-handle. The event is drained before its storage is released. Pending TCP connect and
-native TCP waits observe cancellation without restarting their original deadlines;
-TLS handshake/admission cancellation shuts down both partially established sockets.
-The native probe exposed a2second wait when shutdown alone did not wake select on
-this Windows host;explicit cancellation observation corrects that behavior.
-Windows native key/store operations complete at their atomic boundaries;LanPilot
-does not terminate threads or abandon operations. Cancellation does not undo an
-already completed protected credential-cache transaction.
+## How a dead connection is noticed
 
-API references:[GetAddrInfoExW](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw),
-[GetAddrInfoExCancel](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexcancel).
+- TCP keepalive after 10 s of silence, then every second for 10 s, and at
+  most 20 s of resending. A sleeping or unplugged computer is noticed in
+  about 20 s on either side, with or without traffic.
+- One message may take 20 s to arrive (`connection_stall_limit`): a short
+  outage of the network, or a VPN that changes its path, does not end the
+  session. A larger message gets the time it needs at 32 KB/s.
+- The Viewer sends a heartbeat every 5 s. When the other computer has
+  acknowledged nothing for 3 s, a message over the picture says that the
+  network is not responding; it goes away by itself.
 
-## Input and clipboard
+## Reconnecting
 
-Old workers finish and their TLS streams are cancelled before their state is
-destroyed. Existing ordered release-on-close and Mac EOF/session teardown remain
-responsible for releasing remote held keys/buttons. No previous control messages,
-pointer state, framebuffer transaction or clipboard message is carried forward.
-Old per-window queued key/mouse events are discarded, and worker restart
-notifications carry an instance identifier so an obsolete session cannot restart
-a newer one.
+The window stays where it is, keeps its size, and shows the attempt over the
+last picture. Closing it stops the attempts. Each attempt tries the address
+that worked last, then the recorded ones, and searches the LAN (1.5 s) only
+when none of them answers: a computer whose address changed is found again,
+and one that did not move is not kept waiting.
 
-After automatic reconnection, interactive viewing is paused until a new left click
-inside the viewer explicitly resumes control. That first click and its release
-are consumed locally. Keyboard interception is inactive while control is paused
-or the connection failed. Text clipboard synchronization is disabled on a new
-automatic session; it requires re-enabling from that connection's menu. View-only
-connections remain view-only.
+A new session has new sockets, session identity, decoder, framebuffer and
+input state. Nothing of the old one is replayed. Control resumes with a click
+on the picture, which is not passed on; until then the keyboard belongs to
+this computer. Whether the clipboard is shared stays as the user left it.
 
-## Verification scope
+On the host, a device that drops is admitted again within 2 minutes without a
+prompt. When it connects while the host still holds its old session, that one
+ends and the new one takes its place at once. A second window of the same
+computer does the same; the older window then says that it was replaced and
+does not reconnect, so that two windows never take the session from each
+other in turn.
 
-The workflow unit covers retry budgets, stable versus flapping sessions, and
-network-error versus access-denial classification. The Windows hidden reconnect
-workflow exercises the real Viewer window procedure and backoff wait, old-state
-retirement, fresh state, stale restart messages, fatal-error precedence and closing
-the window during backoff. It displays no UI and sends no input or network data.
+## What no longer ends a session on the host
 
-Native TLS establishment and the remembered credential tests remain separate
-tests. The hidden workflow does not prove an installed Windows-to-Mac reconnect,
-30 minutes of live viewing, remote release under injected physical input, or
-fresh-account install/reboot/signed upgrades. Those require the installed
-end-to-end acceptance run before release or retirement of the legacy installation.
-Trace and bounded --probe-seconds sessions retain single-session semantics so
-their create-new trace paths and failure receipts are not silently reused.
+- **15 minutes without input** end only the session of a device that has to
+  ask. One that is always accepted could come back at any time anyway.
+- **A changing display.** A mode change, a full-screen app, another desktop
+  (UAC, the lock screen), a display driver that restarts, a monitor that is
+  plugged in, unplugged or switched off: GDI shows the screen until the
+  duplication can be made again. Only a display that gives no picture at all
+  for 10 s ends the session. While the primary monitor is not the one in the
+  picture, clicks are dropped, because they would land where nobody sees them.
+- **Sleep.** The computer and its display stay awake while they are being
+  controlled.
 
-The separate hidden startup workflow exercises success and preserved trust errors,
-failure during initialization,real native asynchronous numeric-address resolution,
-a temporary127.0.0.1 listener/TCP read,closing during that read,and joining before
-disposing a deliberately late result. It verifies that pre-authentication input
-does not advance sequence counters. It opens no public listener,uses no identity,
-shows no UI and injects no input. This is stronger cancellation evidence than a
-sleep-only simulation,but it is not an installed Mac TLS-handshake/reboot test.
+## Verification
+
+- `tests/session_loop_tests.hpp`: waits, the busy window, picture failures,
+  stable and flapping sessions, on a simulated clock.
+- `tests/channel_session_tests.hpp`, `tests/socket_io_retry_tests.hpp`,
+  `tests/windows_session_io_tests.hpp`: acknowledgements, keepalive on real
+  sockets, deadlines, input while the monitor changes, duplication retries.
+- `rwn-input-queue-probe --check-reconnect` and `--check-queues`: the real
+  window procedure with a hidden window: the message over the picture, stale
+  restart messages, which error wins, closing during a wait, and a network
+  that stands still while input goes on.
+- `rwn-enrollment-setup-probe --host-session-loopback --capture` (by hand; it
+  captures the screen): a host and Viewers with real TLS on this computer:
+  the grace, the same device taking its session's place, Disconnect.
+
+Not covered by them: an installed pair of computers over a real network that
+drops, a display driver that really restarts, and the Mac host's side.

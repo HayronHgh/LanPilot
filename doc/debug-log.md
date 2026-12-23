@@ -1,0 +1,47 @@
+# Debug log
+
+Both computers keep a log of what happened to their connections. It is plain
+text with the local time and the process id, at most 2 MB, and the one before
+it (`.old.log`).
+
+| File | Written by |
+| --- | --- |
+| `%LOCALAPPDATA%\LanPilot\logs\viewer.log` | the app and its remote windows |
+| `host.log`, in the service's data folder | the LanPilotHost service and its helper |
+
+**To get them:** open LanPilot, ⋯, **Open logs**. The folder that opens holds
+`viewer.log`, and on a computer that can be controlled also a copy of
+`host.log` (the original is only for administrators). For a connection that
+fails, take the folder from both computers.
+
+They never hold keys, certificates, pairing codes, typed text or clipboard
+text. They do hold computer names, IP addresses, pairing ids and errors.
+
+## Reading them
+
+The Viewer, in the order of a connection:
+
+| Line | Meaning |
+| --- | --- |
+| `session: connecting` | an attempt starts; `connecting again` after a drop |
+| `connect <address>: status checked after … ms` | the pairing port answered |
+| `connect <address>: admitted after … ms` | the host let it in |
+| `connect <address> failed after … ms while …: …` | the step that failed, and why |
+| `network: nothing sent has been acknowledged for … ms` | the network stands still |
+| `picture channel: round trip … ms, sent …, sent again …` | once a minute, for each channel |
+| `tls_reconnect attempt=… delay_ms=…` | waits, then connects again |
+
+The host, for the same connection:
+
+| Line | Meaning |
+| --- | --- |
+| `desktop connection from <address>, pairing <id>: secure channel ready in … ms` | one of the session's channels |
+| `desktop connection from <address>, pairing <id> failed after … ms: …` | the secure channel could not be set up |
+| `desktop connection from <address> refused: …` | not a pairing it knows, or too many at once |
+| `admission for <name>: …` | let in, asking the user, or refused and why |
+| `sent in 10 s: video_frames=… kbps=… link_kbps=…` | what the picture was made of |
+| `picture channel: round trip … ms, …` | how the connection fared in those 10 s |
+| `Windows desktop session ended: …` | the reason |
+
+Each process also writes its version, the Windows build, and where it crashed
+if it did.

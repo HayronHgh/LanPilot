@@ -137,28 +137,48 @@ private:
 // with the pairing's pins succeeded). Only an error before that moves on to
 // the next route. An error after it (the host refused, granted less, ended
 // the session) is the host's answer and is final, as is any error once
-// stopped() is true. Otherwise the last route's error is rethrown, except
-// that a host with another identity than the pairing's
-// (transport::TlsPeerNotPinned) wins over the others (final review m7).
-template <typename Attempt, typename Stopped>
-auto connect_first_route(const std::vector<std::string>& routes, Stopped&& stopped, Attempt&& attempt) {
-    if (routes.empty()) throw std::runtime_error("No address is known for this Windows host.");
-    std::exception_ptr last;
+// stopped() is true. Otherwise one of the routes' errors is rethrown: a host
+// with another identity than the pairing's (transport::TlsPeerNotPinned)
+// wins over the others (final review m7), and what a host answered over an
+// address that was not reached (transport::TlsTransportInterrupted), which
+// says nothing about the pairing and is the only one worth another try.
+// Among equals the last.
+// more() is asked, once, for further routes when none of `routes` reached the
+// host: finding them takes a moment, which a dropped session whose host still
+// has its address need not wait for. A route is never tried twice.
+template <typename More, typename Stopped, typename Attempt>
+auto connect_first_route(std::vector<std::string> routes, More&& more, Stopped&& stopped, Attempt&& attempt) {
+    std::exception_ptr unreached;
+    std::exception_ptr answered;
     std::exception_ptr not_pinned;
-    const auto count = std::min(routes.size(), maximum_connect_candidates);
-    for (std::size_t index = 0; index < count; ++index) {
-        bool verified = false;
-        try {
-            return attempt(routes[index], verified);
-        } catch (const transport::TlsPeerNotPinned&) {
-            if (verified || stopped()) throw;
-            if (!not_pinned) not_pinned = std::current_exception();
-        } catch (const std::exception&) {
-            if (verified || stopped()) throw;
-            last = std::current_exception();
+    std::size_t index = 0;
+    for (bool all_known = false;; all_known = true) {
+        for (; index < std::min(routes.size(), maximum_connect_candidates); ++index) {
+            bool verified = false;
+            try {
+                return attempt(routes[index], verified);
+            } catch (const transport::TlsPeerNotPinned&) {
+                if (verified || stopped()) throw;
+                if (!not_pinned) not_pinned = std::current_exception();
+            } catch (const transport::TlsTransportInterrupted&) {
+                if (verified || stopped()) throw;
+                unreached = std::current_exception();
+            } catch (const std::exception&) {
+                if (verified || stopped()) throw;
+                answered = std::current_exception();
+            }
         }
+        if (all_known) break;
+        for (auto& route : more())
+            if (std::ranges::find(routes, route) == routes.end()) routes.push_back(std::move(route));
     }
-    std::rethrow_exception(not_pinned ? not_pinned : last);
+    if (routes.empty()) throw std::runtime_error("No address is known for this Windows host.");
+    std::rethrow_exception(not_pinned ? not_pinned : answered ? answered : unreached);
+}
+template <typename Stopped, typename Attempt>
+auto connect_first_route(const std::vector<std::string>& routes, Stopped&& stopped, Attempt&& attempt) {
+    return connect_first_route(routes, [] { return std::vector<std::string>{}; }, std::forward<Stopped>(stopped),
+                               std::forward<Attempt>(attempt));
 }
 
 // Final review m7: what the Viewer shows (UTF-8) when a paired Windows host

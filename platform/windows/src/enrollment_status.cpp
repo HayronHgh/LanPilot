@@ -32,8 +32,19 @@ SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackC
     const auto now=std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
     const auto snapshot=e::EnrollmentStatus::connection_credentials(file,keys,ids,verifier,options.exclusive_root_der,
         std::as_bytes(std::span{options.allowed_server_certificate_sha256.front()}),std::as_bytes(std::span{options.client_certificate_sha1}),now,[&]{
-            check_stop();auto channel=tcp::connect(reach,status_port,std::chrono::seconds{1},cancelled);
-            return e::exchange_status(*channel,e::status_request(*saved),cancelled);
+            // Getting the bytes is the network's part: a host that is off, or
+            // whose service is starting, is no verdict on the pairing, and a
+            // lost session is tried again after it. What the bytes say is
+            // checked by the caller, whose errors stay final.
+            check_stop();
+            try{
+                auto channel=tcp::connect(reach,status_port,std::chrono::seconds{1},cancelled);
+                return e::exchange_status(*channel,e::status_request(*saved),cancelled);
+            }catch(const std::exception&){
+                check_stop();
+                throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::unavailable,
+                    "the paired computer did not answer on its status port");
+            }
         });
     check_stop();
     const auto local=e::CredentialInstaller::install(file,keys,ids,verifier,now);if(local.native_reference.size()!=20)throw std::runtime_error("renewed native client reference unavailable");

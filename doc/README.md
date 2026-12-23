@@ -19,7 +19,8 @@ under test determine whether a feature is ready.
 
 ## Focused implementation contracts
 
-- Connection lifetime: [reconnect](session-reconnect.md), [agent shutdown](agent-shutdown.md).
+- Connection lifetime: [reconnect](session-reconnect.md), [debug log](debug-log.md),
+  [agent shutdown](agent-shutdown.md).
 - Platform ownership: [Windows install/update](windows-install-lifecycle.md),
   [Mac lifecycle](mac-application-lifecycle.md), [Mac updates](mac-program-updates.md),
   [Mac service quiescence](mac-service-quiescence.md).

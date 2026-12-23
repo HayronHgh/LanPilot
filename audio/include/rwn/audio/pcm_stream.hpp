@@ -22,8 +22,10 @@ namespace rwn::audio {
 
 // How long one frame may wait for the socket. Not a latency target: a write
 // that fails ends the sound for the whole session, so only a dead connection
-// may reach it. What the device captured meanwhile is dropped by the device.
-inline constexpr std::chrono::milliseconds desktop_pcm_io_timeout{5000};
+// may reach it: the same 20 s as the picture and the input
+// (transport::connection_stall_limit). What the device captured meanwhile is
+// dropped by the device.
+inline constexpr std::chrono::milliseconds desktop_pcm_io_timeout{20'000};
 
 // Captures from `open()` and hands every frame to `write` until `stopped()`.
 // A capture that fails (no output device, the default one changed or was

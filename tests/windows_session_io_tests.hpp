@@ -2,7 +2,13 @@
 // How long a Viewer can hold a Windows host session: a slow Viewer cannot
 // keep one visual message on the wire past its deadline, and the owner's end
 // decision interrupts a write that is blocked.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include "../desktop-agent/windows_lan_session_io.hpp"
+#include "rwn/audio/pcm_stream.hpp"
+#include "rwn/platform/windows/desktop_runtime.hpp"
+#include "rwn/platform/windows/socket_io_retry.hpp"
 #include "test_support.hpp"
 
 #include <atomic>
@@ -72,9 +78,118 @@ private:
 
 inline void message_deadline_scales_with_size() {
     const rwn::preview::VisualWriteBudget budget{};
-    rwn::test::require(rwn::preview::visual_message_deadline(56, budget) == 10s, "a small message gets 10 s");
+    rwn::test::require(rwn::preview::visual_message_deadline(56, budget) == 20s, "a small message gets 20 s");
+    rwn::test::require(budget.piece_timeout == 20s && rwn::audio::desktop_pcm_io_timeout == 20s,
+                       "a network that stands still for less than 20 s ends neither the picture nor the sound");
     rwn::test::require(rwn::preview::visual_message_deadline(14U * 1024U * 1024U, budget) == 448s,
                        "a large message gets its size at 32 KiB/s");
+}
+
+// A computer that is switched off, asleep or off the network sends nothing
+// that would end the connection: Windows is told to ask, and to stop waiting
+// for an answer, within 20 s.
+// While the primary monitor is not the one in the picture, nothing lands
+// where the user does not see it; keys and what was held before go through.
+inline void input_waits_for_the_monitor_in_the_picture() {
+    struct Record final : rwn::desktop::InputBackend {
+        std::string seen;
+        void raw_key(const std::uint32_t, const bool pressed) override { seen += pressed ? "K" : "k"; }
+        void text_commit(const std::string_view) override { seen += "t"; }
+        void pointer_move(const std::uint16_t, const std::uint16_t) override { seen += "m"; }
+        void pointer_button(const std::uint8_t button, const bool pressed) override {
+            seen += static_cast<char>((pressed ? 'A' : 'a') + button - 1);
+        }
+        void pointer_wheel(const std::int32_t, const bool) override { seen += "w"; }
+    } backend;
+    bool shown = true;
+    rwn::preview::ShownMonitorInput input(backend, [&] { return shown; });
+    const auto all = [&] {
+        backend.seen.clear();
+        input.raw_key(4, true);
+        input.raw_key(4, false);
+        input.text_commit("a");
+        input.pointer_move(1, 1);
+        input.pointer_wheel(120, false);
+        input.pointer_button(2, true);
+        input.pointer_button(2, false);
+        return backend.seen;
+    };
+    RWN_CHECK(all() == "KktmwBb");
+    input.pointer_button(1, true);
+    shown = false;
+    RWN_CHECK(all() == "Kkt");
+    backend.seen.clear();
+    input.pointer_button(1, false);  // pressed in the picture: let go
+    RWN_CHECK(backend.seen == "a");
+    input.pointer_button(3, true);
+    shown = true;
+    input.pointer_button(3, false);  // its press never arrived
+    RWN_CHECK(backend.seen == "a");
+    RWN_CHECK(all() == "KktmwBb");
+}
+
+// A lost duplication is tried at every capture for 10 s, then every 2 s.
+inline void a_lost_duplication_is_tried_again() {
+    using namespace std::chrono_literals;
+    using rwn::platform::windows::DuplicationRetry;
+    const auto start = DuplicationRetry::Clock::time_point{} + 1h;
+    const auto tries = [&](DuplicationRetry& retry, const std::chrono::seconds from, const std::chrono::seconds to) {
+        int count = 0;
+        for (auto at = start + from; at < start + to; at += 100ms)
+            if (retry.due(at)) {
+                ++count;
+                retry.failed(at);
+            }
+        return count;
+    };
+    DuplicationRetry retry;
+    RWN_CHECK(retry.due(start));
+    RWN_CHECK(tries(retry, 0s, 10s) == 100);
+    RWN_CHECK(tries(retry, 10s, 30s) == 10);
+    retry.recovered();
+    RWN_CHECK(tries(retry, 30s, 40s) == 100);
+}
+
+inline void a_lost_peer_is_noticed() {
+    struct Winsock {
+        Winsock() {
+            WSADATA data{};
+            rwn::test::require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "Winsock");
+        }
+        ~Winsock() { WSACleanup(); }
+    } winsock;
+    struct Socket {
+        SOCKET value;
+        ~Socket() { closesocket(value); }
+    };
+    const Socket listener{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int size = sizeof(address);
+    rwn::test::require(bind(listener.value, reinterpret_cast<const sockaddr*>(&address), size) == 0 &&
+                           listen(listener.value, 1) == 0 &&
+                           getsockname(listener.value, reinterpret_cast<sockaddr*>(&address), &size) == 0,
+                       "a loopback listener");
+    const Socket client{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    rwn::test::require(connect(client.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0,
+                       "a loopback connection");
+    const Socket server{accept(listener.value, nullptr, nullptr)};
+    for (const auto& side : {client.value, server.value}) {
+        const auto option = [&](const int level, const int name) {
+            DWORD value{};
+            int length = sizeof(value);
+            rwn::test::require(getsockopt(side, level, name, reinterpret_cast<char*>(&value), &length) == 0,
+                               "read a socket option");
+            return value;
+        };
+        rwn::test::require(option(SOL_SOCKET, SO_KEEPALIVE) == 0U, "Windows does not ask by itself");
+        rwn::test::require(rwn::platform::windows::detail::watch_connection(side), "the connection is watched");
+        rwn::test::require(option(SOL_SOCKET, SO_KEEPALIVE) != 0U, "an idle connection is probed");
+        rwn::test::require(option(IPPROTO_TCP, TCP_KEEPIDLE) == 10U && option(IPPROTO_TCP, TCP_KEEPINTVL) == 1U,
+                           "after 10 s, then every second (Windows gives up after ten)");
+        rwn::test::require(option(IPPROTO_TCP, TCP_MAXRT) == 20U, "unanswered data is given up after 20 s");
+    }
 }
 
 // A Viewer that takes a few bytes at a time never times out one piece, yet

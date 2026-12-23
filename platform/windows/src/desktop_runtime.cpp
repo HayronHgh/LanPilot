@@ -12,6 +12,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cwchar>
 #include <deque>
@@ -308,6 +309,7 @@ public:
                         throw std::runtime_error("Windows capture requires an unrotated primary display");
                     initial_width_ = description.DesktopCoordinates.right - description.DesktopCoordinates.left;
                     initial_height_ = description.DesktopCoordinates.bottom - description.DesktopCoordinates.top;
+                    monitor_ = primary;
                     output = std::move(candidate);
                     break;
                 }
@@ -334,18 +336,35 @@ public:
             timeout.count() > std::numeric_limits<DWORD>::max()) {
             throw std::invalid_argument("capture timeout exceeds Windows limit");
         }
+        if (!follow_) return capture_once(timeout);
+        try {
+            auto frame = capture_once(timeout);
+            // What follows a failure is a full frame.
+            if (frame) failing_since_.reset();
+            return frame;
+        } catch (const std::runtime_error&) {
+            // The display changes under the capture: its driver restarted, a
+            // monitor went, the desktop is switching. Start over.
+            const auto now = Clock::now();
+            if (!failing_since_) failing_since_ = now;
+            if (now - *failing_since_ > desktop_recovery_budget) throw;
+            Sleep(static_cast<DWORD>(std::min<std::chrono::milliseconds::rep>(timeout.count(), 100)));
+            try {
+                enter_desktop(now);
+            } catch (const std::runtime_error&) {
+                // The next capture tries again.
+            }
+            return std::nullopt;
+        }
+    }
+
+    std::optional<desktop::RawFrame> capture_once(
+        const std::chrono::milliseconds timeout) {
         if (follow_) refresh_desktop();
         if (!duplication_) {
             // GDI: another desktop (Winlogon, UAC), or Default while the
-            // duplication cannot be recreated yet (at most 10 s).
-            if (on_default_) {
-                if (try_open_duplication()) {
-                    gdi_since_.reset();
-                    force_full_ = true;
-                } else if (gdi_since_ && Clock::now() - *gdi_since_ > desktop_recovery_budget) {
-                    throw std::runtime_error("Windows desktop duplication could not be recreated");
-                }
-            }
+            // duplication cannot be recreated yet.
+            if (on_default_ && retry_.due(Clock::now()) && try_open_duplication()) force_full_ = true;
             if (!duplication_) {
                 Sleep(static_cast<DWORD>(std::min<std::chrono::milliseconds::rep>(timeout.count(), 100)));
                 return capture_initial_desktop();
@@ -355,9 +374,10 @@ public:
         ComPtr<IDXGIResource> resource;
         const auto acquired = duplication_->AcquireNextFrame(
             static_cast<UINT>(timeout.count()), &frame_info, &resource);
-        if (acquired == DXGI_ERROR_ACCESS_LOST && follow_) {
-            // A desktop switch, a mode change or a full-screen app: move to
-            // the input desktop if it changed, recreate, and send a full frame.
+        if (FAILED(acquired) && acquired != DXGI_ERROR_WAIT_TIMEOUT && follow_) {
+            // A desktop switch, a mode change, a full-screen app or a display
+            // driver that restarted: move to the input desktop if it changed,
+            // recreate, and send a full frame.
             static_cast<void>(follow_input_desktop());
             enter_desktop(Clock::now());
             return std::nullopt;
@@ -365,8 +385,10 @@ public:
         if (acquired == DXGI_ERROR_WAIT_TIMEOUT) {
             // An idle display may have no duplication update after admission
             // or after the duplication was recreated.
-            if (frame_id_ == 0 || std::exchange(force_full_, false)) return capture_initial_desktop();
-            return std::nullopt;
+            if (frame_id_ != 0 && !force_full_) return std::nullopt;
+            auto frame = capture_initial_desktop();
+            force_full_ = false;
+            return frame;
         }
         require_hresult(acquired, "acquire duplicated frame");
         try {
@@ -429,6 +451,7 @@ public:
     }
 
     std::optional<desktop::VisualCursorPosition> separate_pointer() const noexcept { return pointer_; }
+    HMONITOR captured_monitor() const noexcept { return monitor_.load(); }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -436,14 +459,28 @@ private:
     static constexpr auto desktop_recovery_budget = std::chrono::seconds{10};
 
     // Try once; GDI bridges a failure (see capture).
-    bool try_open_duplication() noexcept {
+    bool try_open_duplication() {
         try {
             open_duplication();
+            retry_.recovered();
             return true;
         } catch (const std::exception&) {
             duplication_.Reset();
+            retry_.failed(Clock::now());
+            measure_primary();  // may have been the reason
             return false;
         }
+    }
+
+    // What GDI captures.
+    void measure_primary() {
+        const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+        if (!GetMonitorInfoW(primary, &monitor)) throw std::runtime_error("Windows primary display unavailable");
+        initial_width_ = monitor.rcMonitor.right - monitor.rcMonitor.left;
+        initial_height_ = monitor.rcMonitor.bottom - monitor.rcMonitor.top;
+        monitor_ = primary;
     }
 
     // The thread is on a new desktop: Default gets a new duplication; any
@@ -455,20 +492,12 @@ private:
         width_ = 0;
         height_ = 0;
         force_full_ = true;
-        if (on_default_ && try_open_duplication()) {
-            gdi_since_.reset();
-            return;
-        }
-        if (!on_default_) {
-            gdi_since_.reset();
-            MONITORINFO monitor{};
-            monitor.cbSize = sizeof(monitor);
-            if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor))
-                throw std::runtime_error("Windows primary display unavailable");
-            initial_width_ = monitor.rcMonitor.right - monitor.rcMonitor.left;
-            initial_height_ = monitor.rcMonitor.bottom - monitor.rcMonitor.top;
-        } else if (!gdi_since_) {
-            gdi_since_ = now;
+        if (on_default_) {
+            if (retry_.due(now)) static_cast<void>(try_open_duplication());
+            else measure_primary();
+        } else {
+            retry_.recovered();
+            measure_primary();
         }
     }
 
@@ -572,7 +601,9 @@ private:
     bool on_default_{true};
     bool force_full_{};
     Clock::time_point next_desktop_check_{};
-    std::optional<Clock::time_point> gdi_since_;
+    DuplicationRetry retry_;
+    std::optional<Clock::time_point> failing_since_;
+    std::atomic<HMONITOR> monitor_{};
     std::optional<Clock::time_point> follow_failed_since_;
 };
 
@@ -589,6 +620,10 @@ std::optional<desktop::RawFrame> WindowsDesktopCaptureBackend::capture(
 std::optional<desktop::VisualCursorPosition>
 WindowsDesktopCaptureBackend::separate_pointer() const noexcept {
     return impl_->separate_pointer();
+}
+
+HMONITOR WindowsDesktopCaptureBackend::captured_monitor() const noexcept {
+    return impl_->captured_monitor();
 }
 
 class WindowsMediaFoundationH264Decoder::Impl {

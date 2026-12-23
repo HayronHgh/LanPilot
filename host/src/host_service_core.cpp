@@ -106,7 +106,7 @@ private:
     switch (reason) {
         case EndReason::idle: return "no activity for 15 minutes";
         case EndReason::revoked: return "device no longer trusted";
-        case EndReason::busy: return "busy";
+        case EndReason::busy: return "the same device connected again";
         case EndReason::rejected: return "rejected";
         case EndReason::host_disconnect: return "disconnected on this computer";
         case EndReason::viewer_closed: return "closed by the controller";
@@ -407,7 +407,17 @@ void HostServiceCore::on_activity(const time_point now) {
 
 bool HostServiceCore::expired(const time_point now) {
     std::lock_guard lock(mutex_);
-    return policy_.expired(now);
+    if (!policy_.expired(now)) return false;
+    if (!active_) return true;
+    try {
+        const auto registry = load();
+        const auto* device = registry.find_by_tag(active_->tag);
+        if (!device || !device->always_accept) return true;
+    } catch (const std::exception&) {
+        return true;
+    }
+    policy_.on_activity(now);  // asked again in 15 minutes
+    return false;
 }
 
 void HostServiceCore::end_active(const std::string_view reason, const time_point now) {

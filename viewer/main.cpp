@@ -20,6 +20,8 @@
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/transport/pairing_selector.hpp"
 #include "host_directory.hpp"
+#include "session_loop.hpp"
+#include "session_notice.hpp"
 #include "video_epoch_gate.hpp"
 
 #include <Windows.h>
@@ -60,11 +62,25 @@ constexpr UINT status_changed_message = WM_APP + 2U;
 constexpr UINT cursor_changed_message = WM_APP + 3U;
 constexpr UINT reconnect_requested_message = WM_APP + 4U;
 constexpr UINT session_ended_message = WM_APP + 5U;
-constexpr int reconnect_session_exit = 75;
+constexpr UINT session_failed_message = WM_APP + 6U;
+constexpr UINT network_silent_message = WM_APP + 7U;
 constexpr int session_ended_exit = 76;
+constexpr int session_failed_exit = 77;
+using rwn::viewer::reconnect_session_exit;
+using rwn::viewer::ViewerPictureLost;
+using rwn::viewer::ViewerSessionEnded;
 constexpr UINT text_clipboard_menu = 0x1fb0U;
 constexpr UINT secure_attention_menu = 0x1fc0U;
 constexpr UINT_PTR keyboard_state_timer = 0x4b53U;
+// Control messages waiting for the connection: input stops being taken at
+// the first number, what the session itself needs (acknowledgements,
+// requests) at the second.
+constexpr std::size_t maximum_waiting_input = 256;
+constexpr std::size_t maximum_waiting_control = 512;
+// Nothing sent was acknowledged for this long: the user is told that the
+// network stands still. The session itself waits longer
+// (transport::connection_stall_limit).
+constexpr std::chrono::milliseconds network_silent_after{3'000};
 constexpr std::size_t snapshot_gpu_upload_batch_bytes = 1024U * 1024U;
 // A FULL_SNAPSHOT upload is abandoned (and a new one requested) after this
 // long with no chunk arriving. The host gives up on one 64 KiB chunk write
@@ -113,35 +129,42 @@ using rwn::platform::windows::debug_log;
 
 // What the Viewer shows when a Windows host ends the session on purpose.
 // Only reasons that do not reconnect reach here.
-std::wstring session_end_text(const std::uint8_t reason) {
-    switch (reason) {
-        case rwn::desktop::visual_session_end_host_disconnect:
+std::wstring session_end_text(const std::uint8_t reason, const bool refused) {
+    using rwn::ui::Str;
+    const auto key = [&] {
+        switch (reason) {
             // The person at the host pressed Disconnect (final review C1).
-            return chinese_ui() ? L"\u9060\u7aef\u96fb\u8166\u7684\u4f7f\u7528\u8005\u5df2\u4e2d\u65b7\u9023\u7dda"
-                                : L"The person at the remote computer ended the session.";
-        case rwn::desktop::visual_session_end_idle:
-            return L"Disconnected after 15 minutes without activity.";
-        case rwn::desktop::visual_session_end_busy:
-            return L"The remote computer is being controlled by another device.";
-        case rwn::desktop::visual_session_end_rejected:
-            return L"The remote computer declined the connection.";
-        case rwn::desktop::visual_session_end_revoked:
-            return L"The remote computer no longer trusts this device. Pair again to connect.";
-        default:
-            return L"The remote computer ended the session.";
-    }
+            case rwn::desktop::visual_session_end_host_disconnect: return Str::session_ended_host;
+            case rwn::desktop::visual_session_end_idle: return Str::session_ended_idle;
+            // Before the session began the host has another device's; a
+            // running one ends so when this computer connected once more.
+            case rwn::desktop::visual_session_end_busy:
+                return refused ? Str::session_ended_busy : Str::session_ended_replaced;
+            case rwn::desktop::visual_session_end_rejected: return Str::session_ended_rejected;
+            case rwn::desktop::visual_session_end_revoked: return Str::session_ended_revoked;
+            default: return Str::session_ended_other;
+        }
+    }();
+    return std::wstring(rwn::ui::text(key));
 }
 
-// A Windows host ended the session with a reason that must not reconnect.
-class ViewerSessionEnded final : public std::runtime_error {
+// An error whose text is already the user's, in their language.
+class ViewerExplained final : public std::runtime_error {
 public:
-    explicit ViewerSessionEnded(const std::uint8_t reason)
-        : std::runtime_error("remote session ended"), reason_(reason) {}
-    [[nodiscard]] std::uint8_t reason() const noexcept { return reason_; }
-
-private:
-    std::uint8_t reason_;
+    using std::runtime_error::runtime_error;
 };
+
+// What the Viewer shows when it cannot go on: what happened in the user's
+// language, then exactly what failed (as the log has it).
+std::wstring session_failure_text(const std::exception& error) {
+    using rwn::ui::Str;
+    const auto detail = utf8_to_utf16(error.what());
+    if (dynamic_cast<const ViewerExplained*>(&error)) return detail;
+    const auto key = dynamic_cast<const rwn::transport::TlsTransportInterrupted*>(&error) ? Str::session_unreachable
+                   : dynamic_cast<const ViewerPictureLost*>(&error)                       ? Str::session_picture_failed
+                                                                                          : Str::session_failed;
+    return std::wstring(rwn::ui::text(key)) + L"\n\n" + rwn::ui::format(Str::session_failed_detail, detail);
+}
 
 std::uint32_t parse_u32(
     const std::wstring_view value, const std::uint32_t minimum,
@@ -695,22 +718,57 @@ struct ViewerState {
     bool offer_secure_attention{};
     // A session_end reason that forbids reconnecting; 0 while none arrived.
     std::atomic<std::uint8_t> final_session_end{};
+    // It was the host's first word: the session never started.
+    std::atomic_bool session_refused{};
+    // Why the session cannot go on, other than the network: an error no new
+    // session may follow, or a picture this computer cannot show any more.
     std::atomic_bool retry_forbidden{};
+    std::atomic_bool picture_lost{};
+    std::mutex failure_mutex;
+    std::string failure_text;
     std::atomic_bool connection_usable{true};
     std::atomic_bool resume_control_required{};
     bool consume_resume_button_up{};
     unsigned forwarded_pointer_buttons{};
-    void report_tls_failure(const std::exception& error){
+    // A worker cannot go on (`stage` names it). The window's thread then ends
+    // the session, and its caller decides what follows (run_sessions): after
+    // a network failure, or one of this computer's own graphics (`picture`),
+    // a new session in the same window; after anything else none. That also
+    // holds when the network failure was reported first. A cancelled channel
+    // is no failure of its own.
+    void report_tls_failure(const char* stage,const std::exception& error,bool picture=false){
+        using rwn::transport::TlsTransportInterrupted;
         connection_usable=false;
-        const auto* interrupted=dynamic_cast<const rwn::transport::TlsTransportInterrupted*>(&error);
-        if(!interrupted){retry_forbidden.store(true);tls_runtime_failed.store(true);if(tls)tls->cancel();return;}
-        if(stopping)return;
+        const auto* interrupted=dynamic_cast<const TlsTransportInterrupted*>(&error);
+        if(stopping && (interrupted || picture))return;
         tls_runtime_failed.store(true);
-        if(interrupted->reason()==rwn::transport::TlsTransportInterrupted::Reason::cancelled)return;
-        if(allow_reconnect && window)PostMessageW(window,reconnect_requested_message,connection_instance,0);
+        if(interrupted && interrupted->reason()==TlsTransportInterrupted::Reason::cancelled)return;
+        std::cerr<<("tls_runtime_error stage="+std::string(stage)+" reason="+error.what()+'\n');
+        if(interrupted){
+            if(allow_reconnect && window)PostMessageW(window,reconnect_requested_message,connection_instance,0);
+            return;
+        }
+        {
+            std::lock_guard lock(failure_mutex);
+            // An error outranks a lost picture; of two alike the first counts.
+            if(!retry_forbidden && !(picture && picture_lost)){
+                failure_text=error.what();
+                (picture?picture_lost:retry_forbidden).store(true);
+            }
+        }
+        if(tls)tls->cancel();
+        if(allow_reconnect && window)PostMessageW(window,session_failed_message,connection_instance,0);
+    }
+    // For the session's caller, once it ended: throws what the workers
+    // reported unless it was the network.
+    void throw_failure(){
+        std::lock_guard lock(failure_mutex);
+        if(retry_forbidden)throw std::runtime_error(failure_text);
+        if(picture_lost)throw ViewerPictureLost(failure_text);
     }
     std::mutex mutex;
     std::condition_variable_any compositor_ready;
+    std::condition_variable snapshot_room;
     std::shared_ptr<const DisplayFrame> frame;
     std::uint64_t frame_revision{};
     std::deque<SnapshotCommand> snapshot_commands;
@@ -759,8 +817,12 @@ struct ViewerState {
     std::jthread clipboard_reader;
     bool clipboard_enabled{};
     std::optional<bool>* clipboard_choice{};  // The window's, over its reconnects.
+    // The window's message over the picture (window thread only).
+    rwn::viewer::SessionNotice* notice{};
     std::mutex control_mutex;
     std::condition_variable_any control_ready;
+    std::condition_variable control_written;
+    bool control_writer_done{};
     std::deque<PendingControlMessage> reliable_control;
     std::optional<PendingControlMessage> pointer_control;
     std::deque<PendingControlMessage> clipboard_control;  // Low priority, in order.
@@ -823,16 +885,23 @@ struct ViewerState {
     std::uint64_t h264_quality_absolute_error{};
     std::uint64_t h264_quality_squared_error{};
 
+    // The reader's only: with 256 commands waiting it waits for the
+    // compositor, and the host, whose data then stays on the wire, for it.
     void enqueue_snapshot_command(SnapshotCommand command) {
-        std::lock_guard lock(mutex);
-        if (snapshot_commands.size() >= 256U) {
-            throw std::runtime_error("snapshot compositor queue exceeded bounds");
-        }
+        std::unique_lock lock(mutex);
+        snapshot_room.wait(lock, [&] { return stopping || snapshot_commands.size() < 256U; });
+        if (stopping) return;
         snapshot_commands.push_back(std::move(command));
         compositor_ready.notify_one();
     }
 
     void enqueue_heartbeat() {
+        {
+            // A message that already waits says as much; heartbeats must not
+            // pile up while the network stands still.
+            std::lock_guard lock(control_mutex);
+            if (!reliable_control.empty()) return;
+        }
         enqueue_control({
             .type = rwn::desktop::ReverseControlType::ping,
             .payload = {},
@@ -886,10 +955,19 @@ struct ViewerState {
                     (message.type == rwn::desktop::ReverseControlType::input_event ||
                      message.type == rwn::desktop::ReverseControlType::release_all_input);
                 const auto required = pointer_barrier ? 2U : 1U;
-                if (reliable_control.size() + required > 256U) {
+                if (message.type == rwn::desktop::ReverseControlType::keyboard_state &&
+                    !reliable_control.empty() &&
+                    reliable_control.back().type == rwn::desktop::ReverseControlType::keyboard_state) {
+                    // Only the latest of several in a row says anything.
+                    reliable_control.pop_back();
+                }
+                if (reliable_control.size() + required > (input ? maximum_waiting_input : maximum_waiting_control)) {
                     if (message.type != rwn::desktop::ReverseControlType::
                             release_all_input) {
-                        throw std::runtime_error("reliable input queue is full");
+                        if (input) throw std::runtime_error("reliable input queue is full");
+                        throw rwn::transport::TlsTransportInterrupted(
+                            rwn::transport::TlsTransportInterrupted::Reason::timeout,
+                            "the connection takes no more messages");
                     }
                     ++input_epoch;
                     if (input_epoch == 0) {
@@ -1180,7 +1258,19 @@ struct ViewerState {
                 control_closing = true;
             }
             control_ready.notify_all();
-            if (control_writer.joinable()) control_writer.join();
+            if (control_writer.joinable()) {
+                if (tls) {
+                    // The releases and the goodbye leave at once on a
+                    // connection that works; one that stands still must not
+                    // hold the window.
+                    std::unique_lock lock(control_mutex);
+                    const bool written = control_written.wait_for(
+                        lock, std::chrono::seconds{1}, [&] { return control_writer_done; });
+                    lock.unlock();
+                    if (!written) tls->cancel();
+                }
+                control_writer.join();
+            }
         }
         if (tls) tls->cancel();
         if(clipboard_reader.joinable())clipboard_reader.join();
@@ -1198,6 +1288,8 @@ struct ViewerState {
         clipboard_backend.reset();
         if (tls_heartbeat.joinable()) tls_heartbeat.join();
         if (compositor.joinable()) compositor.request_stop();
+        { std::lock_guard lock(mutex); } // The reader either sees `stopping` or waits by now.
+        snapshot_room.notify_all();
         compositor_ready.notify_all();
         if (input_write != nullptr) {
             CloseHandle(input_write);
@@ -1275,6 +1367,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
             if (!state.snapshot_commands.empty()) {
                 snapshot_command = std::move(state.snapshot_commands.front());
                 state.snapshot_commands.pop_front();
+                state.snapshot_room.notify_one();
             } else {
                 frame = state.frame;
                 revision = state.frame_revision;
@@ -1712,10 +1805,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                 }
             } catch (const std::exception& error) {
                 state.renderer->cancel_full_snapshot();
-                if (state.tls && !state.stopping) {
-                    state.report_tls_failure(error);
-                    std::cerr << "tls_runtime_error stage=snapshot reason=" << error.what() << '\n';
-                }
+                if (state.tls && !state.stopping) state.report_tls_failure("snapshot", error, true);
                 state.renderer->cancel_framebuffer_update();
                 state.canonical_framebuffer.cancel_rect(
                     snapshot_command->representation_epoch);
@@ -1834,10 +1924,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                 1000.0);
         } catch (const std::exception& error) {
             handled_revision = revision;
-            if (state.tls && !state.stopping) {
-                state.report_tls_failure(error);
-                std::cerr << "tls_runtime_error stage=render reason=" << error.what() << '\n';
-            }
+            if (state.tls && !state.stopping) state.report_tls_failure("render", error, true);
             state.rendered_revision.store(
                 revision, std::memory_order_release);
             state.set_status(utf8_to_utf16(error.what()));
@@ -1846,6 +1933,13 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
 }
 
 void control_writer_loop(ViewerState& state) {
+    struct Done {
+        ViewerState& state;
+        ~Done() {
+            { std::lock_guard lock(state.control_mutex); state.control_writer_done = true; }
+            state.control_written.notify_all();
+        }
+    } done{state};
     try {
         while (true) {
             PendingControlMessage message;
@@ -1938,10 +2032,7 @@ void control_writer_loop(ViewerState& state) {
         if (!state.tls) static_cast<void>(FlushFileBuffers(state.input_write));
     } catch (const std::exception& error) {
         if (state.tls) {
-            if (!state.stopping) {
-                state.report_tls_failure(error);
-                std::cerr << "tls_runtime_error stage=control reason=" << error.what() << '\n';
-            }
+            if (!state.stopping) state.report_tls_failure("control", error);
             state.tls->cancel();
         }
         if (!state.stopping) {
@@ -2130,6 +2221,7 @@ void frame_reader_loop(
         constexpr std::uint64_t progressive_receipt_bytes = 64U * 1024U;
         constexpr std::size_t progressive_batch_steps = 64U;
         rwn::viewer::VideoEpochGate video_epoch_gate;
+        bool session_started = false;
         while (!state.stopping) {
             rwn::desktop::VideoFrame encoded;
             std::uint64_t frame_session_generation{};
@@ -2193,12 +2285,14 @@ void frame_reader_loop(
                             reason)) {
                         break;
                     }
+                    state.session_refused.store(!session_started);
                     state.final_session_end.store(reason);
-                    state.set_status(session_end_text(reason));
+                    state.set_status(session_end_text(reason, !session_started));
                     PostMessageW(state.window, session_ended_message,
                                  state.connection_instance, 0);
                     break;
                 }
+                session_started = true;
                 const auto sequence_result = visual_sequence.receive(header);
                 if (sequence_result == rwn::desktop::VisualSequenceResult::gap) {
                     recover_snapshot(
@@ -2936,27 +3030,19 @@ void frame_reader_loop(
         // end the session; it is not a drop to reconnect from.
         if (!state.stopping && state.final_session_end.load() == 0) {
             state.set_status(L"Desktop stream ended");
-            if (state.tls) state.report_tls_failure(rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::closed,"desktop stream ended"));
+            if (state.tls) state.report_tls_failure("visual_read",rwn::transport::TlsTransportInterrupted(rwn::transport::TlsTransportInterrupted::Reason::closed,"desktop stream ended"));
         }
         if (state.tls) state.tls->cancel();
     } catch (const std::exception& error) {
-        if (state.tls && !state.stopping) {
-            state.report_tls_failure(error);
-            std::cerr << "tls_runtime_error stage=visual_read reason=" << error.what() << '\n';
-        }
-        if (!state.stopping) {
-            try {
-                state.enqueue_snapshot_command({
-                    .kind = SnapshotCommandKind::cancel,
-                    .rectangles = {},
-                    .bytes = {},
-                });
-            } catch (const std::exception&) {
-                // Preserve fail-closed parsing even if the bounded command
-                // queue cannot accept cancellation; watchdog/close still owns
-                // disposal and must never commit an incomplete upload.
-            }
-        }
+        // A decoder that lost its graphics device fails here as well.
+        if (state.tls && !state.stopping)
+            state.report_tls_failure("visual_read", error, state.renderer && state.renderer->device_lost());
+        // Never commit an incomplete upload.
+        state.enqueue_snapshot_command({
+            .kind = SnapshotCommandKind::cancel,
+            .rectangles = {},
+            .bytes = {},
+        });
         state.set_status(utf8_to_utf16(error.what()));
         if (state.tls) state.tls->cancel();
     }
@@ -3397,13 +3483,28 @@ LRESULT CALLBACK window_procedure(
     }
     switch (message) {
         case reconnect_requested_message:
+        case session_failed_message:
+            // The connection broke, or a worker cannot go on. The session's
+            // caller decides what follows (throw_failure, run_sessions).
             if(state && wparam==state->connection_instance && state->allow_reconnect &&
-               !state->retry_forbidden && !state->user_closed && state->final_session_end.load()==0){
+               !state->user_closed && state->final_session_end.load()==0){
                 state->stop();
-                if(state->retry_forbidden)state->set_status(L"Connection stopped by an error. Automatic retry is disabled.");
-                else PostQuitMessage(reconnect_session_exit);
+                PostQuitMessage(message==session_failed_message?session_failed_exit:reconnect_session_exit);
             }
             return 0;
+        case network_silent_message:
+            // lparam: whether the network stands still now.
+            if(state && wparam==state->connection_instance && state->notice && !state->stopping){
+                using rwn::ui::Str;
+                if(lparam)state->notice->show(window,std::wstring(rwn::ui::text(Str::session_network_silent)));
+                else if(state->resume_control_required)
+                    state->notice->show(window,std::wstring(rwn::ui::text(Str::session_reconnected_click)));
+                else state->notice->hide();
+            }
+            return 0;
+        case WM_WINDOWPOSCHANGED:
+            rwn::viewer::SessionNotice::follow(window);
+            break;
         case session_ended_message:
             // The session's caller shows why it ended; no reconnect follows.
             if(state && wparam==state->connection_instance && !state->user_closed){
@@ -3493,6 +3594,7 @@ LRESULT CALLBACK window_procedure(
                     if(message==WM_LBUTTONDOWN && map_client_pointer_to_surface(*state, window,
                             GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))){
                         state->resume_control_required=false;state->consume_resume_button_up=true;
+                        if(state->notice)state->notice->hide();
                         SetFocus(window);state->focus_acquired();state->set_status(L"Connected. Control resumed.");
                     }
                     return 0;
@@ -3696,8 +3798,8 @@ LRESULT CALLBACK window_procedure(
 }
 
 
+// The pause before the next session. False when the window was closed.
 bool wait_for_reconnect(HWND window,std::chrono::milliseconds delay){
-    SetWindowTextW(window,L"LanPilot - Reconnecting to the paired computer. Close this window to cancel.");
     InvalidateRect(window,nullptr,TRUE);
     const auto deadline=std::chrono::steady_clock::now()+delay;
     while(IsWindow(window)){
@@ -3723,12 +3825,74 @@ void discard_session_input(HWND window){
     while(PeekMessageW(&message,window,WM_MOUSEFIRST,WM_MOUSELAST,PM_REMOVE)){}
 }
 
-int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_command,HWND& window,bool resumed,
-    std::optional<rwn::desktop::SessionReconnectPolicy::Clock::time_point>& connected_at,
-    std::optional<bool>& clipboard_choice){
+// What one Viewer window keeps from session to session; everything else is
+// new in each.
+struct ViewerWindow {
+    HWND window{};
+    // As the user left it.
+    std::optional<bool> clipboard_choice;
+    // Where the paired Windows host answered last.
+    std::string route;
+    rwn::viewer::SessionNotice notice;
+
+    ViewerWindow()=default;
+    ViewerWindow(const ViewerWindow&)=delete;
+    ViewerWindow& operator=(const ViewerWindow&)=delete;
+    ~ViewerWindow(){notice.hide();if(IsWindow(window))DestroyWindow(window);}
+};
+
+bool may_reconnect(const ViewerLaunchOptions& options){
+    return options.tls && !options.probe_seconds && !options.visual_trace;
+}
+
+// Keeps the control channel from going idle and watches the network under
+// it: the user is told when it stands still, and the log gets a line then and
+// one a minute.
+void tls_heartbeat_loop(ViewerState& state,const std::stop_token stop){
+    using Clock=std::chrono::steady_clock;
+    rwn::transport::AcknowledgementWatch acknowledged;
+    rwn::transport::ConnectionHealth control_before{},picture_before{};
+    auto heartbeat_at=Clock::now()+std::chrono::seconds{5};
+    auto report_at=Clock::now()+std::chrono::seconds{60};
+    bool silent{};
+    std::chrono::milliseconds longest{};
+    while(!stop.stop_requested() && !state.stopping){
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const auto now=Clock::now();
+        if(now>=heartbeat_at){
+            heartbeat_at=now+std::chrono::seconds{5};
+            try{state.enqueue_heartbeat();}
+            catch(const std::exception& error){state.report_tls_failure("heartbeat",error);state.tls->cancel();break;}
+        }
+        const auto control=state.tls->control_health();
+        if(control){
+            const auto silence=acknowledged.silent_for(*control,now);
+            if(silence>=network_silent_after)longest=silence;
+            if(silent!=(silence>=network_silent_after)){
+                silent=!silent;
+                debug_log(silent?"network: nothing sent has been acknowledged for "+std::to_string(silence.count())+" ms"
+                                :"network: acknowledges again after "+std::to_string(longest.count())+" ms");
+                PostMessageW(state.window,network_silent_message,state.connection_instance,silent?1:0);
+            }
+        }
+        if(now>=report_at){
+            report_at=now+std::chrono::seconds{60};
+            const auto picture=state.tls->picture_health();
+            if(control)debug_log("control channel: "+describe(*control,control_before));
+            if(picture)debug_log("picture channel: "+describe(*picture,picture_before));
+            control_before=control.value_or(control_before);
+            picture_before=picture.value_or(picture_before);
+        }
+    }
+}
+
+int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_command,ViewerWindow& kept,bool resumed,
+    std::optional<rwn::desktop::SessionReconnectPolicy::Clock::time_point>& connected_at){
     constexpr wchar_t class_name[]=L"RwnPreviewWindow";
+        HWND& window=kept.window;
         ViewerState state;
-        state.allow_reconnect=options.tls && !options.probe_seconds && !options.visual_trace;
+        state.allow_reconnect=may_reconnect(options);
+        if(state.allow_reconnect)state.notice=&kept.notice;
         state.resume_control_required=resumed && options.interactive;
         state.visual_protocol = options.visual_protocol;
         state.interactive = options.interactive;
@@ -3741,7 +3905,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
         state.video_liveness_enabled.store(
             !options.exact_only, std::memory_order_relaxed);
         state.verify_exact_pixels = options.verify_exact_pixels;
-        state.status = L"Connecting to the paired computer...";
+        state.status = rwn::ui::text(rwn::ui::Str::session_connecting);
         state.renderer =
             std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
         state.renderer->set_scale_mode(options.scale_mode);
@@ -3810,15 +3974,20 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
             ShowWindow(window, show_command);
             UpdateWindow(window);
         }
-        state.renderer->initialize(window);
+        try {
+            state.renderer->initialize(window);
+        } catch (const std::exception& error) {
+            throw ViewerPictureLost(error.what());
+        }
         state.compositor = std::jthread(
             [&state](const std::stop_token stop) {
                 compositor_loop(state, stop);
             });
         if (options.tls) {
             state.connection_usable=false;
-            rwn::viewer::ConnectionStartup<std::unique_ptr<rwn::viewer::TlsPreviewConnection>> startup(
-                [options](rwn::core::CancellationToken stop)mutable{
+            debug_log(resumed?"session: connecting again":"session: connecting");
+            rwn::viewer::ConnectionStartup<rwn::viewer::RoutedConnection> startup(
+                [options,last_route=kept.route](rwn::core::CancellationToken stop)mutable{
                     options.tls_options.establishment_stop=stop;
                     if(options.paired_host){
                         namespace win=rwn::platform::windows;
@@ -3829,12 +3998,18 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                         // verified connect.
                         const auto journal=rwn::viewer::host_journal_directory(
                             rwn::viewer::HostDirectory::load(rwn::viewer::hosts_file()),route.pairing_id);
-                        const auto candidates=rwn::viewer::paired_host_routes(rwn::viewer::hosts_file(),
-                            route.pairing_id,rwn::viewer::discover_hosts(std::chrono::milliseconds{1500}));
+                        // After a drop the address that worked comes first
+                        // and at once; the search is for a host that moved.
+                        std::vector<std::string> known;
+                        if(!last_route.empty())known.push_back(last_route);
+                        const auto search=[&]{
+                            return rwn::viewer::paired_host_routes(rwn::viewer::hosts_file(),
+                                route.pairing_id,rwn::viewer::discover_hosts(std::chrono::milliseconds{1500}));
+                        };
                         auto routed=[&]{
                             try{
                                 return rwn::viewer::connect_paired_windows_host(options.tls_options,options.tls_endpoint,
-                                    candidates,options.interactive,
+                                    known,search,options.interactive,
                                     [&](const win::SchannelFallbackClientOptions& attempt,const rwn::transport::TransportEndpoint& via){
                                         // The status port is reached through the same
                                         // address; the record checked is the label's.
@@ -3850,7 +4025,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                                 // this selector pairing. Not retried; the user is
                                 // told to pair again.
                                 if(!options.tls_options.pairing_tag)throw;
-                                throw std::runtime_error(rwn::viewer::host_identity_changed_text(chinese_ui()));
+                                throw ViewerExplained(rwn::viewer::host_identity_changed_text(chinese_ui()));
                             }
                         }();
                         // A verified connect: remember the address that worked.
@@ -3858,7 +4033,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                         catch(const std::exception& error){
                             std::cerr<<"LanPilot: the address that worked was not saved: "<<error.what()<<'\n';
                         }
-                        return std::move(routed.connection);
+                        return routed;
                     }
                     if(options.native_status){
                         using Slot=rwn::platform::windows::EnrollmentSlot;
@@ -3866,20 +4041,34 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                             options.tls_options,options.tls_endpoint,stop,
                             options.windows_lan?Slot::windows_client:Slot::mac_client);
                     }
-                    return std::make_unique<rwn::viewer::TlsPreviewConnection>(options.tls_options,options.tls_endpoint,options.interactive,
-                        nullptr,options.windows_lan);
+                    return rwn::viewer::RoutedConnection{std::make_unique<rwn::viewer::TlsPreviewConnection>(
+                        options.tls_options,options.tls_endpoint,options.interactive,nullptr,options.windows_lan),{}};
                 });
-            if(!rwn::viewer::wait_for_connection(window,startup,[&]{return !state.stopping && !state.retry_forbidden;})){
-                if(state.retry_forbidden && !state.user_closed)throw std::runtime_error("Viewer initialization failed while connecting. No connection was activated.");
+            if(!rwn::viewer::wait_for_connection(window,startup,
+                    [&]{return !state.stopping && !state.retry_forbidden && !state.picture_lost;})){
+                if(!state.user_closed)state.throw_failure();
                 return options.probe_seconds?3:0;
             }
-            state.tls=startup.take();
+            {
+                auto routed=startup.take();
+                state.tls=std::move(routed.connection);
+                kept.route=std::move(routed.address);
+            }
             state.windows_visual_offer=state.tls->visual_offer();
             if(options.probe_seconds==0 && created){ShowWindow(window,show_command);UpdateWindow(window);}
             state.connection_usable=true;
             connected_at=rwn::desktop::SessionReconnectPolicy::Clock::now();
             if(resumed)discard_session_input(window);
-            if(resumed)state.set_status(L"Reconnected. Click once in the picture to resume control.");
+            if(resumed){
+                using rwn::ui::Str;
+                const auto text=rwn::ui::text(state.resume_control_required?Str::session_reconnected_click:Str::session_reconnected);
+                state.set_status(std::wstring(text));
+                if(state.notice)state.notice->show(window,std::wstring(text),state.resume_control_required
+                    ?std::nullopt:std::optional(std::chrono::milliseconds{3000}));
+            }
+            debug_log(std::string("session: connected, input=")+(options.interactive?"1":"0")+
+                      " clipboard="+(state.tls->clipboard_allowed()?"1":"0")+" sound="+(state.tls->sound()?"1":"0")+
+                      (kept.route.empty()?std::string():" address="+kept.route));
             if(options.text_clipboard && !state.tls->clipboard_allowed())
                 throw std::runtime_error("Mac has not enabled text clipboard sharing. Update/authorize the Mac agent first.");
             if (options.interactive && options.probe_seconds == 0) {
@@ -3901,9 +4090,9 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                         .occurred_at_us=steady_timestamp_us()},false);}},state.tls->clipboard_parts());
                 // On when the host shares it, and as the user left it after a
                 // reconnect. Never in a probe: it would touch the user's clipboard.
-                state.clipboard_choice=&clipboard_choice;
-                if(!clipboard_choice)clipboard_choice=options.text_clipboard || options.probe_seconds==0;
-                state.clipboard_enabled=*clipboard_choice;
+                state.clipboard_choice=&kept.clipboard_choice;
+                if(!kept.clipboard_choice)kept.clipboard_choice=options.text_clipboard || options.probe_seconds==0;
+                state.clipboard_enabled=*kept.clipboard_choice;
                 state.clipboard->set_enabled(state.clipboard_enabled);
                 EnableMenuItem(GetSystemMenu(window,FALSE),text_clipboard_menu,MF_BYCOMMAND|MF_ENABLED);
                 CheckMenuItem(GetSystemMenu(window,FALSE),text_clipboard_menu,
@@ -3912,23 +4101,13 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                     try{while(!stop.stop_requested() && !state.stopping){
                         const auto update=state.tls->read_clipboard();
                         if(update)state.clipboard->receive(*update);
-                    }}catch(const std::exception& error){if(!state.stopping){state.report_tls_failure(error);state.tls->cancel();}}
+                    }}catch(const std::exception& error){if(!state.stopping){state.report_tls_failure("clipboard",error);state.tls->cancel();}}
                 });
             }
             state.frame_reader = std::jthread([&state,&options] {
                 frame_reader_loop(state,true,options.raw_rect_experimental,options.exact_only);
             });
-            state.tls_heartbeat = std::jthread([&state](std::stop_token stop) {
-                unsigned ticks{};
-                while (!stop.stop_requested() && !state.stopping) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    if (++ticks == 50) {
-                        ticks=0;
-                        try { state.enqueue_heartbeat(); }
-                        catch (const std::exception& error) { state.report_tls_failure(error);state.tls->cancel(); break; }
-                    }
-                }
-            });
+            state.tls_heartbeat = std::jthread([&state](std::stop_token stop) { tls_heartbeat_loop(state,stop); });
         } else start_ssh(
             state, options.host, options.identity, options.remote_agent,
             options.maximum_width, options.maximum_height,
@@ -3949,7 +4128,8 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
             DispatchMessageW(&message);
         }
         if (const auto reason = state.final_session_end.load(); reason != 0)
-            throw ViewerSessionEnded(reason);
+            throw ViewerSessionEnded(reason, state.session_refused.load());
+        if (state.allow_reconnect && !state.user_closed) state.throw_failure();
         if (options.tls && options.probe_seconds) {
             std::uint64_t cursor_messages{};
             {
@@ -4169,6 +4349,15 @@ int check_ui_kit() {
                     case Str::update_download: spec = {80, 14, FW_SEMIBOLD, 1}; break;
                     case Str::update_skip: spec = {128, 14, FW_SEMIBOLD, 1}; break;
                     case Str::update_auto_check: spec = {240, 14, FW_NORMAL, 1}; break;
+                    // Over the remote picture (session_notice.cpp wraps at 440 DIP).
+                    case Str::session_reconnecting: value = format(key, L"1234"); spec = {440, 16, FW_SEMIBOLD, 3}; break;
+                    case Str::session_connecting: case Str::session_reconnected: case Str::session_reconnected_click:
+                    case Str::session_network_silent: spec = {440, 16, FW_SEMIBOLD, 2}; break;
+                    // The viewer's message boxes (the system wraps them).
+                    case Str::session_ended_host: case Str::session_ended_idle: case Str::session_ended_busy:
+                    case Str::session_ended_replaced: case Str::session_ended_rejected: case Str::session_ended_revoked:
+                    case Str::session_ended_other: case Str::session_unreachable: case Str::session_picture_failed:
+                    case Str::session_failed: case Str::session_failed_detail: spec = {400, 14, FW_NORMAL, 6}; break;
                     default: expect(false, "string key has no layout role in the probe"); continue;
                 }
                 // The one runtime slot, in this language: a long Tailscale name, an
@@ -4438,46 +4627,41 @@ int WINAPI wWinMain(
             throw std::runtime_error("register viewer window failed");
         }
 
-        HWND window{};
-        struct WindowOwner {HWND& value;~WindowOwner(){if(IsWindow(value))DestroyWindow(value);}} owner{window};
-        rwn::desktop::SessionReconnectPolicy reconnect;
-        bool resumed{};
-        std::optional<bool> clipboard_choice;
-        for(;;){
-            std::optional<rwn::desktop::SessionReconnectPolicy::Clock::time_point> connected_at;
-            int result{};
-            try{result=run_viewer_session(instance,options,show_command,window,resumed,connected_at,clipboard_choice);}
-            catch(const rwn::transport::TlsTransportInterrupted& error){
-                if(!options.tls || !connected_at || options.probe_seconds || options.visual_trace ||
-                   error.reason()==rwn::transport::TlsTransportInterrupted::Reason::cancelled)throw;
-                result=reconnect_session_exit;
-            }
-            if(result!=reconnect_session_exit)return result;
-            if(connected_at)reconnect.connected(*connected_at);
-            const auto delay=reconnect.interrupted(rwn::desktop::SessionReconnectPolicy::Clock::now());
-            if(!delay)throw std::runtime_error("Unable to reconnect to the paired computer. Check that it is awake and sharing on the LAN, then open LanPilot again.");
-            std::cerr<<"tls_reconnect attempt="<<reconnect.attempts()<<" delay_ms="<<delay->count()<<" fresh_session=1 input_replay=0\n";
-            if(!wait_for_reconnect(window,*delay))return 0;
-            resumed=true;
-        }
+        ViewerWindow kept;
+        const auto result=rwn::viewer::run_sessions(
+            [&](const bool resumed,std::optional<rwn::desktop::SessionReconnectPolicy::Clock::time_point>& connected_at){
+                return run_viewer_session(instance,options,show_command,kept,resumed,connected_at);
+            },
+            [&](const std::chrono::milliseconds delay,const unsigned attempt){
+                std::cerr<<("tls_reconnect attempt="+std::to_string(attempt)+" delay_ms="+std::to_string(delay.count())+
+                            " fresh_session=1 input_replay=0\n");
+                const auto text=rwn::ui::format(rwn::ui::Str::session_reconnecting,std::to_wstring(attempt));
+                kept.notice.show(kept.window,text);
+                SetWindowTextW(kept.window,(L"LanPilot - "+text.substr(0,text.find(L'\n'))).c_str());
+                return wait_for_reconnect(kept.window,delay);
+            },
+            may_reconnect(options),[]{return rwn::desktop::SessionReconnectPolicy::Clock::now();});
+        if(options.tls)debug_log("session: closed here");
+        return result;
     } catch (const ViewerSessionEnded& ended) {
         // Not an error and not retried: tell the user why the session ended.
         if (hidden_probe || launcher_managed_errors) {
             std::cerr << "viewer_session_ended reason=" << static_cast<unsigned>(ended.reason()) << '\n';
             return 1; // Never block an unattended probe on a modal UI.
         }
-        const auto message = session_end_text(ended.reason());
-        MessageBoxW(nullptr, message.c_str(), L"LanPilot Windows LAN", MB_OK | MB_ICONINFORMATION);
+        debug_log("session: ended by the other computer, reason=" + std::to_string(ended.reason()) +
+                  (ended.refused() ? " (refused)" : ""));
+        const auto message = session_end_text(ended.reason(), ended.refused());
+        MessageBoxW(nullptr, message.c_str(), L"LanPilot", MB_OK | MB_ICONINFORMATION);
         return 0;
     } catch (const std::exception& error) {
         if (hidden_probe || launcher_managed_errors) {
             std::cerr << "viewer_probe_failed=" << error.what() << '\n';
             return 1; // Never block an unattended probe on a modal UI.
         }
-        const auto message = utf8_to_utf16(error.what());
-        MessageBoxW(
-            nullptr, message.c_str(), L"Remote Workspace Viewer",
-            MB_OK | MB_ICONERROR);
+        debug_log(std::string("viewer ended with an error: ") + error.what());
+        const auto message = session_failure_text(error);
+        MessageBoxW(nullptr, message.c_str(), L"LanPilot", MB_OK | MB_ICONERROR);
         return 1;
     }
 }

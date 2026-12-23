@@ -80,6 +80,7 @@
 #endif
 
 #if defined(RWN_TEST_WINDOWS_PLATFORM)
+#include "session_loop_tests.hpp"
 #include "socket_io_retry_tests.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/platform/windows/command_executor.hpp"
@@ -3362,6 +3363,65 @@ void connect_first_route_retries_only_before_the_host_is_verified() {
 // pairing's (the computer was reset, or another one now has its address) is
 // told apart, and wins over a later route that is merely unreachable: the
 // user is asked to pair again rather than shown a network error.
+// After a drop the address that worked is tried at once; others are looked
+// for only when nobody, or another computer, answers there.
+void connect_first_route_looks_for_others_only_when_needed() {
+    using rwn::transport::TlsTransportInterrupted;
+    using Routes = std::vector<std::string>;
+    int searches = 0;
+    Routes tried;
+    const auto search = [&] {
+        ++searches;
+        return Routes{"10.0.0.9", "10.0.0.1", "100.64.0.1"};
+    };
+    const auto connect = [&](const Routes& known, const std::string& host, const bool stop = false) {
+        tried.clear();
+        searches = 0;
+        return rwn::viewer::connect_first_route(known, search, [&] { return stop; },
+                                                [&](const std::string& route, bool&) {
+                                                    tried.push_back(route);
+                                                    if (route != host)
+                                                        throw TlsTransportInterrupted(
+                                                            TlsTransportInterrupted::Reason::timeout, "unreachable");
+                                                    return route;
+                                                });
+    };
+    RWN_CHECK(connect({"10.0.0.1"}, "10.0.0.1") == "10.0.0.1" && searches == 0);
+    // It moved: the known address is not tried again among the others.
+    RWN_CHECK(connect({"10.0.0.1"}, "100.64.0.1") == "100.64.0.1" && searches == 1);
+    RWN_CHECK((tried == Routes{"10.0.0.1", "10.0.0.9", "100.64.0.1"}));
+    // The first connection knows none.
+    RWN_CHECK(connect({}, "10.0.0.9") == "10.0.0.9" && searches == 1);
+    // Closed meanwhile: no search.
+    bool interrupted = false;
+    try {
+        static_cast<void>(connect({"10.0.0.1"}, "none", true));
+    } catch (const TlsTransportInterrupted&) {
+        interrupted = true;
+    }
+    RWN_CHECK(interrupted && searches == 0 && tried.size() == 1);
+    // Nowhere: worth another try later.
+    interrupted = false;
+    try {
+        static_cast<void>(connect({"10.0.0.1"}, "none"));
+    } catch (const TlsTransportInterrupted&) {
+        interrupted = true;
+    }
+    RWN_CHECK(interrupted && searches == 1 && tried.size() == 3);
+    // No address at all is not a network failure.
+    std::string error;
+    try {
+        static_cast<void>(rwn::viewer::connect_first_route(
+            Routes{}, [] { return Routes{}; }, [] { return false; },
+            [](const std::string& route, bool&) { return route; }));
+    } catch (const TlsTransportInterrupted&) {
+        error = "interrupted";
+    } catch (const std::runtime_error& failure) {
+        error = failure.what();
+    }
+    RWN_CHECK(error == "No address is known for this Windows host.");
+}
+
 void connect_first_route_reports_a_changed_identity() {
     const std::vector<std::string> routes{"10.0.0.1", "10.0.0.2"};
     std::vector<std::string> tried;
@@ -3393,6 +3453,30 @@ void connect_first_route_reports_a_changed_identity() {
     RWN_CHECK(rwn::viewer::host_identity_changed_text(true) ==
               "\xe5\xb0\x8d\xe6\x96\xb9\xe8\xba\xab\xe5\x88\x86\xe5\xb7\xb2\xe6\x94\xb9\xe8\xae\x8a\xef\xbc\x8c"
               "\xe8\xab\x8b\xe9\x87\x8d\xe6\x96\xb0\xe9\x85\x8d\xe5\xb0\x8d");
+}
+
+// Of several addresses that all failed, what a host answered says more than
+// that another one could not be reached, whichever was tried last: it is
+// shown, and it decides whether a lost session is tried again.
+void connect_first_route_prefers_what_a_host_answered() {
+    using Interrupted = rwn::transport::TlsTransportInterrupted;
+    const std::vector<std::string> routes{"10.0.0.1", "10.0.0.2", "10.0.0.3"};
+    const auto error_of = [&](const std::string& answering) {
+        try {
+            static_cast<void>(rwn::viewer::connect_first_route(
+                routes, [] { return false; }, [&](const std::string& route, bool&) -> std::string {
+                    if (route == answering) throw std::runtime_error("certificate expired");
+                    throw Interrupted(Interrupted::Reason::timeout, "unreachable " + route);
+                }));
+        } catch (const Interrupted& error) {
+            return std::string("network: ") + error.what();
+        } catch (const std::exception& error) {
+            return std::string(error.what());
+        }
+        return std::string("connected");
+    };
+    for (const auto& route : routes) RWN_CHECK(error_of(route) == "certificate expired");
+    RWN_CHECK(error_of("none") == "network: unreachable 10.0.0.3");
 }
 
 // Fix r1 M5: the routes come from hosts.json as it is at each connect.
@@ -8545,6 +8629,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
                host_service_tests::service_core_decides_from_the_registry_and_logs_each_step);
     runner.run("service core keeps grace across a helper restart",
                host_service_tests::service_core_keeps_grace_across_a_helper_restart);
+    runner.run("service core keeps an always accept session",
+               host_service_tests::service_core_keeps_an_always_accept_session);
     runner.run("service core pairing gate survives and resets on helper loss",
                host_service_tests::service_core_pairing_gate_survives_and_resets_on_helper_loss);
     runner.run("service core writes the registry with events",
@@ -8614,7 +8700,22 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("host admin client parses list and rejects oversize", host_admin_client_parses_list_and_rejects_oversize);
     runner.run("connect first route retries only before the host is verified",
                connect_first_route_retries_only_before_the_host_is_verified);
+    runner.run("connect first route looks for others only when needed",
+               connect_first_route_looks_for_others_only_when_needed);
     runner.run("connect first route reports a changed identity", connect_first_route_reports_a_changed_identity);
+    runner.run("connect first route prefers what a host answered", connect_first_route_prefers_what_a_host_answered);
+    runner.run("a failed attempt is followed by the next",
+               session_loop_tests::a_failed_attempt_is_followed_by_the_next);
+    runner.run("a first connection that fails is final", session_loop_tests::a_first_connection_that_fails_is_final);
+    runner.run("final ends stay final while reconnecting",
+               session_loop_tests::final_ends_stay_final_while_reconnecting);
+    runner.run("busy right after a drop is the own old session",
+               session_loop_tests::busy_right_after_a_drop_is_the_own_old_session);
+    runner.run("a lost picture gets a new session a few times",
+               session_loop_tests::a_lost_picture_gets_a_new_session_a_few_times);
+    runner.run("closing the window ends the waiting", session_loop_tests::closing_the_window_ends_the_waiting);
+    runner.run("one session only without retry", session_loop_tests::one_session_only_without_retry);
+    runner.run("a flapping connection waits longer", session_loop_tests::a_flapping_connection_waits_longer);
     runner.run("paired host routes reread the directory", paired_host_routes_reread_the_directory);
     runner.run("host directory save errors name the hosts file", host_directory_save_errors_name_the_hosts_file);
     runner.run("add host route adds only an admissible address", add_host_route_adds_only_an_admissible_address);

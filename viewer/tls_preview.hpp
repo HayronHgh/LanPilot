@@ -172,11 +172,11 @@ public:
         if(!clipboard_allowed_)throw std::logic_error("clipboard is not granted");
         if(!io_[1]->wait_message_start(std::chrono::milliseconds(500)))return {};
         std::array<std::byte,desktop::text_clipboard_header_size> header{};
-        io_[1]->read_exact(header,std::chrono::seconds(5));
+        io_[1]->read_exact(header,transport::connection_stall_limit);
         const auto size=desktop::text_clipboard_payload_size(header);
         std::vector<std::byte> wire(header.begin(),header.end());
         wire.resize(header.size()+size);
-        if(size)io_[1]->read_exact(std::span{wire}.subspan(header.size()),std::chrono::seconds(5));
+        if(size)io_[1]->read_exact(std::span{wire}.subspan(header.size()),transport::connection_stall_limit);
         return desktop::decode_text_clipboard(wire);
     }
     // Whether a visual message start is already here, waiting at most 1 ms.
@@ -194,10 +194,15 @@ public:
         catch (...) { cancel(); throw; }
     }
     void write(std::span<const std::byte> bytes) {
-        try { io_[1]->write_all(bytes,std::chrono::seconds(10)); }
+        try { io_[1]->write_all(bytes,transport::connection_stall_limit); }
         catch (...) { cancel(); throw; }
     }
     void cancel() noexcept { for (auto& channel : channels_) if (channel) channel->cancel(); }
+    // The network under the picture (received) and under the control
+    // channel, the only one this side sends on. Any thread.
+    std::optional<transport::ConnectionHealth> picture_health() const noexcept { return channels_[0]->health(); }
+    std::optional<transport::ConnectionHealth> control_health() const noexcept { return channels_[1]->health(); }
+    bool sound() const noexcept { return channels_[2] != nullptr; }
     ~TlsPreviewConnection() { audio_worker_.request_stop(); cancel(); }
 };
 
@@ -219,17 +224,18 @@ struct RoutedConnection {
 // `route` (the status port of that address) and returns them. A failure
 // before the TLS handshake with the pins succeeds (refresh, connect, wrong
 // host) moves on to the next candidate; once the host is verified, its
-// answer (refused, view-only, ended) is final (connect_first_route).
-template <typename Refresh>
+// answer (refused, view-only, ended) is final (connect_first_route, also
+// for `more`).
+template <typename More, typename Refresh>
 RoutedConnection connect_paired_windows_host(const platform::windows::SchannelFallbackClientOptions& pinned,
                                              const transport::TransportEndpoint& paired,
-                                             const std::vector<std::string>& candidates, const bool request_input,
+                                             std::vector<std::string> candidates, More&& more, const bool request_input,
                                              Refresh&& refresh) {
     if (pinned.expected_server_name.empty() || pinned.allowed_server_certificate_sha256.size() != 1 ||
         pinned.exclusive_root_der.empty())
         throw std::invalid_argument("a paired Windows host needs its label and pins");
     return connect_first_route(
-        candidates, [&] { return pinned.establishment_stop.stop_requested(); },
+        std::move(candidates), std::forward<More>(more), [&] { return pinned.establishment_stop.stop_requested(); },
         [&](const std::string& address, bool& verified) -> RoutedConnection {
             if (pinned.establishment_stop.stop_requested())
                 throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,

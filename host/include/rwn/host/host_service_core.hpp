@@ -223,6 +223,10 @@ public:
     // Throws std::logic_error, like SessionPolicy, when a session is active.
     void on_session_start(const transport::PairingTag& tag, time_point now);
     void on_activity(time_point now);
+    // 15 minutes without activity, for a device that has to ask. One that is
+    // always accepted may come back at any time without a prompt, so its
+    // session is not ended for that: read from the registry when the 15
+    // minutes are over, and an unreadable one keeps nothing.
     [[nodiscard]] bool expired(time_point now);
     void on_session_end(EndReason reason, time_point now);
     void on_session_lost(time_point now);

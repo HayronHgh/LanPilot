@@ -158,8 +158,9 @@ private:
 // 250 ms on a watcher thread, so it acts within about a second even while a
 // visual write is blocked (the write is then cancelled). The
 // owner returns idle once the activity deadline passed, revoked once the
-// device left the trust list, or host_disconnect once the person at this
-// computer pressed Disconnect; the host then sends session_end(reason) and
+// device left the trust list, host_disconnect once the person at this
+// computer pressed Disconnect, or busy once the same device connected again
+// and this session makes room; the host then sends session_end(reason) and
 // closes. Any other returned reason is std::invalid_argument and ends the
 // session as an error, as does a throw from should_end (an unexpected drop).
 // This call runs the two under one mutex, so they never overlap each other;
@@ -287,7 +288,9 @@ inline host::EndReason serve_windows_lan_connection(
         }
         return *refused;
     }
-    const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    // Watching a video over there is no input here: without this the display
+    // goes dark, or the computer sleeps, in the middle of a session.
+    const KeepAwake awake;
     platform::windows::WindowsDesktopCaptureBackend capture(session.follow_input_desktop);
     // The admission and, in the same TLS record, the visual offer: an older
     // Viewer reads the admission and never the rest of that record.
@@ -387,8 +390,8 @@ inline host::EndReason serve_windows_lan_connection(
         std::lock_guard lock(hooks_mutex);
         const auto reason = should_end();
         if (reason && *reason != host::EndReason::idle && *reason != host::EndReason::revoked &&
-            *reason != host::EndReason::host_disconnect)
-            throw std::invalid_argument("Windows desktop session can only end as idle, revoked or host_disconnect");
+            *reason != host::EndReason::host_disconnect && *reason != host::EndReason::busy)
+            throw std::invalid_argument("Windows desktop session can only end as idle, revoked, host_disconnect or busy");
         return reason;
     };
     // The text clipboard: its own thread reads and writes the Windows one, and
@@ -404,12 +407,15 @@ inline host::EndReason serve_windows_lan_connection(
             [&] { return clipboard_backend->read_available_utf8_text(); },
             [&](const std::string_view text) { clipboard_backend->write_utf8_text(text); },
             [&](const desktop::TextClipboardMessage& message) {
-                control_io.write_all(desktop::encode_text_clipboard(message), 5s);
+                control_io.write_all(desktop::encode_text_clipboard(message), transport::connection_stall_limit);
             }}, true);
     }
     std::jthread reader([&](const std::stop_token stop) {
         platform::windows::WindowsInputBackend backend(false, session.follow_input_desktop);
-        InputReceiver input(backend);
+        ShownMonitorInput shown(backend, [&capture] {
+            return MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) == capture.captured_monitor();
+        });
+        InputReceiver input(shown);
         const core::AuthorizationResult authorization{
             .principal_matched = true, .workspace_allowed = true,
             .granted = interactive ? std::set{core::Capability::desktop_control}
@@ -432,12 +438,12 @@ inline host::EndReason serve_windows_lan_connection(
                 release_stuck_keys();
                 if (!control_io.wait_message_start(100ms)) continue;
                 std::array<std::byte, reverse_control_header_size> wire{};
-                control_io.read_exact(wire, 2s);
+                control_io.read_exact(wire, transport::connection_stall_limit);
                 const auto header = decode_reverse_control_header(wire);
                 if (header.sequence != ++sequence)
                     throw std::invalid_argument("Windows reverse control out of sequence");
                 std::vector<std::byte> payload(header.payload_size);
-                control_io.read_exact(payload, 2s);
+                control_io.read_exact(payload, transport::connection_stall_limit);
                 validate_reverse_control_payload(header, payload);
                 if (stop.stop_requested() || host_stop.stop_requested()) break;
                 if (ending) continue;
@@ -456,8 +462,7 @@ inline host::EndReason serve_windows_lan_connection(
                 }
                 if (header.type == ReverseControlType::input_event ||
                     header.type == ReverseControlType::release_all_input) {
-                    if (!interactive || MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) != primary)
-                        throw std::invalid_argument("Windows desktop input unavailable");
+                    if (!interactive) throw std::invalid_argument("Windows desktop input unavailable");
                     // The only place the idle deadline moves: granted input
                     // that counts_as_activity accepts, and a copied text
                     // below; nothing else counts.
@@ -585,6 +590,7 @@ inline host::EndReason serve_windows_lan_connection(
     auto stats_from = Clock::now();
     auto stats_at = stats_from + 10s;
     std::uint64_t stats_video_frames{}, stats_bytes{}, stats_blocks{}, stats_commits{};
+    transport::ConnectionHealth stats_health;
     std::uint64_t cursor_messages{};
     std::optional<VisualCursorPosition> previous_pointer;
     const auto send_pointer = [&] {
@@ -685,6 +691,10 @@ inline host::EndReason serve_windows_lan_connection(
                     " mode=" + std::to_string(static_cast<unsigned>(stream.controller().mode())) +
                     " switches=" + std::to_string(hybrid.representation_switches) +
                     " link_kbps=" + std::to_string(hybrid.link_bytes_per_second * 8U / 1000U));
+                if (const auto health = visual->health()) {
+                    platform::windows::debug_log("picture channel: " + transport::describe(*health, stats_health));
+                    stats_health = *health;
+                }
                 stats_video_frames = sent.video_frames;
                 stats_bytes = bytes;
                 stats_blocks = hybrid.patch_blocks;
@@ -751,6 +761,8 @@ inline host::EndReason serve_windows_lan_connection(
         std::cerr << (*ended == host::EndReason::revoked ? "Windows desktop session ended: device no longer trusted\n"
                       : *ended == host::EndReason::host_disconnect
                           ? "Windows desktop session ended: disconnected on this computer\n"
+                      : *ended == host::EndReason::busy
+                          ? "Windows desktop session ended: the same device connected again\n"
                           : "Windows desktop session ended without activity\n");
         return *ended;
     }

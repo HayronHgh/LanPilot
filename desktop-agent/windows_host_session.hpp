@@ -882,6 +882,8 @@ public:
                 if (claim->second.size() < maximum_queued_channels) {
                     claim->second.push_back(std::move(channel));
                     changed_.notify_all();
+                } else {
+                    std::cerr << "LanPilot host: desktop connection refused: more channels than a session has\n";
                 }
                 return;  // over the cap: closed here
             }
@@ -1075,6 +1077,9 @@ private:
     // Connections in flight at once: the session, a refusal and a prompt.
     // Each holds one registration on the helper's stop token (at most 8).
     static constexpr std::size_t maximum_connections = 3;
+    // How long a device that connects again waits for its own old session to
+    // end: a second to interrupt a blocked write, and the linger.
+    static constexpr std::chrono::seconds replaced_session_wait{5};
     // "LPQ1" and the pairing scope: the only status request a controller sends.
     static constexpr std::size_t status_request_bytes = 164;
 
@@ -1093,9 +1098,13 @@ private:
     };
     struct ActiveSession {
         transport::PairingTag tag{};
+        std::uint64_t number{};
         // The tray's Disconnect was pressed: should_end ends the session as
         // host_disconnect, so the Viewer reads it and does not reconnect.
         bool disconnect{};
+        // The same device connected again: should_end ends the session as
+        // busy and the new connection takes its place.
+        bool replaced{};
     };
     struct Connection {
         std::jthread thread;
@@ -1401,7 +1410,11 @@ private:
         try {
             std::lock_guard lock(connections_mutex_);
             reap_connections();
-            if (closing_ || stopping() || connections_.size() >= maximum_connections) return false;
+            if (closing_ || stopping()) return false;
+            if (connections_.size() >= maximum_connections) {
+                std::cerr << "LanPilot host: desktop connection refused: " << connections_.size() << " are open\n";
+                return false;
+            }
             auto done = std::make_shared<std::atomic_bool>();
             connections_.push_back({std::jthread([this, done, first = std::move(channel)]() mutable {
                 serve_connection(std::move(first));
@@ -1442,6 +1455,7 @@ private:
                     [this, tag]() -> std::optional<host::EndReason> {
                         // The person at this computer pressed Disconnect.
                         if (disconnect_requested()) return host::EndReason::host_disconnect;
+                        if (replaced()) return host::EndReason::busy;
                         // Removed from the trust list while connected; a
                         // registry that cannot be read is not a removal.
                         if (!served_device(tag)) return revoked_or_drop(tag);
@@ -1449,24 +1463,10 @@ private:
                         return std::nullopt;
                     });
             } catch (...) {
-                // Read the tray's Disconnect before end_active clears it: a
-                // throw after it (an ACK timeout, a transport error before
-                // should_end was polled) still ends the session for good.
-                if (admitted) {
-                    const bool by_user = disconnect_requested();
-                    end_active(*admitted);
-                    detail::record_session_end(*policy_, std::nullopt, by_user, stopping());
-                }
+                if (admitted) finish_session(*admitted, std::nullopt);
                 throw;
             }
-            if (admitted) {
-                const bool by_user = disconnect_requested();
-                end_active(*admitted);
-                // Stopping the helper (logoff, restart) is not the user's
-                // Disconnect (which ends the session through should_end, with
-                // session_end sent): the device keeps its grace.
-                detail::record_session_end(*policy_, reason, by_user, stopping());
-            }
+            if (admitted) finish_session(*admitted, reason);
             std::cerr << "LanPilot host: connection from pairing " << transport::pairing_id(tag) << " ended ("
                       << static_cast<unsigned>(reason) << ")\n";
         } catch (const Interrupted& error) {
@@ -1505,6 +1505,7 @@ private:
         // session starts, on any path (always-accept and grace included), so
         // a controller's input can never reach the pairing comparison.
         if (pairing_running_) return host::EndReason::busy;
+        replace_own_session(*device, session_stop.token());
         const bool tray = tray_available();
         auto admission = policy_->decide(*device, tray);
         platform::windows::debug_log("admission for " + device->name + ": " + std::string(admission_text(admission)) +
@@ -1562,7 +1563,7 @@ private:
             }
             admitted = *device;
             std::lock_guard lock(state_mutex_);
-            active_ = ActiveSession{tag, false};
+            active_ = ActiveSession{.tag = tag, .number = ++sessions_started_};
         }
         // Another device's prompt still open answers nothing now.
         if (broker_) broker_->cancel_prompts();
@@ -1600,12 +1601,52 @@ private:
         }
     }
 
+    // An admitted session is over; no reason: it threw.
+    void finish_session(const host::TrustedDevice& device, const std::optional<host::EndReason> reason) {
+        // The policy learns it before active_ is cleared: a connection of the
+        // same device that waits for that asks the policy next. A throw after
+        // the tray's Disconnect (an ACK timeout, a transport error before
+        // should_end was polled) still ends the session for good. Stopping
+        // the helper (logoff, restart) is not the user's Disconnect (which
+        // ends the session through should_end, with session_end sent): the
+        // device keeps its grace.
+        struct End {
+            HostSession& host;
+            const host::TrustedDevice& device;
+            ~End() { host.end_active(device); }
+        } end{*this, device};
+        detail::record_session_end(*policy_, reason, disconnect_requested(), stopping());
+    }
+
     void end_active(const host::TrustedDevice& device) noexcept {
         {
             std::lock_guard lock(state_mutex_);
             active_.reset();
         }
+        session_over_.notify_all();
         if (broker_) broker_->notice({.device_name = device.name, .started = false});
+    }
+
+    // The device whose session is still held here connects again: its Viewer
+    // gave the old connection up (it slept, its network changed) before this
+    // side noticed. The old session ends and the new one is decided after
+    // it; the device keeps its grace, so nobody is asked. An old Viewer that
+    // still lives (a second window) reads busy, which it does not follow with
+    // a reconnect. One that does not end in time leaves the new one busy.
+    void replace_own_session(const host::TrustedDevice& device, const core::CancellationToken stop) {
+        std::unique_lock lock(state_mutex_);
+        if (!active_ || active_->tag != device.tag) return;
+        const auto number = active_->number;
+        active_->replaced = true;
+        platform::windows::debug_log(device.name + " connected again: its session here ends first");
+        const auto until = Clock::now() + replaced_session_wait;
+        while (active_ && active_->number == number && !stop.stop_requested() && Clock::now() < until)
+            session_over_.wait_for(lock, std::chrono::milliseconds{100});
+    }
+
+    [[nodiscard]] bool replaced() {
+        std::lock_guard lock(state_mutex_);
+        return active_ && active_->replaced;
     }
 
     [[nodiscard]] bool session_active() {
@@ -1955,6 +1996,8 @@ private:
     std::mutex state_mutex_;
     std::vector<ServedPairing> served_;
     std::optional<ActiveSession> active_;
+    std::uint64_t sessions_started_{};
+    std::condition_variable session_over_;  // active_ was cleared
 
     // A session starts, or a pairing begins, never both (ruling 3).
     std::mutex exclusive_mutex_;

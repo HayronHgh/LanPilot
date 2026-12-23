@@ -59,7 +59,10 @@ private:
     }
     static std::chrono::milliseconds remaining(Clock::time_point deadline) {
         const auto result = std::chrono::ceil<std::chrono::milliseconds>(deadline-Clock::now());
-        if (result.count() <= 0) throw std::runtime_error("TLS stream deadline expired");
+        // The network stalled between two reads or writes: the same failure as
+        // a timeout inside one.
+        if (result.count() <= 0)
+            throw TlsTransportInterrupted(TlsTransportInterrupted::Reason::timeout, "TLS stream deadline expired");
         return result;
     }
     TlsByteChannel& channel_;

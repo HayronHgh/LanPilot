@@ -245,6 +245,9 @@ if(WIN32)
   add_test(NAME lanpilot-viewer-reconnect-workflow COMMAND "$<TARGET_FILE:rwn-input-queue-probe>" --check-reconnect)
   set_tests_properties(lanpilot-viewer-reconnect-workflow PROPERTIES
     LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "viewer_reconnect=PASS")
+  add_test(NAME lanpilot-viewer-queue-workflow COMMAND "$<TARGET_FILE:rwn-input-queue-probe>" --check-queues)
+  set_tests_properties(lanpilot-viewer-queue-workflow PROPERTIES
+    LABELS "workflow" TIMEOUT 10 PASS_REGULAR_EXPRESSION "viewer_queues=PASS")
   add_test(NAME lanpilot-viewer-startup-workflow COMMAND "$<TARGET_FILE:rwn-input-queue-probe>" --check-startup)
   set_tests_properties(lanpilot-viewer-startup-workflow PROPERTIES
     LABELS "workflow;security" TIMEOUT 10 PASS_REGULAR_EXPRESSION "viewer_startup=PASS")
@@ -354,7 +357,7 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --render-screens "${_render_screens_dir}")
   set_tests_properties(lanpilot-render-screens PROPERTIES
     LABELS "workflow" TIMEOUT 60 FIXTURES_REQUIRED lanpilot_render_screens
-    PASS_REGULAR_EXPRESSION "render_screens=PASS files=155")
+    PASS_REGULAR_EXPRESSION "render_screens=PASS files=160")
   if(RWN_BUILD_PACKAGING)
     add_test(NAME lanpilot-setup-render-screens
       COMMAND "$<TARGET_FILE:LanPilot-Setup>" --render-screens "${_render_screens_dir}")
