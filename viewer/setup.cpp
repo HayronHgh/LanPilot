@@ -12,6 +12,7 @@
 // update, a running LanPilot app is asked to quit (request_app_quit) so the
 // runtime it holds can be replaced.
 #include "installed_runtime.hpp"
+#include "rwn/platform/windows/detached_thread.hpp"
 #include "rwn/platform/windows/schannel_fallback.hpp"
 #include "ui/render.hpp"
 #include "ui/ui_kit.hpp"
@@ -30,7 +31,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -824,10 +824,10 @@ void on_action(const HWND window) {
     set_status(Str::setup_closing_app, Str::setup_closing_app_detail);
     SetTimer(window, tick, 100, nullptr);
     const auto image = install_root / L"runtime" / L"rwn-viewer.exe";
-    std::thread([window, image] {
+    rwn::platform::windows::start_detached([window, image] {
         const auto result = rwn::app::request_app_quit(rwn::app::app_window_class, image, std::chrono::seconds{10});
         PostMessageW(window, msg_app_quit, static_cast<WPARAM>(result), 0);
-    }).detach();
+    });
 }
 
 // The failed state for `failure`, each with its own words (fix M3).
@@ -873,10 +873,10 @@ void finish_install(const HWND window, const bool succeeded, const Failure failu
     SetTimer(window, tick, 100, nullptr);
     const auto install = install_root, data = data_root;
     const auto launch = launcher;
-    std::thread([window, install, data, launch] {
+    rwn::platform::windows::start_detached([window, install, data, launch] {
         const auto outcome = run_host_option(true, install, data, window, launch);
         PostMessageW(window, msg_host_done, static_cast<WPARAM>(outcome), 0);
-    }).detach();
+    });
 }
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {

@@ -4,6 +4,7 @@
 #include "app_host_tab.hpp"
 
 #include "rwn/host/trust_registry.hpp"
+#include "rwn/platform/windows/detached_thread.hpp"
 #include "rwn/transport/pairing_selector.hpp"
 
 #include <objbase.h>
@@ -17,7 +18,6 @@
 #include <deque>
 #include <mutex>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 
 namespace rwn::app {
@@ -380,8 +380,17 @@ struct Worker {
     bool stop{};
     std::atomic_bool cancelled{false};
     std::atomic_bool running{false};
+    bool ended{};  // run() is over
 
     void run() {
+        take_jobs();
+        const std::lock_guard lock(mutex);
+        ended = true;
+        wake.notify_all();
+    }
+
+private:
+    void take_jobs() {
         for (;;) {
             Job job;
             {
@@ -438,7 +447,6 @@ struct Worker {
 struct HostTab::State {
     Options options;
     std::shared_ptr<Worker> worker;
-    std::thread thread;
     int pending{};          // requests whose answers are not handled yet
     int changes_pending{};  // of them, changes and installs
     int installs_pending{};  // of them, elevated installs (final fix wave M7)
@@ -846,7 +854,7 @@ HostTab::HostTab(Options options) : state_(std::make_unique<State>()) {
     s.worker->addresses = std::move(addresses);
     s.worker->computer_name = std::move(computer_name);
     s.worker->viewport = s.options.viewport;
-    s.thread = std::thread([worker = s.worker] { worker->run(); });
+    platform::windows::start_detached([worker = s.worker] { worker->run(); });
     if (!s.options.probe && s.options.viewport) SetTimer(s.options.viewport, timer_id, refresh_ms, nullptr);
 }
 
@@ -862,12 +870,8 @@ HostTab::~HostTab() {
     s.worker->cancelled = true;
     s.worker->wake.notify_all();
     // A request in flight finishes on its own (the worker is shared with it).
-    if (s.thread.joinable()) {
-        if (s.worker->running)
-            s.thread.detach();
-        else
-            s.thread.join();
-    }
+    std::unique_lock lock(s.worker->mutex);
+    s.worker->wake.wait(lock, [&] { return s.worker->ended || s.worker->running; });
 }
 
 void HostTab::refresh() {

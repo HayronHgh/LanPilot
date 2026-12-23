@@ -11,6 +11,7 @@
 #include "app_connect_tab.hpp"
 #include "app_host_tab.hpp"
 #include "rwn/host/host_service_core.hpp"
+#include "rwn/platform/windows/detached_thread.hpp"
 #include "host_tray.hpp"
 #include "installed_runtime.hpp"
 #include "session_notice.hpp"
@@ -556,7 +557,7 @@ struct AppWindow::State {
         auto job = std::make_shared<UpdateJob>();
         job->target = window;
         try {
-            std::thread([job, fetch = update_fetch] {
+            platform::windows::start_detached([job, fetch = update_fetch] {
                 std::optional<Version> latest;
                 bool fetched = false;
                 try {
@@ -572,7 +573,7 @@ struct AppWindow::State {
                 job->fetched = fetched;
                 job->finished = true;
                 if (job->target) PostMessageW(job->target, update_result_message, 0, 0);
-            }).detach();
+            });
             update_job = std::move(job);
         } catch (const std::exception&) {
             update_job.reset();
@@ -1409,14 +1410,14 @@ void AppWindow::app_command(const AppCommand command) {
                          : state.options.probe        ? HostAdminTransport{}
                                                       : system_host_admin_transport();
         try {
-            std::thread([logs, transport = std::move(transport)]() mutable {
+            platform::windows::start_detached([logs, transport = std::move(transport)]() mutable {
                 try {
                     HostAdminClient client(std::move(transport));
                     static_cast<void>(save_host_log(client, logs));
                 } catch (const std::exception&) {
                     // Only the copy is missing.
                 }
-            }).detach();
+            });
         } catch (const std::system_error&) {
             // No thread: the folder still opens.
         }

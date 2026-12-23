@@ -1,5 +1,7 @@
 #include "installed_runtime.hpp"
 
+#include "rwn/platform/windows/detached_thread.hpp"
+
 #include <bcrypt.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -7,7 +9,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -477,11 +478,11 @@ InstallResult shell_execute_elevated(const ElevationRequest& request) {
         if (request.pinned &&
             DuplicateHandle(GetCurrentProcess(), request.pinned, GetCurrentProcess(), &pinned, 0, FALSE,
                             DUPLICATE_SAME_ACCESS)) {
-            std::thread([process = info.hProcess, pinned] {
+            platform::windows::start_detached([process = info.hProcess, pinned] {
                 WaitForSingleObject(process, INFINITE);
                 CloseHandle(pinned);
                 CloseHandle(process);
-            }).detach();
+            });
             return result;
         }
         // No duplicate: hold the caller until the process ends rather than unpin it.

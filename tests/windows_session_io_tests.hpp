@@ -8,12 +8,14 @@
 #include "../desktop-agent/windows_lan_session_io.hpp"
 #include "rwn/audio/pcm_stream.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
+#include "rwn/platform/windows/detached_thread.hpp"
 #include "rwn/platform/windows/socket_io_retry.hpp"
 #include "test_support.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -268,6 +270,35 @@ inline void acknowledged_end_is_not_cancelled() {
     const auto until = Clock::now() + 2s;
     while (!failing.ended() && Clock::now() < until) std::this_thread::sleep_for(5ms);
     rwn::test::require(failing.error() != nullptr && !failing.reason(), "the error is kept");
+}
+
+// A thread nobody waits for: it runs its work away from the caller, keeps
+// nothing afterwards, and each one that is started runs, also when the one
+// before it is only just ending (as the update check's do).
+inline void a_detached_thread_always_runs() {
+    using namespace std::chrono_literals;
+    struct Shared {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::thread::id ran_on;
+        bool ran{};
+    };
+    std::weak_ptr<Shared> last;
+    for (int i = 0; i < 500; ++i) {
+        const auto shared = std::make_shared<Shared>();
+        last = shared;
+        rwn::platform::windows::start_detached([shared] {
+            const std::lock_guard lock(shared->mutex);
+            shared->ran_on = std::this_thread::get_id();
+            shared->ran = true;
+            shared->changed.notify_all();
+        });
+        std::unique_lock lock(shared->mutex);
+        rwn::test::require(shared->changed.wait_for(lock, 30s, [&] { return shared->ran; }), "a detached thread runs");
+        rwn::test::require(shared->ran_on != std::this_thread::get_id(), "away from the caller");
+    }
+    for (int i = 0; i < 1000 && !last.expired(); ++i) std::this_thread::sleep_for(5ms);
+    rwn::test::require(last.expired(), "an ended thread keeps nothing");
 }
 
 // A program that carries a session goes ahead of ordinary ones; one that was
