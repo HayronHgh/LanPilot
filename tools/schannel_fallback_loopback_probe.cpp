@@ -1500,6 +1500,8 @@ int offline_probe() {
 }
 
 int main(const int argc, const char* const argv[]) {
+    // As the host and the Viewer do.
+    rwn::platform::windows::put_session_first();
     if (argc == 2 && std::string_view(argv[1]) == "--offline")
         return offline_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--server-key")

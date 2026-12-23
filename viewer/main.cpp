@@ -4681,6 +4681,7 @@ int WINAPI wWinMain(
         }
 
         launcher_managed_errors=options.launcher_managed_errors;
+        rwn::platform::windows::put_session_first();
         const wchar_t class_name[] = L"RwnPreviewWindow";
         WNDCLASSW window_class{};
         window_class.lpfnWndProc = window_procedure;

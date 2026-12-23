@@ -2478,4 +2478,21 @@ void MacosDesktopPermissionBackend::request_input() {
     CFRelease(options);
 }
 
+MacosSessionActivity::MacosSessionActivity() {
+    @autoreleasepool {
+        activity_ = [[[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiated | NSActivityIdleDisplaySleepDisabled |
+                                     NSActivityLatencyCritical
+                              reason:@"LanPilot session"] retain];
+    }
+}
+
+MacosSessionActivity::~MacosSessionActivity() {
+    @autoreleasepool {
+        const auto activity = static_cast<id<NSObject>>(activity_);
+        [[NSProcessInfo processInfo] endActivity:activity];
+        [activity release];
+    }
+}
+
 }  // namespace rwn::platform::macos

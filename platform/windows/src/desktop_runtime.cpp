@@ -1,4 +1,5 @@
 #include "rwn/platform/windows/desktop_runtime.hpp"
+#include "rwn/platform/windows/debug_log.hpp"
 
 #include <Windows.h>
 #include <codecapi.h>
@@ -1372,6 +1373,14 @@ std::string WindowsClipboardBackend::read_utf8_text() {
 
 std::uint64_t WindowsClipboardBackend::change_token() const {
     return GetClipboardSequenceNumber();
+}
+
+void put_session_first() noexcept {
+    const auto self = GetCurrentProcess();
+    const auto now = GetPriorityClass(self);
+    if (now == HIGH_PRIORITY_CLASS || now == REALTIME_PRIORITY_CLASS) return;
+    if (!SetPriorityClass(self, ABOVE_NORMAL_PRIORITY_CLASS))
+        debug_log("Windows did not put the session ahead of other programs (error " + std::to_string(GetLastError()) + ")");
 }
 
 std::string windows_clipboard_refusal() {

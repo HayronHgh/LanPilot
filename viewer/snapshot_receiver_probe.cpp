@@ -979,6 +979,8 @@ int run_receipt_order_case() {
 
 int main(int argc, char** argv) {
     using namespace rwn::desktop;
+    // As the host and the Viewer do.
+    rwn::platform::windows::put_session_first();
     if (argc == 2 && (std::string_view(argv[1]) == "slow" || std::string_view(argv[1]) == "resume"))
         return run_link_case(std::string_view(argv[1]) == "resume");
     if (argc == 2 && (std::string_view(argv[1]) == "windows-h264" || std::string_view(argv[1]) == "windows-old-host" ||

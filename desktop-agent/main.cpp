@@ -228,6 +228,7 @@ int stream_h264_stdio(
         std::cerr << "grant Accessibility to rwn-desktop-agent and retry\n";
         return 2;
     }
+    const rwn::platform::macos::MacosSessionActivity activity;
     const auto session_generation = std::max<std::uint64_t>(
         1U, static_cast<std::uint64_t>(
             std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -1693,6 +1694,8 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
                 argc == 3 && std::string_view(argv[2]) == "test" ? L"test" : L"");
             if (!names || (argc == 3 && std::string_view(argv[2]) != "test"))
                 throw std::invalid_argument("unknown service instance");
+            // It decides who is let in; the session itself runs in its helper.
+            rwn::platform::windows::put_session_first();
             return rwn::platform::windows::detail::run_host_service(*names);
         }
         if ((argc == 2 || argc == 3) && (std::string_view(argv[1]) == "--install-service" ||
@@ -1754,6 +1757,7 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
         if (argc == 2 && std::string_view(argv[1]) == "--host-session") {
             static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
             static_cast<void>(SetConsoleCtrlHandler(&stop_host_session, TRUE));
+            rwn::platform::windows::put_session_first();
             return rwn::preview::run_host_session(host_session_stop().token());
         }
         if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--host-windows") {
@@ -1765,6 +1769,7 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
             static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
             if (argc == 4 && std::string_view(argv[3]) != "--system-audio")
                 throw std::invalid_argument("unknown Windows LAN host option");
+            rwn::platform::windows::put_session_first();
             return rwn::preview::stream_paired_windows_lan(control == "interactive", argc == 4);
         }
         if ((argc == 9 || argc == 10) && std::string_view(argv[1]) == "--stream-windows-lan") {
@@ -1775,6 +1780,7 @@ int rwn::agent::run(const int argc, char** argv,const std::function<std::vector<
             if (argc == 10 && std::string_view(argv[9]) != "--system-audio")
                 throw std::invalid_argument("unknown Windows LAN host option");
             using namespace rwn::platform::windows;
+            put_session_first();
             return rwn::preview::stream_windows_lan({
                 .server_certificate_sha1 = parse_schannel_sha1_thumbprint(argv[4]),
                 .paired_client_sha256 = parse_schannel_sha256_fingerprint(argv[5]),

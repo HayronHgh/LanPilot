@@ -38,6 +38,26 @@ window.
   acknowledged nothing for 3 s, a message over the picture says that the
   network is not responding; it goes away by itself.
 
+## A computer that is busy with something else
+
+A build, a game or a long calculation can keep every processor busy. On
+Windows the programs that carry a session, on both ends, run one priority step
+above ordinary ones (`put_session_first`), still below Windows' own work and
+sound. On a 24-thread PC with 49 busy threads, a model of the Viewer's threads
+(receive, 4 ms to decode, 2 ms to draw, 60 pictures a second) drew each picture
+1.2 to 2.4 s late as an ordinary program and 15 ms late with the step. Ten runs
+of `--host-session-loopback` at once under that load were not done after 90 s
+before, and took 68 s with it (one alone takes 57 s on a quiet PC). A Mac that
+is being controlled tells macOS so (`MacosSessionActivity`): it stays awake and
+its timers are not put off; what that brings has not been measured.
+
+The certificates are LanPilot's own, and each end brings what proves them.
+Windows does not know their root and could go and look for one on the network:
+with a certificate that names a web address where nobody answers, it held up
+its own by 15 s and the other computer's by 5 s. Now it does not look there
+(`rwn-schannel-fallback-loopback-probe --offline`), and a certificate whose
+revocation list is missing or too old is refused as before.
+
 ## Reconnecting
 
 The window stays where it is, keeps its size, and shows the attempt over the
@@ -95,6 +115,8 @@ a second before it says so.
 - `rwn-enrollment-setup-probe --host-session-loopback --capture` (by hand; it
   captures the screen): a host and Viewers with real TLS on this computer:
   the grace, the same device taking its session's place, Disconnect.
+- `rwn-schannel-fallback-loopback-probe --offline`: a connection between
+  certificates that name a web address nobody answers at.
 - `tests/windows_first_picture_tests.hpp`: the picture while an encoder is
   made, replaced or not to be had, and a session that ends meanwhile.
   `rwn-schannel-fallback-loopback-probe --first-picture` (by hand; it captures

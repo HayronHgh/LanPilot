@@ -492,6 +492,7 @@ int main() {
     namespace session_io = windows_session_io_tests;
     runner.run("host: a message deadline scales with its size", session_io::message_deadline_scales_with_size);
     runner.run("a lost peer is noticed", session_io::a_lost_peer_is_noticed);
+    runner.run("a session goes ahead of ordinary programs", session_io::a_session_goes_ahead_of_ordinary_programs);
     runner.run("input waits for the monitor in the picture", session_io::input_waits_for_the_monitor_in_the_picture);
     runner.run("a lost duplication is tried again", session_io::a_lost_duplication_is_tried_again);
     runner.run("host: a slow-drip Viewer cannot hold a message", session_io::slow_drip_viewer_cannot_hold_a_message);

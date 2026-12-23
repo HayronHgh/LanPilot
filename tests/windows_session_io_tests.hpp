@@ -270,4 +270,20 @@ inline void acknowledged_end_is_not_cancelled() {
     rwn::test::require(failing.error() != nullptr && !failing.reason(), "the error is kept");
 }
 
+// A program that carries a session goes ahead of ordinary ones; one that was
+// started higher is not brought down.
+inline void a_session_goes_ahead_of_ordinary_programs() {
+    const auto self = GetCurrentProcess();
+    struct Restore {
+        DWORD before = GetPriorityClass(GetCurrentProcess());
+        ~Restore() { SetPriorityClass(GetCurrentProcess(), before); }
+    } const restore;
+    rwn::test::require(SetPriorityClass(self, NORMAL_PRIORITY_CLASS) != FALSE, "started as an ordinary program");
+    rwn::platform::windows::put_session_first();
+    rwn::test::require(GetPriorityClass(self) == ABOVE_NORMAL_PRIORITY_CLASS, "one step ahead of ordinary programs");
+    rwn::test::require(SetPriorityClass(self, HIGH_PRIORITY_CLASS) != FALSE, "started higher");
+    rwn::platform::windows::put_session_first();
+    rwn::test::require(GetPriorityClass(self) == HIGH_PRIORITY_CLASS, "one started higher stays there");
+}
+
 }  // namespace windows_session_io_tests

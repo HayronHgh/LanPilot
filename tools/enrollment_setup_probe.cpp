@@ -1955,8 +1955,10 @@ int main(int argc,char** argv){try{
         return windows_pairing_test(true,tcp::parse_route_ipv4(argc==3 ? argv[2] : "127.0.0.1"));
     // --capture adds the sessions that capture the real desktop (manual).
     if((argc==2 || (argc==3 && std::string_view(argv[2])=="--capture")) &&
-       std::string_view(argv[1])=="--host-session-loopback")
+       std::string_view(argv[1])=="--host-session-loopback"){
+        rwn::platform::windows::put_session_first(); // As the host and the Viewer do.
         return host_session_loopback(argc==3);
+    }
 #endif
     check(argc>=4);const std::string mode(argv[1]);const auto ip=tcp::parse_route_ipv4(argv[2]);unsigned port{};const auto number=std::string_view(argv[3]);
     const auto parsed=std::from_chars(number.data(),number.data()+number.size(),port);check(parsed.ec==std::errc{} && parsed.ptr==number.data()+number.size() && port<=65535);

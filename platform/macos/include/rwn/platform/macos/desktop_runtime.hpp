@@ -224,4 +224,17 @@ public:
     void request_input() override;
 };
 
+// A session is on while this lives: the Mac and its display stay awake, and
+// macOS does not put off this process's timers as it does for a background
+// program.
+class MacosSessionActivity final {
+public:
+    MacosSessionActivity();
+    ~MacosSessionActivity();
+    MacosSessionActivity(const MacosSessionActivity&) = delete;
+    MacosSessionActivity& operator=(const MacosSessionActivity&) = delete;
+private:
+    void* activity_{};
+};
+
 }  // namespace rwn::platform::macos

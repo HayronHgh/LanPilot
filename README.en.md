@@ -86,8 +86,10 @@ verified with the same pairing.
 a changed IP address, the remote window stays where it is and keeps connecting
 until it succeeds or you close it. The picture then comes as exact blocks, without
 waiting for the video encoder; click it to go on. A computer
-does not go to sleep while it is controlled, and a device set to *Always
-accept* is not disconnected after 15 minutes without input. See
+does not go to sleep while it is controlled. While another program keeps every
+processor of a Windows PC busy, the connection and the picture go ahead of it.
+A device set to *Always accept* is not disconnected after 15 minutes without
+input. See
 [when a connection drops](doc/session-reconnect.md).
 
 **When it does not connect, read the logs.** Both computers record how far each

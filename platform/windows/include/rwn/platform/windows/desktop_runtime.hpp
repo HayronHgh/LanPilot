@@ -372,6 +372,12 @@ private:
     void* owner_{};
 };
 
+// For a program that carries a session: goes ahead of ordinary programs, so
+// that pictures, input and the connection go on while another program keeps
+// every processor busy. One step only: Windows' own work and sound stay ahead.
+// A program that was started higher stays there.
+void put_session_first() noexcept;
+
 // Why no clipboard can be opened now, for a log: "the screen is locked", or the
 // program that has it open. Never what is on it.
 [[nodiscard]] std::string windows_clipboard_refusal();
