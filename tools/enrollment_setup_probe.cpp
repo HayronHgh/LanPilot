@@ -1118,7 +1118,10 @@ int host_session_loopback(const bool capture) {
         const auto loopback = tcp::parse_route_ipv4("127.0.0.1");
 
         // Pairs `controller` from `source`; false when the host refused.
-        const auto pair = [&](HostSessionController& controller, const char* source) {
+        // `slow` passes between the connection and its first bytes: a Viewer
+        // makes its key there, which a busy computer can hold up for seconds.
+        const auto pair = [&](HostSessionController& controller, const char* source,
+                              const std::chrono::milliseconds slow = {}) {
             e::EnrollmentSetupCallbacks callbacks;
             callbacks.random = tcp::secure_random;
             callbacks.show_comparison = [&](auto model) {
@@ -1127,6 +1130,7 @@ int host_session_loopback(const bool capture) {
             };
             try {
                 auto channel = connect_pairing_port(source, pairing_port);
+                std::this_thread::sleep_for(slow);
                 static_cast<void>(e::enroll_client(*channel, *controller.file, *controller.keys, *controller.ids,
                                                    *controller.verifier, loopback, callbacks, stop));
                 return true;
@@ -1141,7 +1145,7 @@ int host_session_loopback(const bool capture) {
         b.emplace();
         for (auto* controller : {&*a, &*b}) {
             const auto before = tray.count();
-            check(pair(*controller, "127.0.0.1"));
+            check(pair(*controller, "127.0.0.1", controller == &*b ? 4s : 0s));
             check(tray.count() == before + 1);
             const auto request = tray.last();
             check(request.pairing && !request.wants_input && request.device_name == "127.0.0.1" &&
@@ -1713,6 +1717,10 @@ int host_session_loopback(const bool capture) {
             started = std::chrono::steady_clock::now();
             check(!pair(unanswered, "127.0.0.6"));
             waited = std::chrono::steady_clock::now() - started;
+            if (tray2->count() != before + 2 || waited < 9500ms || waited >= 25s)
+                std::cerr << "host session probe: unanswered pairing: prompts=" << tray2->count() - before - 1
+                          << " waited_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(waited).count()
+                          << '\n';
             check(tray2->count() == before + 2 && tray2->last().pairing && waited >= 9500ms && waited < 25s);
             tray2->answer = ScriptedTray::Answer::accept;  // late answers: ignored
             // The pairing timeout, like a Decline, cools the source down.

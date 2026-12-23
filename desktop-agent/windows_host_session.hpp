@@ -1751,16 +1751,28 @@ private:
         }
     }
 
-    // One 45444 connection: its 4-byte head within 3 s, then a pairing or a
-    // status request. The gate slot is held only until the head is read
+    // How long a 45444 connection may take to say what it wants. A Viewer
+    // makes its key between connecting and its first bytes, which a busy
+    // computer or a slow disk can hold up for seconds. Waiting costs little:
+    // when the gate is full, a newcomer takes the oldest one's place.
+    static constexpr std::chrono::seconds pairing_head_timeout{15};
+
+    // One 45444 connection: its 4-byte head, then a pairing or a status
+    // request. The gate slot is held only until the head is read
     // (and a status request answered); a pairing then runs on its own. A
     // connection the gate evicted (a newcomer needed its slot) is reset.
     void serve_pairing_request(PairingPeer peer, core::AcceptGate::Ticket ticket) noexcept {
         const auto abandon = [&] { return stopping() || ticket.evicted(); };
         try {
             std::vector<std::byte> head(4);
-            if (!read_exactly(*peer.channel, head, Clock::now() + std::chrono::seconds{3}, abandon)) {
-                if (ticket.evicted()) peer.channel->reset();
+            const auto deadline = Clock::now() + pairing_head_timeout;
+            if (!read_exactly(*peer.channel, head, deadline, abandon)) {
+                if (ticket.evicted())
+                    peer.channel->reset();
+                else if (Clock::now() >= deadline)
+                    std::cerr << "LanPilot host: " << ipv4_text(peer.source)
+                              << " connected to pair or to ask for its status, but said nothing for "
+                              << pairing_head_timeout.count() << " s\n";
                 return;
             }
             if (std::memcmp(head.data(), "LPP1", 4) == 0) {
@@ -1800,19 +1812,25 @@ private:
         }, cancelled);
     }
 
+    // Refused without a word to the controller, so the log says why.
     void start_pairing(PairingPeer peer, std::vector<std::byte> head) {
+        const auto refused = [source = peer.source](const char* why) {
+            std::cerr << "LanPilot host: pairing from " << ipv4_text(source) << " refused: " << why << '\n';
+        };
         std::lock_guard lock(pairing_worker_mutex_);
         // A remote controller could click this prompt through its own
         // session's input: no pairing while a session runs (no cooldown).
         // Held until pairing_running_ is set, so no session starts between.
         std::lock_guard exclusive(exclusive_mutex_);
-        if (session_active()) return;
-        if (pairing_running_) return;
+        if (session_active()) return refused("a session is running");
+        if (pairing_running_) return refused("another pairing is running");
         if (pairing_worker_.joinable()) pairing_worker_.join();
         auto slot = PairingSlot::begin(*policy_, peer.source);
-        if (!slot) return;  // one at a time, or this source is cooling down
+        // One at a time, or this source is cooling down.
+        if (!slot) return refused("its last one was declined or not answered a moment ago");
         // No tray, or the screen is locked: refused, no cooldown.
-        if (!tray_available()) return;
+        if (!tray_available())
+            return refused("nobody can be asked: LanPilot is not open for the signed-in user, or the screen is locked");
         pairing_running_ = true;
         try {
             pairing_worker_ = std::jthread([this, peer = std::move(peer), head = std::move(head),

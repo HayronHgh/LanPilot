@@ -343,10 +343,11 @@ rules back exactly as they were (every property, read and rebuilt through the
 rule's automation interface), or removes the rule it added.
 
 Since both ports are open on every profile, silent and flooding peers are
-expected. Neither listener reads on its accept loop: a 45444 request head (and
-a status request) is read on its own thread within 3 s, and 45443 selectors
-are read, within 2 s, while the listener waits for the next connection
-(`core::AcceptGate`). That pre-read stage holds at most 8 connections on 45444
+expected. Neither listener reads on its accept loop: a 45444 request head is
+read on its own thread within 15 s (a Viewer makes its key after connecting,
+which a busy computer can hold up), the rest of a status request within 3 s
+more, and 45443 selectors are read, within 2 s, while the listener waits for
+the next connection (`core::AcceptGate`). That pre-read stage holds at most 8 connections on 45444
 and 32 on 45443; when it is full, a newcomer evicts the oldest connection in
 it (reset), so a few sources holding silent connections cannot refuse
 everyone. One source may hold 4 of them at once and open 10 connections per

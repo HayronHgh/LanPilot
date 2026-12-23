@@ -41,6 +41,9 @@ The host, for the same connection:
 | `desktop connection from <address>, pairing <id> failed after … ms: …` | the secure channel could not be set up |
 | `pairing <id> cannot be connected with, …` | Windows does not serve with that pairing's key: `key in Microsoft Platform Crypto Provider` is the TPM, where 0.4.2 and earlier put it. Pair again |
 | `desktop connection from <address> refused: …` | not a pairing it knows, or too many at once |
+| `pairing from <address> refused: …` | why nobody was asked: a session or another pairing is running, one from there was declined a moment ago, or nobody can be asked |
+| `pairing from <address> did not complete: …` | it began, and what ended it |
+| `<address> connected to pair or to ask for its status, but said nothing for … s` | a very slow computer, or something else that tries the port |
 | `admission for <name>: …` | let in, asking the user, or refused and why |
 | `Windows video encoder ready after … ms` | until then the picture went as exact blocks |
 | `sent in 10 s: video_frames=… kbps=… whole=… unfinished=… link_kbps=…` | what the picture was made of; `unfinished` pictures gave way to a newer one |
