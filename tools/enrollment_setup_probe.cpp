@@ -863,7 +863,7 @@ int host_session_loopback(const bool capture) {
     namespace win = rwn::platform::windows;
     using namespace rwn::desktop;
     const auto root = std::filesystem::canonical(std::filesystem::temp_directory_path()) /
-        ("lanpilot-host-session-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ("lanpilot-host-session-" + rwn::fixture::unique_directory_suffix());
     check(std::filesystem::create_directory(root));
     struct RemoveRoot {
         std::filesystem::path root;

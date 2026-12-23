@@ -6960,7 +6960,9 @@ void deployment_activates_healthy_artifact_and_rolls_back_failed_health() {
          .session_id = "session-1",
          .workspace_id = "game",
          .authorization = deploy_authorization,
-         .occurred_at = now + 1s});
+         // The first one ended when it began plus the time it really took:
+         // on a busy computer longer than any fixed margin.
+         .occurred_at = active.completed_at + 1s});
     RWN_CHECK(rolled_back.status ==
               rwn::core::DeploymentStatus::rolled_back);
     RWN_CHECK(rolled_back.workspace_revision == 22);
@@ -6991,7 +6993,7 @@ void deployment_activates_healthy_artifact_and_rolls_back_failed_health() {
          .device_id = "windows-1",
          .session_id = "session-1",
          .authorization = deploy_authorization,
-         .occurred_at = now + 2s});
+         .occurred_at = rolled_back.completed_at + 1s});
     RWN_CHECK(manual.status == rwn::core::DeploymentStatus::rolled_back);
     RWN_CHECK(manual.failure_reason == "manual_rollback");
     RWN_CHECK(manual.evidence.size() == 9);

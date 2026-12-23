@@ -27,9 +27,12 @@
 namespace e=rwn::core::enrollment;
 namespace {
 void check(bool value,std::source_location at=std::source_location::current()) {
-    if(!value)throw std::runtime_error("native key fixture failed at line "+std::to_string(at.line()));
+    // The fixtures' own headers check too: a line number alone names none.
+    if(!value)throw std::runtime_error("native key fixture failed at "+
+        std::filesystem::path(at.file_name()).filename().string()+":"+std::to_string(at.line()));
 }
-template<class F> void rejected(F function){bool threw=false;try{function();}catch(...){threw=true;}check(threw);}
+template<class F> void rejected(F function,std::source_location at=std::source_location::current()){
+    bool threw=false;try{function();}catch(...){threw=true;}check(threw,at);}
 void random(std::span<std::byte> bytes) {
 #if defined(_WIN32)
     check(BCryptGenRandom(nullptr,reinterpret_cast<PUCHAR>(bytes.data()),static_cast<ULONG>(bytes.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0);
@@ -222,7 +225,8 @@ template<class Factory,class Count>void identity_fixture(e::KeyStore& keys,Facto
     rejected([&](){denied_stage.associate(*host_approval,stale,now);});
     check(journal->load()->phase==e::EnrollmentPhase::association_intent && denied_stage.rollback() && !journal->load() && count()==0);
     rwn::fixture::durable_completion_fixture(keys,*store,*host,*client,authority_ref,host_ref,client_ref,h,c,b,*verifier,
-        [](bool v){check(v);},[](auto f){rejected(f);},[](auto& bytes){random(bytes);},count);
+        [](bool v,std::source_location at=std::source_location::current()){check(v,at);},
+        [](auto f,std::source_location at=std::source_location::current()){rejected(f,at);},[](auto& bytes){random(bytes);},count);
     std::cout<<"enrollment_durable_completion=PASS scenarios=10 native_signatures=1 protected_journal=1 stale_consent_not_revived=1 lost_decision_replay=1 drain_after_restart=1 signed_abort=1 unilateral_rollback_blocked=1 recovery_socket_scenarios=4 tampered_recovery_rejected=1 stale_recovery_proof_rejected=1 abort_retirement=1 archived_abort_tamper_rejected=1 archived_abort_hardlink_rejected=1 committed_retirement_rejected=1 config_persistence_proof_only=1 live_admission=0\n";
     std::cout<<"enrollment_configuration=PASS native_protected_files=1 product_format_reader=1 interrupted_resource_repair=1 existing_config_preserved=1 tampered_resource_rejected=1 linked_resource_rejected=1 default_control_view_only=1 installed_changes=0\n";
     auto revoked=b;const e::Revocation revoked_client{client_id,wall-minutes{2}};

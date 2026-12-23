@@ -1,21 +1,39 @@
 #pragma once
 // Test-only protected directory and one precise injected interruption point.
 #include "rwn/core/enrollment_journal.hpp"
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <string>
 #if defined(_WIN32)
 #include "rwn/platform/windows/enrollment_journal.hpp"
+#include <process.h>
 #else
 #include "rwn/platform/macos/enrollment_journal.hpp"
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 namespace rwn::fixture {
+// Its own for every directory of every probe that runs at the same time. The
+// clock alone is not: writers that wait for the same disk flush go on in step
+// and read the same tick.
+inline std::string unique_directory_suffix(){
+    static std::atomic_uint made{};
+#if defined(_WIN32)
+    const auto process=_getpid();
+#else
+    const auto process=getpid();
+#endif
+    return std::to_string(process)+"-"+std::to_string(++made)+"-"+
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+}
 struct JournalDirectory {
     std::filesystem::path root;
 #if defined(_WIN32)
     platform::windows::EnrollmentSlot slot{platform::windows::EnrollmentSlot::mac_client};
 #endif
     JournalDirectory(){root=std::filesystem::canonical(std::filesystem::temp_directory_path())/
-        ("lanpilot-stage-fixture-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ("lanpilot-stage-fixture-"+unique_directory_suffix());
 #if !defined(_WIN32)
         if(mkdir(root.c_str(),0700)!=0)throw std::runtime_error("fixture mkdir failed");
 #endif
