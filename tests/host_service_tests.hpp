@@ -863,4 +863,32 @@ inline void service_core_audio_and_code_commands() {
     RWN_CHECK(malformed.manage("code").starts_with("error: "));
 }
 
+// `log` on the management pipe: the host log in parts, each with the place the
+// one before it ends.
+inline void service_core_log_command() {
+    const Directory directory("manage-log");
+    std::vector<std::uint64_t> asked;
+    HostServiceCore core(directory.file(), {.events = {}, .send_secure_attention = {}, .forget_pairing = {},
+                                            .device_id = {},
+                                            .log_part = [&](const std::uint64_t end) {
+                                                asked.push_back(end);
+                                                return end == 0 ? rwn::host::HostLogPart{120, "newer\r\n"}
+                                                                : rwn::host::HostLogPart{0, "older\r\n"};
+                                            }});
+    RWN_CHECK(core.manage("log") == "log 120\nnewer\r\n");
+    RWN_CHECK(core.manage("log 120") == "log 0\nolder\r\n");
+    RWN_CHECK((asked == std::vector<std::uint64_t>{0, 120}));
+    for (const auto* bad : {"log 0", "log -1", "log x", "log 1x", "log  1", "log 1 2", "LOG", "log 99999999999999999999999"})
+        RWN_CHECK(core.manage(bad) == "error: unknown command");
+    RWN_CHECK(asked.size() == 2U);
+    HostServiceCore without(directory.file(), {});
+    RWN_CHECK(without.manage("log") == "error: no log");
+    HostServiceCore oversize(directory.file(), {.events = {}, .send_secure_attention = {}, .forget_pairing = {},
+                                                .device_id = {}, .log_part = [](std::uint64_t) {
+                                                    return rwn::host::HostLogPart{
+                                                        0, std::string(rwn::host::maximum_log_reply_bytes + 1U, 'x')};
+                                                }});
+    RWN_CHECK(oversize.manage("log") == "error: no log");
+}
+
 }  // namespace host_service_tests

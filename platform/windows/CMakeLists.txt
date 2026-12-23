@@ -2,6 +2,7 @@ add_library(rwn_platform_windows
   ../common/enrollment_tcp.cpp
   src/audio_runtime.cpp
   src/command_executor.cpp
+  src/debug_log.cpp
   src/desktop_runtime.cpp
   src/dns_sd_advertise.cpp
   src/dns_sd_discovery.cpp
@@ -34,4 +35,7 @@ target_link_libraries(rwn_platform_windows PRIVATE
   shell32 strmiids tbs user32 wmcodecdspuuid ws2_32 wtsapi32
   rwn_project_options
 )
+# The version every log starts with.
+set_source_files_properties(src/debug_log.cpp PROPERTIES
+  COMPILE_DEFINITIONS LANPILOT_LOG_VERSION="${PROJECT_VERSION}")
 add_library(rwn::platform_windows ALIAS rwn_platform_windows)

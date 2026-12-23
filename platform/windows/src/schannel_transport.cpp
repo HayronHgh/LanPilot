@@ -1,4 +1,5 @@
 #include "rwn/platform/windows/schannel_transport.hpp"
+#include "rwn/platform/windows/debug_log.hpp"
 #include "rwn/platform/windows/socket_io_retry.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
 #include "rwn/core/accept_gate.hpp"
@@ -2009,13 +2010,15 @@ public:
                 }
                 auto socket = std::move(entry->socket);
                 const auto selector = entry->selector;
+                const auto from = entry->source;
                 entry = pending_.erase(entry);  // its gate slot ends here
                 const auto selected = transport::decode_pairing_selector(selector);
                 if (!selected) {
+                    log_refused(from, "no LanPilot connection");
                     reset_connection(std::move(socket));
                     continue;
                 }
-                if (auto channel = handshake(std::move(socket), *selected, deadline, stop)) return channel;
+                if (auto channel = logged_handshake(std::move(socket), from, *selected, deadline, stop)) return channel;
             }
             if (!FD_ISSET(listener_.get(), &readable)) continue;
             sockaddr_in peer{};
@@ -2039,10 +2042,11 @@ public:
             auto ticket = gate_.admit(source, now);
             u_long nonblocking = 1;
             if (!ticket || ioctlsocket(accepted.get(), FIONBIO, &nonblocking) != 0) {
+                log_refused(source, "too many connections at once");
                 reset_connection(std::move(accepted));
                 continue;
             }
-            pending_.push_back({std::move(accepted), std::move(*ticket), {}, 0, now + pairing_selector_timeout});
+            pending_.push_back({std::move(accepted), std::move(*ticket), {}, 0, now + pairing_selector_timeout, source});
         }
     }
 
@@ -2093,7 +2097,47 @@ private:
         PairingSelector selector{};
         std::size_t received{};
         std::chrono::steady_clock::time_point deadline;
+        std::array<std::byte, 4> source{};
     };
+
+    [[nodiscard]] static std::string source_text(const std::array<std::byte, 4>& source) {
+        std::string text;
+        for (const auto part : source) {
+            if (!text.empty()) text += '.';
+            text += std::to_string(std::to_integer<unsigned>(part));
+        }
+        return text;
+    }
+    // A connection that chose no known pairing. At most one line every 5 s
+    // with how many there were: a scanner cannot push the rest of the log out.
+    void log_refused(const std::array<std::byte, 4>& source, const std::string_view reason) {
+        const auto now = std::chrono::steady_clock::now();
+        ++refused_;
+        if (refused_logged_ && now < *refused_logged_ + std::chrono::seconds{5}) return;
+        refused_logged_ = now;
+        debug_log("desktop connection from " + source_text(source) + " refused: " + std::string(reason) + " (" +
+                  std::to_string(refused_) + " refused so far)");
+    }
+    // handshake(), with who asked for what, how long it took and how it ended.
+    [[nodiscard]] std::unique_ptr<SchannelDesktopChannel> logged_handshake(
+        SocketHandle socket, const std::array<std::byte, 4>& source, const transport::PairingTag& selected,
+        const std::chrono::steady_clock::time_point deadline, const core::CancellationToken& stop) {
+        const auto who = "desktop connection from " + source_text(source) + ", pairing " + transport::pairing_id(selected);
+        const auto began = std::chrono::steady_clock::now();
+        const auto took = [&] {
+            return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - began).count()) + " ms";
+        };
+        try {
+            auto channel = handshake(std::move(socket), selected, deadline, stop);
+            if (channel) debug_log(who + ": secure channel ready in " + took());
+            else log_refused(source, "unknown pairing " + transport::pairing_id(selected));
+            return channel;
+        } catch (const std::exception& error) {
+            debug_log(who + " failed after " + took() + ": " + error.what());
+            throw;
+        }
+    }
 
 
     // Today's single-pairing listener: no selector precedes the handshake.
@@ -2169,6 +2213,8 @@ private:
                             .window = std::chrono::seconds{10}}};
     std::mutex accept_mutex_;
     std::vector<PendingSelector> pending_;
+    std::uint64_t refused_{};
+    std::optional<std::chrono::steady_clock::time_point> refused_logged_;
     SocketHandle listener_;
     std::uint16_t port_{};
 };

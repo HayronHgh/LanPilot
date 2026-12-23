@@ -1,4 +1,5 @@
 #pragma once
+#include "rwn/platform/windows/debug_log.hpp"
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/transport/channel_session.hpp"
 #include "rwn/transport/tls_stream_io.hpp"
@@ -234,18 +235,37 @@ RoutedConnection connect_paired_windows_host(const platform::windows::SchannelFa
                 throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,
                                                          "TLS admission cancelled");
             const transport::TransportEndpoint route{address, paired.port, paired.path};
-            auto active = refresh(pinned, route);
-            // A renewal may move the server pin to the renewed certificate
-            // (signed status, same root); nothing else of the pairing moves.
-            if (active.exclusive_root_der != pinned.exclusive_root_der ||
-                active.allowed_server_certificate_sha256.size() != 1)
-                throw std::runtime_error("paired Windows host credentials changed");
-            active.expected_server_name = pinned.expected_server_name;
-            active.pairing_tag = pinned.pairing_tag;
-            active.establishment_stop = pinned.establishment_stop;
-            active.connect_timeout = std::min(pinned.connect_timeout, route_connect_timeout);
-            // Every paired Windows host may offer H.264.
-            return {std::make_unique<TlsPreviewConnection>(active, route, request_input, &verified, true), address};
+            // Each address with what it took and, when it failed, at which
+            // step: the only trace of a connect that never got a picture.
+            const auto began = std::chrono::steady_clock::now();
+            const auto took = [&] {
+                return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - began).count()) + " ms";
+            };
+            const char* step = "checking the pairing's status";
+            try {
+                auto active = refresh(pinned, route);
+                platform::windows::debug_log("connect " + address + ": status checked after " + took());
+                step = "opening the secure channels";
+                // A renewal may move the server pin to the renewed certificate
+                // (signed status, same root); nothing else of the pairing moves.
+                if (active.exclusive_root_der != pinned.exclusive_root_der ||
+                    active.allowed_server_certificate_sha256.size() != 1)
+                    throw std::runtime_error("paired Windows host credentials changed");
+                active.expected_server_name = pinned.expected_server_name;
+                active.pairing_tag = pinned.pairing_tag;
+                active.establishment_stop = pinned.establishment_stop;
+                active.connect_timeout = std::min(pinned.connect_timeout, route_connect_timeout);
+                // Every paired Windows host may offer H.264.
+                RoutedConnection connected{
+                    std::make_unique<TlsPreviewConnection>(active, route, request_input, &verified, true), address};
+                platform::windows::debug_log("connect " + address + ": admitted after " + took());
+                return connected;
+            } catch (const std::exception& error) {
+                platform::windows::debug_log("connect " + address + " failed after " + took() + " while " +
+                                             (verified ? "waiting for the host's answer" : step) + ": " + error.what());
+                throw;
+            }
         });
 }
 }

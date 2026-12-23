@@ -26,9 +26,11 @@
 #include <cwchar>
 #include <cwctype>
 #include <cstdint>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <set>
 #include <string_view>
@@ -1398,6 +1400,25 @@ void AppWindow::app_command(const AppCommand command) {
         const auto logs = root / L"logs";
         std::error_code ignored;
         std::filesystem::create_directories(logs, ignored);
+        // When this computer is the one being controlled, its log is only for
+        // administrators: the service hands out a copy, saved next to the
+        // app's own. Not waited for (a service that hangs holds its pipe for
+        // seconds); the thread keeps nothing of this window.
+        auto transport = state.options.host_transport ? *state.options.host_transport
+                         : state.options.probe        ? HostAdminTransport{}
+                                                      : system_host_admin_transport();
+        try {
+            std::thread([logs, transport = std::move(transport)]() mutable {
+                try {
+                    HostAdminClient client(std::move(transport));
+                    static_cast<void>(save_host_log(client, logs));
+                } catch (const std::exception&) {
+                    // Only the copy is missing.
+                }
+            }).detach();
+        } catch (const std::system_error&) {
+            // No thread: the folder still opens.
+        }
         if (state.options.open_folder)
             state.options.open_folder(logs);
         else if (!state.options.probe)
@@ -4026,6 +4047,45 @@ int check_app_layout() {
             expect(opened.size() == 1 && opened.front() == root / L"logs" &&
                        std::filesystem::is_directory(root / L"logs", ignored) && !path_shown,
                    "開啟記錄 opens the data root's logs folder without showing its path");
+        }
+        {   // The controlled computer's own log, handed out by its service in
+            // parts, is saved there too, whole and in order.
+            std::string host_log;
+            for (int line = 0; line < 3000; ++line) host_log += "host line " + std::to_string(line) + " of the log\r\n";
+            const auto core = std::make_shared<rwn::host::HostServiceCore>(
+                root / L"trusted-devices.json",
+                rwn::host::HostServiceHooks{
+                    .events = {},
+                    .send_secure_attention = {},
+                    .forget_pairing = {},
+                    .device_id = {},
+                    .log_part = [host_log](const std::uint64_t end) {
+                        const auto last = end == 0 ? host_log.size() : std::min<std::size_t>(end, host_log.size());
+                        auto start = last - std::min<std::size_t>(last, 20000);
+                        if (start != 0) start = host_log.find('\n', start) + 1U;
+                        return rwn::host::HostLogPart{start, host_log.substr(start, last - start)};
+                    }});
+            AppWindow logs_app({.window_class = probe_class + L".HostLog",
+                                .probe = true,
+                                .data_root = root.wstring(),
+                                .launcher = std::nullopt,
+                                .pairing_engine = {},
+                                .resolver = {},
+                                .host_transport = HostAdminTransport{
+                                    .status = [] { return ServiceStatus::running; },
+                                    .send = [core](const std::string_view command) { return core->manage(command); }},
+                                .host_install = {},
+                                .host_addresses = {},
+                                .computer_name = {},
+                                .open_folder = [](const std::filesystem::path&) {},
+                                .forget_host = {}});
+            logs_app.app_command(AppCommand::open_logs);
+            const auto saved = root / L"logs" / L"host.log";
+            const auto deadline = GetTickCount64() + 5000;
+            while (!std::filesystem::exists(saved, ignored) && GetTickCount64() < deadline) Sleep(10);
+            std::ifstream in(saved, std::ios::binary);
+            const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+            expect(text == host_log, "開啟記錄 saves the host's log whole");
         }
         std::filesystem::remove_all(root, ignored);
     }

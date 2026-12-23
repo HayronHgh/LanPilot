@@ -3,6 +3,7 @@
 #include "rwn/platform/windows/host_service.hpp"
 
 #include "rwn/core/enrollment_credentials.hpp"
+#include "rwn/platform/windows/debug_log.hpp"
 #include "rwn/platform/windows/enrollment_identity.hpp"
 #include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/windows/host_install.hpp"
@@ -789,8 +790,15 @@ public:
                         },
                     // `code`: the app's 這台電腦 tab shows its first 8 digits.
                     .device_id = [id = device_id_] { return id; },
+                    .log_part =
+                        [file = detail::host_log_file(data_root_)](const std::uint64_t end) {
+                            auto part = read_log_part(file, end, host::maximum_log_reply_bytes);
+                            return host::HostLogPart{part.start, std::move(part.text)};
+                        },
                 }) {
         if (!kill_event_.value) fail("service event unavailable");
+        detail::start_host_log(data_root_);
+        debug_log("service started");
     }
 
     void run() {
@@ -1039,6 +1047,9 @@ private:
             std::optional<std::uint32_t> exit_code;
             DWORD code{};
             if (exited && GetExitCodeProcess(helper_->process.value, &code)) exit_code = code;
+            debug_log("host helper pid " + std::to_string(helper_->pid) + " ended after " +
+                      std::to_string(std::chrono::duration_cast<std::chrono::seconds>(ran).count()) + " s" +
+                      (exit_code ? ", exit code " + std::to_string(*exit_code) : ", its pipe broke"));
             stop_helper();
             if (ran >= helper_healthy_after) {
                 backoff.reset();
@@ -1061,6 +1072,8 @@ private:
             if (helper_ && (restart || !wanted || helper_->session != console)) {
                 // Hosting off, the console moved to another session, or its
                 // user changed: the helper follows the console at once.
+                debug_log(!wanted ? "host helper stopped: hosting is off or nobody is at the console"
+                                  : "host helper restarts: the console session or its user changed");
                 stop_helper();
                 backoff.reset();
                 record(Outcome::stopped, std::nullopt);
@@ -1069,7 +1082,8 @@ private:
             if (wanted && !helper_ && Clock::now() >= next_launch) {
                 try {
                     launch_helper(console);
-                } catch (const std::exception&) {
+                } catch (const std::exception& error) {
+                    debug_log(std::string("host helper did not start: ") + error.what());
                     record(Outcome::launch_failed, std::nullopt);
                     next_launch = Clock::now() + backoff.next();
                 }
@@ -1194,7 +1208,9 @@ void WINAPI service_main(DWORD, LPWSTR*) {
         report_status(state, SERVICE_RUNNING);
         service.run();
         if (service.failed_) exit_code = 2;
-    } catch (const std::exception&) {
+        debug_log("service stopped");
+    } catch (const std::exception& error) {
+        debug_log(std::string("service ended: ") + error.what());
         exit_code = 3;
     }
     state.exit_code = static_cast<int>(exit_code);
@@ -1304,6 +1320,22 @@ std::filesystem::path service_data_root(const HostServiceNames& names) {
     const auto root = production.parent_path() / names.data_directory;
     ensure_protected_directory(root);
     return root;
+}
+
+std::filesystem::path host_log_file(const std::filesystem::path& data_root) { return data_root / L"logs" / L"host.log"; }
+
+void start_host_log(const std::filesystem::path& data_root) noexcept {
+    try {
+        const auto directory = host_log_file(data_root).parent_path();
+        ensure_protected_directory(directory);
+        // The picture's own transitions, several for each still picture, only
+        // when one names a reason: they would push everything else out.
+        static_cast<void>(start_debug_log(directory, L"host", [](const std::string_view line) {
+            return !line.starts_with("RWN_SNAPSHOT ") || !line.ends_with(" reason=0");
+        }));
+    } catch (const std::exception&) {
+        // Without a log.
+    }
 }
 
 std::string host_device_id_in_root(const HostServiceNames& names, const std::filesystem::path& root) {

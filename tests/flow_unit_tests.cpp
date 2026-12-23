@@ -8569,6 +8569,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("service start forgets unlisted pairings",
                host_service_tests::service_start_forgets_unlisted_pairings);
     runner.run("service core audio and code commands", host_service_tests::service_core_audio_and_code_commands);
+    runner.run("service core log command", host_service_tests::service_core_log_command);
     runner.run("visual session end round-trips and rejects unknown reason",
                visual_session_end_round_trips_and_rejects_unknown_reason);
     runner.run("viewer reconnects only after ordinary session ends",

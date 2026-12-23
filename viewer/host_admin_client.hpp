@@ -9,7 +9,8 @@
 // the trusted-devices file (rwn::host::parse_trusted_device_list). Nothing
 // here logs; no key, fingerprint or path is ever part of a command or reply
 // the client keeps, and the device id leaves the service only as its first
-// 8 hex digits (`code`).
+// 8 hex digits (`code`). The host log (`log`) is text to save for the user,
+// never parsed or shown.
 #include "installed_runtime.hpp"
 #include "rwn/host/trust_registry.hpp"
 
@@ -17,6 +18,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -98,6 +100,9 @@ public:
     bool rename(const std::string& id, std::string_view name);
     bool hosting(bool on);
     bool audio(bool on);
+    // The host's log, oldest line first, at most about 2.4 MB; nullopt: no
+    // running service, or one too old to give it.
+    [[nodiscard]] std::optional<std::string> log();
 
 private:
     [[nodiscard]] std::optional<std::string> send(const std::string& command);
@@ -105,5 +110,9 @@ private:
 
     HostAdminTransport transport_;
 };
+
+// Saves the host's log as `folder`\host.log (whole or not at all); false when
+// there is none to save.
+bool save_host_log(HostAdminClient& client, const std::filesystem::path& folder);
 
 }  // namespace rwn::app

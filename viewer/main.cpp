@@ -4,6 +4,7 @@
 #include "rwn/desktop/visual_trace.hpp"
 #include "rwn/desktop/session_reconnect.hpp"
 #include "rwn/core/content_hash.hpp"
+#include "rwn/platform/windows/debug_log.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "d3d11_renderer.hpp"
 #include "tls_preview.hpp"
@@ -101,6 +102,14 @@ bool safe_remote_token(const std::wstring_view value, const bool absolute_path) 
 bool chinese_ui() noexcept {
     return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
 }
+
+// This program's log, in the app's data folder (the ⋯ menu's 開啟記錄 opens
+// it). Checks and probes never write one.
+void start_viewer_log(const std::filesystem::path& data_root = {}) {
+    const auto root = data_root.empty() ? rwn::app::default_data_root() : data_root;
+    if (!root.empty()) static_cast<void>(rwn::platform::windows::start_debug_log(root / L"logs", L"viewer"));
+}
+using rwn::platform::windows::debug_log;
 
 // What the Viewer shows when a Windows host ends the session on purpose.
 // Only reasons that do not reconnect reach here.
@@ -4314,7 +4323,10 @@ int WINAPI wWinMain(
             auto launch=rwn::app::parse_app_arguments(words);
             LocalFree(argv);
             // Malformed: no UI at all (LanPilot.exe only ever forwards valid ones).
-            return launch?rwn::app::run_app(*launch):64;
+            if(!launch)return 64;
+            start_viewer_log(launch->data_root);
+            debug_log("app started");
+            return rwn::app::run_app(*launch);
         }
         if(argc==3 && std::wstring_view(argv[1])==L"--check-pairing-layout"){
             const auto role=std::wstring_view(argv[2]);
@@ -4325,14 +4337,17 @@ int WINAPI wWinMain(
             LocalFree(argv);return run_pairing_client_ui(L"127.0.0.1",true,target);
         }
         if(argc==3 && std::wstring_view(argv[1])==L"--pair"){
+            start_viewer_log();
             const std::wstring address(argv[2]);LocalFree(argv);return run_pairing_client_ui(address);
         }
         if(argc==3 && std::wstring_view(argv[1])==L"--pair-windows-lan"){
+            start_viewer_log();
             const std::wstring address(argv[2]);LocalFree(argv);
             return run_pairing_client_ui(address,false,PairingTarget::windows_client);
         }
         // A Windows host running LanPilotHost: a new paired-host record.
         if(argc==3 && std::wstring_view(argv[1])==L"--pair-windows-host"){
+            start_viewer_log();
             const std::wstring address(argv[2]);LocalFree(argv);
             return run_pairing_client_ui(address,false,PairingTarget::unattended_host);
         }
@@ -4388,6 +4403,7 @@ int WINAPI wWinMain(
                 L"Remote Workspace Viewer", MB_OK | MB_ICONINFORMATION);
             return 64;
         }
+        if(!hidden_probe)start_viewer_log();
         ViewerLaunchOptions options;
         if(windows_panel){
             LocalFree(argv);

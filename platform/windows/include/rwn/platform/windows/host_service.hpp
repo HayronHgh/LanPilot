@@ -236,6 +236,12 @@ void serve_management_client(SecurePipe& pipe, host::HostServiceCore& core, DWOR
                                        const std::filesystem::path& directory, EnrollmentScope scope);
 // %ProgramData%\LanPilot\<names.data_directory>, created protected.
 [[nodiscard]] std::filesystem::path service_data_root(const HostServiceNames& names);
+// <data root>\logs\host.log: the service and its helper write it (the same
+// protection as the data root), the management pipe's `log` reads it.
+[[nodiscard]] std::filesystem::path host_log_file(const std::filesystem::path& data_root);
+// Starts this process's log there. A folder that cannot be made or is not
+// protected: no log, and the host goes on without one.
+void start_host_log(const std::filesystem::path& data_root) noexcept;
 // The device id kept in that root (production: host_device_id()).
 [[nodiscard]] std::string host_device_id_in_root(const HostServiceNames& names, const std::filesystem::path& root);
 

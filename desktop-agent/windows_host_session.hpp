@@ -34,6 +34,7 @@
 #include "rwn/host/session_policy.hpp"
 #include "rwn/host/trust_registry.hpp"
 #include "rwn/platform/enrollment_tcp.hpp"
+#include "rwn/platform/windows/debug_log.hpp"
 #include "rwn/platform/windows/enrollment_identity.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
 #include "rwn/platform/windows/enrollment_key.hpp"
@@ -1472,11 +1473,25 @@ private:
             if (error.reason() != Interrupted::Reason::timeout && error.reason() != Interrupted::Reason::closed &&
                 error.reason() != Interrupted::Reason::cancelled)
                 std::cerr << "LanPilot host: desktop connection ended: " << error.what() << '\n';
+            else
+                platform::windows::debug_log("desktop connection from pairing " + transport::pairing_id(tag) +
+                                             " dropped: " + error.what());
         } catch (const std::exception& error) {
             std::cerr << "LanPilot host: desktop connection ended: " << error.what() << '\n';
         } catch (...) {
             std::cerr << "LanPilot host: desktop connection ended\n";
         }
+    }
+
+    [[nodiscard]] static std::string_view admission_text(const host::Admission admission) noexcept {
+        switch (admission) {
+            case host::Admission::admit: return "admitted";
+            case host::Admission::ask: return "asking the user";
+            case host::Admission::reject_busy: return "refused, another session is active";
+            case host::Admission::reject_cooldown: return "refused, just declined or disconnected here";
+            case host::Admission::reject_no_tray: return "refused, nobody can answer";
+        }
+        return "refused";
     }
 
     // The policy decision for one connection, after TLS, the selector lookup
@@ -1492,6 +1507,8 @@ private:
         if (pairing_running_) return host::EndReason::busy;
         const bool tray = tray_available();
         auto admission = policy_->decide(*device, tray);
+        platform::windows::debug_log("admission for " + device->name + ": " + std::string(admission_text(admission)) +
+                                     (tray ? "" : ", no tray to ask on"));
         bool remember_always = false;
         if (admission == host::Admission::ask) {
             const auto answer = broker_
@@ -1985,6 +2002,15 @@ inline int run_host_session(const core::CancellationToken stop) {
     const auto* fixture_root = _wgetenv(L"LANPILOT_HOST_DATA_ROOT");
     fixture_requested = fixture_root && *fixture_root;
 #endif
+    if (!fixture_requested) {
+        try {
+            platform::windows::detail::start_host_log(
+                platform::windows::detail::service_data_root(platform::windows::detail::production_service_names()));
+        } catch (const std::exception&) {
+            // Refused below, or served without a log.
+        }
+        platform::windows::debug_log("host helper started");
+    }
     // I2: as the service, the helper (SYSTEM) never runs from a folder
     // someone else could change.
     if (const auto refused = fixture_requested ? std::string{} : platform::windows::detail::own_image_failure();

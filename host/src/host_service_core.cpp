@@ -1,6 +1,7 @@
 #include "rwn/host/host_service_core.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -689,6 +690,18 @@ std::string HostServiceCore::manage_locked(const std::string_view command, const
         if (id.size() != 32U || id.find_first_not_of("0123456789abcdef") != std::string::npos)
             throw std::invalid_argument("no device id");
         return id.substr(0, 8);
+    }
+    if (args[0] == "log" && args.size() <= 2U) {
+        std::uint64_t end{};
+        if (args.size() == 2U) {
+            const auto* last = args[1].data() + args[1].size();
+            const auto number = std::from_chars(args[1].data(), last, end);
+            if (number.ec != std::errc{} || number.ptr != last || end == 0) throw unknown();
+        }
+        if (!hooks_.log_part) throw std::invalid_argument("no log");
+        auto part = hooks_.log_part(end);
+        if (part.text.size() > maximum_log_reply_bytes) throw std::invalid_argument("no log");
+        return "log " + std::to_string(part.start) + '\n' + part.text;
     }
     if (args[0] == "remove" && args.size() == 2U) {
         const auto tag = device_id(args[1]);

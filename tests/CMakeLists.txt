@@ -486,6 +486,10 @@ if(WIN32)
   target_link_libraries(rwn_windows_clipboard_tests PRIVATE rwn::platform_windows rwn::desktop rwn_project_options)
   add_test(NAME windows-clipboard COMMAND rwn_windows_clipboard_tests)
   set_tests_properties(windows-clipboard PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "windows_clipboard=PASS")
+  add_executable(rwn_windows_debug_log_tests windows_debug_log_tests.cpp)
+  target_link_libraries(rwn_windows_debug_log_tests PRIVATE rwn::platform_windows rwn_project_options)
+  add_test(NAME windows-debug-log COMMAND rwn_windows_debug_log_tests)
+  set_tests_properties(windows-debug-log PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "windows_debug_log=PASS")
   # 77: no Media Foundation H.264 here (some Windows Server images); the
   # encoder tests were skipped, so CTest reports a skip, not a pass.
   set_tests_properties(windows-h264 PROPERTIES LABELS "unit" TIMEOUT 120 SKIP_RETURN_CODE 77)

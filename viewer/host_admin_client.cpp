@@ -7,6 +7,9 @@
 
 #include <windows.h>
 
+#include <charconv>
+#include <cstdint>
+#include <fstream>
 #include <stdexcept>
 #include <utility>
 
@@ -101,6 +104,45 @@ std::optional<std::string> HostAdminClient::send(const std::string& command) {
     } catch (const std::exception&) {
         return std::nullopt;
     }
+}
+
+std::optional<std::string> HostAdminClient::log() {
+    // Each reply holds up to 60 KiB; the parts end where the last one began.
+    constexpr int maximum_parts = 40;
+    if (transport_.status && transport_.status() != ServiceStatus::running) return std::nullopt;
+    std::string text;
+    std::uint64_t end{};
+    for (int part = 0; part < maximum_parts; ++part) {
+        const auto reply = send(end == 0 ? std::string("log") : "log " + std::to_string(end));
+        constexpr std::string_view prefix = "log ";
+        const auto line = reply ? reply->find('\n') : std::string::npos;
+        std::uint64_t start{};
+        if (!reply || reply->size() > maximum_host_admin_reply_bytes || !reply->starts_with(prefix) ||
+            line == std::string::npos ||
+            std::from_chars(reply->data() + prefix.size(), reply->data() + line, start).ptr != reply->data() + line) {
+            if (part == 0) return std::nullopt;
+            break;
+        }
+        // The log started over meanwhile: what was read so far is enough.
+        if (end != 0 && start >= end) break;
+        text.insert(0, *reply, line + 1U);
+        if (start == 0) break;
+        end = start;
+    }
+    return text;
+}
+
+bool save_host_log(HostAdminClient& client, const std::filesystem::path& folder) {
+    const auto text = client.log();
+    if (!text || text->empty()) return false;
+    const auto staging = folder / L"host.log.new";
+    {
+        std::ofstream out(staging, std::ios::binary | std::ios::trunc);
+        out.write(text->data(), static_cast<std::streamsize>(text->size()));
+        out.close();
+        if (!out) return false;
+    }
+    return MoveFileExW(staging.c_str(), (folder / L"host.log").c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 }
 
 std::optional<HostState> HostAdminClient::list() {

@@ -151,9 +151,22 @@ struct HelperReply {
 //                                             only while it is 1)
 //   code                                     -> the first 8 hex digits of the
 //                                             host device id (never more)
+//   log [<end>]                              -> "log <start>\n" and the host
+//                                             log's text before byte <end>
+//                                             (none: its newest); <start> is
+//                                             the next request's <end>, 0 at
+//                                             the log's beginning
 // <id> is the 24 lowercase hex pairing id. Every other command, and every
 // command that fails, gets "error: <reason>"; a change gets "ok".
 inline constexpr std::size_t maximum_management_command_bytes = 512;
+// The text of one `log` reply (the pipe's message holds 64 KiB).
+inline constexpr std::size_t maximum_log_reply_bytes = 60U * 1024U;
+
+// Whole lines of the host log that begin at byte `start`.
+struct HostLogPart {
+    std::uint64_t start{};
+    std::string text;
+};
 
 // Who sent a management command, as the service saw it on the pipe.
 struct ManagementCaller {
@@ -186,6 +199,10 @@ struct HostServiceHooks {
     // The host device id (32 lowercase hex), for `code`. Only its first 8
     // digits ever leave the service; unset or malformed: `code` is an error.
     std::function<std::string()> device_id{};
+    // The host log before byte `end` (0: its newest lines), at most
+    // maximum_log_reply_bytes, for `log`; unset: `log` is an error. Like
+    // every event, the log holds no key, certificate or pairing code.
+    std::function<HostLogPart(std::uint64_t end)> log_part{};
 };
 
 // Thread-safe; every public call takes one mutex. Times are steady_clock

@@ -1,6 +1,8 @@
 // The LanPilotHost service's Application log entries (source LanPilot).
+#include "rwn/platform/windows/debug_log.hpp"
 #include "rwn/platform/windows/host_service.hpp"
 
+#include <algorithm>
 #include <mutex>
 #include <string>
 
@@ -75,6 +77,14 @@ void set_host_event_source(const std::wstring_view source) {
 void report_host_event(const HostEvent event, const std::wstring_view device, const std::wstring_view detail) noexcept {
     try {
         const auto text = detail::format_host_event(event, device, detail);
+        // The host's own log has every event too, between what led to it.
+        const auto size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0,
+                                              nullptr, nullptr);
+        std::string line(static_cast<std::size_t>(std::max(size, 0)), '\0');
+        if (size > 0)
+            WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), line.data(), size, nullptr,
+                                nullptr);
+        debug_log(line);
         std::wstring source;
         {
             std::lock_guard lock(source_mutex());

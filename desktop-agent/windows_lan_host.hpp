@@ -10,6 +10,7 @@
 #include "rwn/audio/pcm_stream.hpp"
 #include "rwn/desktop/text_clipboard.hpp"
 #include "rwn/platform/windows/audio_runtime.hpp"
+#include "rwn/platform/windows/debug_log.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/enrollment_identity.hpp"
 #include "rwn/platform/windows/enrollment_journal.hpp"
@@ -581,6 +582,9 @@ inline host::EndReason serve_windows_lan_connection(
                                          else if (line.starts_with("activity: ")) std::cerr << line << '\n';
                                      });
     bool visual_negotiated = false;
+    auto stats_from = Clock::now();
+    auto stats_at = stats_from + 10s;
+    std::uint64_t stats_video_frames{}, stats_bytes{}, stats_blocks{}, stats_commits{};
     std::uint64_t cursor_messages{};
     std::optional<VisualCursorPosition> previous_pointer;
     const auto send_pointer = [&] {
@@ -663,6 +667,30 @@ inline host::EndReason serve_windows_lan_connection(
                           << (objects ? ", moved blocks" : "")
                           << (coded ? ", coded batches" : "")
                           << '\n';
+            }
+            // One line every 10 s while pictures go out: how a complaint
+            // about the picture is matched to what was sent then.
+            if (const auto at = Clock::now(); at >= stats_at) {
+                const auto& sent = stream.counters();
+                const auto& hybrid = stream.controller().metrics();
+                const auto elapsed_ms = std::max<std::int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                      at - stats_from).count());
+                const auto bytes = sent.video_bytes + sent.exact_bytes;
+                platform::windows::debug_log(
+                    "sent in " + std::to_string(elapsed_ms / 1000) + " s: video_frames=" +
+                    std::to_string(sent.video_frames - stats_video_frames) + " kbps=" +
+                    std::to_string((bytes - stats_bytes) * 8U / static_cast<std::uint64_t>(elapsed_ms)) +
+                    " blocks=" + std::to_string(hybrid.patch_blocks - stats_blocks) +
+                    " exact_pictures=" + std::to_string(hybrid.patch_commits - stats_commits) +
+                    " mode=" + std::to_string(static_cast<unsigned>(stream.controller().mode())) +
+                    " switches=" + std::to_string(hybrid.representation_switches) +
+                    " link_kbps=" + std::to_string(hybrid.link_bytes_per_second * 8U / 1000U));
+                stats_video_frames = sent.video_frames;
+                stats_bytes = bytes;
+                stats_blocks = hybrid.patch_blocks;
+                stats_commits = hybrid.patch_commits;
+                stats_from = at;
+                stats_at = at + 10s;
             }
             if (release_all) stream.note_release_all(*release_all);
             for (const auto& [kind, pressed, at, code] : inputs) stream.note_input(kind, pressed, at, code);
