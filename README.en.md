@@ -122,7 +122,10 @@ Exact-only connection must not silently become H.264 or legacy SSH.
 | Scrolling, dragging a window | Only the move is sent, then what it uncovered | As any other change |
 | A new page, typing | Compressed exact pixels when they cost less than video | RECT for small changes |
 
-A controlled Windows computer adapts its update rate to what is being done.
+A controlled Windows computer adapts its update rate to what is being done. A
+picture sent in many small pieces is shown once all of them are there (it waits
+0.25 s at most), so that the screen does not mix two pictures; both computers
+need a version that can do this.
 
 The Windows window can be resized from every edge or maximized. The remote image
 stays centered and proportional, with black bars in unused space. `Ctrl+F` selects

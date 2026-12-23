@@ -222,6 +222,12 @@ struct HybridVisualPolicy {
     // progressive): patches go as pixel_batch, and a large change goes as
     // video only when its exact pixels would cost the link too much.
     bool coded{};
+    // Whole pictures (the Viewer negotiated visual_capability_whole_pictures;
+    // needs progressive): the message that makes a patched picture whole is
+    // marked, and a picture is finished before the next one starts unless it
+    // takes longer than whole_picture_limit_us.
+    bool whole_pictures{};
+    std::uint64_t whole_picture_limit_us{250'000U};
     std::uint32_t rect_ratio_ppm{default_raw_rect_selector_ratio_ppm};
     std::uint32_t rect_count{default_raw_rect_selector_count};
     std::size_t rect_bytes{default_raw_rect_selector_bytes};
@@ -279,6 +285,9 @@ struct HybridVisualMetrics {
     std::uint64_t restore_rects{};
     std::uint64_t patch_commits{};
     std::uint64_t patch_digest_mismatches{};
+    // Whole pictures: marked, and given up for a newer capture half done.
+    std::uint64_t whole_pictures{};
+    std::uint64_t unfinished_pictures{};
     // Objects.
     std::uint64_t surface_copies{};
     std::uint64_t coarse_blocks{};
@@ -354,6 +363,8 @@ public:
     [[nodiscard]] HybridVisualMode mode() const noexcept { return mode_; }
     [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_; }
     [[nodiscard]] std::uint64_t snapshot_frame_id() const noexcept { return snapshot_frame_id_; }
+    // The capture that is being patched; 0 without one.
+    [[nodiscard]] std::uint64_t patched_frame_id() const noexcept;
     [[nodiscard]] std::uint64_t snapshot_epoch() const noexcept { return snapshot_epoch_; }
     [[nodiscard]] const HybridVisualMetrics& metrics() const noexcept { return metrics_; }
     // Clears the per-interval samples and byte counts after a metrics line.
@@ -381,9 +392,17 @@ private:
     void begin_patching();
     [[nodiscard]] bool step_progressive(const std::optional<HybridSourceState>& exact_state);
     void pump_patches();
-    // Objects: a move of the latest picture found, written and applied to
-    // the mirror.
-    [[nodiscard]] bool copy_moved_block(const RawFrame& latest, std::uint64_t frame_id);
+    // `latest` becomes the picture that is patched.
+    void plan_patches(std::shared_ptr<const RawFrame> latest, std::uint64_t frame_id);
+    // Whole pictures: the planned one is still on its way and has not taken
+    // too long.
+    [[nodiscard]] bool finishing_picture() const;
+    // visual_flag_frame_final when the message being written makes the
+    // picture whole.
+    [[nodiscard]] std::uint8_t whole_flag();
+    // Objects: a move of the latest picture found and applied to the mirror;
+    // the caller plans the rest and writes it.
+    [[nodiscard]] std::optional<VisualSurfaceCopy> copy_moved_block(const RawFrame& latest);
     // Coded: whether a large change may go as exact pixels at once; counts it
     // as sent when it may.
     [[nodiscard]] bool affordable(const RawFrame& latest);
@@ -436,6 +455,12 @@ private:
     std::unique_ptr<VisualFlowWindow> flow_;
     std::uint64_t patch_epoch_{};
     std::uint64_t patch_content_frame_id_{};
+    // Whole pictures: when the planned picture was planned, and whether it was
+    // marked.
+    std::uint64_t planned_at_us_{};
+    bool planned_marked_{};
+    // The capture video showed last, from the quiet gate to the patches.
+    std::shared_ptr<const RawFrame> video_frame_;
     // Commits sent and not yet acknowledged, oldest first (one at a time
     // without objects).
     struct PendingCommit {

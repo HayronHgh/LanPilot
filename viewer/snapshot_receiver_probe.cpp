@@ -3,6 +3,7 @@
 #include "main.cpp"
 #include "../desktop-agent/windows_lan_damage.hpp"
 #include "../desktop-agent/windows_lan_visual.hpp"
+#include "rwn/desktop/lz4_block.hpp"
 #include "rwn/platform/windows/video_encoder.hpp"
 #include <iostream>
 
@@ -223,7 +224,10 @@ RawFrameForProbe probe_desktop(const std::uint32_t width, const std::uint32_t he
 // `windows-progressive`: the H.264 session with progressive patches offered
 // and taken: exact pixels arrive as LZ4 blocks and restores against the
 // Viewer's retained exact picture, paced by its receipts.
-int run_windows_h264_case(const bool offered, const bool hevc = false, const bool progressive = false) {
+// `windows-current`: all that a current host offers (moves, batches, whole
+// pictures) on top of it.
+int run_windows_h264_case(const bool offered, const bool hevc = false, const bool progressive = false,
+                          const bool current = false) {
     using namespace rwn::desktop;
     using namespace std::chrono_literals;
     HWND window{};
@@ -239,7 +243,10 @@ int run_windows_h264_case(const bool offered, const bool hevc = false, const boo
         state.visual_protocol = true;
         state.windows_host = true;
         const auto offer = visual_capability_h264 | visual_capability_exact_restore | (hevc ? visual_capability_h265 : 0U) |
-                           (progressive ? visual_capability_progressive : 0U);
+                           (progressive ? visual_capability_progressive : 0U) |
+                           (current ? visual_capability_objects | visual_capability_coded |
+                                          visual_capability_whole_pictures
+                                    : 0U);
         if (offered) state.windows_visual_offer = VisualCapabilityOffer{offer};
         state.renderer = std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
         state.renderer->initialize(window);
@@ -329,6 +336,14 @@ int run_windows_h264_case(const bool offered, const bool hevc = false, const boo
                             throw std::runtime_error("the Viewer did not take progressive patches");
                         stream.use_progressive();
                     }
+                    if (current) {
+                        const auto taken = negotiate_visual_capabilities(VisualCapabilityOffer{offer}, *answer);
+                        if ((taken & visual_capability_whole_pictures) == 0)
+                            throw std::runtime_error("the Viewer did not take whole pictures");
+                        stream.use_objects();
+                        stream.use_coded();
+                        stream.use_whole_pictures();
+                    }
                 }
                 // The host loop: a pass per capture or per 5 ms without one.
                 const auto pass = [&](std::optional<RawFrameForProbe> frame) {
@@ -403,22 +418,30 @@ int run_windows_h264_case(const bool offered, const bool hevc = false, const boo
         if (!offered && (answered || counted.video_frames != 0 || state.rendered_frames.load() != 0 ||
                          hybrid.rect_transactions < 30))
             throw std::runtime_error("a Windows host without the offer did not get the exact stream");
-        if (offered && (counted.video_frames < 20 || (progressive ? hybrid.patch_commits < 3 || state.snapshot_commits.load() != 0 : hybrid.snapshot_attempts < 3) || hybrid.rect_transactions < 4 ||
+        // A current host needs hardly any video for this: every picture exact.
+        if (current && (hybrid.patch_commits < 20 || counted.encoder_failed))
+            throw std::runtime_error("the host did not stream exact pictures (commits=" +
+                                     std::to_string(hybrid.patch_commits) + ")");
+        if (offered && !current && (counted.video_frames < 20 || (progressive ? hybrid.patch_commits < 3 || state.snapshot_commits.load() != 0 : hybrid.snapshot_attempts < 3) || hybrid.rect_transactions < 4 ||
                         counted.encoder_failed))
             throw std::runtime_error("the host did not stream the hybrid picture (video=" +
                                      std::to_string(counted.video_frames) + " snapshots=" +
                                      std::to_string(hybrid.snapshot_attempts) + " rects=" +
                                      std::to_string(hybrid.rect_transactions) + ")");
-        if (offered && state.rendered_frames.load() == 0) throw std::runtime_error("no video frame was shown");
-        if (progressive && (state.progressive_patches.load() == 0 || state.progressive_restores.load() == 0 ||
+        if (offered && !current && state.rendered_frames.load() == 0) throw std::runtime_error("no video frame was shown");
+        if (progressive && !current && (state.progressive_patches.load() == 0 || state.progressive_restores.load() == 0 ||
                             state.progressive_commits.load() < 3))
             throw std::runtime_error("the Viewer did not apply progressive patches (patches=" +
                                      std::to_string(state.progressive_patches.load()) + " restores=" +
                                      std::to_string(state.progressive_restores.load()) + " commits=" +
                                      std::to_string(state.progressive_commits.load()) + ")");
+        if (current && (state.pictures_whole.load() == 0 || state.pictures_unfinished.load() != 0))
+            throw std::runtime_error("the Viewer did not show whole pictures (whole=" +
+                                     std::to_string(state.pictures_whole.load()) + " unfinished=" +
+                                     std::to_string(state.pictures_unfinished.load()) + ")");
         if (state.renderer->committed_framebuffer_bgra() != last.bgra)
             throw std::runtime_error("the final picture is not the host's last capture");
-        std::cout << (!offered ? "receiver_old_host=PASS" : hevc ? "receiver_h265=PASS" : progressive ? "receiver_progressive=PASS" : "receiver_h264=PASS") << " video_frames=" << counted.video_frames
+        std::cout << (!offered ? "receiver_old_host=PASS" : hevc ? "receiver_h265=PASS" : current ? "receiver_current=PASS" : progressive ? "receiver_progressive=PASS" : "receiver_h264=PASS") << " video_frames=" << counted.video_frames
                   << " shown=" << state.rendered_frames.load() << " snapshot_attempts=" << hybrid.snapshot_attempts
                   << " snapshot_cancels=" << hybrid.snapshot_cancels
                   << " rect_transactions=" << hybrid.rect_transactions << " acks=" << acks_taken
@@ -668,6 +691,243 @@ int run_progressive_keeps_picture_case() {
     }
 }
 
+// `windows-whole-pictures`: what the Viewer shows while a patched picture is
+// still arriving. The screen is read after the stream ended, which drops an
+// unfinished update: what is left is what was shown.
+struct PatchedScreen {
+    std::vector<std::byte> bgra;
+    std::uint64_t whole{};
+    std::uint64_t unfinished{};
+    std::uint64_t video{};
+};
+
+class PatchedStream {
+public:
+    static constexpr std::uint32_t width = 640, height = 384, block = rwn::desktop::visual_lz4_rect_maximum_side;
+
+    PatchedStream(ViewerState& state, const HANDLE pipe) : state_(state), pipe_(pipe) {}
+
+    void send(const rwn::desktop::VisualMessageType type, const std::uint8_t flags,
+              const std::span<const std::byte> payload) {
+        const auto header = rwn::desktop::encode_visual_message_header({
+            .type = type, .flags = flags, .payload_size = static_cast<std::uint32_t>(payload.size()),
+            .session_generation = 77, .representation_epoch = epoch_, .visual_sequence = ++sequence_,
+            .frame_id = frame_id_, .captured_at_us = steady_timestamp_us()});
+        write_exact(pipe_, std::span<const std::byte>(header));
+        write_exact(pipe_, payload);
+    }
+    void reset() {
+        ++epoch_;
+        ++frame_id_;
+        send(rwn::desktop::VisualMessageType::state_reset, 0, rwn::desktop::encode_visual_state_reset({}));
+    }
+    // The blocks [from, to) of a picture, one message each, in rows; the last
+    // one makes it whole when `whole`.
+    void blocks(const RawFrameForProbe& picture, const std::uint32_t from, const std::uint32_t to, const bool whole) {
+        for (std::uint32_t i = from; i < to; ++i) {
+            const auto x = i % (width / block) * block, y = i / (width / block) * block;
+            std::vector<std::byte> pixels;
+            for (std::uint32_t row = 0; row < block; ++row) {
+                const auto at = picture.bgra.begin() +
+                                static_cast<std::ptrdiff_t>((static_cast<std::size_t>(y + row) * width + x) * 4U);
+                pixels.insert(pixels.end(), at, at + block * 4U);
+            }
+            send(rwn::desktop::VisualMessageType::lz4_rect,
+                 whole && i + 1U == to ? rwn::desktop::visual_flag_frame_final : std::uint8_t{},
+                 rwn::desktop::encode_visual_lz4_rect({.surface_width = width, .surface_height = height, .x = x, .y = y,
+                                                       .width = block, .height = block,
+                                                       .lz4 = rwn::desktop::lz4_compress_block(pixels)}));
+        }
+    }
+    static constexpr std::uint32_t all = (width / block) * (height / block);
+    void next_picture() { ++frame_id_; }
+    void commit() {
+        send(rwn::desktop::VisualMessageType::frame_commit, rwn::desktop::visual_flag_frame_final,
+             rwn::desktop::encode_visual_frame_commit({.base_frame_id = frame_id_}));
+    }
+    void video(rwn::desktop::VideoEncoder& encoder, const RawFrameForProbe& picture, const bool key) {
+        const rwn::desktop::VideoSettings settings{.width = width, .height = height, .frames_per_second = 30,
+                                                   .bitrate_kbps = 4000, .keyframe_interval = 600};
+        ++frame_id_;
+        auto source = picture;
+        source.frame_id = frame_id_;
+        const auto unit = encoder.encode(source, settings, key);
+        send(rwn::desktop::VisualMessageType::h264_access_unit,
+             static_cast<std::uint8_t>(rwn::desktop::visual_flag_frame_final |
+                                       (unit.keyframe ? rwn::desktop::visual_flag_keyframe : 0U)),
+             rwn::desktop::encode_visual_h264_access_unit({.width = width, .height = height, .encoded = unit.encoded}));
+    }
+    void wait_for_video(const std::uint64_t pictures) const {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (state_.rendered_frames.load() < pictures) {
+            if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("a video picture was not shown");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+private:
+    ViewerState& state_;
+    HANDLE pipe_;
+    std::uint64_t sequence_{};
+    std::uint64_t epoch_{};
+    std::uint64_t frame_id_{};
+};
+
+// Runs `write` against the real reader and compositor. `late`: the compositor
+// starts only once everything has arrived.
+template <typename Write>
+PatchedScreen shown_after(const std::uint32_t offer, const bool late, const Write& write) {
+    struct Window {
+        HWND handle{CreateWindowExW(0, L"STATIC", L"RWN receiver probe", WS_POPUP, 0, 0, 320, 180, nullptr, nullptr,
+                                    GetModuleHandleW(nullptr), nullptr)};
+        ~Window() { if (handle) DestroyWindow(handle); }
+    } window;
+    if (!window.handle) throw std::runtime_error("hidden window failed");
+    ViewerState state;
+    state.window = window.handle;
+    state.interactive = true;
+    state.visual_protocol = true;
+    state.windows_host = true;
+    state.windows_visual_offer = rwn::desktop::VisualCapabilityOffer{offer};
+    state.renderer = std::make_unique<rwn::viewer::D3D11Nv12Renderer>();
+    state.renderer->initialize(window.handle);
+    HANDLE write_pipe{}, unused_control_read{};
+    if (!CreatePipe(&state.output_read, &write_pipe, nullptr, 0) ||
+        !CreatePipe(&unused_control_read, &state.input_write, nullptr, 0))
+        throw std::runtime_error("probe pipe creation failed");
+    const auto compose = [&] {
+        state.compositor = std::jthread([&](std::stop_token stop) { compositor_loop(state, stop); });
+    };
+    if (!late) compose();
+    std::exception_ptr writer_error;
+    std::jthread writer([&] {
+        try {
+            PatchedStream stream(state, write_pipe);
+            write(stream);
+        } catch (...) { writer_error = std::current_exception(); }
+        CloseHandle(write_pipe);
+    });
+    frame_reader_loop(state, true, true, true);
+    writer.join();
+    if (late) compose();
+    // The end of the stream is its last command.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto queued = [&] {
+        std::lock_guard lock(state.mutex);
+        return !state.snapshot_commands.empty();
+    };
+    while (queued() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    state.compositor.request_stop();
+    state.compositor_ready.notify_all();
+    state.compositor.join();
+    if (writer_error) std::rethrow_exception(writer_error);
+    PatchedScreen screen{.bgra = state.renderer->committed_framebuffer_bgra(), .whole = state.pictures_whole.load(),
+                         .unfinished = state.pictures_unfinished.load(), .video = state.rendered_frames.load()};
+    std::size_t recovery_requests{};
+    for (const auto& control : state.reliable_control)
+        if (control.type == rwn::desktop::ReverseControlType::request_full_snapshot) ++recovery_requests;
+    const auto status = state.status;
+    state.stop();
+    CloseHandle(unused_control_read);
+    if (recovery_requests != 0)
+        throw std::runtime_error("the Viewer asked for recovery: " + std::string(status.begin(), status.end()));
+    return screen;
+}
+
+int run_whole_pictures_case() {
+    using namespace rwn::desktop;
+    using namespace std::chrono_literals;
+    if (const auto reason = windows_case_skip_reason(true)) {
+        std::cout << "[SKIP] windows-whole-pictures: " << *reason << "\n";
+        return 77;
+    }
+    try {
+        constexpr auto w = PatchedStream::width, h = PatchedStream::height, all = PatchedStream::all;
+        const auto older = visual_capability_h264 | visual_capability_exact_restore | visual_capability_progressive |
+                           visual_capability_objects | visual_capability_coded;
+        const auto marks = older | visual_capability_whole_pictures;
+        const auto first = probe_desktop(w, h, 40, 40, 0), second = probe_desktop(w, h, 90, 70, 9);
+        const auto check = [](const bool condition, const char* what) {
+            if (!condition) throw std::runtime_error(what);
+        };
+        // The upper rows of one picture over another.
+        const auto mixed = [&](const RawFrameForProbe& upper, const RawFrameForProbe& lower) {
+            auto picture = lower.bgra;
+            std::copy_n(upper.bgra.begin(), static_cast<std::size_t>(PatchedStream::block) * w * 4U, picture.begin());
+            return picture;
+        };
+        constexpr auto one_row = w / PatchedStream::block;
+        const auto start = [&](PatchedStream& stream) {
+            stream.reset();
+            stream.blocks(first, 0, all, true);
+            stream.next_picture();
+        };
+        auto screen = shown_after(marks, false, [&](PatchedStream& stream) {
+            start(stream);
+            stream.blocks(second, 0, one_row, false);
+            std::this_thread::sleep_for(100ms);
+        });
+        check(screen.bgra == first.bgra && screen.whole == 1U && screen.unfinished == 0U,
+              "a picture was shown before it was whole");
+        screen = shown_after(marks, false, [&](PatchedStream& stream) {
+            start(stream);
+            stream.blocks(second, 0, one_row, false);
+            std::this_thread::sleep_for(50ms);
+            stream.blocks(second, one_row, all, true);
+            // What refines it, or the next one, does not hold it back.
+            stream.blocks(first, 0, one_row, false);
+        });
+        check(screen.bgra == second.bgra && screen.whole == 2U && screen.unfinished == 0U,
+              "a whole picture was not shown");
+        screen = shown_after(marks, false, [&](PatchedStream& stream) {
+            start(stream);
+            stream.blocks(second, 0, one_row, false);
+            std::this_thread::sleep_for(500ms);
+        });
+        check(screen.bgra == mixed(second, first) && screen.unfinished == 1U,
+              "a picture that takes long was not shown as far as it got");
+        // A host from before the mark commits; without a commit its parts
+        // wait only briefly.
+        screen = shown_after(older, false, [&](PatchedStream& stream) {
+            stream.reset();
+            stream.blocks(first, 0, all, false);
+            stream.commit();
+            std::this_thread::sleep_for(100ms);
+            stream.next_picture();
+            stream.blocks(second, 0, one_row, false);
+            std::this_thread::sleep_for(150ms);
+        });
+        check(screen.bgra == mixed(second, first) && screen.unfinished >= 1U,
+              "parts from an older host waited too long");
+        // Video, its last picture right before the patches: they build on it
+        // also when the Viewer had not shown it yet.
+        const auto after_video = [&](const bool wait) {
+            return shown_after(marks, !wait, [&](PatchedStream& stream) {
+                rwn::platform::windows::WindowsMediaFoundationH264Encoder encoder(
+                    {.width = w, .height = h, .frames_per_second = 30, .bitrate_kbps = 4000, .keyframe_interval = 600},
+                    {.allow_hardware = false, .allow_software = true});
+                stream.reset();
+                stream.video(encoder, first, true);
+                if (wait) stream.wait_for_video(1);
+                stream.video(encoder, second, false);
+                if (wait) stream.wait_for_video(2);
+                stream.reset();
+                stream.blocks(second, 0, one_row, true);
+            });
+        };
+        const auto shown = after_video(true), unseen = after_video(false);
+        check(shown.video == 2U && shown.whole == 1U, "video, then patches");
+        check(unseen.bgra == shown.bgra && unseen.video == 1U, "patches landed on an older video picture");
+        std::cout << "receiver_whole_pictures=PASS\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
 // `windows-receipt-order`: a visual_receipt never overtakes what the Viewer
 // queued before it: the answer to the visual offer goes out first (a host
 // ends the session on a receipt before the answer).
@@ -720,6 +980,7 @@ int main(int argc, char** argv) {
         return run_link_case(std::string_view(argv[1]) == "resume");
     if (argc == 2 && (std::string_view(argv[1]) == "windows-h264" || std::string_view(argv[1]) == "windows-old-host" ||
                       std::string_view(argv[1]) == "windows-progressive" ||
+                      std::string_view(argv[1]) == "windows-current" ||
                       std::string_view(argv[1]) == "commit-after-resize" ||
                       std::string_view(argv[1]) == "windows-restore-resize")) {
         if (const auto reason = windows_case_skip_reason(std::string_view(argv[1]) != "windows-old-host" &&
@@ -743,7 +1004,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "windows-h264") return run_windows_h264_case(true);
     if (argc == 2 && std::string_view(argv[1]) == "windows-old-host") return run_windows_h264_case(false);
     if (argc == 2 && std::string_view(argv[1]) == "windows-progressive") return run_windows_h264_case(true, false, true);
+    if (argc == 2 && std::string_view(argv[1]) == "windows-current") return run_windows_h264_case(true, false, true, true);
     if (argc == 2 && std::string_view(argv[1]) == "windows-progressive-keeps-picture") return run_progressive_keeps_picture_case();
+    if (argc == 2 && std::string_view(argv[1]) == "windows-whole-pictures") return run_whole_pictures_case();
     if (argc == 2 && std::string_view(argv[1]) == "windows-receipt-order") return run_receipt_order_case();
     if (argc == 2 && std::string_view(argv[1]) == "windows-restore-resize") return run_restore_after_resize_case();
     if (argc == 2 && std::string_view(argv[1]) == "commit-after-resize") return run_commit_after_resize_case();

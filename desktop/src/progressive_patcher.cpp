@@ -90,7 +90,14 @@ void ProgressivePatcher::plan(std::shared_ptr<const RawFrame> latest, const std:
         planned_.reset();
         has_mirror_ = true;
     }
-    const auto previous = std::exchange(planned_, std::move(latest));
+    // What the Viewer shows: video since the last plan, else that plan.
+    auto previous = std::exchange(planned_, std::move(latest));
+    if (auto video = std::exchange(video_, {}); video && video->width == width_ && video->height == height_) {
+        previous = std::move(video);
+        // Blocks of a new mirror: covered by it as well.
+        for (auto& block : blocks_)
+            if (!block.shown) block.stale = false;
+    }
     planned_frame_id_ = frame_id;
     order_.clear();
     next_ = 0;
@@ -102,7 +109,9 @@ void ProgressivePatcher::plan(std::shared_ptr<const RawFrame> latest, const std:
         block.differs = !block.known ||
                         !block_equal(mirror_.data(), mirror_stride, frame.bgra.data(), frame.row_stride, block.rect);
         block.urgent = previous && changed;
+        if (changed) block.stale = true;
         if (!block.differs) {
+            if (block.shown) block.stale = false;
             block.lz4.clear();
             block.ready = false;
             block.deferred = block.coarse_sent = false;
@@ -117,8 +126,8 @@ void ProgressivePatcher::plan(std::shared_ptr<const RawFrame> latest, const std:
     std::ranges::sort(order_, [&](const std::size_t a, const std::size_t b) {
         const auto& left = blocks_[a];
         const auto& right = blocks_[b];
-        return std::tuple{!left.urgent, left.cost, left.rect.y, left.rect.x} <
-               std::tuple{!right.urgent, right.cost, right.rect.y, right.rect.x};
+        return std::tuple{!left.urgent, !left.stale, left.cost, left.rect.y, left.rect.x} <
+               std::tuple{!right.urgent, !right.stale, right.cost, right.rect.y, right.rect.x};
     });
 }
 
@@ -149,6 +158,7 @@ std::vector<DirtyTileRect> ProgressivePatcher::take_restores() {
     for (auto& block : blocks_) {
         if (block.differs || block.shown || !block.known) continue;
         block.shown = true;
+        block.stale = false;
         if (!runs.empty() && runs.back().y == block.rect.y && runs.back().height == block.rect.height &&
             runs.back().x + runs.back().width == block.rect.x) {
             runs.back().width += block.rect.width;
@@ -183,14 +193,14 @@ void ProgressivePatcher::take(Block& block, const RawFrame& frame) {
                     frame.bgra.data() + static_cast<std::size_t>(patch.y + y) * frame.row_stride + patch.x * 4U,
                     static_cast<std::size_t>(patch.width) * 4U);
     block.known = block.shown = true;
-    block.differs = block.urgent = block.coarse_sent = block.ready = false;
+    block.stale = block.differs = block.urgent = block.coarse_sent = block.ready = false;
 }
 
 std::optional<VisualPixelBatch> ProgressivePatcher::take_batch() {
     std::vector<DirtyTileRect> rects;
     std::vector<std::byte> bgra;
     std::size_t bytes{};
-    bool urgent{};
+    bool urgent{}, stale{};
     while (next_ < order_.size() && rects.size() < visual_pixel_batch_maximum_rects) {
         auto& block = blocks_[order_[next_]];
         if (!block.differs || block.deferred) {
@@ -199,8 +209,10 @@ std::optional<VisualPixelBatch> ProgressivePatcher::take_batch() {
         }
         const auto& frame = *planned_;
         if (!block.ready || (!block.shown && !(block.patch == block.rect))) refresh(block, frame);
-        if (!rects.empty() && (block.urgent != urgent || bytes + block.cost > batch_bytes)) break;
+        if (!rects.empty() && (block.urgent != urgent || block.stale != stale || bytes + block.cost > batch_bytes))
+            break;
         urgent = block.urgent;
+        stale = block.stale;
         bytes += block.cost;
         const auto pixels = packed_block(frame, block.patch);
         bgra.insert(bgra.end(), pixels.begin(), pixels.end());
@@ -229,8 +241,18 @@ ProgressivePatcher::ChangeCost ProgressivePatcher::change_cost(const RawFrame& l
     return change;
 }
 
-void ProgressivePatcher::video_shown() noexcept {
-    for (auto& block : blocks_) block.shown = false;
+void ProgressivePatcher::video_shown(std::shared_ptr<const RawFrame> frame) noexcept {
+    // A patch worked out against the last plan holds no more: the next plan
+    // counts changes from the video's picture.
+    for (auto& block : blocks_) {
+        block.shown = block.ready = false;
+        block.stale = !frame;
+    }
+    video_ = std::move(frame);
+}
+
+bool ProgressivePatcher::picture_whole() const noexcept {
+    return has_mirror_ && std::ranges::none_of(blocks_, [](const Block& block) { return block.stale; });
 }
 
 bool ProgressivePatcher::complete() const noexcept {
@@ -300,9 +322,11 @@ void ProgressivePatcher::apply_copy(const VisualSurfaceCopy& copy) {
     };
     for (auto& block : blocks_) {
         if (!overlaps(block.rect, copy.dst_x, copy.dst_y, copy.width, copy.height)) continue;
-        // Its mirror changed: the patch is worked out again when needed.
+        // Its mirror changed: the patch is worked out again when needed, and a
+        // coarse picture under it is gone.
         block.lz4.clear();
-        block.ready = false;
+        block.ready = block.coarse_sent = false;
+        block.stale = true;
         if (!source_known) block.known = false;
         if (!stale.empty() && from_stale(block.rect)) block.deferred = true;
         if (block.rect.x >= copy.dst_x && block.rect.y >= copy.dst_y &&
@@ -339,7 +363,7 @@ std::optional<VisualLz4CoarseRect> ProgressivePatcher::take_coarse() {
         // Drawn over the whole patch rectangle, right pixels included: the
         // block is not shown exactly until it is patched whole or restored.
         block.coarse_sent = true;
-        block.shown = false;
+        block.shown = block.stale = false;
         const auto& patch = block.patch;
         return VisualLz4CoarseRect{
             .surface_width = width_, .surface_height = height_, .x = patch.x, .y = patch.y, .width = patch.width,
@@ -362,6 +386,7 @@ void ProgressivePatcher::invalidate() noexcept {
     blocks_.clear();
     mirror_.clear();
     planned_.reset();
+    video_.reset();
     planned_frame_id_ = 0;
     order_.clear();
     next_ = 0;

@@ -589,7 +589,7 @@ inline host::EndReason serve_windows_lan_connection(
     bool visual_negotiated = false;
     auto stats_from = Clock::now();
     auto stats_at = stats_from + 10s;
-    std::uint64_t stats_video_frames{}, stats_bytes{}, stats_blocks{}, stats_commits{};
+    std::uint64_t stats_video_frames{}, stats_bytes{}, stats_blocks{}, stats_commits{}, stats_whole{}, stats_unfinished{};
     transport::ConnectionHealth stats_health;
     std::uint64_t cursor_messages{};
     std::optional<VisualCursorPosition> previous_pointer;
@@ -662,9 +662,11 @@ inline host::EndReason serve_windows_lan_connection(
                 const bool progressive = (negotiated & visual_capability_progressive) != 0U;
                 const bool objects = (negotiated & visual_capability_objects) != 0U;
                 const bool coded = (negotiated & visual_capability_coded) != 0U;
+                const bool whole = (negotiated & visual_capability_whole_pictures) != 0U;
                 if (objects) stream.use_objects();
                 else if (progressive) stream.use_progressive();
                 if (coded) stream.use_coded();
+                if (whole) stream.use_whole_pictures();
                 std::cerr << "Windows desktop picture: "
                           << (!codec ? "exact pixels"
                               : *codec == desktop::VideoCodec::hevc ? "hybrid (H.265 and exact pixels)"
@@ -672,6 +674,7 @@ inline host::EndReason serve_windows_lan_connection(
                           << (progressive ? ", progressive patches" : "")
                           << (objects ? ", moved blocks" : "")
                           << (coded ? ", coded batches" : "")
+                          << (whole ? ", whole pictures" : "")
                           << '\n';
             }
             // One line every 10 s while pictures go out: how a complaint
@@ -688,6 +691,8 @@ inline host::EndReason serve_windows_lan_connection(
                     std::to_string((bytes - stats_bytes) * 8U / static_cast<std::uint64_t>(elapsed_ms)) +
                     " blocks=" + std::to_string(hybrid.patch_blocks - stats_blocks) +
                     " exact_pictures=" + std::to_string(hybrid.patch_commits - stats_commits) +
+                    " whole=" + std::to_string(hybrid.whole_pictures - stats_whole) +
+                    " unfinished=" + std::to_string(hybrid.unfinished_pictures - stats_unfinished) +
                     " mode=" + std::to_string(static_cast<unsigned>(stream.controller().mode())) +
                     " switches=" + std::to_string(hybrid.representation_switches) +
                     " link_kbps=" + std::to_string(hybrid.link_bytes_per_second * 8U / 1000U));
@@ -699,6 +704,8 @@ inline host::EndReason serve_windows_lan_connection(
                 stats_bytes = bytes;
                 stats_blocks = hybrid.patch_blocks;
                 stats_commits = hybrid.patch_commits;
+                stats_whole = hybrid.whole_pictures;
+                stats_unfinished = hybrid.unfinished_pictures;
                 stats_from = at;
                 stats_at = at + 10s;
             }

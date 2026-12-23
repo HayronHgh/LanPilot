@@ -531,6 +531,17 @@ achieve this cleanup.
   patched onto the kept texture, never onto video pixels. No current host
   offers it (the shared hybrid policy refreshes with a snapshot), but the
   Viewer still supports it.
+- A picture is shown whole or not yet. A Windows host sends one as a move, a
+  coarse picture and exact blocks, in many messages; when both sides speak
+  `visual_capability_whole_pictures`, the message that completes the picture
+  carries `visual_flag_frame_final`, and the host finishes a picture before it
+  starts the next one (for at most 250 ms: then the newest one goes first). The
+  Viewer (`viewer/picture_hold.hpp`) applies the parts at once and presents at
+  that message, at a commit or at a video picture. Parts still without their
+  end after 250 ms are shown as far as they got; from an older host, which
+  marks nothing, after 30 ms. Without this, `rwn_visual_bench` had parts of two
+  pictures on the screen together for half of the time while a window was
+  dragged over a relay.
 - Latest wins during motion; the final valid state must drain without another
   input or capture event. Compressed reference-dependent frames cannot be dropped
   as if they were independent cursor positions.

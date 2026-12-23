@@ -14,6 +14,7 @@
 #include "lz4_block_tests.hpp"
 #include "visual_flow_tests.hpp"
 #include "move_finder_tests.hpp"
+#include "whole_picture_tests.hpp"
 #include "progressive_patcher_tests.hpp"
 #include "rwn/core/audit.hpp"
 #include "rwn/audio/audio.hpp"
@@ -8605,6 +8606,20 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("batch: bad geometry is rejected", pixel_batch_tests::bad_geometry_is_rejected);
     runner.run("batch: damaged batches are rejected", pixel_batch_tests::damaged_batches_are_rejected);
     runner.run("batch: batches need coded", pixel_batch_tests::batches_need_coded);
+    runner.run("whole: with the last changed block", whole_picture_tests::a_picture_is_whole_with_its_last_changed_block);
+    runner.run("whole: sharpening after video", whole_picture_tests::sharpening_after_video_is_whole_all_along);
+    runner.run("whole: a restore", whole_picture_tests::a_restore_makes_the_picture_whole);
+    runner.run("whole: a move with its edge", whole_picture_tests::a_moved_block_is_torn_until_its_edge_is_there);
+    runner.run("whole: a change taken back", whole_picture_tests::a_change_taken_back_needs_nothing);
+    runner.run("whole: missing blocks before sharpening", whole_picture_tests::missing_blocks_go_before_sharpening);
+    runner.run("whole: every picture shown is one capture", whole_picture_tests::every_picture_shown_is_one_capture);
+    runner.run("whole: a picture is finished before the next", whole_picture_tests::a_picture_is_finished_before_the_next);
+    runner.run("whole: a slow picture gives way", whole_picture_tests::a_picture_that_takes_too_long_gives_way);
+    runner.run("whole: a move that explains everything", whole_picture_tests::a_move_that_explains_everything_is_marked);
+    runner.run("whole: nothing is marked for an older Viewer", whole_picture_tests::nothing_is_marked_for_an_older_viewer);
+    runner.run("whole: only with progressive patches", whole_picture_tests::whole_pictures_need_progressive);
+    runner.run("whole: parts wait for the rest", whole_picture_tests::parts_wait_for_the_rest_of_the_picture);
+    runner.run("whole: parts of an older host wait briefly", whole_picture_tests::parts_of_an_older_host_wait_briefly);
     runner.run("cost: flat is free", coding_cost_tests::flat_is_free);
     runner.run("cost: text is cheap, photographs are not", coding_cost_tests::text_is_cheap_and_photographs_are_not);
     runner.run("cost: vector and scalar agree", coding_cost_tests::vector_and_scalar_agree);

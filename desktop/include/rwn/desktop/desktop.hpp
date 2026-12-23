@@ -496,10 +496,15 @@ inline constexpr std::uint32_t visual_capability_coded = 1U << 5U;
 // in the admission's grants, because a Viewer older than the offer would take
 // the offer's bytes for a clipboard message.
 inline constexpr std::uint32_t visual_capability_clipboard = 1U << 6U;
+// Whole pictures (0.4.3): visual_flag_frame_final on a progressive message
+// says that with it the Viewer has one whole picture, not parts of two. The
+// Viewer shows patched pictures then, and holds what comes before. Only with
+// visual_capability_progressive.
+inline constexpr std::uint32_t visual_capability_whole_pictures = 1U << 7U;
 inline constexpr std::uint32_t visual_capabilities_known =
     visual_capability_h264 | visual_capability_exact_restore | visual_capability_h265 |
     visual_capability_progressive | visual_capability_objects | visual_capability_coded |
-    visual_capability_clipboard;
+    visual_capability_clipboard | visual_capability_whole_pictures;
 
 // VisualMessageType::lz4_rect: one block of at most 64x64 BGRA8 pixels as an
 // LZ4 block (packed rows, width * 4 bytes each).
@@ -627,7 +632,8 @@ encode_visual_capability_offer(const VisualCapabilityOffer& offer);
 // What a Viewer answers given the decoders it could start: their codecs,
 // plus exact_restore when it has any decoder.
 [[nodiscard]] std::uint32_t visual_answer_for(bool h265_decoder, bool h264_decoder,
-                                             bool progressive = false, bool objects = false, bool coded = false) noexcept;
+                                             bool progressive = false, bool objects = false, bool coded = false,
+                                             bool whole_pictures = false) noexcept;
 
 struct ReverseControlHeader {
     ReverseControlType type{ReverseControlType::ping};

@@ -29,6 +29,7 @@ The Viewer, in the order of a connection:
 | `connect <address> failed after … ms while …: …` | the step that failed, and why |
 | `network: nothing sent has been acknowledged for … ms` | the network stands still |
 | `picture channel: round trip … ms, sent …, sent again …` | once a minute, for each channel |
+| `pictures shown whole=… unfinished=… longest_wait_ms=…` | in that minute; `unfinished` were shown before all of them had arrived |
 | `tls_reconnect attempt=… delay_ms=…` | waits, then connects again |
 
 The host, for the same connection:
@@ -39,7 +40,7 @@ The host, for the same connection:
 | `desktop connection from <address>, pairing <id> failed after … ms: …` | the secure channel could not be set up |
 | `desktop connection from <address> refused: …` | not a pairing it knows, or too many at once |
 | `admission for <name>: …` | let in, asking the user, or refused and why |
-| `sent in 10 s: video_frames=… kbps=… link_kbps=…` | what the picture was made of |
+| `sent in 10 s: video_frames=… kbps=… whole=… unfinished=… link_kbps=…` | what the picture was made of; `unfinished` pictures gave way to a newer one |
 | `picture channel: round trip … ms, …` | how the connection fared in those 10 s |
 | `Windows desktop session ended: …` | the reason |
 

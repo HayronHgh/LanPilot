@@ -808,6 +808,8 @@ struct ProgressiveModel {
     std::size_t coarse{};
     std::size_t batches{};
     std::optional<FrameCommitAck> ack;
+    // After each message it applied.
+    std::function<void(const WrittenMessage&)> applied;
 
     void ensure(const std::uint32_t w, const std::uint32_t h) {
         if (w == width && h == height) return;
@@ -898,6 +900,7 @@ struct ProgressiveModel {
                 default:
                     break;
             }
+            if (applied) applied(message);
         }
         return result;
     }
@@ -1521,12 +1524,12 @@ inline void a_photo_page_still_goes_to_video() {
 // `frame` exact over a link of 0.25 bytes a microsecond, ACKs included; pass()
 // is a millisecond of it.
 struct SlowLinkRig {
-    Rig rig{coded_policy()};
+    Rig rig;
     ProgressiveModel model;
     std::uint64_t carried{}, held_at{};
     std::optional<FrameCommitAck> held;
 
-    explicit SlowLinkRig(const RawFrame& frame) {
+    explicit SlowLinkRig(const RawFrame& frame, const HybridVisualPolicy& policy = coded_policy()) : rig(policy) {
         // Where a drag starts, if one follows.
         rig->hint_pointer(250, 110, false);
         rig.source.update(frame);

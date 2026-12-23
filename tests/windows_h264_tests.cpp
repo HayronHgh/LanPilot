@@ -511,6 +511,7 @@ int main() {
     runner.run("objects: a scroll sends copies", exact::objects_scroll_sends_copies);
     runner.run("objects: rapid mode skips detection", exact::rapid_mode_skips_detection);
     runner.run("coded: a page switch is sent in batches", exact::a_page_switch_is_sent_in_batches);
+    runner.run("whole: a page switch is marked whole", exact::a_page_switch_is_marked_whole);
     runner.run("coded: an answer during the first snapshot keeps the session",
                exact::an_answer_during_the_first_snapshot_keeps_the_session);
     runner.run("coded: the model Viewer needs coded", exact::model_viewer_rejects_batches_without_coded);

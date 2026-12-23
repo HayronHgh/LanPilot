@@ -56,6 +56,7 @@ public:
         validate_visual_message_payload(decoded, payload);
         rwn::test::require(epoch >= epoch_, "epochs never go back");
         messages.push_back(type);
+        flags_of_messages.push_back(flags);
         bytes += payload.size() + visual_message_header_size;
         switch (type) {
         case VisualMessageType::state_reset:
@@ -98,6 +99,7 @@ public:
                     std::copy_n(exact_.begin() + static_cast<std::ptrdiff_t>(offset), rect.width * 4U,
                                 shown_.begin() + static_cast<std::ptrdiff_t>(offset));
                 }
+            for (const auto& rect : restore.rects) represent(rect, shown_, width_);
             ++restores;
             return;
         }
@@ -112,6 +114,7 @@ public:
                 std::copy_n(from, block.width * 4U, exact_.begin() + static_cast<std::ptrdiff_t>(offset));
                 std::copy_n(from, block.width * 4U, shown_.begin() + static_cast<std::ptrdiff_t>(offset));
             }
+            represent({block.x, block.y, block.width, block.height}, shown_, width_);
             ++patches;
             return;
         }
@@ -127,6 +130,7 @@ public:
                     std::copy_n(from, rect.width * 4U, exact_.begin() + static_cast<std::ptrdiff_t>(offset));
                     std::copy_n(from, rect.width * 4U, shown_.begin() + static_cast<std::ptrdiff_t>(offset));
                 }
+            for (const auto& rect : batch.rects) represent(rect, shown_, width_);
             ++batches;
             return;
         }
@@ -146,6 +150,7 @@ public:
                 std::copy_n(from, copy.width * 4U, exact_.begin() + static_cast<std::ptrdiff_t>(offset));
                 std::copy_n(from, copy.width * 4U, shown_.begin() + static_cast<std::ptrdiff_t>(offset));
             }
+            represent({copy.dst_x, copy.dst_y, copy.width, copy.height}, shown_, width_);
             ++copies;
             return;
         }
@@ -158,6 +163,9 @@ public:
                 std::copy_n(big.begin() + static_cast<std::ptrdiff_t>(row * rect.width * 4U), rect.width * 4U,
                             shown_.begin() + static_cast<std::ptrdiff_t>(
                                                  (static_cast<std::size_t>(rect.y + row) * width_ + rect.x) * 4U));
+            if (capture_at)
+                if (const auto* capture = capture_at(captured_at_us))
+                    represent({rect.x, rect.y, rect.width, rect.height}, capture->bgra, width_);
             ++coarse;
             return;
         }
@@ -173,6 +181,8 @@ public:
                                     rectangle.width * 4U);
                 }
                 digest = advance_canonical_rect_digest(digest_, frame_id, rects_);
+                for (const auto& rectangle : rects_)
+                    represent({rectangle.x, rectangle.y, rectangle.width, rectangle.height}, exact_, width_);
                 ++rect_commits;
                 rects_.clear();
             } else if (progressive && snapshot_.empty()) {
@@ -191,6 +201,7 @@ public:
                 width_ = snapshot_width_;
                 height_ = snapshot_height_;
                 digest = rwn::core::sha256(exact_);
+                represent({0, 0, width_, height_}, exact_, width_);
                 ++snapshot_commits;
             }
             digest_ = digest;
@@ -211,6 +222,9 @@ public:
             exact_frame_id_ = 0;
             // Video over the shown picture; the retained exact one stays.
             if (progressive) std::ranges::fill(shown_, std::byte{0xEE});
+            if (capture_at)
+                if (const auto* capture = capture_at(captured_at_us))
+                    represent({0, 0, capture->width, capture->height}, capture->bgra, capture->width);
             ++video_frames;
             if (keyframe) ++keyframes;
             if (decoder_) {
@@ -285,7 +299,14 @@ public:
     }
     // Every decoded video picture (benchmarks measure quality from it).
     std::function<void(const win::WindowsNv12Frame&)> on_picture;
+    // The picture captured at a time (benchmarks). When set, represented() is
+    // what the Viewer has if video and coarse blocks were lossless, and
+    // `touched` is where messages changed it.
+    std::function<const RawFrame*(std::uint64_t)> capture_at;
+    std::vector<rwn::desktop::DirtyTileRect> touched;
+    [[nodiscard]] const std::vector<std::byte>& represented() const noexcept { return represented_; }
     std::vector<VisualMessageType> messages;
+    std::vector<std::uint8_t> flags_of_messages;
     std::vector<FrameCommitAck> pending_acks;
     std::uint64_t bytes{};
     std::uint64_t rect_commits{};
@@ -309,6 +330,17 @@ public:
     std::uint64_t patch_commits{};
 
 private:
+    void represent(const rwn::desktop::DirtyTileRect& rect, const std::vector<std::byte>& from,
+                   const std::uint32_t row_pixels) {
+        if (!capture_at) return;
+        if (represented_.size() != from.size()) represented_.assign(from.size(), std::byte{0x77});
+        for (auto y = rect.y; y < rect.y + rect.height; ++y) {
+            const auto offset = static_cast<std::ptrdiff_t>((static_cast<std::size_t>(y) * row_pixels + rect.x) * 4U);
+            std::copy_n(from.begin() + offset, rect.width * 4U, represented_.begin() + offset);
+        }
+        touched.push_back(rect);
+    }
+
     // A progressive surface: a new size starts over (nothing retained).
     void ensure_progressive(const std::uint32_t width, const std::uint32_t height) {
         if (width == width_ && height == height_ && exact_.size() == static_cast<std::size_t>(width) * height * 4U)
@@ -321,6 +353,7 @@ private:
 
     rwn::desktop::VideoCodec codec_;
     std::vector<std::byte> shown_;
+    std::vector<std::byte> represented_;
     std::unique_ptr<win::WindowsMediaFoundationH264Decoder> decoder_;
     std::uint64_t sequence_{};
     std::uint64_t epoch_{};
@@ -921,7 +954,7 @@ inline void host_without_hevc_offers_h264() {
     using namespace rwn::desktop;
     RWN_CHECK(rwn::preview::windows_host_visual_offer(false) ==
               (visual_capability_h264 | visual_capability_progressive | visual_capability_objects |
-               visual_capability_coded));
+               visual_capability_coded | visual_capability_whole_pictures));
     // The clipboard is offered beside the picture and never negotiated with it.
     RWN_CHECK(rwn::preview::windows_host_visual_offer(false, true) ==
               (rwn::preview::windows_host_visual_offer(false) | visual_capability_clipboard));
@@ -929,7 +962,7 @@ inline void host_without_hevc_offers_h264() {
                                             visual_capabilities_known) == rwn::preview::windows_host_visual_offer(false));
     RWN_CHECK(rwn::preview::windows_host_visual_offer(true) ==
               (visual_capability_h264 | visual_capability_h265 | visual_capability_progressive | visual_capability_objects |
-               visual_capability_coded));
+               visual_capability_coded | visual_capability_whole_pictures));
 }
 
 // With H.265 negotiated every video message is an H.265 access unit, the
@@ -1428,6 +1461,34 @@ inline void a_page_switch_is_sent_in_batches() {
     RWN_CHECK(session.until_exact(page_frame(600), 200'000U).has_value());
     RWN_CHECK(session.stream.counters().video_frames == video && session.viewer.batches > batches);
     RWN_CHECK(session.viewer.patches == 0U);
+}
+
+// A Viewer that took whole pictures is told which batch makes a page whole;
+// one that did not sees no mark before the commit.
+inline void a_page_switch_is_marked_whole() {
+    for (const bool whole : {false, true}) {
+        LinkedSession session({.bytes_per_second = 12'500'000U, .round_trip_us = 1'000U}, software_encoder());
+        with_objects(session);
+        session.viewer.coded = true;
+        session.stream.use_coded();
+        if (whole) session.stream.use_whole_pictures();
+        session.pass(page_frame(0));
+        RWN_CHECK(session.until_exact(page_frame(0), 10'000'000U).has_value());
+        const auto first = session.viewer.messages.size();
+        session.clock_us += 100'000U;
+        session.pass(page_frame(600));
+        RWN_CHECK(session.until_exact(page_frame(600), 200'000U).has_value());
+        std::size_t batches{}, marked{};
+        for (auto i = first; i < session.viewer.messages.size(); ++i) {
+            if (session.viewer.messages[i] != VisualMessageType::pixel_batch) continue;
+            ++batches;
+            if ((session.viewer.flags_of_messages[i] & rwn::desktop::visual_flag_frame_final) == 0U) continue;
+            ++marked;
+            RWN_CHECK(session.viewer.messages.at(i + 1U) == VisualMessageType::frame_commit);
+        }
+        RWN_CHECK(batches > 1U && marked == (whole ? 1U : 0U));
+        RWN_CHECK(session.stream.controller().metrics().unfinished_pictures == 0U);
+    }
 }
 
 // The answer arrives while the first picture is still going out as a full

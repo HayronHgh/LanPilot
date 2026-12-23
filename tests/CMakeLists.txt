@@ -284,6 +284,15 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-progressive-keeps-picture)
   set_tests_properties(lanpilot-viewer-windows-progressive-keeps-picture PROPERTIES
     LABELS "workflow" TIMEOUT 60 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_progressive_keeps_picture=PASS")
+  add_test(NAME lanpilot-viewer-windows-current
+    COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-current)
+  set_tests_properties(lanpilot-viewer-windows-current PROPERTIES
+    LABELS "workflow" TIMEOUT 60 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_current=PASS")
+  # A patched picture is shown once it is whole, not as its parts arrive.
+  add_test(NAME lanpilot-viewer-windows-whole-pictures
+    COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-whole-pictures)
+  set_tests_properties(lanpilot-viewer-windows-whole-pictures PROPERTIES
+    LABELS "workflow" TIMEOUT 60 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "receiver_whole_pictures=PASS")
   add_test(NAME lanpilot-viewer-windows-receipt-order
     COMMAND "$<TARGET_FILE:rwn-snapshot-receiver-probe>" windows-receipt-order)
   set_tests_properties(lanpilot-viewer-windows-receipt-order PROPERTIES

@@ -660,13 +660,15 @@ std::uint32_t negotiate_visual_capabilities(
     if (!offer) return 0;
     const auto both = offer->capabilities & viewer_capabilities &
         visual_capabilities_known & ~visual_capability_clipboard;
-    // Progressive patches need no video; exact_restore does. Objects need
-    // progressive patches.
+    // Progressive patches need no video; exact_restore does. Objects, coded
+    // batches and whole pictures need progressive patches.
+    constexpr auto patches =
+        visual_capability_objects | visual_capability_coded | visual_capability_whole_pictures;
     auto result = (both & (visual_capability_h264 | visual_capability_h265)) != 0
                       ? both
-                      : both & (visual_capability_progressive | visual_capability_objects | visual_capability_coded);
+                      : both & (visual_capability_progressive | patches);
     if ((result & visual_capability_progressive) == 0) 
-        result &= ~(visual_capability_objects | visual_capability_coded);
+        result &= ~patches;
     return result;
 }
 
@@ -682,7 +684,7 @@ VisualMessageType visual_video_message_type(const VideoCodec codec) noexcept {
 }
 
 std::uint32_t visual_answer_for(const bool h265_decoder, const bool h264_decoder, const bool progressive,
-                                const bool objects, const bool coded) noexcept {
+                                const bool objects, const bool coded, const bool whole_pictures) noexcept {
     std::uint32_t answer{};
     if (h265_decoder) answer |= visual_capability_h265;
     if (h264_decoder) answer |= visual_capability_h264;
@@ -690,6 +692,7 @@ std::uint32_t visual_answer_for(const bool h265_decoder, const bool h264_decoder
     if (progressive) answer |= visual_capability_progressive;
     if (progressive && objects) answer |= visual_capability_objects;
     if (progressive && coded) answer |= visual_capability_coded;
+    if (progressive && whole_pictures) answer |= visual_capability_whole_pictures;
     return answer;
 }
 

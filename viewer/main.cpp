@@ -23,6 +23,7 @@
 #include "session_loop.hpp"
 #include "session_notice.hpp"
 #include "video_epoch_gate.hpp"
+#include "picture_hold.hpp"
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -532,6 +533,8 @@ enum class SnapshotCommandKind {
     // Progressive exact patches: restores and LZ4 blocks of one read batch,
     // then shown; a commit acknowledges the retained exact picture.
     progressive_batch,
+    // Shows the parts applied so far, whole or not.
+    progressive_show,
     progressive_commit,
 };
 
@@ -563,9 +566,14 @@ struct SnapshotCommand {
     std::uint32_t height{};
     std::uint32_t chunk_offset{};
     rwn::core::Sha256Digest canonical_sha256{};
-    std::vector<rwn::desktop::VisualRawRect> rectangles;
-    std::vector<std::byte> bytes;
+    std::vector<rwn::desktop::VisualRawRect> rectangles{};
+    std::vector<std::byte> bytes{};
     std::vector<ProgressiveStep> progressive{};
+    // progressive_batch: with its last step the picture is whole.
+    bool whole{};
+    // cancel: the last video picture before a STATE_RESET, if it was not
+    // shown yet. The patches that follow build on it.
+    std::shared_ptr<const DisplayFrame> last_video{};
 };
 
 std::wstring quote_windows_argument(const std::wstring_view value) {
@@ -833,6 +841,13 @@ struct ViewerState {
     std::atomic_uint64_t progressive_commits{};
     std::atomic_uint64_t progressive_copies{};
     std::atomic_uint64_t progressive_coarse{};
+    // The host marks the message that makes a patched picture whole.
+    std::atomic_bool whole_pictures{};
+    // Patched pictures shown whole, or as far as they got after waiting too
+    // long, and the longest wait: since the last line in the log.
+    std::atomic_uint64_t pictures_whole{};
+    std::atomic_uint64_t pictures_unfinished{};
+    std::atomic_uint64_t picture_longest_wait_us{};
     std::uint64_t next_control_order{};
     std::uint64_t next_wire_sequence{};
     std::uint64_t next_reliable_input_sequence{};
@@ -1351,6 +1366,74 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
     // The snapshot the renderer is receiving, and the last one that expired.
     std::optional<SnapshotIdentity> active_snapshot;
     std::optional<SnapshotIdentity> expired_snapshot;
+    // Parts of a patched picture that are applied and not shown yet. Made with
+    // the first of them: by then the Viewer has answered the host's offer.
+    std::optional<rwn::viewer::PictureHold> hold;
+    std::uint64_t held_epoch{};
+    std::uint64_t held_frame_id{};
+    const auto note_shown = [&] {
+        const auto counts = hold->take_counts();
+        state.pictures_whole.fetch_add(counts.whole, std::memory_order_relaxed);
+        state.pictures_unfinished.fetch_add(counts.unfinished, std::memory_order_relaxed);
+        if (counts.longest_us > state.picture_longest_wait_us.load(std::memory_order_relaxed))
+            state.picture_longest_wait_us.store(counts.longest_us, std::memory_order_relaxed);
+    };
+    // A decoded picture; the one already shown is shown again (a resize).
+    const auto show_video = [&](const DisplayFrame& frame) {
+        try {
+            // A resize re-presents the committed texture. Re-decoding the last
+            // video frame here would replace an exact snapshot with old lossy
+            // pixels and can leave the resized window stale until new traffic.
+            if (state.visual_protocol && frame.nv12.frame_id == last_frame_id &&
+                state.renderer->present_framebuffer(state.window))
+                return;
+            std::optional<rwn::viewer::D3D11RenderReceipt> receipt;
+            if (state.visual_protocol) {
+                const auto previous_epoch = state.canonical_framebuffer.representation_epoch();
+                const auto previous_representation = state.canonical_framebuffer.representation();
+                if (frame.representation_epoch < previous_epoch) return;
+                if (!state.canonical_framebuffer.enter_representation(
+                        rwn::desktop::VisualRepresentation::video, frame.representation_epoch)) {
+                    throw std::runtime_error("stale H.264 representation epoch");
+                }
+                if ((previous_epoch != frame.representation_epoch ||
+                     previous_representation != rwn::desktop::VisualRepresentation::video) &&
+                    !frame.epoch_opened_by_idr) {
+                    throw std::runtime_error("video representation transition requires IDR");
+                }
+                receipt = state.renderer->render_persistent(state.window, frame.nv12);
+                // It covers the parts of a patched picture.
+                if (hold) hold->dropped();
+                // A new surface size dropped the exact frame kept for a
+                // restore; the canonical state must not offer it any more.
+                if (!state.renderer->has_retained_exact()) state.canonical_framebuffer.forget_retained_exact();
+                if (!state.canonical_framebuffer.commit_video(frame.representation_epoch, frame.nv12.frame_id))
+                    throw std::runtime_error("H.264 canonical framebuffer commit rejected");
+            } else {
+                state.renderer->render(state.window, frame.nv12);
+            }
+            if (last_frame_id == frame.nv12.frame_id) return;
+            last_frame_id = frame.nv12.frame_id;
+            state.rendered_frames.fetch_add(1, std::memory_order_relaxed);
+            const auto presented_at_us = receipt ? receipt->present_submitted_at_us : steady_timestamp_us();
+            if (receipt) {
+                state.record_present_receipt(*receipt);
+                auto lifecycle = state.current_lifecycle();
+                if (lifecycle) {
+                    lifecycle->record(rwn::desktop::VisualLifecycleStage::framebuffer_commit, receipt->frame_id,
+                                      receipt->framebuffer_committed_at_us);
+                    lifecycle->record(rwn::desktop::VisualLifecycleStage::present_submitted, receipt->frame_id,
+                                      receipt->present_submitted_at_us);
+                }
+            }
+            std::lock_guard lock(state.mutex);
+            state.decoded_ready_to_present_ms.push_back(
+                static_cast<double>(presented_at_us - frame.decoded_ready_at_us) / 1000.0);
+        } catch (const std::exception& error) {
+            if (state.tls && !state.stopping) state.report_tls_failure("render", error, true);
+            state.set_status(utf8_to_utf16(error.what()));
+        }
+    };
     while (!stop.stop_requested() && !state.stopping) {
         std::shared_ptr<const DisplayFrame> frame;
         std::optional<SnapshotCommand> snapshot_command;
@@ -1413,6 +1496,12 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
              snapshot_command->kind == SnapshotCommandKind::commit) &&
             snapshot_identity(*snapshot_command) == *expired_snapshot)
             continue;
+        // Nothing more came for a picture that waits: it is shown as far as
+        // it got.
+        if (!snapshot_command && hold && hold->due(steady_timestamp_us()))
+            snapshot_command = SnapshotCommand{.kind = SnapshotCommandKind::progressive_show,
+                                               .representation_epoch = held_epoch,
+                                               .frame_id = held_frame_id};
         if (snapshot_command) {
             try {
                 switch (snapshot_command->kind) {
@@ -1742,6 +1831,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                         break;
                     }
                     case SnapshotCommandKind::progressive_batch: {
+                        if (!hold) hold.emplace(state.whole_pictures.load(std::memory_order_acquire));
                         for (const auto& step : snapshot_command->progressive) {
                             const bool fresh = state.renderer->ensure_exact(step.surface_width, step.surface_height);
                             if (step.copy) {
@@ -1751,7 +1841,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                             } else if (step.coarse) {
                                 state.renderer->coarse_shown(step.x, step.y, step.width, step.height, step.bgra);
                                 state.progressive_coarse.fetch_add(1, std::memory_order_relaxed);
-                            } else                             if (step.restore) {
+                            } else if (step.restore) {
                                 // The retained exact picture the host mirrors
                                 // is gone (a new surface size since).
                                 if (fresh) throw std::runtime_error("retained exact picture lost; recovery requested");
@@ -1762,7 +1852,23 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                                 state.progressive_patches.fetch_add(1, std::memory_order_relaxed);
                             }
                         }
-                        static_cast<void>(state.renderer->present_progress(state.window, snapshot_command->frame_id));
+                        held_epoch = snapshot_command->representation_epoch;
+                        held_frame_id = snapshot_command->frame_id;
+                        hold->applied(steady_timestamp_us());
+                        // Its parts wait for the rest: shown as they come they
+                        // are half the new picture and half the old (torn).
+                        if (snapshot_command->whole || hold->due(steady_timestamp_us())) {
+                            static_cast<void>(state.renderer->present_progress(state.window, held_frame_id));
+                            if (snapshot_command->whole) hold->shown(steady_timestamp_us());
+                            else hold->given_up(steady_timestamp_us());
+                            note_shown();
+                        }
+                        break;
+                    }
+                    case SnapshotCommandKind::progressive_show: {
+                        static_cast<void>(state.renderer->present_progress(state.window, held_frame_id));
+                        hold->given_up(steady_timestamp_us());
+                        note_shown();
                         break;
                     }
                     case SnapshotCommandKind::progressive_commit: {
@@ -1776,6 +1882,10 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                         const auto digest = state.renderer->exact_sha256();
                         const auto receipt = state.renderer->present_progress(state.window, snapshot_command->frame_id);
                         state.record_present_receipt(receipt);
+                        if (hold && hold->holding()) {
+                            hold->shown(receipt.present_submitted_at_us);
+                            note_shown();
+                        }
                         state.exact_surface_width.store(snapshot_command->width, std::memory_order_release);
                         state.exact_surface_height.store(snapshot_command->height, std::memory_order_release);
                         const auto ack = state.canonical_framebuffer.take_commit_ack(
@@ -1795,6 +1905,10 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                     case SnapshotCommandKind::cancel:
                         state.renderer->cancel_full_snapshot();
                         state.renderer->cancel_framebuffer_update();
+                        if (hold) hold->dropped();
+                        if (snapshot_command->last_video &&
+                            snapshot_command->last_video->nv12.frame_id != last_frame_id)
+                            show_video(*snapshot_command->last_video);
                         state.canonical_framebuffer.cancel_rect(
                             snapshot_command->representation_epoch);
                         state.snapshot_started_at_us = 0;
@@ -1807,6 +1921,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                 state.renderer->cancel_full_snapshot();
                 if (state.tls && !state.stopping) state.report_tls_failure("snapshot", error, true);
                 state.renderer->cancel_framebuffer_update();
+                if (hold) hold->dropped();
                 state.canonical_framebuffer.cancel_rect(
                     snapshot_command->representation_epoch);
                 state.snapshot_started_at_us = 0;
@@ -1814,6 +1929,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                 if (snapshot_command->kind ==
                     SnapshotCommandKind::rect_transaction ||
                     snapshot_command->kind == SnapshotCommandKind::progressive_batch ||
+                    snapshot_command->kind == SnapshotCommandKind::progressive_show ||
                     snapshot_command->kind == SnapshotCommandKind::progressive_commit) {
                     if (snapshot_command->kind == SnapshotCommandKind::rect_transaction) ++state.rect_cancels;
                     if (state.interactive || state.tls) {
@@ -1843,92 +1959,9 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
             continue;
         }
         if (revision == handled_revision) continue;
-        try {
-            // A resize re-presents the committed texture. Re-decoding the last
-            // video frame here would replace an exact snapshot with old lossy
-            // pixels and can leave the resized window stale until new traffic.
-            if (state.visual_protocol &&
-                frame->nv12.frame_id == last_frame_id &&
-                state.renderer->present_framebuffer(state.window)) {
-                handled_revision = revision;
-                state.rendered_revision.store(
-                    revision, std::memory_order_release);
-                continue;
-            }
-            std::optional<rwn::viewer::D3D11RenderReceipt> receipt;
-            if (state.visual_protocol) {
-                const auto previous_epoch =
-                    state.canonical_framebuffer.representation_epoch();
-                const auto previous_representation =
-                    state.canonical_framebuffer.representation();
-                if (frame->representation_epoch < previous_epoch) {
-                    handled_revision = revision;
-                    state.rendered_revision.store(
-                        revision, std::memory_order_release);
-                    continue;
-                }
-                if (!state.canonical_framebuffer.enter_representation(
-                        rwn::desktop::VisualRepresentation::video,
-                        frame->representation_epoch)) {
-                    throw std::runtime_error("stale H.264 representation epoch");
-                }
-                if ((previous_epoch != frame->representation_epoch ||
-                     previous_representation !=
-                         rwn::desktop::VisualRepresentation::video) &&
-                    !frame->epoch_opened_by_idr) {
-                    throw std::runtime_error(
-                        "video representation transition requires IDR");
-                }
-                receipt = state.renderer->render_persistent(
-                    state.window, frame->nv12);
-                // A new surface size dropped the exact frame kept for a
-                // restore; the canonical state must not offer it any more.
-                if (!state.renderer->has_retained_exact()) {
-                    state.canonical_framebuffer.forget_retained_exact();
-                }
-                if (!state.canonical_framebuffer.commit_video(
-                        frame->representation_epoch, frame->nv12.frame_id)) {
-                    throw std::runtime_error(
-                        "H.264 canonical framebuffer commit rejected");
-                }
-            } else {
-                state.renderer->render(state.window, frame->nv12);
-            }
-            handled_revision = revision;
-            state.rendered_revision.store(
-                revision, std::memory_order_release);
-            if (last_frame_id == frame->nv12.frame_id) continue;
-            last_frame_id = frame->nv12.frame_id;
-            state.rendered_frames.fetch_add(1, std::memory_order_relaxed);
-            const auto presented_at_us = receipt
-                ? receipt->present_submitted_at_us
-                : steady_timestamp_us();
-            if (receipt) {
-                state.record_present_receipt(*receipt);
-                auto lifecycle = state.current_lifecycle();
-                if (lifecycle) {
-                    lifecycle->record(
-                        rwn::desktop::VisualLifecycleStage::framebuffer_commit,
-                        receipt->frame_id,
-                        receipt->framebuffer_committed_at_us);
-                    lifecycle->record(
-                        rwn::desktop::VisualLifecycleStage::present_submitted,
-                        receipt->frame_id,
-                        receipt->present_submitted_at_us);
-                }
-            }
-            std::lock_guard lock(state.mutex);
-            state.decoded_ready_to_present_ms.push_back(
-                static_cast<double>(
-                    presented_at_us - frame->decoded_ready_at_us) /
-                1000.0);
-        } catch (const std::exception& error) {
-            handled_revision = revision;
-            if (state.tls && !state.stopping) state.report_tls_failure("render", error, true);
-            state.rendered_revision.store(
-                revision, std::memory_order_release);
-            state.set_status(utf8_to_utf16(error.what()));
-        }
+        show_video(*frame);
+        handled_revision = revision;
+        state.rendered_revision.store(revision, std::memory_order_release);
     }
 }
 
@@ -2095,9 +2128,11 @@ void frame_reader_loop(
                 }
             }
             const auto answer = rwn::desktop::negotiate_visual_capabilities(
-                offer, rwn::desktop::visual_answer_for(hevc_decoder != nullptr, h264_decoder != nullptr, true, true, true));
+                offer, rwn::desktop::visual_answer_for(hevc_decoder != nullptr, h264_decoder != nullptr, true, true, true, true));
             negotiated_visual = answer;
             progressive = (answer & rwn::desktop::visual_capability_progressive) != 0;
+            const bool whole_pictures = (answer & rwn::desktop::visual_capability_whole_pictures) != 0;
+            state.whole_pictures.store(whole_pictures, std::memory_order_release);
             const auto codec = rwn::desktop::negotiated_video_codec(answer);
             if (codec == VideoCodec::hevc) decoder = std::move(hevc_decoder);
             else if (codec == VideoCodec::h264) decoder = std::move(h264_decoder);
@@ -2116,6 +2151,7 @@ void frame_reader_loop(
                           : video_codec == rwn::desktop::VideoCodec::hevc ? "H.265 with exact refresh"
                                                                           : "H.264 with exact refresh")
                       << (progressive ? ", progressive patches" : "")
+                      << (whole_pictures ? ", whole pictures" : "")
                       << '\n';
         }
         if (exact_only) {
@@ -2349,11 +2385,12 @@ void frame_reader_loop(
                         false, std::memory_order_release);
                     reset_epoch = header.representation_epoch;
                     if (decoder) decoder->flush_representation();
+                    std::shared_ptr<const DisplayFrame> last_video;
                     {
                         std::lock_guard lock(state.mutex);
                         if (state.frame && state.frame->representation_epoch <
                                 header.representation_epoch) {
-                            state.frame.reset();
+                            last_video = std::exchange(state.frame, nullptr);
                             ++state.frame_revision;
                         }
                     }
@@ -2365,6 +2402,7 @@ void frame_reader_loop(
                         .frame_id = header.frame_id,
                         .rectangles = {},
                         .bytes = {},
+                        .last_video = std::move(last_video),
                     });
                     continue;
                 }
@@ -2453,6 +2491,11 @@ void frame_reader_loop(
                     progressive_surface_width = step.surface_width;
                     progressive_surface_height = step.surface_height;
                     progressive_pending.progressive.push_back(std::move(step));
+                    // The picture is whole: shown now, whatever comes next.
+                    if ((header.flags & rwn::desktop::visual_flag_frame_final) != 0) {
+                        progressive_pending.whole = true;
+                        flush_progressive();
+                    }
                     continue;
                 }
                 if (header.type ==
@@ -3016,10 +3059,12 @@ void frame_reader_loop(
                 PostMessageW(state.window, status_changed_message, 0, 0);
             }
         }
-        if (!state.stopping && (incoming_snapshot || incoming_rect)) {
+        if (!state.stopping && (incoming_snapshot || incoming_rect || progressive)) {
             // EOF may cut a payload short after earlier chunks reached the GPU.
             // Cancel explicitly rather than relying on the snapshot watchdog;
             // the disconnected transport cannot service a recovery request.
+            // The parts of a patched picture go too: what stays on the screen
+            // while the Viewer reconnects is a whole one.
             state.enqueue_snapshot_command({
                 .kind = SnapshotCommandKind::cancel,
                 .rectangles = {},
@@ -3880,6 +3925,10 @@ void tls_heartbeat_loop(ViewerState& state,const std::stop_token stop){
             const auto picture=state.tls->picture_health();
             if(control)debug_log("control channel: "+describe(*control,control_before));
             if(picture)debug_log("picture channel: "+describe(*picture,picture_before));
+            const auto whole=state.pictures_whole.exchange(0),unfinished=state.pictures_unfinished.exchange(0);
+            const auto longest_us=state.picture_longest_wait_us.exchange(0);
+            if(whole!=0 || unfinished!=0)debug_log("pictures shown whole="+std::to_string(whole)+
+                " unfinished="+std::to_string(unfinished)+" longest_wait_ms="+std::to_string(longest_us/1000U));
             control_before=control.value_or(control_before);
             picture_before=picture.value_or(picture_before);
         }

@@ -221,6 +221,7 @@ void HybridVisualController::resync(const VisualStateResetReason reason,
     // Video covers the picture; the mirror (the Viewer's retained exact one)
     // stays as it is.
     if (patcher_) patcher_->video_shown();
+    video_frame_.reset();
     patch_content_frame_id_ = 0;
     commits_.clear();
     plan_pointer_.reset();
@@ -700,6 +701,9 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
               exact_state->captured_at_us, reset);
         ++metrics_.representation_switches;
         ++metrics_.snapshot_attempts;
+        // Video had the whole quiet interval for this picture: what follows
+        // sharpens it.
+        video_frame_ = policy_.progressive && !policy_.exact_only ? source.latest_frame() : nullptr;
         mode_ = HybridVisualMode::quiescing;
         trace_state(VisualFallbackReason::none, exact_state->frame_id, snapshot_epoch_, now_us);
         report_snapshot_event("quiescing", snapshot_epoch_, exact_state->frame_id, 0.0, 0.0, 0.0, 0.0, 0);
@@ -719,15 +723,34 @@ void HybridVisualController::begin_patching() {
     if (!state || !latest) throw std::logic_error("progressive patches without a latest capture");
     if (snapshot_epoch_ == 0) throw std::logic_error("patch representation epoch was not reserved");
     // Video covered the picture since the last plan.
-    patcher_->video_shown();
-    patcher_->plan(std::move(latest), state->frame_id);
-    note_plan_pointer();
+    patcher_->video_shown(std::exchange(video_frame_, {}));
+    plan_patches(std::move(latest), state->frame_id);
     patch_epoch_ = snapshot_epoch_;
     patch_content_frame_id_ = state->content_frame_id;
     patch_quiet_since_us_ = state->updated_at_us;
     patch_quiet_pending_ = true;
     mode_ = HybridVisualMode::patching;
     report_snapshot_event("patching", patch_epoch_, state->frame_id, 0.0, 0.0, 0.0, 0.0, 0);
+}
+
+void HybridVisualController::plan_patches(std::shared_ptr<const RawFrame> latest, const std::uint64_t frame_id) {
+    if (policy_.whole_pictures && mode_ == HybridVisualMode::patching && !patcher_->picture_whole())
+        ++metrics_.unfinished_pictures;
+    patcher_->plan(std::move(latest), frame_id);
+    planned_at_us_ = now();
+    planned_marked_ = false;
+    note_plan_pointer();
+}
+
+bool HybridVisualController::finishing_picture() const {
+    return policy_.whole_pictures && mode_ == HybridVisualMode::patching && !patcher_->picture_whole() &&
+           now() - planned_at_us_ < policy_.whole_picture_limit_us;
+}
+
+std::uint8_t HybridVisualController::whole_flag() {
+    if (!policy_.whole_pictures || !patcher_->picture_whole()) return 0;
+    if (!std::exchange(planned_marked_, true)) ++metrics_.whole_pictures;
+    return visual_flag_frame_final;
 }
 
 bool HybridVisualController::step_progressive(const std::optional<HybridSourceState>& exact_state) {
@@ -740,20 +763,23 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
         if (!latest) throw std::logic_error("progressive patches without a latest capture");
         // Without objects a plan waits for the ACK (the commit names the
         // planned frame); with them up to maximum_pending_commits go ahead.
-        const bool may_plan = mode_ != HybridVisualMode::awaiting_patch_ack ||
-                              (policy_.objects && commits_.size() < maximum_pending_commits);
+        // Whole pictures: the one on its way first, or the Viewer would never
+        // have a whole one while things move.
+        const bool finishing = finishing_picture();
+        const bool may_plan = !finishing && (mode_ != HybridVisualMode::awaiting_patch_ack ||
+                                             (policy_.objects && commits_.size() < maximum_pending_commits));
         const auto decision =
             patcher_->judge(*latest, policy_.rect_ratio_ppm, policy_.rect_count, policy_.rect_bytes);
         const bool too_large = decision == HybridRectDecision::ratio_exceeded ||
                                decision == HybridRectDecision::rectangle_count_exceeded ||
                                decision == HybridRectDecision::byte_limit_exceeded;
-        bool moved{};
+        std::optional<VisualSurfaceCopy> moved;
         bool exact_change{};
         // Objects with every commit still waiting: the next pass judges again
         // once ACKs make room (a move may be found then), rather than video.
-        const bool wait = too_large && !may_plan && policy_.objects && object_detection_;
+        const bool wait = too_large && !may_plan && (policy_.objects || finishing) && object_detection_;
         if (too_large && !wait) {
-            moved = may_plan && copy_moved_block(*latest, exact_state->frame_id);
+            if (may_plan) moved = copy_moved_block(*latest);
             // Coded: a new page of text is cheaper exact than as a key frame.
             exact_change = !moved && may_plan && policy_.coded && object_detection_ && affordable(*latest);
             if (!moved && !exact_change) {
@@ -766,10 +792,13 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
         if (may_plan) {
             if (moved || exact_change || decision == HybridRectDecision::selected) {
                 const auto surface_pixels = static_cast<std::uint64_t>(latest->width) * latest->height;
-                patcher_->plan(std::move(latest), exact_state->frame_id);
-                note_plan_pointer();
+                const auto captured_at_us = std::max<std::uint64_t>(1U, latest->captured_at_us);
+                plan_patches(std::move(latest), exact_state->frame_id);
                 if (exact_change) ++metrics_.exact_changes;
                 if (moved) {
+                    // Whatever becomes of the rest: the mirror moved.
+                    write(VisualMessageType::surface_copy, whole_flag(), patch_epoch_, exact_state->frame_id,
+                          captured_at_us, encode_visual_surface_copy(*moved), false);
                     // The link: its learned capacity (the flow's rate is what was
                     // sent, small while only copies go), else the flow's rate.
                     const auto rate = link_capacity_ != 0 ? link_capacity_ : flow_->rate_bytes_per_second();
@@ -818,6 +847,10 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
     return true;
 }
 
+std::uint64_t HybridVisualController::patched_frame_id() const noexcept {
+    return patcher_ ? patcher_->planned_frame_id() : 0U;
+}
+
 std::uint64_t HybridVisualController::link_rate() const {
     const auto known = link_capacity_ != 0 ? link_capacity_ : flow_->rate_bytes_per_second();
     // Unknown: 128 KiB in 50 ms, about 20 Mbit/s.
@@ -859,10 +892,10 @@ void HybridVisualController::note_plan_pointer() noexcept {
     dragged_since_plan_ = dragging_;
 }
 
-bool HybridVisualController::copy_moved_block(const RawFrame& latest, const std::uint64_t frame_id) {
+std::optional<VisualSurfaceCopy> HybridVisualController::copy_moved_block(const RawFrame& latest) {
     if (!policy_.objects || !object_detection_ || !patcher_->mirror_known() || patcher_->width() != latest.width ||
         patcher_->height() != latest.height)
-        return false;
+        return std::nullopt;
     std::vector<MoveHint> hints;
     // A button held at any time since the last plan: the drag's last move
     // comes with the button going up.
@@ -884,16 +917,14 @@ bool HybridVisualController::copy_moved_block(const RawFrame& latest, const std:
         planned->bgra.size() == static_cast<std::size_t>(latest.width) * latest.height * 4U)
         before = planned->bgra;
     const auto copy = find_move(before, latest, hints);
-    if (!copy) return false;
+    if (!copy) return std::nullopt;
     moved_new_pixels_ = pixels_not_moved(before, latest, *copy);
-    write(VisualMessageType::surface_copy, 0, patch_epoch_, frame_id, std::max<std::uint64_t>(1U, latest.captured_at_us),
-          encode_visual_surface_copy(*copy), false);
     patcher_->apply_copy(*copy);
     last_move_ = std::pair{static_cast<std::int32_t>(copy->dst_x) - static_cast<std::int32_t>(copy->src_x),
                            static_cast<std::int32_t>(copy->dst_y) - static_cast<std::int32_t>(copy->src_y)};
     last_move_at_us_ = now_us;
     ++metrics_.surface_copies;
-    return true;
+    return copy;
 }
 
 void HybridVisualController::pump_patches() {
@@ -912,14 +943,16 @@ void HybridVisualController::pump_patches() {
             .rects = {restores.begin() + static_cast<std::ptrdiff_t>(first),
                       restores.begin() + static_cast<std::ptrdiff_t>(first + count)},
         };
-        write(VisualMessageType::exact_restore, 0, patch_epoch_, frame_id, captured_at_us,
+        // All of them count as shown: whole with the last.
+        const auto flags = first + count == restores.size() ? whole_flag() : std::uint8_t{};
+        write(VisualMessageType::exact_restore, flags, patch_epoch_, frame_id, captured_at_us,
               encode_visual_exact_restore(restore), false);
         metrics_.restore_rects += count;
         wrote = true;
     }
     // Coarse pictures are small: all of them, before the patches.
     while (const auto coarse = patcher_->take_coarse()) {
-        write(VisualMessageType::lz4_coarse_rect, 0, patch_epoch_, frame_id, captured_at_us,
+        write(VisualMessageType::lz4_coarse_rect, whole_flag(), patch_epoch_, frame_id, captured_at_us,
               encode_visual_lz4_coarse_rect(*coarse), false);
         ++metrics_.coarse_blocks;
         wrote = true;
@@ -931,7 +964,7 @@ void HybridVisualController::pump_patches() {
         const auto batch = patcher_->take_batch();
         if (!batch) break;
         const auto payload = encode_visual_pixel_batch(*batch);
-        write(VisualMessageType::pixel_batch, 0, patch_epoch_, frame_id, captured_at_us, payload, false);
+        write(VisualMessageType::pixel_batch, whole_flag(), patch_epoch_, frame_id, captured_at_us, payload, false);
         ++metrics_.patch_batches;
         metrics_.patch_blocks += batch->rects.size();
         metrics_.patch_bytes += payload.size();
@@ -942,7 +975,7 @@ void HybridVisualController::pump_patches() {
         const auto patch = patcher_->take_patch();
         if (!patch) break;
         const auto payload = encode_visual_lz4_rect(*patch);
-        write(VisualMessageType::lz4_rect, 0, patch_epoch_, frame_id, captured_at_us, payload, false);
+        write(VisualMessageType::lz4_rect, whole_flag(), patch_epoch_, frame_id, captured_at_us, payload, false);
         ++metrics_.patch_blocks;
         metrics_.patch_bytes += payload.size();
         wrote = true;

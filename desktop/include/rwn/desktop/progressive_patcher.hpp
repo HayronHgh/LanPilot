@@ -5,7 +5,9 @@
 // mirror already holds them; the Viewer copies them from its retained exact
 // picture onto what it shows) or patched (sent as LZ4, applied to both).
 // Patches go in order: blocks that changed since the previous plan first,
-// then the cheapest (text and flat areas before photographs).
+// then others the Viewer still shows an older picture in, then the ones that
+// only sharpen what video showed; the cheapest first among each (text and
+// flat areas before photographs).
 //
 // The mirror changes as patches are taken: TCP delivers them in order, so a
 // patch handed to the wire is one the Viewer will apply. Anything that could
@@ -56,8 +58,12 @@ public:
         std::uint64_t expensive{};
     };
     [[nodiscard]] ChangeCost change_cost(const RawFrame& latest) const;
-    // Video covered the whole picture.
-    void video_shown() noexcept;
+    // Video covered the whole picture; `frame` is the capture its last picture
+    // was made from (none: not known).
+    void video_shown(std::shared_ptr<const RawFrame> frame = {}) noexcept;
+    // What the Viewer shows once it applied everything taken so far is the
+    // planned frame, sharp or not; until then it is parts of two pictures.
+    [[nodiscard]] bool picture_whole() const noexcept;
     // Every block is in the mirror as planned and shown exactly.
     [[nodiscard]] bool complete() const noexcept;
     [[nodiscard]] std::uint64_t planned_frame_id() const noexcept { return planned_frame_id_; }
@@ -100,6 +106,9 @@ private:
         bool known{};
         // ... and the Viewer shows it.
         bool shown{};
+        // What the Viewer shows here is from before the planned frame (or
+        // not known): the picture is torn until it is replaced.
+        bool stale{true};
         // The mirror differs from the plan here.
         bool differs{};
         bool urgent{};
@@ -119,7 +128,7 @@ private:
 
     // The block's patch rectangle and its LZ4 against the mirror now.
     void refresh(Block& block, const RawFrame& frame) const;
-    // The block's patch enters the mirror; it is known and shown.
+    // The block's patch enters the mirror; it is known, shown and not stale.
     void take(Block& block, const RawFrame& frame);
 
     std::uint32_t width_{};
@@ -128,6 +137,9 @@ private:
     bool has_mirror_{};
     std::vector<Block> blocks_;
     std::shared_ptr<const RawFrame> planned_;
+    // The capture video showed since the last plan: what the next plan's
+    // changes are counted from.
+    std::shared_ptr<const RawFrame> video_;
     std::uint64_t planned_frame_id_{};
     std::vector<std::size_t> order_;
     std::size_t next_{};
