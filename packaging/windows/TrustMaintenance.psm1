@@ -94,6 +94,22 @@ function Get-LanPilotVerifiedExpiry($Config) {
     return [pscustomobject]@{IssuedUtc=$dates.lastUpdate;ExpiresUtc=$dates.nextUpdate}
 }
 
+# Whether an rwn-viewer.exe process shows, or connects to, another computer.
+# The app itself is rwn-viewer.exe too: with --app or --tray it stays in the
+# notification area all day without a connection, and a renewal that waited
+# for it to go away would never happen.
+function Test-LanPilotSessionViewer([string]$CommandLine) {
+    if(-not $CommandLine){return $true} # Not readable: do not disturb it.
+    $arguments=$CommandLine -replace '^\s*(?:"[^"]*"|\S+)\s*',''
+    return $arguments -notmatch '^"?--(?:app|tray)"?(?:\s|$)'
+}
+
+function Get-LanPilotSessionViewerCount {
+    try {$running=@(Get-CimInstance -ClassName Win32_Process -Filter "Name='rwn-viewer.exe'" -ErrorAction Stop)}
+    catch {return @(Get-Process -Name 'rwn-viewer' -ErrorAction SilentlyContinue).Count}
+    return @($running | Where-Object {Test-LanPilotSessionViewer $_.CommandLine}).Count
+}
+
 function Get-LanPilotRenewalDecision {
     param([datetime]$NowUtc,[datetime]$ExpiresUtc,[datetime]$NextAttemptUtc=[datetime]::MinValue,[switch]$RequireReady)
     if($NowUtc -lt $ExpiresUtc.AddHours(-72)){return 'current'}
@@ -117,4 +133,5 @@ function Save-LanPilotMaintenanceState([string]$Path,$Value) {
 }
 
 Export-ModuleMember -Function Assert-LanPilotMaintenancePath,Invoke-LanPilotBoundedProcess,Get-LanPilotVerifiedExpiry,
-    Get-LanPilotRenewalDecision,Get-LanPilotRetrySeconds,Save-LanPilotMaintenanceState,Assert-LanPilotPhysicalFile
+    Get-LanPilotRenewalDecision,Get-LanPilotRetrySeconds,Save-LanPilotMaintenanceState,Assert-LanPilotPhysicalFile,
+    Test-LanPilotSessionViewer,Get-LanPilotSessionViewerCount

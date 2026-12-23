@@ -50,7 +50,60 @@ try {
     try {$null=Invoke-Evaluation $now} catch {$rejected=$true}
     if(-not $rejected){throw 'Invalid validity window was accepted.'}
 
-    Write-Output 'trust_renewal_workflow=PASS current=1 due=1 disabled=1 invalid_window_rejected=1 network=0 crypto=0'
+    # Only a window that shows (or connects to) a computer holds a renewal up.
+    # The app itself runs as rwn-viewer.exe too, all day long.
+    Import-Module (Join-Path ([IO.Path]::GetFullPath($PackagingDirectory)) 'TrustMaintenance.psm1') -Force
+    foreach($case in @(
+        @('"C:\Program Files\LanPilot\runtime\rwn-viewer.exe" --app',$false),
+        @('"C:\Program Files\LanPilot\runtime\rwn-viewer.exe" --app --connection D:\a.json',$false),
+        @('C:\LanPilot\rwn-viewer.exe --tray',$false),
+        @('"C:\a b\rwn-viewer.exe" "--tray"',$false),
+        @('"C:\a b\rwn-viewer.exe" --connect-host mac',$true),
+        @('"C:\a b\rwn-viewer.exe" --tls 192.168.1.2 --app',$true),
+        @('"C:\a --app b\rwn-viewer.exe" --windows-lan',$true),
+        @('"C:\a b\rwn-viewer.exe" --application',$true),
+        @('"C:\a b\rwn-viewer.exe"',$true),
+        @('',$true))){
+        if((Test-LanPilotSessionViewer $case[0]) -ne $case[1]){throw ('Wrong kind of Viewer process: '+$case[0])}
+    }
+
+    # The whole check, with a running program of that name and an "ssh" that
+    # only fails: where it stops tells whether the program held it up.
+    $system=Join-Path $env:SystemRoot 'System32'
+    $fixture=Join-Path $testRoot 'rwn-viewer.exe'
+    Copy-Item -LiteralPath (Join-Path $system 'cmd.exe') -Destination $fixture
+    $inputs=@{identity='authority';connections=''}
+    foreach($name in $inputs.Keys){$null=New-Item -ItemType Directory -Path (Join-Path (Join-Path $testRoot $name) $inputs[$name]) -Force}
+    foreach($name in @('root.der','revocation.der')){[IO.File]::WriteAllText((Join-Path $testRoot ('connections\'+$name)),'fixture')}
+    [IO.File]::WriteAllText((Join-Path $testRoot 'key'),'fixture')
+    $value=[ordered]@{schema=1;enabled=$true;nextRefreshUtc=[DateTime]::UtcNow.AddMinutes(-1).ToString('o')
+        expiresUtc=[DateTime]::UtcNow.AddDays(1).ToString('o');authorityDirectory=(Join-Path $testRoot 'identity\authority')
+        localRootDer=(Join-Path $testRoot 'connections\root.der');localCrlDer=(Join-Path $testRoot 'connections\revocation.der')
+        openSslPath=(Join-Path $system 'where.exe');sshPath=(Join-Path $system 'where.exe');scpPath=(Join-Path $system 'where.exe')
+        sshKey=(Join-Path $testRoot 'key');sshTarget='nobody@mac.invalid';remoteOcspPath='/tmp/lanpilot-fixture/client-ocsp.der'
+        remoteMaintenanceDirectory='/tmp/lanpilot-fixture';launchAgentDomain='gui/501';launchAgentLabel='fixture';tlsPort=45443}
+    [IO.File]::WriteAllText($profile,($value|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
+    foreach($case in @(@('--app','stage=ssh-connect'),@('--connect-host mac','stage=active-session'))){
+        # cmd.exe under the Viewer's name waits on its input until it is closed.
+        $start=[Diagnostics.ProcessStartInfo]::new($fixture)
+        $start.UseShellExecute=$false; $start.CreateNoWindow=$true; $start.Arguments=$case[0]
+        $start.RedirectStandardInput=$true; $start.RedirectStandardOutput=$true
+        $running=[Diagnostics.Process]::Start($start)
+        try {
+            $renewal=Invoke-LanPilotBoundedProcess $hostPath @('-NoProfile','-ExecutionPolicy','Bypass','-File',$script,
+                '-DataRoot',$testRoot,'-ConfigPath',$profile,'-ForceRefresh') 60
+            if($running.HasExited){throw 'The fixture Viewer did not keep running.'}
+            if($renewal.Output -notmatch [regex]::Escape($case[1])){
+                throw ('With a Viewer started as "'+$case[0]+'" the renewal did not stop at '+$case[1]+': '+$renewal.Output)
+            }
+        } finally {
+            $running.StandardInput.Close()
+            if(-not $running.WaitForExit(5000)){$running.Kill();$null=$running.WaitForExit(5000)}
+            $running.Dispose()
+        }
+    }
+
+    Write-Output 'trust_renewal_workflow=PASS current=1 due=1 disabled=1 invalid_window_rejected=1 app_does_not_hold_up=1 session_holds_up=1 network=0 crypto=0'
 } finally {
     if(Test-Path -LiteralPath $testRoot){Remove-Item -LiteralPath $testRoot -Recurse -Force}
 }

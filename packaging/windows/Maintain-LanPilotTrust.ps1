@@ -131,7 +131,7 @@ try {
         $sshOptions=@('-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes',
             '-o','ConnectTimeout=5','-o','ConnectionAttempts=1','-o','ServerAliveInterval=5','-o','ServerAliveCountMax=1','-i',$sshKey)
         $stage='active-session'
-        if(@(Get-Process -Name 'rwn-viewer' -ErrorAction SilentlyContinue).Count){throw 'A local Viewer is active or connecting.'}
+        if(Get-LanPilotSessionViewerCount){throw 'A local Viewer is active or connecting.'}
         $sessionCheck='set +e; active=$(/usr/sbin/lsof -nP -a -iTCP:'+$tlsPort+' -sTCP:ESTABLISHED -t 2>/dev/null); result=$?; set -e; if test "$result" -gt 1; then exit 74; fi; if test -n "$active"; then exit 75; fi'
         # The Mac service must be restartable before its OCSP is replaced; otherwise
         # every retry swaps the remote evidence and still leaves both ends expired.
@@ -179,7 +179,7 @@ try {
             '; launchctl kickstart -k '+$job+
             '; sleep 1; lsof -nP -iTCP:'+$tlsPort+' -sTCP:LISTEN >/dev/null'
         $stage='active-session'
-        if(@(Get-Process -Name 'rwn-viewer' -ErrorAction SilentlyContinue).Count){throw 'A local Viewer started during staging.'}
+        if(Get-LanPilotSessionViewerCount){throw 'A local Viewer started during staging.'}
         $stage='ocsp-activate'
         $activation=Invoke-LanPilotBoundedProcess $ssh ($sshOptions+@([string]$config.sshTarget,$remoteCommand)) 20
         if($activation.ExitCode -eq 75){$stage='active-session';throw 'An active session appeared during staging.'}
