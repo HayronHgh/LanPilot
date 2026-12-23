@@ -1083,6 +1083,8 @@ private:
     // How long a device waits for another device's session to be over before
     // it reads busy.
     static constexpr std::chrono::seconds closing_session_wait{1};
+    // The same for a pairing that is over.
+    static constexpr std::chrono::seconds closing_pairing_wait{1};
     // "LPQ1" and the pairing scope: the only status request a controller sends.
     static constexpr std::size_t status_request_bytes = 164;
 
@@ -1526,6 +1528,7 @@ private:
         // Ruling 3, the other way round: while a pairing is in progress no
         // session starts, on any path (always-accept and grace included), so
         // a controller's input can never reach the pairing comparison.
+        wait_for_closing_pairing();
         if (pairing_running_) return host::EndReason::busy;
         wait_for_earlier_session(*device, session_stop.token());
         const bool tray = tray_available();
@@ -1812,11 +1815,20 @@ private:
         }, cancelled);
     }
 
+    // A pairing that is over may still be putting its files and keys away
+    // when its controller already connects, or pairs again.
+    void wait_for_closing_pairing() const {
+        for (const auto until = Clock::now() + closing_pairing_wait;
+             pairing_running_ && Clock::now() < until && !stopping();)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+
     // Refused without a word to the controller, so the log says why.
     void start_pairing(PairingPeer peer, std::vector<std::byte> head) {
         const auto refused = [source = peer.source](const char* why) {
             std::cerr << "LanPilot host: pairing from " << ipv4_text(source) << " refused: " << why << '\n';
         };
+        wait_for_closing_pairing();
         std::lock_guard lock(pairing_worker_mutex_);
         // A remote controller could click this prompt through its own
         // session's input: no pairing while a session runs (no cooldown).
