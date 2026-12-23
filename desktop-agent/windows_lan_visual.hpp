@@ -123,6 +123,10 @@ struct WindowsVideoTuning {
     unsigned maximum_frames_before_idr{8};
     // Inputs in a row without any output before the encoder counts as stuck.
     unsigned maximum_empty_outputs{30};
+    // An encoder that worked and then fails is replaced this many times
+    // without a calm stretch between.
+    unsigned maximum_encoder_restarts{3};
+    unsigned calm_outputs{600};
 };
 
 // The video bitrate for the link. There is no video ACK in RWV2, so the
@@ -181,6 +185,8 @@ struct WindowsVideoCounters {
     std::uint64_t video_bytes{};
     std::uint64_t exact_bytes{};
     std::uint64_t messages{};
+    // An encoder failed and a new one took over.
+    std::uint64_t encoder_restarts{};
     bool encoder_failed{};
 };
 
@@ -245,33 +251,39 @@ public:
                                                             const VisualClock::time_point now) {
         if (failure_) return std::nullopt;
         desktop::VideoFrame frame;
-        try {
-            if (!encoder_) {
-                encoder_ = factory_(settings(source.width, source.height, now));
-                if (!encoder_) throw std::runtime_error("no H.264 encoder");
-                width_ = source.width;
-                height_ = source.height;
+        while (true) {
+            try {
+                if (!encoder_) {
+                    encoder_ = factory_(settings(source.width, source.height, now));
+                    if (!encoder_) throw std::runtime_error("no H.264 encoder");
+                    outputs_ = 0;
+                    width_ = source.width;
+                    height_ = source.height;
+                }
+                // The IDR is asked for once per transition: an asynchronous MFT
+                // returns it some inputs later, and asking again at each input
+                // would force several IDRs in a row.
+                const bool force = (idr_ && !idr_requested_) || sequence_ % tuning_.keyframe_interval == 0;
+                frame = encoder_->encode(source, settings(source.width, source.height, now), force);
+                if (force) idr_requested_ = true;
+                ++sequence_;
+                break;
+            } catch (const std::exception& error) {
+                // The same picture again, with the new one.
+                if (!replace(error.what())) return std::nullopt;
             }
-            // The IDR is asked for once per transition: an asynchronous MFT
-            // returns it some inputs later, and asking again at each input
-            // would force several IDRs in a row.
-            const bool force = (idr_ && !idr_requested_) || sequence_ % tuning_.keyframe_interval == 0;
-            frame = encoder_->encode(source, settings(source.width, source.height, now), force);
-            if (force) idr_requested_ = true;
-            ++sequence_;
-        } catch (const std::exception& error) {
-            fail(error.what());
-            return std::nullopt;
         }
         if (frame.encoded.empty()) {
-            if (++empty_outputs_ >= tuning_.maximum_empty_outputs) fail("the encoder produced no output");
+            if (++empty_outputs_ >= tuning_.maximum_empty_outputs)
+                static_cast<void>(replace("the encoder produced no output"));
             return std::nullopt;
         }
         empty_outputs_ = 0;
+        if (++outputs_ >= tuning_.calm_outputs) restarts_ = 0;
         if (idr_ && !frame.keyframe) {
             ++counters.dropped_before_idr;
             if (++frames_before_idr_ >= tuning_.maximum_frames_before_idr)
-                fail("the encoder ignored keyframe requests");
+                static_cast<void>(replace("the encoder ignored keyframe requests"));
             return std::nullopt;
         }
         frames_before_idr_ = 0;
@@ -294,6 +306,24 @@ public:
         }
         ++counters.video_frames;
         if (keyframe) ++counters.keyframes;
+    }
+
+    // An encoder that worked may fail when the graphics card is busy for long
+    // or its driver restarts: the next input starts another. False when that
+    // is no use (it never gave a picture, or this keeps happening): failure()
+    // is set.
+    bool replace(const std::string_view reason) {
+        if (outputs_ == 0 || restarts_ >= tuning_.maximum_encoder_restarts) {
+            fail(reason);
+            return false;
+        }
+        std::cerr << "Windows video encoder replaced: " << reason << '\n';
+        ++restarts_;
+        ++counters.encoder_restarts;
+        reset_encoder();
+        empty_outputs_ = 0;
+        frames_before_idr_ = 0;
+        return true;
     }
 
     void fail(const std::string_view reason) {
@@ -344,6 +374,9 @@ private:
     std::uint32_t paced_{30};
     std::uint64_t epoch_{1};
     std::uint64_t sequence_{};
+    // Access units from this encoder; encoders replaced since a calm stretch.
+    std::uint64_t outputs_{};
+    unsigned restarts_{};
     unsigned empty_outputs_{};
     unsigned frames_before_idr_{};
     std::optional<std::string> failure_;

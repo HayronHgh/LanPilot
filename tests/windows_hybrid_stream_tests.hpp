@@ -714,6 +714,54 @@ inline void an_idr_is_requested_once_per_transition() {
     }
 }
 
+// The graphics card may keep an encoder waiting (another program needs it,
+// its driver restarts). One that worked is replaced and video goes on; one
+// that keeps failing is not replaced for ever.
+inline void an_encoder_that_fails_is_replaced() {
+    class Failing final : public rwn::desktop::VideoEncoder {
+    public:
+        Failing(std::unique_ptr<rwn::desktop::VideoEncoder> inner, const unsigned good)
+            : inner_(std::move(inner)), good_(good) {}
+        rwn::desktop::VideoFrame encode(const RawFrame& frame, const rwn::desktop::VideoSettings& settings,
+                                        const bool force_keyframe) override {
+            if (good_ == 0U) throw std::runtime_error("the encoder did not ask for input");
+            --good_;
+            return inner_->encode(frame, settings, force_keyframe);
+        }
+
+    private:
+        std::unique_ptr<rwn::desktop::VideoEncoder> inner_;
+        unsigned good_;
+    };
+    for (const bool every_time : {false, true}) {
+        Session session(true);
+        unsigned made{};
+        session.stream.use_h264([&](const rwn::desktop::VideoSettings& settings)
+                                    -> std::unique_ptr<rwn::desktop::VideoEncoder> {
+            ++made;
+            return std::make_unique<Failing>(software_encoder()(settings), every_time || made == 1U ? 5U : 1'000U);
+        });
+        RawFrame last;
+        for (std::uint32_t i = 0; i < 40; ++i) {
+            last = desktop_frame(640, 360, 20U + i * 7U, 30, 0);
+            session.at(std::chrono::milliseconds{i * 34U}, last);
+            session.idle_until(std::chrono::milliseconds{i * 34U + 30U});
+        }
+        const auto& counted = session.stream.counters();
+        if (every_time) {
+            rwn::test::require(made == 4U && counted.encoder_restarts == 3U && counted.encoder_failed,
+                               "given up after three replacements");
+        } else {
+            rwn::test::require(made == 2U && counted.encoder_restarts == 1U && !counted.encoder_failed,
+                               "replaced once");
+            rwn::test::require(session.viewer.video_frames >= 38U, "no picture is lost");
+            rwn::test::require(session.viewer.keyframes == 2U, "the new encoder begins with its IDR");
+        }
+        session.idle_until(session.now() + 600ms);
+        session.viewer.require_exact(opaque(last));
+    }
+}
+
 inline void rate_controller_follows_the_link() {
     using rwn::preview::VideoRateController;
     auto now = VisualClock::now();

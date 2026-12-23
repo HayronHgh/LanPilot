@@ -189,8 +189,10 @@ public:
         if (events_) {
             // Room for input. An encoder whose latency is more than one
             // frame asks for input only once it has given output, so take
-            // every finished output while waiting.
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{500};
+            // every finished output while waiting. The first time it may
+            // still be starting (about a second to open one).
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds{std::exchange(started_, true) ? 500 : 3'000};
             while (true) {
                 const bool any = pump_events();
                 if (need_input_ > 0) break;
@@ -520,6 +522,7 @@ private:
     int have_output_{};
     bool first_frame_{true};
     bool streaming_{};
+    bool started_{};
 };
 
 std::unique_ptr<ConfiguredEncoder> open_hardware(const desktop::VideoSettings& settings, const desktop::VideoCodec codec,

@@ -469,6 +469,7 @@ int main() {
         runner.run("host: a recovery request resends exactly", stream::recovery_request_resends_exactly);
         runner.run("host: a new desktop size restarts video", stream::a_new_desktop_size_restarts_video);
         runner.run("host: an IDR is requested once per transition", stream::an_idr_is_requested_once_per_transition);
+        runner.run("host: an encoder that fails is replaced", stream::an_encoder_that_fails_is_replaced);
         runner.run("host: typical activity bandwidth at 1080p", stream::typical_activity_bandwidth);
         runner.run("host: H.265 video goes out as H.265 units", stream::hevc_access_units_use_the_h265_type);
         runner.run("host: a new desktop size restarts H.265", stream::a_new_desktop_size_restarts_hevc);

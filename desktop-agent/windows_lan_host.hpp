@@ -749,7 +749,8 @@ inline host::EndReason serve_windows_lan_connection(
                   << " stale_acks=" << hybrid.stale_snapshot_acks << " video_frames=" << counted.video_frames
                   << " keyframes=" << counted.keyframes << " tail_repeats=" << counted.tail_repeats
                   << " dropped_before_idr=" << counted.dropped_before_idr << " video_bytes=" << counted.video_bytes
-                  << " exact_bytes=" << counted.exact_bytes << " encoder_failed=" << counted.encoder_failed
+                  << " exact_bytes=" << counted.exact_bytes << " encoder_restarts=" << counted.encoder_restarts
+                  << " encoder_failed=" << counted.encoder_failed
                   << " cursor_messages=" << cursor_messages << " received_acks=" << received_acks;
         // Counts only, never the text.
         if (clipboard)
