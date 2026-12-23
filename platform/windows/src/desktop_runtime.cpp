@@ -501,7 +501,9 @@ private:
         }
     }
 
-    // At most every 100 ms: compare the input desktop with this thread's.
+    // At most every 100 ms: compare the input desktop with this thread's, and
+    // the primary monitor with the captured one (when another one becomes the
+    // primary, the duplication of the old one may go on without an error).
     void refresh_desktop() {
         const auto now = Clock::now();
         if (now < next_desktop_check_) return;
@@ -517,7 +519,7 @@ private:
             if (now - *follow_failed_since_ > desktop_recovery_budget) throw;
             return;
         }
-        if (moved) enter_desktop(now);
+        if (moved || MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) != monitor_.load()) enter_desktop(now);
     }
 
     desktop::VisualCursorPosition pointer_position(const POINT position, const bool visible) const noexcept {
