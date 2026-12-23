@@ -4061,8 +4061,9 @@ void trust_registry_save_survives_a_briefly_open_target() {
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         RWN_CHECK(held != INVALID_HANDLE_VALUE);
+        // Longer than a busy computer's hesitation, not than a scanner's.
         std::jthread release([held] {
-            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            std::this_thread::sleep_for(std::chrono::milliseconds{250});
             CloseHandle(held);
         });
         registry.upsert(trusted_device(1, "After " + std::to_string(round)));
@@ -4073,6 +4074,15 @@ void trust_registry_save_survives_a_briefly_open_target() {
     }
     // Only the destination remains: no staging file is left behind.
     RWN_CHECK(directory.entry_count() == 1U);
+    // Reading waits as well, for one that lets nobody else in.
+    const HANDLE held = CreateFileW(directory.file().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    RWN_CHECK(held != INVALID_HANDLE_VALUE);
+    std::jthread release([held] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{250});
+        CloseHandle(held);
+    });
+    RWN_CHECK(rwn::host::TrustRegistry::load(directory.file()).devices().at(0).name == "After 2");
 }
 
 // Task 9 fix M4: the input thread follows the input desktop at most every
@@ -4494,6 +4504,108 @@ void host_device_id_is_32_lowercase_hex_and_malformed_is_an_error() {
         rwn::test::require_throws<std::runtime_error>(
             [&] { static_cast<void>(host::parse_host_device_id(ascii_bytes(malformed))); },
             "malformed host device id rejected");
+}
+
+// Two windows to the same computer that connect at the same moment, as after
+// a network change: the second waits until the first is done with the
+// pairing's files. One that stays in use says nothing about the pairing, so a
+// lost session tries again.
+void a_pairing_in_use_is_waited_for() {
+    using namespace std::chrono_literals;
+    using rwn::platform::windows::EnrollmentScope;
+    using Interrupted = rwn::transport::TlsTransportInterrupted;
+    using Clock = std::chrono::steady_clock;
+    namespace win = rwn::platform::windows;
+    const auto root = unique_host_fixture("journal-in-use");
+    const ScopeExit remove{[&] {
+        std::error_code ignored;
+        std::filesystem::remove(root / "owner.lock", ignored);
+        std::filesystem::remove(root, ignored);
+    }};
+    const auto ended_as = [&](const rwn::core::CancellationToken stop, const std::chrono::milliseconds limit) {
+        try {
+            static_cast<void>(win::enrollment_journal_when_free(root, EnrollmentScope::user, stop, limit));
+        } catch (const Interrupted& error) {
+            return std::optional(error.reason());
+        }
+        return std::optional<Interrupted::Reason>{};
+    };
+    auto held = win::enrollment_journal_at(root, EnrollmentScope::user);
+    bool in_use{};
+    try {
+        static_cast<void>(win::enrollment_journal_at(root, EnrollmentScope::user));
+    } catch (const win::EnrollmentJournalInUse&) {
+        in_use = true;
+    }
+    RWN_CHECK(in_use);
+    {
+        const auto began = Clock::now();
+        std::unique_ptr<rwn::core::enrollment::FileEnrollmentJournal> second;
+        {
+            std::jthread done([&] {
+                std::this_thread::sleep_for(300ms);
+                held.reset();
+            });
+            second = win::enrollment_journal_when_free(root, EnrollmentScope::user, {}, 10s);
+        }
+        const auto waited = Clock::now() - began;
+        RWN_CHECK(second && waited >= 250ms && waited < 5s);
+        held = std::move(second);
+    }
+    RWN_CHECK(ended_as({}, 200ms) == Interrupted::Reason::unavailable);
+    rwn::core::CancellationSource stop;
+    stop.request_stop();
+    const auto began = Clock::now();
+    RWN_CHECK(ended_as(stop.token(), 10s) == Interrupted::Reason::cancelled && Clock::now() - began < 1s);
+    // Anything else is told at once, and where it stopped.
+    const auto error = runtime_error_message([&] {
+        static_cast<void>(win::enrollment_journal_when_free("relative", EnrollmentScope::user, {}, 10s));
+    });
+    RWN_CHECK(error.starts_with("protected enrollment journal unavailable (") && Clock::now() - began < 2s);
+}
+
+// A virus scanner or a backup has a pairing's file open for a moment, just
+// when it is read or replaced.
+void a_pairing_file_that_is_briefly_open_is_tried_again() {
+    using namespace std::chrono_literals;
+    namespace e = rwn::core::enrollment;
+    const auto root = unique_host_fixture("journal-briefly-open");
+    const ScopeExit remove{[&] {
+        std::error_code ignored;
+        for (const auto* name : {"owner.lock", "enrollment.pending", ".enrollment.next"})
+            std::filesystem::remove(root / name, ignored);
+        std::filesystem::remove(root, ignored);
+    }};
+    auto journal =
+        rwn::platform::windows::enrollment_journal_at(root, rwn::platform::windows::EnrollmentScope::user);
+    e::EnrollmentRecord record;
+    record.transaction[0] = std::byte{1};
+    record.revision = 1;
+    record.role = e::PairRole::client;
+    e::KeyReference reference{e::KeyPurpose::client, {}};
+    reference.id[0] = std::byte{2};
+    record.keys.push_back({reference, false, {}});
+    journal->save(record);
+    const auto held_for_a_moment = [&] {
+        const HANDLE held = CreateFileW((root / "enrollment.pending").c_str(), GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        RWN_CHECK(held != INVALID_HANDLE_VALUE);
+        return std::jthread([held] {
+            std::this_thread::sleep_for(150ms);
+            CloseHandle(held);
+        });
+    };
+    {
+        const auto release = held_for_a_moment();
+        RWN_CHECK(journal->load()->revision == 1);
+    }
+    {
+        const auto release = held_for_a_moment();
+        ++record.revision;
+        journal->save(record);
+    }
+    RWN_CHECK(journal->load()->revision == 2);
 }
 
 void enrollment_scopes_keep_user_paths_and_fail_closed_unelevated() {
@@ -8854,6 +8966,8 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
                host_device_id_is_32_lowercase_hex_and_malformed_is_an_error);
     runner.run("enrollment scopes keep user paths and fail closed unelevated",
                enrollment_scopes_keep_user_paths_and_fail_closed_unelevated);
+    runner.run("a pairing in use is waited for", a_pairing_in_use_is_waited_for);
+    runner.run("a pairing file that is briefly open is tried again", a_pairing_file_that_is_briefly_open_is_tried_again);
     if (!process_is_elevated())
         std::cout << "[SKIP] enrollment_journal_at_machine_scope_dacl: requires an elevated "
                      "process (ctest lanpilot-machine-scope-stores)\n";

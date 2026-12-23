@@ -9,7 +9,7 @@
 namespace rwn::platform::windows {
 SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackClientOptions& options,const transport::TransportEndpoint& endpoint,core::CancellationToken stop,EnrollmentSlot slot){
     if(stop.stop_requested())throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,"credential refresh cancelled");
-    auto file=enrollment_journal(slot);auto keys=enrollment_key_store();auto ids=enrollment_identity_store();auto verifier=enrollment_pairing_verifier();
+    auto file=enrollment_journal_when_free(slot,stop);auto keys=enrollment_key_store();auto ids=enrollment_identity_store();auto verifier=enrollment_pairing_verifier();
     return refresh_native_credentials(options,endpoint,*file,*keys,*ids,*verifier,platform::enrollment::pairing_port,stop);
 }
 

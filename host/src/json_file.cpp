@@ -3,12 +3,14 @@
 #include "atomic_file.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <ios>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 
 namespace rwn::host::json_file {
 namespace {
@@ -46,6 +48,15 @@ std::optional<std::string> read_bounded(const std::filesystem::path& path, const
     if (error) reject(subject, "size unavailable");
     if (size > maximum) reject(subject, "larger than 64 KiB");
     std::ifstream input(path, std::ios::binary);
+#if defined(_WIN32)
+    // Nobody else can open a file while it is being replaced, or while a
+    // scanner or a backup has it to itself: moments.
+    for (unsigned attempt = 0; !input.is_open() && attempt < 100; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        input.clear();
+        input.open(path, std::ios::binary);
+    }
+#endif
     if (!input.is_open()) reject(subject, "cannot be opened");
     std::string text(maximum + 1U, '\0');
     input.read(text.data(), static_cast<std::streamsize>(text.size()));

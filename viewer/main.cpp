@@ -253,7 +253,8 @@ ViewerLaunchOptions paired_host_options(const std::wstring_view pairing_id, cons
     const auto journal = rwn::viewer::host_journal_directory(directory, id);
     win::WindowsLanConnection connection;
     {
-        auto file = win::enrollment_journal_at(journal, win::EnrollmentScope::user);
+        // A second window to this computer may be connecting right now.
+        auto file = win::enrollment_journal_when_free(journal, win::EnrollmentScope::user, {});
         auto ids = win::enrollment_identity_store();
         auto verifier = win::enrollment_pairing_verifier();
         connection = win::saved_windows_lan_connection(*file, *ids, *verifier);
@@ -4070,7 +4071,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                                         // The status port is reached through the same
                                         // address; the record checked is the label's.
                                         const auto status=rwn::platform::enrollment::parse_route_ipv4(via.host);
-                                        auto file=win::enrollment_journal_at(journal,win::EnrollmentScope::user);
+                                        auto file=win::enrollment_journal_when_free(journal,win::EnrollmentScope::user,stop);
                                         auto keys=win::enrollment_key_store();auto ids=win::enrollment_identity_store();
                                         auto verifier=win::enrollment_pairing_verifier();
                                         return win::refresh_native_credentials(attempt,options.tls_endpoint,*file,*keys,*ids,

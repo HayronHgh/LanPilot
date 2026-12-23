@@ -2,22 +2,42 @@
 #include "rwn/platform/windows/host_paths.hpp"
 #include "rwn/core/enrollment_configuration.hpp"
 #include "rwn/core/enrollment_status.hpp"
+#include "rwn/transport/tls_byte_channel.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
 #include <shlobj.h>
 #include <algorithm>
+#include <source_location>
+#include <thread>
 
 namespace rwn::platform::windows {
 namespace {
 namespace e=core::enrollment;
-[[noreturn]]void fail(){throw std::runtime_error("protected enrollment journal unavailable");}
+// Where it stopped and Windows' last error, for the debug log; never a path.
+[[noreturn]]void fail(const std::source_location at=std::source_location::current()){
+    const auto error=GetLastError();
+    throw std::runtime_error("protected enrollment journal unavailable (at "+std::to_string(at.line())+", last error "+std::to_string(error)+")");}
 struct Handle {
     HANDLE value{INVALID_HANDLE_VALUE};explicit Handle(HANDLE h=INVALID_HANDLE_VALUE):value(h){}~Handle(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
     Handle(const Handle&)=delete;Handle& operator=(const Handle&)=delete;
     Handle(Handle&& o)noexcept:value(o.value){o.value=INVALID_HANDLE_VALUE;}
+    HANDLE release()noexcept{const auto h=value;value=INVALID_HANDLE_VALUE;return h;}
 };
+// A scanner or a backup that has just noticed a file has it open for moments,
+// and nobody else can have it to themselves, replace or remove it then.
+template<class Attempt>bool briefly(Attempt attempt,const bool also_denied){
+    const auto until=GetTickCount64()+2000;
+    for(;;){
+        if(attempt())return true;
+        const auto error=GetLastError();
+        if((error!=ERROR_SHARING_VIOLATION && !(also_denied && error==ERROR_ACCESS_DENIED)) || GetTickCount64()>=until){SetLastError(error);return false;}
+        Sleep(10);
+    }
+}
+bool move_file(const std::filesystem::path& from,const std::filesystem::path& to,const DWORD flags){return briefly([&]{return MoveFileExW(from.c_str(),to.c_str(),flags)!=FALSE;},true);}
+bool delete_file(const std::filesystem::path& p){return briefly([&]{return DeleteFileW(p.c_str())!=FALSE;},true);}
 struct Local {void* value{};~Local(){if(value)LocalFree(value);}};
 // User scope: the current user and SYSTEM (today's protection). Machine
 // scope: exactly SYSTEM and Administrators, checked by the host storage rules.
@@ -40,25 +60,25 @@ struct User {
     User(const User&)=delete;User& operator=(const User&)=delete;
     SECURITY_ATTRIBUTES attributes(){return {sizeof(SECURITY_ATTRIBUTES),security,FALSE};}
     SECURITY_ATTRIBUTES directory_attributes(){return {sizeof(SECURITY_ATTRIBUTES),machine?directory_security:security,FALSE};}
-    void check(HANDLE handle,bool directory,bool private_object){
-        if(machine){if(!private_object)fail();detail::verify_protected_object(handle,directory);return;}
+    void check(HANDLE handle,bool directory,bool private_object,const std::source_location at=std::source_location::current()){
+        if(machine){if(!private_object)fail(at);detail::verify_protected_object(handle,directory);return;}
         BY_HANDLE_FILE_INFORMATION info{};if(handle==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(handle,&info) ||
-            (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) || ((info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0)!=directory || (!directory && info.nNumberOfLinks!=1))fail();
+            (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) || ((info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0)!=directory || (!directory && info.nNumberOfLinks!=1))fail(at);
         PSID owner{};PACL acl{};PSECURITY_DESCRIPTOR raw{};
-        if(GetSecurityInfo(handle,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,nullptr,&acl,nullptr,&raw)!=ERROR_SUCCESS)fail();
+        if(GetSecurityInfo(handle,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,nullptr,&acl,nullptr,&raw)!=ERROR_SUCCESS)fail(at);
         Local sd{raw};
-        if(!owner || !EqualSid(owner,sid) || !acl)fail();
-        SECURITY_DESCRIPTOR_CONTROL control{};DWORD revision{};if(!GetSecurityDescriptorControl(raw,&control,&revision) || (private_object && !(control&SE_DACL_PROTECTED)))fail();
+        if(!owner || !EqualSid(owner,sid) || !acl)fail(at);
+        SECURITY_DESCRIPTOR_CONTROL control{};DWORD revision{};if(!GetSecurityDescriptorControl(raw,&control,&revision) || (private_object && !(control&SE_DACL_PROTECTED)))fail(at);
         std::array<std::byte,SECURITY_MAX_SID_SIZE> system{},admin{};DWORD s=static_cast<DWORD>(system.size()),a=static_cast<DWORD>(admin.size());
-        if(!CreateWellKnownSid(WinLocalSystemSid,nullptr,system.data(),&s) || !CreateWellKnownSid(WinBuiltinAdministratorsSid,nullptr,admin.data(),&a))fail();
-        for(DWORD i=0;i<acl->AceCount;++i){void* raw_ace{};if(!GetAce(acl,i,&raw_ace))fail();auto* header=static_cast<ACE_HEADER*>(raw_ace);
+        if(!CreateWellKnownSid(WinLocalSystemSid,nullptr,system.data(),&s) || !CreateWellKnownSid(WinBuiltinAdministratorsSid,nullptr,admin.data(),&a))fail(at);
+        for(DWORD i=0;i<acl->AceCount;++i){void* raw_ace{};if(!GetAce(acl,i,&raw_ace))fail(at);auto* header=static_cast<ACE_HEADER*>(raw_ace);
             if(header->AceFlags&INHERIT_ONLY_ACE)continue;
             if(header->AceType==ACCESS_DENIED_ACE_TYPE)continue;
-            if(header->AceType!=ACCESS_ALLOWED_ACE_TYPE)fail();
+            if(header->AceType!=ACCESS_ALLOWED_ACE_TYPE)fail(at);
             auto* ace=static_cast<ACCESS_ALLOWED_ACE*>(raw_ace);auto* granted=&ace->SidStart;
             if(EqualSid(granted,sid) || EqualSid(granted,system.data()) || (!private_object && EqualSid(granted,admin.data())))continue;
             const DWORD unsafe=private_object?0xffffffffU:(FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|DELETE|WRITE_DAC|WRITE_OWNER|GENERIC_WRITE|GENERIC_ALL|FILE_DELETE_CHILD);
-            if(ace->Mask&unsafe)fail();
+            if(ace->Mask&unsafe)fail(at);
         }
     }
 };
@@ -92,7 +112,7 @@ public:
             LARGE_INTEGER size{};if(!GetFileSizeEx(stale.value,&size) || size.QuadPart<0 || size.QuadPart>static_cast<LONGLONG>(e::enrollment_storage_cap))fail();
             // Scope-close before deleting a validated interrupted staging file.
         }
-        if(exists_local(staging) && !DeleteFileW(staging.c_str()))fail();
+        if(exists_local(staging) && !delete_file(staging))fail();
     }
 private:
     Handle directory(const std::filesystem::path& path,bool private_object){auto sa=user_.directory_attributes();if(!CreateDirectoryW(path.c_str(),&sa) && GetLastError()!=ERROR_ALREADY_EXISTS)fail();
@@ -110,10 +130,10 @@ private:
         if(const auto old=read_file(path,cap)){if(!std::ranges::equal(*old,bytes))fail();return;}
         auto staging=path;staging+=L".enrollment-next";
         if(exists_local(staging)){{auto h=open(staging,GENERIC_READ,OPEN_EXISTING,0);user_.check(h.value,false,true);LARGE_INTEGER size{};
-            if(!GetFileSizeEx(h.value,&size) || size.QuadPart<0 || size.QuadPart>static_cast<LONGLONG>(cap))fail();}if(!DeleteFileW(staging.c_str()))fail();}
+            if(!GetFileSizeEx(h.value,&size) || size.QuadPart<0 || size.QuadPart>static_cast<LONGLONG>(cap))fail();}if(!delete_file(staging))fail();}
         {auto h=open(staging,GENERIC_WRITE,CREATE_NEW,FILE_FLAG_WRITE_THROUGH);user_.check(h.value,false,true);DWORD n{};
             if(!WriteFile(h.value,bytes.data(),static_cast<DWORD>(bytes.size()),&n,nullptr) || n!=bytes.size() || !FlushFileBuffers(h.value))fail();}
-        if(!MoveFileExW(staging.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH))fail();
+        if(!move_file(staging,path,MOVEFILE_WRITE_THROUGH))fail();
     }
     std::filesystem::path profile_path()const{
         if(slot_==EnrollmentSlot::windows_client)return root_/L"connection.json";
@@ -145,9 +165,13 @@ private:
         for(std::size_t i=0;i<objects.size();++i)create_file(resources/e::enrollment_resource_names[i],objects[i],65536);
         create_file(config,profile,16384);return !old.has_value();
     }
-    Handle open(const std::filesystem::path& p,DWORD access,DWORD disposition,DWORD flags){auto sa=user_.attributes();
+    Handle open(const std::filesystem::path& p,DWORD access,DWORD disposition,DWORD flags){Handle h;
+        (void)briefly([&]{h.value=open_now(p,access,disposition,flags).release();return h.value!=INVALID_HANDLE_VALUE;},false);return h;}
+    Handle open_now(const std::filesystem::path& p,DWORD access,DWORD disposition,DWORD flags){auto sa=user_.attributes();
         return Handle(CreateFileW(p.c_str(),access|READ_CONTROL,0,&sa,disposition,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT|flags,nullptr));}
-    void lock(const std::filesystem::path& p,bool private_object){auto h=open(p,GENERIC_READ|GENERIC_WRITE,OPEN_ALWAYS,0);user_.check(h.value,false,private_object);leases_.push_back(std::move(h));}
+    void lock(const std::filesystem::path& p,bool private_object){auto h=open_now(p,GENERIC_READ|GENERIC_WRITE,OPEN_ALWAYS,0);
+        if(h.value==INVALID_HANDLE_VALUE && GetLastError()==ERROR_SHARING_VIOLATION)throw EnrollmentJournalInUse("the pairing's files are in use by another LanPilot program");
+        user_.check(h.value,false,private_object);leases_.push_back(std::move(h));}
     std::optional<e::Bytes> read_record()override{
         auto p=root_/L"enrollment.pending";if(!exists_local(p))return {};auto h=open(p,GENERIC_READ,OPEN_EXISTING,0);user_.check(h.value,false,true);LARGE_INTEGER size{};
         if(!GetFileSizeEx(h.value,&size) || size.QuadPart<=0 || size.QuadPart>static_cast<LONGLONG>(e::enrollment_storage_cap))fail();
@@ -159,9 +183,9 @@ private:
         const auto stage=root_/L".enrollment.next",target=root_/L"enrollment.pending";
         {auto h=open(stage,GENERIC_WRITE,CREATE_NEW,FILE_FLAG_WRITE_THROUGH);user_.check(h.value,false,true);DWORD written{};
             if(!WriteFile(h.value,bytes.data(),static_cast<DWORD>(bytes.size()),&written,nullptr) || written!=bytes.size() || !FlushFileBuffers(h.value))fail();}
-        if(!MoveFileExW(stage.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))fail();
+        if(!move_file(stage,target,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))fail();
     }
-    void remove_record()override{if(!DeleteFileW((root_/L"enrollment.pending").c_str()))fail();}
+    void remove_record()override{if(!delete_file(root_/L"enrollment.pending"))fail();}
     std::optional<e::Bytes> read_status()override{return read_file(root_/L"revocation.current",e::status_wire_cap);}
     std::optional<e::Bytes> read_credential(bool retired)override{return read_file(root_/(retired?L"credential.retired":L"credential.current"),e::enrollment_record_cap);}
     void store_credential(bool retired,std::span<const std::byte> bytes)override{
@@ -169,23 +193,23 @@ private:
         (void)read_credential(retired);
         const auto target=root_/(retired?L"credential.retired":L"credential.current");auto stage=target;stage+=L".next";
         if(exists_local(stage)){{auto h=open(stage,GENERIC_READ,OPEN_EXISTING,0);user_.check(h.value,false,true);LARGE_INTEGER size{};
-            if(!GetFileSizeEx(h.value,&size) || size.QuadPart<0 || size.QuadPart>static_cast<LONGLONG>(e::enrollment_record_cap))fail();}if(!DeleteFileW(stage.c_str()))fail();}
+            if(!GetFileSizeEx(h.value,&size) || size.QuadPart<0 || size.QuadPart>static_cast<LONGLONG>(e::enrollment_record_cap))fail();}if(!delete_file(stage))fail();}
         {auto h=open(stage,GENERIC_WRITE,CREATE_NEW,FILE_FLAG_WRITE_THROUGH);user_.check(h.value,false,true);DWORD n{};
             if(!WriteFile(h.value,bytes.data(),static_cast<DWORD>(bytes.size()),&n,nullptr) || n!=bytes.size() || !FlushFileBuffers(h.value))fail();}
-        if(!MoveFileExW(stage.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))fail();
+        if(!move_file(stage,target,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))fail();
     }
     void clear_credential(bool retired)override{
-        if(!read_credential(retired) || !DeleteFileW((root_/(retired?L"credential.retired":L"credential.current")).c_str()))fail();
+        if(!read_credential(retired) || !delete_file(root_/(retired?L"credential.retired":L"credential.current")))fail();
     }
     void store_status(std::span<const std::byte> bytes)override{
         if(bytes.empty() || bytes.size()>e::status_wire_cap)fail();
         (void)read_status();const auto stage=root_/L".revocation.next";
         if(exists_local(stage)){{auto h=open(stage,GENERIC_READ,OPEN_EXISTING,0);user_.check(h.value,false,true);LARGE_INTEGER size{};
             if(!GetFileSizeEx(h.value,&size) || size.QuadPart<0 || size.QuadPart>static_cast<LONGLONG>(e::status_wire_cap))fail();}
-            if(!DeleteFileW(stage.c_str()))fail();}
+            if(!delete_file(stage))fail();}
         {auto h=open(stage,GENERIC_WRITE,CREATE_NEW,FILE_FLAG_WRITE_THROUGH);user_.check(h.value,false,true);DWORD n{};
             if(!WriteFile(h.value,bytes.data(),static_cast<DWORD>(bytes.size()),&n,nullptr) || n!=bytes.size() || !FlushFileBuffers(h.value))fail();}
-        if(!MoveFileExW(stage.c_str(),(root_/L"revocation.current").c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))fail();
+        if(!move_file(stage,root_/L"revocation.current",MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))fail();
     }
     std::optional<e::Bytes> read_abort(const std::array<std::byte,32>& round)override{
         const auto path=root_/L"aborted";if(!exists_local(path))return {};
@@ -207,6 +231,16 @@ private:
     }
     User user_;std::filesystem::path root_,product_;EnrollmentSlot slot_;std::vector<Handle> parents_,leases_;
 };
+template<class Open>auto when_free(Open open_now,const core::CancellationToken stop,const std::chrono::milliseconds limit){
+    using Interrupted=transport::TlsTransportInterrupted;
+    const auto deadline=std::chrono::steady_clock::now()+limit;
+    for(;;){
+        if(stop.stop_requested())throw Interrupted(Interrupted::Reason::cancelled,"the wait for the pairing's files was cancelled");
+        try{return open_now();}catch(const EnrollmentJournalInUse& error){
+            if(std::chrono::steady_clock::now()>=deadline)throw Interrupted(Interrupted::Reason::unavailable,error.what());}
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+}
 }
 std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal_fixture(
     const std::filesystem::path& root,EnrollmentSlot slot){
@@ -236,5 +270,14 @@ std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal(Enro
     }
     User user;for(const auto& path:{product,maintenance}){Handle h(CreateFileW(path.c_str(),READ_CONTROL|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));user.check(h.value,true,false);}
     return std::make_unique<Journal>(product/L"enrollment",maintenance/L"program-update.lock",product);
+}
+std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal_when_free(
+    const EnrollmentSlot slot,const core::CancellationToken stop,const std::chrono::milliseconds limit){
+    return when_free([&]{return enrollment_journal(slot);},stop,limit);
+}
+std::unique_ptr<core::enrollment::FileEnrollmentJournal> enrollment_journal_when_free(
+    const std::filesystem::path& directory,const EnrollmentScope scope,const core::CancellationToken stop,
+    const std::chrono::milliseconds limit){
+    return when_free([&]{return enrollment_journal_at(directory,scope);},stop,limit);
 }
 }

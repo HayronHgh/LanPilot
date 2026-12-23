@@ -16,7 +16,7 @@
 
 namespace rwn::host::detail {
 namespace {
-constexpr unsigned replace_attempts = 6;            // the first try and 5 retries
+constexpr ULONGLONG replace_patience_milliseconds = 2000;
 constexpr DWORD replace_retry_milliseconds = 20;
 
 [[noreturn]] void unsupported() {
@@ -118,17 +118,18 @@ void replace_file_atomically(const std::filesystem::path& staging,
     // WRITE_THROUGH: MoveFileExW returns only after the rename is flushed.
     // A reader holding the destination open (even with FILE_SHARE_DELETE)
     // makes the replace fail with access denied or a sharing violation for
-    // as long as it holds it: retry a few times, about 100 ms in all.
+    // as long as it holds it: a scanner or a backup lets go within moments.
     bool replaced = false;
     if (written) {
-        for (unsigned attempt = 0;; ++attempt) {
+        const auto until = GetTickCount64() + replace_patience_milliseconds;
+        for (;;) {
             if (MoveFileExW(staging.c_str(), destination.c_str(),
                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
                 replaced = true;
                 break;
             }
             const auto error = GetLastError();
-            if (attempt + 1U >= replace_attempts ||
+            if (GetTickCount64() >= until ||
                 (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION))
                 break;
             Sleep(replace_retry_milliseconds);
