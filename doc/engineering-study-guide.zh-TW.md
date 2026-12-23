@@ -244,13 +244,13 @@ manifest 只能證明內容一致，不能取代發布者簽章。
 
 ## 一週學習路線與實作練習
 
-1. **資料流：**畫一次 frame 與 click 的完整路徑，標 owner、thread、queue、clock。
-2. **交易：**追一個 snapshot 和 rect 的 validation→working→commit→ACK，列每種失敗。
-3. **並行：**用既有 workflow 測試驗證 sole-tail、busy-worker-tail、stale epoch。
-4. **輸入：**閱讀 move coalescing 與可靠 edge ordering，手算 Ctrl down→失焦→重連。
-5. **安全：**區分 TLS 身份、Session grant、OS consent、SSH tool scope；列拒絕案例。
-6. **量測：**同 workload A/B；證據保留 raw trace，不用 mock 的性能代替實機。
-7. **發布：**從乾淨 export build/CTest，對照 manifest；寫哪些 gate 仍未跑。
+1. **資料流**：畫一次 frame 與 click 的完整路徑，標 owner、thread、queue、clock。
+2. **交易**：追一個 snapshot 和 rect 的 validation→working→commit→ACK，列每種失敗。
+3. **並行**：用既有 workflow 測試驗證 sole-tail、busy-worker-tail、stale epoch。
+4. **輸入**：閱讀 move coalescing 與可靠 edge ordering，手算 Ctrl down→失焦→重連。
+5. **安全**：區分 TLS 身份、Session grant、OS consent、SSH tool scope；列拒絕案例。
+6. **量測**：同 workload A/B；證據保留 raw trace，不用 mock 的性能代替實機。
+7. **發布**：從乾淨 export build/CTest，對照 manifest；寫哪些 gate 仍未跑。
 
 不注入使用者輸入、不讀真實剪貼簿也能先做 deterministic workflow/security 測試。
 人工、服務變更與正式部署依使用者授權分別安排。
