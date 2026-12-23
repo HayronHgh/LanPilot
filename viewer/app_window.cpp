@@ -1874,6 +1874,24 @@ void probe_tray_menu(AppWindow& app, const Expect& expect) {
     expect(app.tray_menu() == closed, "the route can be cleared");
 }
 
+// How long the checks wait for what must happen. That takes milliseconds, but
+// for one thing the stand-in service saves its list to the disk before it
+// answers, and a busy computer can hold that up.
+constexpr ULONGLONG check_patience_ms = 30000;
+
+bool pump_until(const std::function<bool()>& done, const ULONGLONG milliseconds = check_patience_ms) {
+    const auto deadline = GetTickCount64() + milliseconds;
+    MSG message{};
+    while (!done() && GetTickCount64() < deadline) {
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        Sleep(5);
+    }
+    return done();
+}
+
 // Final fix wave I2, M7: 結束 LanPilot and the quit request (an update's or
 // the uninstaller's app_quit_message) end a controlled session first, as the
 // bar's 中斷 does, wait up to 1 s for the helper's end notice, then quit;
@@ -1881,15 +1899,6 @@ void probe_tray_menu(AppWindow& app, const Expect& expect) {
 void probe_quit(const Expect& expect) {
     const auto window_class = L"LanPilot.AppQuitProbe." + std::to_wstring(GetCurrentProcessId());
     using Clock = std::chrono::steady_clock;
-    // Serves the window's messages (its quit timer) until `done` or 5 s.
-    const auto pump_until = [](const std::function<bool()>& done) {
-        const auto deadline = Clock::now() + std::chrono::seconds(5);
-        MSG message{};
-        while (!done() && Clock::now() < deadline) {
-            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
-            Sleep(10);
-        }
-    };
     struct Session {
         int ends = 0;
         bool ending = false;
@@ -2026,11 +2035,24 @@ void probe_connect_refresh(const Expect& expect) {
                 static_cast<void>(tab.handle(WM_TIMER, ConnectTab::timer_id, 0, &result));
             }
         };
+        // The file's lock is every LanPilot's on this computer: at a turn
+        // that finds it taken (the app itself, another check) this window
+        // reads on its next one. So: how many ticks until the next read?
+        const auto ticks_to_read = [&] {
+            const int before = reads;
+            for (int count = 1; count <= 200; ++count) {
+                ticks(1);
+                if (reads > before) return count;
+                Sleep(1);
+            }
+            return 0;
+        };
         ticks(4);
         expect(reads == 0, "a hidden window never reads hosts.json");
         shown = true;
-        ticks(4);
-        expect(reads == 2, "a shown window reads hosts.json every second tick");
+        static_cast<void>(ticks_to_read());
+        const int next = ticks_to_read();
+        expect(reads == 2 && next >= 2 && next % 2 == 0, "a shown window reads hosts.json every second tick");
         std::atomic_bool hold{true}, holding{false};
         std::thread promoter([&] {
             const std::unique_lock lock(rwn::viewer::hosts_file_mutex());
@@ -2042,22 +2064,9 @@ void probe_connect_refresh(const Expect& expect) {
         hold = false;
         promoter.join();
         expect(reads == 2, "no refresh while a pairing promotes hosts.json");
-        ticks(2);
-        expect(reads == 3, "the refresh resumes once the pairing is saved");
+        expect(ticks_to_read() > 0 && reads == 3, "the refresh resumes once the pairing is saved");
     }
     DestroyWindow(parent);
-}
-bool pump_until(const std::function<bool()>& done, const ULONGLONG milliseconds = 5000) {
-    const auto deadline = GetTickCount64() + milliseconds;
-    MSG message{};
-    while (!done() && GetTickCount64() < deadline) {
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-        Sleep(5);
-    }
-    return done();
 }
 
 void probe_connect_tab(AppWindow& app, FakeEnrollment& fake, const std::wstring& long_name, const Expect& expect) {
@@ -2481,7 +2490,14 @@ HostAdminTransport fake_host_transport(const std::shared_ptr<FakeHost>& fake) {
             const bool change = command.starts_with("set ") || command.starts_with("rename ") ||
                                 command.starts_with("remove ") || command.find(' ') != std::string_view::npos;
             if (fake->refuse_changes && change) return "error: the trusted devices could not be read or written";
-            return fake->core->manage(command);
+            const auto asked = GetTickCount64();
+            auto reply = fake->core->manage(command);
+            // Nothing here asks for a refusal: say so, or a check that fails
+            // for it later gives no hint why.
+            if (reply.starts_with("error:") || GetTickCount64() - asked > 1000)
+                std::printf("app_layout note=%.*s: %s after %llu ms\n", static_cast<int>(command.size()), command.data(),
+                            reply.starts_with("error:") ? reply.c_str() : "answered", GetTickCount64() - asked);
+            return reply;
         },
     };
 }

@@ -423,6 +423,15 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-viewer>" --check-ui-kit)
   set_tests_properties(lanpilot-ui-kit-layout PROPERTIES
     LABELS "workflow" TIMEOUT 20 PASS_REGULAR_EXPRESSION "ui_kit=PASS")
+  # Windows lays out text for one program at a time. These do little else:
+  # side by side each takes many times as long (eight at once: 14 s for what
+  # takes 0.9 s alone, on an idle processor), so they go one after another.
+  set(_text_tests lanpilot-app-layout lanpilot-ui-kit-layout lanpilot-render-screens lanpilot-windows-lan-layout
+    lanpilot-pairing-layout-workflow lanpilot-pairing-layout-windows-host lanpilot-pairing-layout-windows-client)
+  if(RWN_BUILD_PACKAGING)
+    list(APPEND _text_tests lanpilot-setup-render-screens)
+  endif()
+  set_tests_properties(${_text_tests} PROPERTIES RESOURCE_LOCK text)
   add_test(NAME lanpilot-source-export-workflow
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/source_export_workflow.ps1"

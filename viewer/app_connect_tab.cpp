@@ -781,7 +781,7 @@ void ConnectTab::refresh() {
     }
     std::vector<rwn::viewer::DiscoveredHost> discovered;
     if (s.discovery) discovered = s.discovery->hosts();
-    // This computer'"'"'s own host service is never listed nor probed.
+    // This computer's own host service is never listed nor probed.
     const auto self = s.options.local_identity ? s.options.local_identity() : LocalIdentity{};
     // mDNS never crosses Tailscale or another VPN: a paired host discovery
     // did not see is online when its stored address answers a TCP connect

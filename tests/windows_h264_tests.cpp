@@ -443,6 +443,8 @@ std::optional<std::string> media_foundation_h264_missing() {
 }  // namespace
 
 int main() {
+    // As the host and the Viewer do.
+    rwn::platform::windows::put_session_first();
     rwn::test::Runner runner;
     runner.run("NV12 conversion is BT.709 limited range", nv12_conversion_matches_bt709_limited_range);
     runner.run("invalid H.264 settings are refused", invalid_settings_are_refused);
