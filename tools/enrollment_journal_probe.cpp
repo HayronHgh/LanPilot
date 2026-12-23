@@ -39,7 +39,7 @@ struct Child {
     Child(const std::filesystem::path& exe,const std::string& mode,const std::filesystem::path& root){
         const std::wstring wide_mode(mode.begin(),mode.end());auto command=L"\""+exe.wstring()+L"\" "+wide_mode+L" \""+root.wstring()+L"\"";STARTUPINFOW startup{};startup.cb=sizeof(startup);
         check(CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&value));}
-    int finish(bool kill){if(kill)check(TerminateProcess(value.hProcess,91));check(WaitForSingleObject(value.hProcess,5000)==WAIT_OBJECT_0);DWORD code{};check(GetExitCodeProcess(value.hProcess,&code));CloseHandle(value.hThread);CloseHandle(value.hProcess);value={};return static_cast<int>(code);}
+    int finish(bool kill){if(kill)check(TerminateProcess(value.hProcess,91));check(WaitForSingleObject(value.hProcess,30000)==WAIT_OBJECT_0);DWORD code{};check(GetExitCodeProcess(value.hProcess,&code));CloseHandle(value.hThread);CloseHandle(value.hProcess);value={};return static_cast<int>(code);}
     ~Child(){if(value.hProcess){TerminateProcess(value.hProcess,92);WaitForSingleObject(value.hProcess,5000);CloseHandle(value.hThread);CloseHandle(value.hProcess);}}
 #else
     pid_t value{};

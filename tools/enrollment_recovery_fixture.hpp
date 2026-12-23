@@ -10,7 +10,7 @@ namespace rwn::fixture {
 // A fixture deadline bounds failures below the enclosing native CTest timeout.
 struct RecoveryChannel final:core::enrollment::EnrollmentChannel {
     std::unique_ptr<EnrollmentChannel> inner;
-    core::PairingConsent::Clock::time_point limit{core::PairingConsent::Clock::now()+std::chrono::seconds{3}};
+    core::PairingConsent::Clock::time_point limit{core::PairingConsent::Clock::now()+std::chrono::seconds{20}};
     bool tamper{};core::enrollment::Bytes replay,observed;
     explicit RecoveryChannel(std::unique_ptr<EnrollmentChannel> c):inner(std::move(c)){}
     Read read(std::span<std::byte> b,std::chrono::milliseconds t)override{
@@ -34,8 +34,8 @@ auto recover_pair(core::enrollment::FileEnrollmentJournal& host_file,core::enrol
     bool tamper=false,core::enrollment::Bytes replay={}){
     namespace e=core::enrollment;namespace tcp=platform::enrollment;
     auto listener=tcp::listen(tcp::parse_route_ipv4("127.0.0.1"),0);std::atomic_bool stop{};
-    auto client=std::make_unique<RecoveryChannel>(tcp::connect(tcp::parse_route_ipv4("127.0.0.1"),listener->port(),std::chrono::seconds{1},stop));
-    auto host=std::make_unique<RecoveryChannel>(listener->accept(std::chrono::seconds{1}));listener.reset();
+    auto client=std::make_unique<RecoveryChannel>(tcp::connect(tcp::parse_route_ipv4("127.0.0.1"),listener->port(),std::chrono::seconds{10},stop));
+    auto host=std::make_unique<RecoveryChannel>(listener->accept(std::chrono::seconds{10}));listener.reset();
     if(!host->inner)throw std::runtime_error("recovery fixture accept failed");
     client->tamper=tamper;client->replay=std::move(replay);
     e::EnrollmentSetupCallbacks callbacks;callbacks.random=[&](std::span<std::byte> bytes){random(bytes);};

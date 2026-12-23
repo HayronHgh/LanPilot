@@ -1,7 +1,10 @@
 name: C++ CI
 
 on:
+  # Not for tags: a release's commit is on main and tested there, and every run
+  # waits for one of the few macOS machines.
   push:
+    branches: ["**"]
   pull_request:
 
 permissions:

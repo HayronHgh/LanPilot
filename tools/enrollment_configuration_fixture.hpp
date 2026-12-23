@@ -28,9 +28,12 @@ inline bool read_with_product_parser(const std::filesystem::path& p){
         quote(std::filesystem::path(LANPILOT_CONFIGURATION_READER).wstring())+L" -ProfilePath "+quote(p.wstring());
     STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
     if(!CreateProcessW(host.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process))return false;
-    const auto wait=WaitForSingleObject(process.hProcess,10000);DWORD exit=1;
+    // The first PowerShell of a fresh computer has taken longer than 10 s.
+    const auto wait=WaitForSingleObject(process.hProcess,60000);DWORD exit=1;
     if(wait==WAIT_OBJECT_0)GetExitCodeProcess(process.hProcess,&exit);else {TerminateProcess(process.hProcess,91);WaitForSingleObject(process.hProcess,1000);}
-    CloseHandle(process.hThread);CloseHandle(process.hProcess);return wait==WAIT_OBJECT_0 && exit==0;
+    CloseHandle(process.hThread);CloseHandle(process.hProcess);
+    if(wait!=WAIT_OBJECT_0)throw std::runtime_error("the product's configuration reader did not end within 60 s");
+    return exit==0;
 }
 #endif
 template<class Check,class Reject>void configuration_fixture(core::enrollment::FileEnrollmentJournal& journal,
