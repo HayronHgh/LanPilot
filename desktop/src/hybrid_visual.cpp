@@ -306,6 +306,7 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
             exact_content_frame_id_ = snapshot_content_frame_id_;
             exact_digest_ = snapshot_sha256_;
             snapshot_cancel_streak_ = 0;
+            late_snapshot_acks_ = 0;
             rect_epoch_ = snapshot_epoch_;
             if (policy_.raw_rect) {
                 if (snapshot_epoch_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -437,6 +438,7 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
         return step_progressive(exact_state);
     if (mode_ == HybridVisualMode::awaiting_ack && now_us - snapshot_sent_at_us_ >= snapshot_ack_timeout_effective_us_) {
         ++metrics_.snapshot_cancels;
+        ++late_snapshot_acks_;
         resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::ack_timeout);
     } else if (mode_ == HybridVisualMode::sending) {
         if (!pending_snapshot_ || !snapshot_wire_drain_.active()) {
@@ -496,14 +498,14 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
         }
         if (wrote_snapshot_chunk) ports_.wire->flush();
         // A link too slow for the snapshot: its bytes so far say how long
-        // the rest would take (judged after 1 MiB, or half the limit, so a
-        // send buffer that took the first burst at once does not count).
+        // the rest would take. Judged from half the limit on: neither a send
+        // buffer that took the first burst at once nor one short stall of a
+        // busy Viewer says what the link carries.
         if (!policy_.exact_only && policy_.snapshot_transfer_limit_us != 0 && !snapshot_wire_drain_.complete()) {
             const auto written_at_us = now();
             const auto elapsed = written_at_us - snapshot_wire_started_at_us_;
             const auto total = static_cast<std::uint64_t>(pending_snapshot_->bgra.size());
-            if (elapsed != 0 && snapshot_bytes_written_ != 0 &&
-                (snapshot_bytes_written_ >= 1024U * 1024U || elapsed >= policy_.snapshot_transfer_limit_us / 2U) &&
+            if (elapsed != 0 && snapshot_bytes_written_ != 0 && elapsed >= policy_.snapshot_transfer_limit_us / 2U &&
                 static_cast<long double>(total) * static_cast<long double>(elapsed) /
                         static_cast<long double>(snapshot_bytes_written_) >
                     static_cast<long double>(policy_.snapshot_transfer_limit_us)) {
@@ -530,6 +532,10 @@ bool HybridVisualController::step(const bool recovery_requested, const std::opti
                 snapshot_ack_timeout_effective_us_ = std::max(
                     snapshot_ack_timeout_effective_us_, bytes * 1'000'000U / policy_.snapshot_ack_bytes_per_second);
             }
+            for (std::uint64_t late = 0; late < late_snapshot_acks_ &&
+                                         snapshot_ack_timeout_effective_us_ < policy_.snapshot_ack_timeout_max_us; ++late)
+                snapshot_ack_timeout_effective_us_ =
+                    std::min(snapshot_ack_timeout_effective_us_ * 2U, policy_.snapshot_ack_timeout_max_us);
             metrics_.snapshot_wire_ms.push_back(
                 static_cast<double>(snapshot_sent_at_us_ - snapshot_wire_started_at_us_) / 1000.0);
             if (lifecycle) {

@@ -5,6 +5,7 @@
 #include "../desktop-agent/windows_lan_visual.hpp"
 #include "rwn/desktop/lz4_block.hpp"
 #include "rwn/platform/windows/video_encoder.hpp"
+#include <algorithm>
 #include <iostream>
 
 namespace {
@@ -387,7 +388,11 @@ int run_windows_h264_case(const bool offered, const bool hevc = false, const boo
                                                  std::to_string(stream.controller().metrics().patch_digest_mismatches) + " viewer_patches=" +
                                                  std::to_string(state.progressive_patches.load()) + " viewer_commits=" +
                                                  std::to_string(state.progressive_commits.load()) + " cancels=" +
-                                                 std::to_string(state.snapshot_cancels.load()) + ")");
+                                                 std::to_string(state.snapshot_cancels.load()) + " attempts=" +
+                                                 std::to_string(stream.controller().metrics().snapshot_attempts) + " too_slow=" +
+                                                 std::to_string(stream.controller().metrics().slow_link_snapshot_aborts) + " refines=" +
+                                                 std::to_string(stream.controller().metrics().video_refines) + " link_KiB_per_second=" +
+                                                 std::to_string(stream.controller().metrics().link_bytes_per_second / 1024U) + ")");
                     pass(std::nullopt);
                     std::this_thread::sleep_for(5ms);
                 }
@@ -446,7 +451,8 @@ int run_windows_h264_case(const bool offered, const bool hevc = false, const boo
             throw std::runtime_error("the final picture is not the host's last capture");
         std::cout << (!offered ? "receiver_old_host=PASS" : hevc ? "receiver_h265=PASS" : current ? "receiver_current=PASS" : progressive ? "receiver_progressive=PASS" : "receiver_h264=PASS") << " video_frames=" << counted.video_frames
                   << " shown=" << state.rendered_frames.load() << " snapshot_attempts=" << hybrid.snapshot_attempts
-                  << " snapshot_cancels=" << hybrid.snapshot_cancels
+                  << " snapshot_cancels=" << hybrid.snapshot_cancels << " snapshot_ack_ms="
+                  << (hybrid.snapshot_ack_ms.empty() ? 0.0 : std::ranges::max(hybrid.snapshot_ack_ms))
                   << " rect_transactions=" << hybrid.rect_transactions << " acks=" << acks_taken
                   << " video_bytes=" << counted.video_bytes << " exact_bytes=" << counted.exact_bytes << '\n';
         state.stop();

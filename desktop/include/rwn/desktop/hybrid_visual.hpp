@@ -180,6 +180,11 @@ struct HybridVisualPolicy {
     // digest and upload): the timeout is the larger of the two. Zero keeps
     // the fixed timeout (the Mac's LAN behaviour).
     std::uint64_t snapshot_ack_bytes_per_second{0U};
+    // A snapshot whose ACK did not come in time doubles the next one's
+    // timeout, up to this; an ACK that comes makes it short again. A Viewer
+    // that always needs longer than the timeout would otherwise never have
+    // an exact picture, and get the whole picture again and again.
+    std::uint64_t snapshot_ack_timeout_max_us{8'000'000U};
     std::uint64_t rect_ack_timeout_us{100'000U};
     // Slow links (a relay, a VPN). The defaults turn all of it off: the
     // Mac's LAN behaviour.
@@ -425,6 +430,7 @@ private:
     std::uint64_t snapshot_epoch_{};
     std::uint64_t snapshot_sent_at_us_{};
     std::uint64_t snapshot_ack_timeout_effective_us_{};
+    std::uint64_t late_snapshot_acks_{};  // in a row
     std::uint64_t snapshot_source_updated_at_us_{};
     std::uint64_t snapshot_wire_started_at_us_{};
     std::uint64_t snapshot_bytes_written_{};

@@ -414,6 +414,77 @@ inline void a_slow_snapshot_ack_is_accepted() {
     RWN_CHECK(HybridVisualPolicy::defaults(false, true).snapshot_ack_bytes_per_second == 0U);
 }
 
+// A Viewer that always needs longer than the timeout (a computer busy with
+// something else, a slow link) still gets its exact picture: each time the
+// host gives up it waits twice as long for the next one, up to a limit. It
+// used to give up on every one, for ever, and send the whole picture again.
+inline void a_viewer_that_always_answers_late_gets_an_exact_picture() {
+    // The Mac's policy: 1 s, whatever the size.
+    Rig rig;
+    std::uint64_t pictures{};
+    // One quiet picture whose ACK comes `answer_us` after it is out; whether
+    // the host was still waiting for it.
+    const auto offer = [&](const std::uint64_t answer_us) {
+        rig.source.update(picture(320, 240, static_cast<std::uint8_t>(++pictures)));
+        rig.clock += 9'000'000;  // the quiet gate and any cooldown are over
+        RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::quiescing);
+        rig->video_idle();
+        const auto start = rig.wire.messages.size();
+        while (rig->mode() == HybridVisualMode::quiescing || rig->mode() == HybridVisualMode::sending)
+            RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_ack);
+        const auto ack = rig.ack_for(snapshot_digest(rig, start));
+        rig.clock += answer_us - 1'000;
+        RWN_CHECK(rig.step());
+        const bool waiting = rig->mode() == HybridVisualMode::awaiting_ack;
+        rig.clock += 1'000;
+        static_cast<void>(rig.step(false, ack));
+        RWN_CHECK(waiting == (rig->mode() == HybridVisualMode::exact));
+        return waiting;
+    };
+    RWN_CHECK(!offer(3'500'000));  // 1 s
+    RWN_CHECK(!offer(3'500'000));  // 2 s
+    RWN_CHECK(offer(3'500'000));   // 4 s
+    RWN_CHECK(rig->metrics().snapshot_cancels == 2U);
+}
+
+// The wait for an answer that never comes stays bounded, and an answer that
+// came makes the next wait short again.
+inline void the_wait_for_a_late_answer_is_bounded() {
+    Rig rig;
+    std::uint64_t pictures{};
+    const auto waited_us = [&](const bool answered) {
+        rig.source.update(picture(320, 240, static_cast<std::uint8_t>(++pictures)));
+        rig.clock += 9'000'000;
+        RWN_CHECK(rig.step());
+        rig->video_idle();
+        const auto start = rig.wire.messages.size();
+        while (rig->mode() == HybridVisualMode::quiescing || rig->mode() == HybridVisualMode::sending)
+            RWN_CHECK(rig.step());
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_ack);
+        const auto since = rig.clock;
+        if (answered) {
+            static_cast<void>(rig.step(false, rig.ack_for(snapshot_digest(rig, start))));
+            RWN_CHECK(rig->mode() == HybridVisualMode::exact);
+            // Everything changes: back to video.
+            rig.source.update(picture(320, 240, static_cast<std::uint8_t>(++pictures)));
+            static_cast<void>(rig.step());
+            RWN_CHECK(rig->mode() == HybridVisualMode::video);
+            return std::uint64_t{};
+        }
+        while (rig->mode() == HybridVisualMode::awaiting_ack) {
+            rig.clock += 100'000;
+            static_cast<void>(rig.step());
+        }
+        return rig.clock - since;
+    };
+    for (const std::uint64_t expected : {1'000'000U, 2'000'000U, 4'000'000U, 8'000'000U, 8'000'000U, 8'000'000U})
+        RWN_CHECK(waited_us(false) == expected);
+    static_cast<void>(waited_us(true));
+    RWN_CHECK(waited_us(false) == 1'000'000U);
+}
+
 // A newer picture while the snapshot is on the wire supersedes it.
 inline void a_newer_source_supersedes_the_snapshot_on_the_wire() {
     Rig rig;
@@ -752,6 +823,37 @@ inline void a_blinking_caret_on_a_slow_link() {
     // The fast link: one snapshot, then the caret as RAW_RECT, never video.
     RWN_CHECK(fast.snapshot_commits == 1U && fast.snapshot_cancels == 0U);
     RWN_CHECK(fast.rect_commits + 1U >= fast.changes && fast.refines == 0U && fast.idrs == 0U);
+}
+
+// A Viewer that stands still once for a quarter of a second (a busy
+// computer) is not a slow link: the exact picture still goes out. A link
+// that really is too slow is still given up on early.
+inline void one_stall_is_not_a_slow_link() {
+    // The passes of a 1440p picture (14.7 MB, 480 KB a pass): `pass_us` each,
+    // the third one `stall_us` more.
+    const auto send = [](Rig& rig, const std::uint64_t pass_us, const std::uint64_t stall_us) {
+        rig.source.update(picture(2560, 1440, 0));
+        rig.clock = 200'000;
+        RWN_CHECK(rig.step());
+        rig->video_idle();
+        for (unsigned passes = 1; rig->mode() == HybridVisualMode::sending; ++passes) {
+            rig.clock += pass_us + (passes == 3 ? stall_us : 0U);
+            static_cast<void>(rig.step());
+        }
+    };
+    {
+        Rig rig(slow_link_policy());
+        send(rig, 16'000, 229'000);
+        RWN_CHECK(rig->mode() == HybridVisualMode::awaiting_ack);
+        RWN_CHECK(rig->metrics().slow_link_snapshot_aborts == 0U && rig->metrics().snapshot_cancels == 0U);
+    }
+    {
+        // 5 MB/s: 2.9 s for this picture.
+        Rig rig(slow_link_policy());
+        send(rig, 98'000, 0);
+        RWN_CHECK(rig->mode() == HybridVisualMode::video && rig->metrics().slow_link_snapshot_aborts == 1U);
+        RWN_CHECK(rig->metrics().snapshot_bytes < 2560U * 1440U * 4U / 3U);
+    }
 }
 
 // The link measurement expires: a link that became fast is measured again
