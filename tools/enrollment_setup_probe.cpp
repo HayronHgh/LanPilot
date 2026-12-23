@@ -173,6 +173,7 @@ void receive_first_windows_snapshot(rwn::viewer::TlsPreviewConnection& client) {
 struct ProbeStream {
     std::uint64_t control{};
     std::array<std::byte, 32> digest{};
+    bool answered{};  // the host's visual offer
 };
 
 void send_windows_control(rwn::viewer::TlsPreviewConnection& client, ProbeStream& stream,
@@ -183,14 +184,18 @@ void send_windows_control(rwn::viewer::TlsPreviewConnection& client, ProbeStream
         .input_epoch = 1, .sequence = ++stream.control, .occurred_at_us = 1,
     }));
     if (!payload.empty()) client.write(payload);
+    if (type == rwn::desktop::ReverseControlType::visual_capabilities) stream.answered = true;
 }
 
 // Reads the stream as the Viewer does and acknowledges every committed frame.
 // Returns the session_end reason, or nothing after the first commit when
-// `first_commit_only` is set.
+// `first_commit_only` is set. An offer that was not answered yet gets the
+// answer of a Viewer that has no decoder: exact pixels.
 std::optional<std::uint8_t> pump_windows_stream(rwn::viewer::TlsPreviewConnection& client,
                                                 ProbeStream& stream, const bool first_commit_only) {
     using namespace rwn::desktop;
+    if (client.visual_offer() && !stream.answered)
+        send_windows_control(client, stream, ReverseControlType::visual_capabilities, encode_visual_capabilities(0));
     std::optional<rwn::core::Sha256Accumulator> snapshot;
     std::vector<VisualRawRect> rectangles;
     for (unsigned count = 0; count < 20000; ++count) {
@@ -1244,7 +1249,8 @@ int host_session_loopback(const bool capture) {
             auto active = win::refresh_native_credentials(connection.options, connection.endpoint, *controller.file,
                 *controller.keys, *controller.ids, *controller.verifier, pairing_port, session.token());
             active.pairing_tag = controller.tag();
-            return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, connection.endpoint, request_input);
+            return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, connection.endpoint, request_input,
+                                                                       nullptr, true);
         };
         const auto expect_end = [&](HostSessionController& controller, const std::uint8_t reason) {
             auto viewer = connect(controller, true);

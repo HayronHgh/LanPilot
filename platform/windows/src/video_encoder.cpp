@@ -64,26 +64,32 @@ void validate_settings(const desktop::VideoSettings& settings) {
         throw std::invalid_argument("H.264 encoder settings are outside bounds");
 }
 
-// One COM apartment and Media Foundation start per encoder, like the decoder.
+// Media Foundation started and COM's multithreaded apartment kept for as long
+// as an encoder lives. For the process, not for a thread: an encoder may be
+// made on one thread, used on another and closed on a third.
 class MediaFoundationScope {
 public:
     MediaFoundationScope() {
-        const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        if (com == RPC_E_CHANGED_MODE)
+        APTTYPE type{};
+        APTTYPEQUALIFIER qualifier{};
+        if (SUCCEEDED(CoGetApartmentType(&type, &qualifier)) && (type == APTTYPE_STA || type == APTTYPE_MAINSTA))
             throw std::runtime_error("H.264 encoder thread uses an incompatible COM apartment");
-        require_hresult(com, "CoInitializeEx");
+        require_hresult(CoIncrementMTAUsage(&apartment_), "CoIncrementMTAUsage");
         const auto started = MFStartup(MF_VERSION, MFSTARTUP_LITE);
         if (FAILED(started)) {
-            CoUninitialize();
+            static_cast<void>(CoDecrementMTAUsage(apartment_));
             require_hresult(started, "MFStartup");
         }
     }
     ~MediaFoundationScope() {
         MFShutdown();
-        CoUninitialize();
+        static_cast<void>(CoDecrementMTAUsage(apartment_));
     }
     MediaFoundationScope(const MediaFoundationScope&) = delete;
     MediaFoundationScope& operator=(const MediaFoundationScope&) = delete;
+
+private:
+    CO_MTA_USAGE_COOKIE apartment_{};
 };
 
 // BT.709, limited range, 8-bit fixed point (x256): packed NV12 (stride =

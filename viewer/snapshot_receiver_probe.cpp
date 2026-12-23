@@ -269,7 +269,10 @@ int run_windows_h264_case(const bool offered, const bool hevc = false, const boo
             void flush() override {}
         } wire;
         wire.pipe = write_pipe;
-        rwn::preview::WindowsHybridVisualStream stream(wire, 77, [] { return steady_timestamp_us(); });
+        rwn::preview::EncoderThreads encoder_threads;
+        rwn::preview::WindowsVideoTuning tuning;
+        if (current) tuning.encoder_threads = &encoder_threads;
+        rwn::preview::WindowsHybridVisualStream stream(wire, 77, [] { return steady_timestamp_us(); }, {}, tuning);
         // H.264 at 1440p: above the preview bound, as a 1440p desktop streams.
         const std::uint32_t width = offered ? 2560 : 1280, height = offered ? 1440 : 720;
         RawFrameForProbe last;

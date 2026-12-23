@@ -1464,7 +1464,8 @@ private:
                         if (!served_device(tag)) return revoked_or_drop(tag);
                         if (policy_->expired()) return host::EndReason::idle;
                         return std::nullopt;
-                    });
+                    },
+                    {}, &encoder_threads_);
             } catch (...) {
                 if (admitted) finish_session(*admitted, std::nullopt);
                 throw;
@@ -2012,6 +2013,7 @@ private:
     // A session starts, or a pairing begins, never both (ruling 3).
     std::mutex exclusive_mutex_;
 
+    EncoderThreads encoder_threads_;  // for every connection, one after another
     std::mutex connections_mutex_;
     std::list<Connection> connections_;
     bool closing_{};

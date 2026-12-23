@@ -360,6 +360,8 @@ public:
     [[nodiscard]] bool object_detection() const noexcept { return object_detection_; }
 
     [[nodiscard]] const HybridVisualPolicy& policy() const noexcept { return policy_; }
+    // Part of a patched picture is still to be sent.
+    [[nodiscard]] bool picture_unfinished() const;
     [[nodiscard]] HybridVisualMode mode() const noexcept { return mode_; }
     [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_; }
     [[nodiscard]] std::uint64_t snapshot_frame_id() const noexcept { return snapshot_frame_id_; }

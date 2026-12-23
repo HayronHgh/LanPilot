@@ -70,6 +70,10 @@ using WindowsLanAdmission = std::variant<SessionGrants, host::EndReason>;
 // the Viewer reads the message before it sees the close. The Viewer closes as
 // soon as it has read it.
 inline constexpr std::chrono::seconds session_end_linger{2};
+// How long the first picture waits for the Viewer's answer to the visual
+// offer. Every released Viewer answers; a busy computer may need a while for
+// its window and decoder.
+inline constexpr std::chrono::seconds visual_answer_wait{3};
 
 inline std::vector<std::byte> read_windows_host_der(const std::filesystem::path& path) {
     if (!path.is_absolute() || !std::filesystem::is_regular_file(path))
@@ -188,10 +192,14 @@ private:
 // write. A Viewer that understands it answers with visual_capabilities; an
 // older Viewer never reads it and gets the exact-only stream (a snapshot,
 // then RAW_RECT transactions), as does a Viewer that answers without H.264.
-// Until an answer arrives the stream is exact-only, which every Viewer
-// accepts. `encoder_factory` makes the encoder (empty:
-// make_default_windows_video_encoder); when it returns null or throws, the
-// session continues exact-only. Exact frames are acknowledged by the
+// The first picture waits for the answer (visual_answer_wait); without one it
+// is exact-only, which every Viewer accepts. `encoder_factory` makes the
+// encoder (empty: make_default_windows_video_encoder), on a thread of
+// `encoder_threads` for a Viewer that takes patches, which carry the picture
+// meanwhile; when it returns null or throws, the session continues
+// exact-only. A caller that serves one session after another gives threads
+// that outlive them; without, the end of the session waits for an encoder
+// that is still being made. Exact frames are acknowledged by the
 // Viewer; a missing or wrong ACK costs a resync (a new snapshot), never the
 // session.
 inline host::EndReason serve_windows_lan_connection(
@@ -200,12 +208,13 @@ inline host::EndReason serve_windows_lan_connection(
     core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
     const std::function<void()>& on_activity,
     const std::function<std::optional<host::EndReason>()>& should_end,
-    const WindowsVideoEncoderFactory& encoder_factory = {}) {
+    const WindowsVideoEncoderFactory& encoder_factory = {}, EncoderThreads* const encoder_threads = nullptr) {
     using namespace std::chrono_literals;
     using namespace desktop;
     using Clock = std::chrono::steady_clock;
     if (!decide || !on_activity || !should_end)
         throw std::invalid_argument("Windows desktop session needs admission and idle hooks");
+    EncoderThreads own_threads;
     auto visual = channel_source.next(accept_timeout, host_stop);
     core::CancellationCallback stop_visual(host_stop, [&]() noexcept { visual->cancel(); });
     auto control = channel_source.next(10s, host_stop);
@@ -581,12 +590,20 @@ inline host::EndReason serve_windows_lan_connection(
     };
     // The representation events (quiescing, sending, exact, resyncs) go to
     // the host log; the once-a-second status lines do not.
+    WindowsVideoTuning tuning;
+    tuning.encoder_threads = encoder_threads != nullptr ? encoder_threads : &own_threads;
     WindowsHybridVisualStream stream(wire, generation, now_us,
                                      [](const HybridReportKind kind, const std::string_view line) {
                                          if (kind == HybridReportKind::snapshot_event) std::cerr << line;
                                          else if (line.starts_with("activity: ")) std::cerr << line << '\n';
-                                     });
+                                     },
+                                     tuning);
     bool visual_negotiated = false;
+    // The first picture waits for the Viewer's answer, which comes once it has
+    // its window and decoder: until then only a raw snapshot is sure to be
+    // understood, and that takes seconds on most links (15 MB at 1440p).
+    const auto answer_due = Clock::now() + visual_answer_wait;
+    std::optional<RawFrame> first_capture;
     auto stats_from = Clock::now();
     auto stats_at = stats_from + 10s;
     std::uint64_t stats_video_frames{}, stats_bytes{}, stats_blocks{}, stats_commits{}, stats_whole{}, stats_unfinished{};
@@ -633,6 +650,12 @@ inline host::EndReason serve_windows_lan_connection(
         ended = owner_ends();
         while (!ended && !host_stop.stop_requested()) {
             if (take_end()) break;
+            if (!visual_negotiated && Clock::now() < answer_due) {
+                // The first capture takes some 300 ms: meanwhile.
+                if (!first_capture) first_capture = capture.capture(16ms);
+                std::unique_lock lock(mutex);
+                if (!changed.wait_for(lock, 50ms, [&] { return closed || visual_answer; })) continue;
+            }
             bool recovery{};
             std::optional<FrameCommitAck> ack;
             std::optional<std::uint32_t> answer;
@@ -711,7 +734,8 @@ inline host::EndReason serve_windows_lan_connection(
             }
             if (release_all) stream.note_release_all(*release_all);
             for (const auto& [kind, pressed, at, code] : inputs) stream.note_input(kind, pressed, at, code);
-            auto source = capture.capture(stream.capture_timeout());
+            auto source = capture.capture(first_capture ? 0ms : stream.capture_timeout());
+            if (const auto first = std::exchange(first_capture, std::nullopt); !source) source = first;
             const bool first = !stream.started();
             stream.pass(std::move(source), recovery, ack, receipt);
             send_pointer();
@@ -787,10 +811,10 @@ inline host::EndReason serve_windows_lan_connection(
     core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
     const std::function<void()>& on_activity,
     const std::function<std::optional<host::EndReason>()>& should_end,
-    const WindowsVideoEncoderFactory& encoder_factory = {}) {
+    const WindowsVideoEncoderFactory& encoder_factory = {}, EncoderThreads* const encoder_threads = nullptr) {
     ListenerChannelSource channels(listener);
     return serve_windows_lan_connection(channels, decide, host_stop, accept_timeout, on_activity, should_end,
-                                        encoder_factory);
+                                        encoder_factory, encoder_threads);
 }
 
 // serve_windows_lan_connection with fixed grants: every connection is served.

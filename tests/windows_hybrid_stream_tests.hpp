@@ -1028,8 +1028,8 @@ struct LinkedSession {
     // With `negotiated` false the Viewer's answer is still on its way: the
     // stream starts exact-only, as every session does.
     LinkedSession(const rwn::test::LinkShape shape, rwn::preview::WindowsVideoEncoderFactory factory,
-                  const bool negotiated = true)
-        : viewer(false), link(shape, clock_us), stream(link, 1, [this] { return clock_us; }) {
+                  const bool negotiated = true, const rwn::preview::WindowsVideoTuning tuning = {})
+        : viewer(false), link(shape, clock_us), stream(link, 1, [this] { return clock_us; }, {}, tuning) {
         viewer.progressive = true;
         if (!negotiated) return;
         stream.use_progressive();

@@ -1021,11 +1021,133 @@ int clipboard_session_probe() {
     }
 }
 
+// The first picture of a session: this desktop, shared over the real
+// channels with a Viewer that answers the offer 300 ms later (its round trip,
+// window and decoder) and with one that never does. How to send the picture
+// is in the answer, so it waits for that and is no raw snapshot then (8 MB at
+// 1080p: five seconds at 14 Mbit/s). Captures the desktop; run it in an
+// interactive session.
+int first_picture_probe() {
+    using namespace rwn;
+    using namespace rwn::platform::windows;
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    try {
+        static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+        const WinsockSession winsock;
+        const LoopbackPairing pairing;
+        SchannelDesktopListener listener(std::vector{SchannelDesktopServerOptions{
+            .server_certificate_sha1 = pairing.server_sha1,
+            .paired_client_sha256 = pairing.client_sha256,
+            .root_der = pairing.root,
+            .crl_der = pairing.crl,
+        }}, "127.0.0.1", 0);
+        const transport::TransportEndpoint endpoint{
+            "127.0.0.1", listener.listen_port(), transport::NetworkPath::lan};
+        const auto check = [](const bool value, const char* what) {
+            if (!value) throw std::runtime_error(what);
+        };
+        struct Seen {
+            std::int64_t first_ms{-1}, whole_ms{-1};
+            std::uint64_t bytes{}, snapshots{}, video{}, patches{};
+            bool before_answer{};
+        };
+        const auto session = [&](const bool answers) {
+            core::CancellationSource stop;
+            auto host = std::async(std::launch::async, [&] {
+                return preview::serve_windows_lan_connection(
+                    listener,
+                    [](const transport::PairingTag&) -> preview::WindowsLanAdmission { return preview::SessionGrants{}; },
+                    stop.token(), 10s, [] {}, []() -> std::optional<host::EndReason> { return std::nullopt; });
+            });
+            Seen seen;
+            try {
+                viewer::TlsPreviewConnection client(SchannelFallbackClientOptions{
+                    .client_certificate_sha1 = pairing.client_sha1,
+                    .allowed_server_certificate_sha256 = {pairing.server_sha256},
+                    .exclusive_root_der = pairing.root,
+                    .exclusive_crl_der = pairing.crl,
+                    .pairing_tag = transport::pairing_tag(pairing.root),
+                }, endpoint, false, nullptr, true);
+                const auto admitted = Clock::now();
+                const auto since = [&] {
+                    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - admitted).count();
+                };
+                std::mutex control;
+                std::uint64_t sequence{};
+                std::atomic_bool answered{};
+                const auto send = [&](const desktop::ReverseControlType type, const std::span<const std::byte> payload) {
+                    std::lock_guard lock(control);
+                    client.write(desktop::encode_reverse_control_header({
+                        .type = type, .flags = 0, .payload_size = static_cast<std::uint32_t>(payload.size()),
+                        .input_epoch = 1, .sequence = ++sequence, .occurred_at_us = 1}));
+                    client.write(payload);
+                };
+                std::jthread answer([&] {
+                    if (!answers) return;
+                    std::this_thread::sleep_for(300ms);
+                    answered = true;
+                    send(desktop::ReverseControlType::visual_capabilities,
+                         desktop::encode_visual_capabilities(desktop::negotiate_visual_capabilities(
+                             client.visual_offer(), desktop::visual_answer_for(true, true, true, true, true, true))));
+                });
+                std::vector<std::byte> payload;
+                while (seen.whole_ms < 0) {
+                    std::array<std::byte, desktop::visual_message_header_size> raw{};
+                    client.read(raw, true);
+                    if (seen.first_ms < 0) seen.first_ms = since();
+                    if (answers && !answered) seen.before_answer = true;
+                    const auto header = desktop::decode_visual_message_header(raw);
+                    payload.resize(header.payload_size);
+                    client.read(payload, true);
+                    seen.bytes += raw.size() + payload.size();
+                    using enum desktop::VisualMessageType;
+                    switch (header.type) {
+                    case full_snapshot: ++seen.snapshots; break;
+                    case h264_access_unit:
+                    case h265_access_unit: ++seen.video; break;
+                    case lz4_rect:
+                    case pixel_batch: ++seen.patches; break;
+                    default: break;
+                    }
+                    if ((header.flags & desktop::visual_flag_frame_final) != 0U) seen.whole_ms = since();
+                    if (answered && seen.whole_ms < 0)
+                        send(desktop::ReverseControlType::visual_receipt, desktop::encode_visual_receipt(seen.bytes));
+                }
+                answer.join();
+                stop.request_stop();
+                static_cast<void>(host.get());
+            } catch (...) {
+                stop.request_stop();
+                if (host.valid()) host.wait();
+                throw;
+            }
+            std::cout << (answers ? "answers after 300 ms:" : "never answers:") << " first_message_ms=" << seen.first_ms
+                      << " whole_ms=" << seen.whole_ms << " bytes=" << seen.bytes << " snapshot_messages="
+                      << seen.snapshots << " video=" << seen.video << " patches=" << seen.patches << '\n';
+            return seen;
+        };
+        const auto current = session(true);
+        const auto old = session(false);
+        check(!current.before_answer, "a picture was sent before the Viewer said how it takes them");
+        check(current.snapshots == 0 && current.patches + current.video != 0, "the first picture was a raw snapshot");
+        check(current.whole_ms < 3000, "the first picture waited too long");
+        check(old.snapshots != 0 && old.first_ms < 5000, "a Viewer without an answer got no picture");
+        std::cout << "first_picture=PASS\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "first_picture=FAIL " << error.what() << '\n';
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(const int argc, const char* const argv[]) {
     if (argc == 2 && std::string_view(argv[1]) == "--clipboard-session")
         return clipboard_session_probe();
+    if (argc == 2 && std::string_view(argv[1]) == "--first-picture")
+        return first_picture_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--label-mismatch")
         return label_address_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--admission-delay")

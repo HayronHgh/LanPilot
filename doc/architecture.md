@@ -178,8 +178,10 @@ A Windows host offers H.264. The 16-byte offer (`RWVO`,
 TLS record; an older Viewer reads only the admission. A Viewer that reads
 the offer answers once with the `visual_capabilities` reverse-control message
 (an older Windows host never receives it, because it never offered): H.264
-when its Media Foundation decoder starts, zero otherwise. Until an answer
-arrives, and for the whole session without one, the stream is exact-only.
+when its Media Foundation decoder starts, zero otherwise. The first picture
+waits for the answer, at most 3 s (`visual_answer_wait`): sent before it, it
+could only be a raw snapshot, 15 MB at 1440p. Without an answer the stream is
+exact-only for the whole session.
 With H.264 negotiated it is the full hybrid policy:
 
 - video at up to 30 fps and the capture size (RWV2 video goes up to
@@ -189,6 +191,11 @@ With H.264 negotiated it is the full hybrid policy:
 - after an IDR request, P-frames that an asynchronous hardware encoder still
   held are dropped until the IDR comes out;
 - a new desktop size resyncs and makes a new encoder;
+- encoders are made one at a time on threads of their own (`EncoderThreads`):
+  a hardware one takes half a second at best and several on a busy computer.
+  Until it is there, a Viewer that takes patches gets the picture as those;
+  then video covers whatever part of it is still on its way. A session that
+  ends does not wait for its encoder, the host's process does;
 - an encoder that cannot start or fails (the GPU's Media Foundation encoder
   first, then Microsoft's software encoder), or an odd desktop size, switches
   the session to exact-only; it never ends the session.

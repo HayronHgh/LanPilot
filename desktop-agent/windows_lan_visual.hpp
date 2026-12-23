@@ -14,7 +14,9 @@
 //    and limits);
 //  - the video producer is the Media Foundation encoder, called on the visual
 //    loop itself (WindowsHybridVideo), paced to the frame-rate cap, with the
-//    Mac's tail repeats after the last change;
+//    Mac's tail repeats after the last change. It is made on a thread of its
+//    own: until it is there, a Viewer that takes patches gets the picture as
+//    those;
 //  - Windows tuning is HybridVisualPolicy values (windows_hybrid_policy).
 //
 // Without H.264 (an older Viewer, a Viewer that declined, or no encoder) the
@@ -35,12 +37,15 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace rwn::preview {
 
@@ -50,6 +55,7 @@ using VisualClock = std::chrono::steady_clock;
 // encoder: the session continues exact-only.
 using WindowsVideoEncoderFactory =
     std::function<std::unique_ptr<desktop::VideoEncoder>(const desktop::VideoSettings&)>;
+class EncoderThreads;
 
 // What a Windows host offers the Viewer: H.264 always, H.265 when it has a
 // hardware H.265 encoder. exact_restore is not offered: after video the
@@ -130,6 +136,10 @@ struct WindowsVideoTuning {
     // without a calm stretch between.
     unsigned maximum_encoder_restarts{3};
     unsigned calm_outputs{600};
+    // Encoders are made by these threads (a hardware one takes a second or
+    // more, several on a busy computer). Meanwhile a Viewer that takes
+    // patches gets the picture as those. Null: the visual loop makes them.
+    EncoderThreads* encoder_threads{};
 };
 
 // The video bitrate for the link. There is no video ACK in RWV2, so the
@@ -193,6 +203,118 @@ struct WindowsVideoCounters {
     bool encoder_failed{};
 };
 
+// Makes encoders on threads of their own, one encoder at a time. Whoever
+// serves sessions keeps one of these for all of them: a session that ends does
+// not wait for its encoder, the end of this object does. It has to come before
+// main() returns: such a thread is loading the graphics driver, and in a
+// program on its way out that driver gets thread-local slots which the C++
+// runtime has given back but still clears (a crash).
+class EncoderThreads {
+    struct Job {
+        std::mutex mutex;
+        bool wanted{true};
+        bool over{};
+        std::unique_ptr<desktop::VideoEncoder> encoder;
+        std::exception_ptr failure;
+    };
+
+public:
+    // An encoder on its way. Closed as soon as it is there when nobody took
+    // it.
+    class Making {
+    public:
+        Making() = default;
+        explicit Making(std::shared_ptr<Job> job) : job_(std::move(job)) {}
+        ~Making() { drop(); }
+        Making(Making&& other) noexcept : job_(std::move(other.job_)) {}
+        Making& operator=(Making&& other) noexcept {
+            drop();
+            job_ = std::move(other.job_);
+            return *this;
+        }
+        [[nodiscard]] bool running() const noexcept { return job_ != nullptr; }
+        [[nodiscard]] bool done() const {
+            std::lock_guard lock(job_->mutex);
+            return job_->over;
+        }
+        // Once done(): the encoder, or what the factory threw.
+        [[nodiscard]] std::unique_ptr<desktop::VideoEncoder> take() {
+            const auto job = std::move(job_);
+            if (job->failure) std::rethrow_exception(job->failure);
+            return std::move(job->encoder);
+        }
+
+    private:
+        void drop() noexcept {
+            if (!job_) return;
+            std::unique_ptr<desktop::VideoEncoder> unused;
+            {
+                std::lock_guard lock(job_->mutex);
+                job_->wanted = false;
+                unused = std::move(job_->encoder);
+            }
+            job_.reset();
+        }
+
+        std::shared_ptr<Job> job_;
+    };
+
+    EncoderThreads() = default;
+    EncoderThreads(const EncoderThreads&) = delete;
+    EncoderThreads& operator=(const EncoderThreads&) = delete;
+
+    // `replaced` is closed on that thread too, first.
+    [[nodiscard]] Making make(WindowsVideoEncoderFactory factory, const desktop::VideoSettings& settings,
+                              std::unique_ptr<desktop::VideoEncoder> replaced) {
+        auto job = std::make_shared<Job>();
+        std::lock_guard lock(mutex_);
+        std::erase_if(threads_, [](const Thread& thread) {
+            std::lock_guard job_lock(thread.job->mutex);
+            return thread.job->over;
+        });
+        threads_.push_back({job, std::jthread([this, job, factory = std::move(factory), settings,
+                                               replaced = std::move(replaced)]() mutable {
+            replaced.reset();
+            run(*job, factory, settings);
+        })});
+        return Making(std::move(job));
+    }
+
+private:
+    struct Thread {
+        std::shared_ptr<Job> job;
+        std::jthread thread;
+    };
+
+    void run(Job& job, const WindowsVideoEncoderFactory& factory, const desktop::VideoSettings& settings) {
+        const auto wanted = [&] {
+            std::lock_guard lock(job.mutex);
+            return job.wanted;
+        };
+        std::lock_guard one_at_a_time(making_);
+        std::unique_ptr<desktop::VideoEncoder> encoder;
+        std::exception_ptr failure;
+        if (wanted()) {
+            try {
+                encoder = factory(settings);
+                if (!encoder) throw std::runtime_error("no video encoder");
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        }
+        if (!wanted()) encoder.reset();
+        std::unique_lock lock(job.mutex);
+        if (job.wanted) job.encoder = std::move(encoder);
+        job.failure = failure;
+        job.over = true;
+        lock.unlock();
+    }
+
+    std::mutex mutex_;
+    std::mutex making_;
+    std::vector<Thread> threads_;  // last: its end joins them
+};
+
 // The Media Foundation encoder as the hybrid controller's video producer.
 // It encodes on the visual loop, so there is nothing to lock and no queue:
 // the controller's epoch is the epoch of every frame it returns.
@@ -222,10 +344,43 @@ public:
     [[nodiscard]] desktop::HybridEncoderQueue queue() const override { return {}; }
 
     void use_encoder(WindowsVideoEncoderFactory factory) { factory_ = std::move(factory); }
-    [[nodiscard]] bool available() const noexcept { return factory_ != nullptr && !failure_; }
+    [[nodiscard]] bool available() const noexcept { return factory_ != nullptr && !failure_ && !waiting_; }
+    // Sees to an encoder for this surface, made by one of `threads`. Until it
+    // is there (true) video is not available(). Called before every encode()
+    // from the first time on.
+    [[nodiscard]] bool prepare(EncoderThreads& threads, const std::uint32_t width, const std::uint32_t height,
+                               const VisualClock::time_point now) {
+        if (!factory_ || failure_) return false;
+        in_background_ = true;
+        try {
+            if (making_.running() && making_.done()) {
+                encoder_ = making_.take();
+                outputs_ = 0;
+                width_ = making_width_;
+                height_ = making_height_;
+                std::cerr << "Windows video encoder ready after "
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(VisualClock::now() - making_since_).count()
+                          << " ms\n";
+            }
+            waiting_ = !encoder_ || width_ != width || height_ != height;
+            if (waiting_ && !making_.running() && now >= make_at_) {
+                making_width_ = width;
+                making_height_ = height;
+                making_since_ = VisualClock::now();
+                idr_requested_ = false;
+                making_ = threads.make(factory_, settings(width, height, now), std::move(encoder_ ? encoder_ : retired_));
+            }
+        } catch (const std::exception& error) {
+            // A graphics driver that restarts takes some seconds.
+            if (replace(error.what())) make_at_ = now + std::chrono::seconds{restarts_};
+        }
+        return available();
+    }
     [[nodiscard]] bool submissions_enabled() const noexcept { return submissions_; }
     [[nodiscard]] bool idr_pending() const noexcept { return idr_; }
     [[nodiscard]] const std::optional<std::string>& failure() const noexcept { return failure_; }
+    // Video is meant to be, now or once its encoder is there.
+    [[nodiscard]] bool wanted() const noexcept { return factory_ != nullptr && !failure_; }
     // An encoder exists for another surface size.
     [[nodiscard]] bool size_changed(const std::uint32_t width, const std::uint32_t height) const noexcept {
         return encoder_ && (width != width_ || height != height_);
@@ -273,7 +428,7 @@ public:
                 break;
             } catch (const std::exception& error) {
                 // The same picture again, with the new one.
-                if (!replace(error.what())) return std::nullopt;
+                if (!replace(error.what()) || in_background_) return std::nullopt;
             }
         }
         if (frame.encoded.empty()) {
@@ -323,6 +478,11 @@ public:
         std::cerr << "Windows video encoder replaced: " << reason << '\n';
         ++restarts_;
         ++counters.encoder_restarts;
+        if (in_background_) {
+            // The next prepare() starts another and has this one closed.
+            retired_ = std::move(encoder_);
+            waiting_ = true;
+        }
         reset_encoder();
         empty_outputs_ = 0;
         frames_before_idr_ = 0;
@@ -364,6 +524,15 @@ private:
     std::unique_ptr<desktop::VideoEncoder> encoder_;
     std::uint32_t width_{};
     std::uint32_t height_{};
+    // Encoders come from prepare(): one is not there yet, one failed.
+    bool in_background_{};
+    bool waiting_{};
+    std::unique_ptr<desktop::VideoEncoder> retired_;
+    EncoderThreads::Making making_;
+    std::uint32_t making_width_{};
+    std::uint32_t making_height_{};
+    VisualClock::time_point making_since_{};
+    VisualClock::time_point make_at_{};  // not before, after one could not be made
     std::optional<VideoRateController> rate_;
     std::uint32_t rate_width_{};
     std::uint32_t rate_height_{};
@@ -396,7 +565,8 @@ public:
     WindowsHybridVisualStream(desktop::HybridVisualWire& wire, const std::uint64_t generation,
                               std::function<std::uint64_t()> now_us, Report report = {},
                               const WindowsVideoTuning tuning = {})
-        : now_us_(std::move(now_us)), report_(std::move(report)), video_(tuning), counting_(wire, video_.counters),
+        : now_us_(std::move(now_us)), report_(std::move(report)), video_(tuning),
+          encoder_threads_(tuning.encoder_threads), counting_(wire, video_.counters),
           source_(now_us_),
           controller_(windows_hybrid_policy(false), generation, 1,
                       desktop::HybridVisualPorts{
@@ -486,6 +656,7 @@ public:
             }
         }
         update_activity();
+        prepare_video();
         // The per-interval samples (latencies) are kept for one second, as
         // the Mac clears them at each metrics line; the counters keep counting.
         if (const auto now = now_us_(); now - metrics_interval_started_us_ >= 1'000'000U) {
@@ -593,6 +764,29 @@ private:
                            desktop::VisualFallbackReason::feature_disabled);
     }
 
+    // Video only while there is an encoder for this surface: making one takes
+    // a second or more, and the picture must not stand still for that. Exact
+    // blocks carry it meanwhile, so only for a Viewer that takes those.
+    void prepare_video() {
+        if (encoder_threads_ == nullptr || !progressive_ || !video_.wanted()) return;
+        const auto latest = source_.latest();
+        if (!latest || ((latest->width | latest->height) & 1U) != 0U) return;
+        const bool ready = video_.prepare(*encoder_threads_, latest->width, latest->height,
+                                          VisualClock::time_point(std::chrono::microseconds{now_us_()}));
+        if (const auto& failure = video_.failure())
+            std::cerr << "Windows video encoder unavailable, continuing with exact pixels: " << *failure << '\n';
+        if (ready == video_ready_) return;
+        video_ready_ = ready;
+        controller_.set_policy(windows_hybrid_policy(ready, progressive_, objects_, coded_, whole_pictures_));
+        // From video to exact blocks: they start over. To video at once when
+        // the picture is still on its way: all of it shows with the first
+        // frame, and the blocks that are there stay.
+        if (ready ? controller_.picture_unfinished() : started())
+            controller_.resync(ready ? desktop::VisualStateResetReason::representation_transition
+                                     : desktop::VisualStateResetReason::snapshot_required,
+                               desktop::VisualFallbackReason::feature_disabled);
+    }
+
     // The video producer's turn: encodes the latest capture when it is new,
     // an IDR is due or a tail repeat is due, at most at the frame rate.
     // True when an access unit went out.
@@ -688,6 +882,9 @@ private:
     std::function<std::uint64_t()> now_us_;
     Report report_;
     WindowsHybridVideo video_;
+    EncoderThreads* const encoder_threads_;
+    // As the controller's policy has it.
+    bool video_ready_{true};
     CountingWire counting_;
     desktop::CpuHybridExactSource source_;
     desktop::HybridVisualController controller_;

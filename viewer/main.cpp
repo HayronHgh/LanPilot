@@ -787,7 +787,9 @@ struct ViewerState {
         if (receipt.frame_id == 0 || receipt.framebuffer_committed_at_us == 0 ||
             receipt.present_submitted_at_us < receipt.framebuffer_committed_at_us)
             throw std::runtime_error("invalid compositor Present receipt");
-        successful_present_receipts.fetch_add(1,std::memory_order_relaxed);
+        if(successful_present_receipts.fetch_add(1,std::memory_order_relaxed)==0 && connected_at_us!=0)
+            debug_log("session: first picture shown after "+
+                std::to_string((receipt.present_submitted_at_us-connected_at_us)/1000U)+" ms");
     }
     std::wstring status{L"Connecting to the paired computer..."};
     std::wstring title{L"Remote Workspace Viewer - View Only"};
@@ -848,6 +850,8 @@ struct ViewerState {
     std::atomic_uint64_t pictures_whole{};
     std::atomic_uint64_t pictures_unfinished{};
     std::atomic_uint64_t picture_longest_wait_us{};
+    // The host let this Viewer in.
+    std::atomic_uint64_t connected_at_us{};
     std::uint64_t next_control_order{};
     std::uint64_t next_wire_sequence{};
     std::uint64_t next_reliable_input_sequence{};
@@ -4107,6 +4111,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
             if(options.probe_seconds==0 && created){ShowWindow(window,show_command);UpdateWindow(window);}
             state.connection_usable=true;
             connected_at=rwn::desktop::SessionReconnectPolicy::Clock::now();
+            state.connected_at_us=steady_timestamp_us();
             if(resumed)discard_session_input(window);
             if(resumed){
                 using rwn::ui::Str;

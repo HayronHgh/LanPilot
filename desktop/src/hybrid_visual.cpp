@@ -847,6 +847,10 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
     return true;
 }
 
+bool HybridVisualController::picture_unfinished() const {
+    return mode_ == HybridVisualMode::patching && !patcher_->picture_whole();
+}
+
 std::uint64_t HybridVisualController::patched_frame_id() const noexcept {
     return patcher_ ? patcher_->planned_frame_id() : 0U;
 }

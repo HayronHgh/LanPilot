@@ -7,6 +7,7 @@
 #include "rwn/platform/windows/video_encoder.hpp"
 #include "test_support.hpp"
 #include "windows_session_io_tests.hpp"
+#include "windows_first_picture_tests.hpp"
 #include "windows_hybrid_stream_tests.hpp"
 
 #include <algorithm>
@@ -470,6 +471,19 @@ int main() {
         runner.run("host: a new desktop size restarts video", stream::a_new_desktop_size_restarts_video);
         runner.run("host: an IDR is requested once per transition", stream::an_idr_is_requested_once_per_transition);
         runner.run("host: an encoder that fails is replaced", stream::an_encoder_that_fails_is_replaced);
+        namespace first = windows_first_picture_tests;
+        runner.run("first: the picture does not wait for the encoder",
+                   first::the_first_picture_does_not_wait_for_the_encoder);
+        runner.run("first: a new size does not wait for its encoder", first::a_new_size_does_not_wait_for_its_encoder);
+        runner.run("first: video covers a picture that takes long", first::video_covers_a_picture_that_takes_long);
+        runner.run("first: an encoder that cannot be made leaves exact pixels",
+                   first::an_encoder_that_cannot_be_made_leaves_exact_pixels);
+        runner.run("first: the picture goes on while an encoder is replaced",
+                   first::the_picture_goes_on_while_an_encoder_is_replaced);
+        runner.run("first: an encoder is tried again while the driver restarts",
+                   first::an_encoder_is_tried_again_while_the_driver_restarts);
+        runner.run("first: a session ends while its encoder is made", first::a_session_ends_while_its_encoder_is_made);
+        runner.run("first: an old Viewer still begins with video", first::an_old_viewer_still_begins_with_video);
         runner.run("host: typical activity bandwidth at 1080p", stream::typical_activity_bandwidth);
         runner.run("host: H.265 video goes out as H.265 units", stream::hevc_access_units_use_the_h265_type);
         runner.run("host: a new desktop size restarts H.265", stream::a_new_desktop_size_restarts_hevc);

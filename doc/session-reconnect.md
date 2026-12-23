@@ -51,6 +51,12 @@ input state. Nothing of the old one is replayed. Control resumes with a click
 on the picture, which is not passed on; until then the keyboard belongs to
 this computer. Whether the clipboard is shared stays as the user left it.
 
+The picture comes about a second after the host let the Viewer in: 1.0 s over
+14 Mbit/s and 1.1 s over 8 Mbit/s for a 1440p desktop (both ends on one
+computer, the link simulated). It is exact blocks until the host's encoder is
+made, and video from then on. Up to 0.4.2 a session began with a raw snapshot
+of the whole screen: 8.4 s and 14.8 s on the same links.
+
 On the host, a device that drops is admitted again within 2 minutes without a
 prompt. When it connects while the host still holds its old session, that one
 ends and the new one takes its place at once. A second window of the same
@@ -89,6 +95,10 @@ a second before it says so.
 - `rwn-enrollment-setup-probe --host-session-loopback --capture` (by hand; it
   captures the screen): a host and Viewers with real TLS on this computer:
   the grace, the same device taking its session's place, Disconnect.
+- `tests/windows_first_picture_tests.hpp`: the picture while an encoder is
+  made, replaced or not to be had, and a session that ends meanwhile.
+  `rwn-schannel-fallback-loopback-probe --first-picture` (by hand; it captures
+  the screen) does it with the real encoder and real TLS.
 
 Not covered by them: an installed pair of computers over a real network that
 drops, a display driver that really restarts, and the Mac host's side.
