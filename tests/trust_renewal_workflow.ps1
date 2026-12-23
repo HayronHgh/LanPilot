@@ -67,6 +67,11 @@ try {
         if((Test-LanPilotSessionViewer $case[0]) -ne $case[1]){throw ('Wrong kind of Viewer process: '+$case[0])}
     }
 
+    # Somebody is looking at another computer from this one right now.
+    if(Get-LanPilotSessionViewerCount){
+        Write-Output '[SKIP] trust_renewal_workflow: a Viewer is showing another computer'
+        exit 77
+    }
     # The whole check, with a running program of that name and an "ssh" that
     # only fails: where it stops tells whether the program held it up.
     $system=Join-Path $env:SystemRoot 'System32'

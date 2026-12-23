@@ -479,8 +479,10 @@ if(WIN32)
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/trust_renewal_workflow.ps1"
       -PackagingDirectory "${PROJECT_SOURCE_DIR}/packaging/windows")
+  # Alone: a renewal waits for every rwn-viewer.exe that is not the app itself,
+  # and other tests start that program too.
   set_tests_properties(lanpilot-trust-renewal-workflow PROPERTIES
-    LABELS "workflow;packaging;security")
+    LABELS "workflow;packaging;security" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
   add_test(NAME lanpilot-background-trust-workflow
     COMMAND "${RWN_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/background_trust_workflow.ps1"
