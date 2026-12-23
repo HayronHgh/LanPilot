@@ -92,6 +92,7 @@
 #include "rwn/platform/windows/enrollment_key.hpp"
 #include "rwn/platform/windows/host_install.hpp"
 #include "rwn/platform/windows/host_paths.hpp"
+#include "rwn/platform/windows/schannel_fallback.hpp"
 #include "rwn/platform/windows/schannel_transport.hpp"
 #include "rwn/platform/windows/update_signature.hpp"
 #include "rwn/platform/windows/dns_sd_discovery.hpp"
@@ -4593,6 +4594,25 @@ void machine_scope_saves_keep_protection() {
     static_cast<void>(rwn::platform::windows::enrollment_journal_at(moved, EnrollmentScope::machine));
 }
 
+// What the installer asks before it installs. A connection limited to TLS 1.2
+// stands for Windows 10, which has nothing newer.
+void a_windows_without_tls13_is_told_apart() {
+    using rwn::platform::windows::offers_tls13;
+    using rwn::platform::windows::tls_client_hello;
+    constexpr std::uint32_t tls12_client = 0x800, tls13_client = 0x2000;  // SP_PROT_..._CLIENT
+    const auto newest = tls_client_hello(tls13_client);
+    const auto older = tls_client_hello(tls12_client);
+    RWN_CHECK(!older.empty() && !offers_tls13(older));
+    RWN_CHECK(rwn::platform::windows::tls13_available() == offers_tls13(newest));
+    // The computers the tests run on have it (Windows 11, Windows Server 2022).
+    RWN_CHECK(offers_tls13(newest));
+    // Cut anywhere, or nonsense: never offers it, never reads past the end.
+    RWN_CHECK(!offers_tls13({}));
+    for (std::size_t size = 0; size < newest.size(); ++size)
+        RWN_CHECK(!offers_tls13(std::vector<std::byte>(newest.begin(), newest.begin() + static_cast<std::ptrdiff_t>(size))));
+    RWN_CHECK(!offers_tls13(std::vector<std::byte>(newest.size(), std::byte{0xff})));
+}
+
 // Windows refuses a TLS server's key that the TPM holds (the loopback probe's
 // --server-key shows it on a computer that has one).
 void only_the_issuing_key_may_be_in_the_tpm() {
@@ -8798,6 +8818,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("connect first route reports a changed identity", connect_first_route_reports_a_changed_identity);
     runner.run("connect first route prefers what a host answered", connect_first_route_prefers_what_a_host_answered);
     runner.run("only the issuing key may be in the TPM", only_the_issuing_key_may_be_in_the_tpm);
+    runner.run("a Windows without TLS 1.3 is told apart", a_windows_without_tls13_is_told_apart);
     runner.run("a failed attempt is followed by the next",
                session_loop_tests::a_failed_attempt_is_followed_by_the_next);
     runner.run("a first connection that fails is final", session_loop_tests::a_first_connection_that_fails_is_final);

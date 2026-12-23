@@ -159,6 +159,7 @@ enum class Str : std::uint16_t {
     setup_close,
     setup_open,
     setup_error_box,
+    setup_no_tls13,
     // Task 7: installed files that fail a check (not the package), and the
     // keyboard route to an open consent prompt (the tray menu).
     setup_damaged_failed,
@@ -425,6 +426,9 @@ inline constexpr std::array<StringEntry, string_count> string_table{{
     {Str::setup_open, L"開啟 LanPilot", L"Open LanPilot"},
     {Str::setup_error_box, L"LanPilot 安裝程式無法開始。請重新下載完整的安裝檔再試一次。",
      L"LanPilot setup could not start. Please download the complete setup file and try again."},
+    {Str::setup_no_tls13,
+     L"LanPilot 需要 Windows 11 或 Windows Server 2022 以上的版本。這台電腦的 Windows 沒有連線需要的 TLS 1.3：裝了也無法連到其他電腦，也無法被控制。\n\n仍要安裝嗎？",
+     L"LanPilot needs Windows 11 or Windows Server 2022, or later. This version of Windows lacks TLS 1.3, which every connection uses: LanPilot could be installed, but could neither connect to another computer nor be controlled.\n\nInstall it anyway?"},
     {Str::setup_damaged_failed, L"已安裝的檔案沒有通過安全檢查", L"Installed files did not pass the safety check"},
     {Str::setup_damaged_failed_detail,
      L"安裝已停止，沒有執行未經驗證的程式，你的設定和金鑰都沒有被重設。再執行一次這個安裝程式也無法修正：請先在 Windows 設定的「應用程式」解除安裝 LanPilot，再執行安裝程式。",

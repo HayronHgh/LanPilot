@@ -41,11 +41,13 @@ add_custom_command(OUTPUT "${_setup_dir}/payload.rc"
 add_executable(LanPilot-Setup WIN32
   "${PROJECT_SOURCE_DIR}/viewer/setup.cpp" "${PROJECT_SOURCE_DIR}/viewer/installed_runtime.cpp"
   "${PROJECT_SOURCE_DIR}/viewer/ui/ui_kit.cpp" "${PROJECT_SOURCE_DIR}/viewer/ui/theme.cpp"
-  "${PROJECT_SOURCE_DIR}/viewer/ui/render.cpp" "${_setup_dir}/payload.rc")
+  "${PROJECT_SOURCE_DIR}/viewer/ui/render.cpp" "${PROJECT_SOURCE_DIR}/platform/windows/src/schannel_fallback.cpp"
+  "${_setup_dir}/payload.rc")
 # Task 6: the UI kit and the shared verified-elevation helper (system libraries only).
 # Task 7: ui/render.cpp draws setup off screen for --render-screens (WIC).
-target_include_directories(LanPilot-Setup PRIVATE "${PROJECT_SOURCE_DIR}/viewer")
-target_link_libraries(LanPilot-Setup PRIVATE rwn_project_options user32 gdi32 shell32 ole32 oleaut32 uuid comctl32 advapi32 bcrypt windowscodecs)
+# schannel_fallback.cpp: whether this Windows can make LanPilot's connections.
+target_include_directories(LanPilot-Setup PRIVATE "${PROJECT_SOURCE_DIR}/viewer" "${PROJECT_SOURCE_DIR}/platform/windows/include")
+target_link_libraries(LanPilot-Setup PRIVATE rwn_project_options user32 gdi32 shell32 ole32 oleaut32 uuid comctl32 advapi32 bcrypt secur32 windowscodecs)
 target_compile_definitions(LanPilot-Setup PRIVATE LANPILOT_SETUP_VERSION=L"${PROJECT_VERSION}")
 if(NOT LANPILOT_SETUP_EXISTING_VIEWER STREQUAL "")
   target_compile_definitions(LanPilot-Setup PRIVATE LANPILOT_PERSONAL_SETUP=1)

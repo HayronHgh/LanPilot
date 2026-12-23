@@ -118,6 +118,8 @@ Windows 安裝程式在 [Releases](https://github.com/HayronHgh/LanPilot/release
 警告。Mac 沒有下載版，只有可建置的安裝器與既有配對的個人安裝路線。不要把某台電腦的
 憑證、設定或私鑰當成一般使用者的安裝素材。
 
+需要 **Windows 11 或 Windows Server 2022 以上**。連線只用 TLS 1.3，Windows 10 沒有；安裝程式會先檢查並提醒。
+
 - **兩台 Windows 電腦：**兩台都執行安裝程式，被控制的那台開啟「允許遠端控制」，
   再到控制端的「連到其他電腦」配對。已配對的電腦直接執行新版安裝程式即可更新，
   配對會保留。

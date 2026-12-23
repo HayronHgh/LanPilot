@@ -4383,6 +4383,7 @@ int check_ui_kit() {
                     case Str::setup_install_button: case Str::setup_update_button: case Str::setup_retry:
                     case Str::setup_finish: case Str::setup_close: case Str::setup_open: spec = {148, 16, FW_NORMAL, 1}; break;
                     case Str::setup_error_box: spec = {400, 14, FW_NORMAL, 4}; break;  // a MessageBox
+                    case Str::setup_no_tls13: spec = {400, 14, FW_NORMAL, 10}; break;  // and another
                     // Final fix wave I1: the uninstaller's message box (the system wraps it).
                     case Str::uninstall_title: spec = {400, 14, FW_NORMAL, 1}; break;
                     case Str::uninstall_app_running: case Str::uninstall_failed:

@@ -149,6 +149,9 @@ yet**; Windows may warn about an unknown publisher. There is no Mac download,
 only an installer builder and a personal route for already-paired computers. Never distribute a developer's keys, certificates or personal profile
 as another user's setup material.
 
+**Windows 11 or Windows Server 2022, or later**, is needed: connections use TLS 1.3
+only, which Windows 10 does not have. The installer checks this first and says so.
+
 - **Two Windows computers:** run the installer on both, turn on *Allow remote
   control* on the one to be controlled, then pair from *Connect to other
   computers* on the other. Running a newer installer updates a paired computer

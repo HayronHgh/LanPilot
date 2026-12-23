@@ -12,6 +12,7 @@
 // update, a running LanPilot app is asked to quit (request_app_quit) so the
 // runtime it holds can be replaced.
 #include "installed_runtime.hpp"
+#include "rwn/platform/windows/schannel_fallback.hpp"
 #include "ui/render.hpp"
 #include "ui/ui_kit.hpp"
 
@@ -1401,6 +1402,15 @@ int render_setup_screens(const HINSTANCE instance, const fs::path& folder) {
     print(failed == 0 ? "render_screens=PASS files=" + std::to_string(written) : "render_screens=FAIL");
     return failed == 0 ? 0 : 1;
 }
+// LanPilot's connections are TLS 1.3 only, which Windows 10 does not have:
+// installed there it reaches nobody and nobody reaches it. Said before
+// anything is changed; the person may still go on.
+bool install_on_this_windows() {
+    if (rwn::platform::windows::tls13_available()) return true;
+    return MessageBoxW(nullptr, std::wstring(ui::text(Str::setup_no_tls13)).c_str(),
+                       std::wstring(ui::text(Str::setup_window_title)).c_str(),
+                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+}
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
@@ -1458,6 +1468,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             result = static_cast<int>(code);
         } else if (check_setup) {
             result = check_setup_layout(instance);
+        } else if (!hidden && !install_on_this_windows()) {
+            result = 0;  // as closing the window does
         } else {
             const auto window = create_window(instance);
             if (check_layout) {

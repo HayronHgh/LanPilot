@@ -14,6 +14,10 @@ end-user launchers. Maintainer CLI tools are staged only when explicitly selecti
 
 ## Windows
 
+LanPilot needs Windows 11 or Windows Server 2022, or later: its connections use
+TLS 1.3 only, which Windows 10 does not have. Setup says so before it changes
+anything.
+
 Double-click **LanPilot-Setup.exe** to install or update for your Windows account.
 The offline setup embeds its complete payload, shows progress and a retryable
 result, and does not open a console or start a connection automatically. Choose
