@@ -4,12 +4,15 @@
 
 #include <windows.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -106,6 +109,23 @@ void the_files_stay_bounded() {
     require(newest == 399 && kept > 20, "the newest lines are kept");
 }
 
+// The service writes a line now and then and keeps the file open in between,
+// while its helper fills one file after another.
+void a_silent_process_costs_no_lines() {
+    const TemporaryFolder folder;
+    const auto file = folder.path / L"idle.log";
+    windows::DebugLog silent(file, {.file_bytes = 4096, .line_bytes = 200});
+    windows::DebugLog busy(file, {.file_bytes = 4096, .line_bytes = 200});
+    silent.line("started");
+    for (int i = 0; i < 400; ++i) busy.line("line " + std::to_string(i));
+    auto lines = lines_of(busy.previous_file());
+    require(lines.size() > 20, "the file before this one is full");
+    for (const auto& line : lines_of(file)) lines.push_back(line);
+    int expected = 400 - static_cast<int>(lines.size());
+    for (const auto& line : lines)
+        require(message_of(line) == "line " + std::to_string(expected++), "the newest lines, none missing");
+}
+
 void a_folder_that_cannot_be_written_is_no_error() {
     const TemporaryFolder folder;
     windows::DebugLog log(folder.path / L"missing" / L"no.log");
@@ -148,9 +168,13 @@ void a_program_without_a_console_still_logs() {
     windows::LogTee second(&refusing, log);
     std::ostream refused(&second);
     refused << "two\n" << std::flush << "three\n";
+    // Single characters too: the streams write numbers and separators so.
+    refused << "four" << '\n' << "five\n";
     require(out.good() && refused.good(), "the stream keeps working");
     const auto lines = lines_of(folder.path / L"none.log");
-    require(lines.size() == 4 && message_of(lines[3]) == "three", "every line is recorded");
+    require(lines.size() == 6 && message_of(lines[3]) == "three" && message_of(lines[4]) == "four" &&
+                message_of(lines[5]) == "five",
+            "every line is recorded");
 }
 
 void threads_never_share_a_line() {
@@ -219,18 +243,74 @@ void the_process_log_starts_once() {
     require(message_of(lines[1]) == "a line for both" && message_of(lines[2]) == "only the log", "in order");
 }
 
+// What a program that ends like this leaves in its log. It is this one,
+// started again with `how` and the folder.
+std::vector<std::string> crash_lines(const wchar_t* const how) {
+    const TemporaryFolder folder;
+    std::wstring program(MAX_PATH, L'\0');
+    program.resize(GetModuleFileNameW(nullptr, program.data(), static_cast<DWORD>(program.size())));
+    auto command = L"\"" + program + L"\" " + how + L" \"" + folder.path.wstring() + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    require(CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                           &startup, &child) != 0,
+            "the program starts again");
+    const bool ended = WaitForSingleObject(child.hProcess, 30'000) == WAIT_OBJECT_0;
+    if (!ended) TerminateProcess(child.hProcess, 99);
+    DWORD code{};
+    GetExitCodeProcess(child.hProcess, &code);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    require(ended && code != 0 && code != 77, "it ends with its error");
+    std::vector<std::string> crashes;
+    for (const auto& line : lines_of(folder.path / L"crash.log"))
+        if (message_of(line).starts_with("CRASH ")) crashes.push_back(message_of(line));
+    return crashes;
+}
+
+void a_crash_is_in_the_log() {
+    const auto first = crash_lines(L"throw");
+    require(first.size() == 1 && first[0] == "CRASH unhandled error: fixture", "an error that leaves main");
+    // Microsoft's runtime keeps std::set_terminate for one thread only.
+    const auto thread = crash_lines(L"throw-in-thread");
+    require(thread.size() == 1 && thread[0].starts_with("CRASH unhandled error"), "an error that leaves a thread");
+    const auto aborted = crash_lines(L"abort");
+    require(aborted.size() == 1 && aborted[0].starts_with("CRASH unhandled error"), "a program that gives up");
+    const auto access = crash_lines(L"access");
+    require(access.size() == 1 && access[0].starts_with("CRASH code=0xc0000005 at "), "a wrong address");
+}
+
+// The other side of crash_lines.
+int crash(const std::wstring_view how, const std::filesystem::path& folder) {
+    // No dialog and no report: this is meant.
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#ifdef _MSC_VER
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+    if (!windows::start_debug_log(folder, L"crash")) return 77;
+    if (how == L"throw") throw std::runtime_error("fixture");
+    if (how == L"throw-in-thread") std::thread([] { throw std::runtime_error("fixture"); }).join();
+    if (how == L"abort") std::abort();
+    if (how == L"access") RaiseException(static_cast<DWORD>(EXCEPTION_ACCESS_VIOLATION), 0, 0, nullptr);
+    return 77;
+}
+
 }  // namespace
 
-int main() {
+int wmain(const int count, wchar_t** const values) {
+    if (count == 3) return crash(values[1], values[2]);
     try {
         a_line_is_whole_and_inert();
         the_files_stay_bounded();
+        a_silent_process_costs_no_lines();
         a_folder_that_cannot_be_written_is_no_error();
         the_tee_records_and_passes_on();
         a_program_without_a_console_still_logs();
         threads_never_share_a_line();
         the_parts_are_whole_lines();
         the_process_log_starts_once();
+        a_crash_is_in_the_log();
         std::cout << "windows_debug_log=PASS\n";
         return 0;
     } catch (const std::exception& error) {

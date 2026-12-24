@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -64,8 +65,14 @@ void format_place(const void* address, char* out, const std::size_t size) noexce
     }
 }
 
+// An error thrown and not caught, as Microsoft's and GNU's C++ runtimes raise
+// it: the runtime's own filter ends it with std::terminate, whose line says
+// what it was.
+[[nodiscard]] bool thrown(const DWORD code) noexcept { return code == 0xe06d7363U || code == 0x20474343U; }
+
 LONG WINAPI log_crash(EXCEPTION_POINTERS* const crash) {
-    if (auto* log = process_log.load(); log && crash && crash->ExceptionRecord) {
+    if (auto* log = process_log.load();
+        log && crash && crash->ExceptionRecord && !(previous_filter && thrown(crash->ExceptionRecord->ExceptionCode))) {
         std::array<char, MAX_PATH + 32> place{};
         format_place(crash->ExceptionRecord->ExceptionAddress, place.data(), place.size());
         std::array<char, MAX_PATH + 96> text{};
@@ -76,24 +83,35 @@ LONG WINAPI log_crash(EXCEPTION_POINTERS* const crash) {
     return previous_filter ? previous_filter(crash) : EXCEPTION_CONTINUE_SEARCH;
 }
 
-[[noreturn]] void log_terminate() {
-    if (auto* log = process_log.load()) {
-        std::array<char, 512> text{};
-        std::snprintf(text.data(), text.size(), "CRASH unhandled error");
-        if (const auto error = std::current_exception()) {
-            try {
-                std::rethrow_exception(error);
-            } catch (const std::exception& known) {
-                std::snprintf(text.data(), text.size(), "CRASH unhandled error: %s", known.what());
-            } catch (...) {
-                // Not an std::exception: nothing more to say.
-            }
+// std::terminate, and the signal std::abort raises: the first one says why.
+void log_unhandled_error() noexcept {
+    static std::atomic_flag said;
+    auto* const log = process_log.load();
+    if (!log || said.test_and_set()) return;
+    std::array<char, 512> text{};
+    std::snprintf(text.data(), text.size(), "CRASH unhandled error");
+    if (const auto error = std::current_exception()) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::exception& known) {
+            std::snprintf(text.data(), text.size(), "CRASH unhandled error: %s", known.what());
+        } catch (...) {
+            // Not an std::exception: nothing more to say.
         }
-        log->last_line(text.data());
     }
+    log->last_line(text.data());
+}
+
+[[noreturn]] void log_terminate() {
+    log_unhandled_error();
     if (previous_terminate) previous_terminate();
     std::abort();
 }
+
+// Microsoft's runtime keeps the function of std::set_terminate for the thread
+// that set it. On every other one std::terminate goes straight to std::abort,
+// whose signal is the process's.
+void log_abort(int) { log_unhandled_error(); }
 
 }  // namespace
 
@@ -142,9 +160,13 @@ void DebugLog::rotate() noexcept {
     if (size < limits_.file_bytes) return;
     try {
         const auto previous = previous_file();
+        // A process that wrote its last line before the file was moved still
+        // has that one open. Windows does not replace an open file, but takes
+        // its name away.
+        DeleteFileW(previous.c_str());
         if (MoveFileExW(file_.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
-        // The old file is held open by a viewer without delete sharing: start
-        // over rather than grow without a bound.
+        // It is held open by a program without delete sharing: start over
+        // rather than grow without a bound.
         const auto handle = CreateFileW(file_.c_str(), GENERIC_WRITE,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                         TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -225,7 +247,9 @@ LogTee::int_type LogTee::overflow(const int_type character) {
     if (traits_type::eq_int_type(character, traits_type::eof())) return traits_type::not_eof(character);
     const auto value = traits_type::to_char_type(character);
     take(std::string_view(&value, 1));
-    return next_ ? next_->sputc(value) : character;
+    // As in xsputn: what the log took counts as written.
+    if (next_) static_cast<void>(next_->sputc(value));
+    return character;
 }
 
 std::streamsize LogTee::xsputn(const char* text, const std::streamsize size) {
@@ -275,6 +299,7 @@ bool start_debug_log(const std::filesystem::path& directory, const std::wstring_
         // Without a console the first write set the stream's error state.
         std::cerr.clear();
         previous_terminate = std::set_terminate(&log_terminate);
+        static_cast<void>(std::signal(SIGABRT, &log_abort));
         previous_filter = SetUnhandledExceptionFilter(&log_crash);
         return true;
     } catch (const std::exception&) {
