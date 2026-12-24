@@ -160,13 +160,15 @@ void DebugLog::rotate() noexcept {
     if (size < limits_.file_bytes) return;
     try {
         const auto previous = previous_file();
+        if (MoveFileExW(file_.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
         // A process that wrote its last line before the file was moved still
         // has that one open. Windows does not replace an open file, but takes
         // its name away.
-        DeleteFileW(previous.c_str());
-        if (MoveFileExW(file_.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
-        // It is held open by a program without delete sharing: start over
-        // rather than grow without a bound.
+        if (GetLastError() == ERROR_ACCESS_DENIED && DeleteFileW(previous.c_str()) &&
+            MoveFileExW(file_.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING))
+            return;
+        // This one is held open by a program without delete sharing: start
+        // over rather than grow without a bound.
         const auto handle = CreateFileW(file_.c_str(), GENERIC_WRITE,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                         TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);

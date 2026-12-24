@@ -126,6 +126,26 @@ void a_silent_process_costs_no_lines() {
         require(message_of(line) == "line " + std::to_string(expected++), "the newest lines, none missing");
 }
 
+// A program that has the current file open and does not share its removal: the
+// file cannot be moved then, and the one before it stays.
+void a_reader_does_not_cost_the_file_before() {
+    const TemporaryFolder folder;
+    const auto file = folder.path / L"read.log";
+    windows::DebugLog log(file, {.file_bytes = 4096, .line_bytes = 200});
+    for (int i = 0; i < 1000 && !std::filesystem::exists(log.previous_file()); ++i) log.line("line " + std::to_string(i));
+    const auto before = read_all(log.previous_file());
+    require(before.size() > 4000, "the file before this one is full");
+    const auto reader = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(reader != INVALID_HANDLE_VALUE, "the current file is open");
+    for (int i = 0; i < 200; ++i) log.line("later " + std::to_string(i));
+    const auto size = std::filesystem::file_size(file);
+    const auto after = read_all(log.previous_file());
+    CloseHandle(reader);
+    require(after == before, "the file before this one stays");
+    require(size <= 4096 + 260, "and this one does not grow without a bound");
+}
+
 void a_folder_that_cannot_be_written_is_no_error() {
     const TemporaryFolder folder;
     windows::DebugLog log(folder.path / L"missing" / L"no.log");
@@ -275,8 +295,10 @@ void a_crash_is_in_the_log() {
     // Microsoft's runtime keeps std::set_terminate for one thread only.
     const auto thread = crash_lines(L"throw-in-thread");
     require(thread.size() == 1 && thread[0].starts_with("CRASH unhandled error"), "an error that leaves a thread");
-    const auto aborted = crash_lines(L"abort");
-    require(aborted.size() == 1 && aborted[0].starts_with("CRASH unhandled error"), "a program that gives up");
+    for (const auto* const how : {L"abort", L"abort-in-thread"}) {
+        const auto aborted = crash_lines(how);
+        require(aborted.size() == 1 && aborted[0].starts_with("CRASH unhandled error"), "a program that gives up");
+    }
     const auto access = crash_lines(L"access");
     require(access.size() == 1 && access[0].starts_with("CRASH code=0xc0000005 at "), "a wrong address");
 }
@@ -292,6 +314,7 @@ int crash(const std::wstring_view how, const std::filesystem::path& folder) {
     if (how == L"throw") throw std::runtime_error("fixture");
     if (how == L"throw-in-thread") std::thread([] { throw std::runtime_error("fixture"); }).join();
     if (how == L"abort") std::abort();
+    if (how == L"abort-in-thread") std::thread([] { std::abort(); }).join();
     if (how == L"access") RaiseException(static_cast<DWORD>(EXCEPTION_ACCESS_VIOLATION), 0, 0, nullptr);
     return 77;
 }
@@ -304,6 +327,7 @@ int wmain(const int count, wchar_t** const values) {
         a_line_is_whole_and_inert();
         the_files_stay_bounded();
         a_silent_process_costs_no_lines();
+        a_reader_does_not_cost_the_file_before();
         a_folder_that_cannot_be_written_is_no_error();
         the_tee_records_and_passes_on();
         a_program_without_a_console_still_logs();
