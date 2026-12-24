@@ -235,6 +235,21 @@ private:
     std::atomic_bool broken_{};
 };
 
+// What the session that runs here does when `device` connects. The same
+// device's makes room at any time (replaced). One that nobody has used for
+// `unattended_after` makes room for a device that may come in unasked: a
+// window left open on the owner's other computer, whose session no idle time
+// ends, would lock the owner out otherwise. A device that has to ask never
+// ends another's session.
+enum class EarlierSession { stays, replaced, unattended };
+[[nodiscard]] inline EarlierSession earlier_session(const transport::PairingTag& running,
+                                                    const std::chrono::steady_clock::duration since_input,
+                                                    const host::TrustedDevice& device,
+                                                    const std::chrono::seconds unattended_after) noexcept {
+    if (running == device.tag) return EarlierSession::replaced;
+    return device.always_accept && since_input >= unattended_after ? EarlierSession::unattended : EarlierSession::stays;
+}
+
 // How an admitted session's end reaches the policy. `reason` is empty when
 // the session threw; `by_user` is the tray's Disconnect; `stopping` is this
 // helper stopping. The Disconnect is final however the session then ends: a
@@ -283,6 +298,9 @@ struct HostSessionSettings {
     // How long a prompt waits for the user before it counts as a reject.
     std::chrono::seconds consent_prompt_timeout{host::consent_prompt_timeout};
     std::chrono::seconds pairing_prompt_timeout{host::pairing_prompt_timeout};
+    // How long a session has had no input when a device that may come in
+    // unasked takes its place.
+    std::chrono::seconds unattended_after{host::session_idle_timeout};
     // Empty: no tray (nobody signed in), so every prompt counts as a reject.
     std::wstring consent_pipe;
     std::vector<platform::windows::OwnedSid> consent_clients;
@@ -1080,8 +1098,8 @@ private:
     // Connections in flight at once: the session, a refusal and a prompt.
     // Each holds one registration on the helper's stop token (at most 8).
     static constexpr std::size_t maximum_connections = 3;
-    // How long a device that connects again waits for its own old session to
-    // end: a second to interrupt a blocked write, and the linger.
+    // How long a device waits for a session to end that makes room for it: a
+    // second to interrupt a blocked write, and the linger.
     static constexpr std::chrono::seconds replaced_session_wait{5};
     // How long a device waits for another device's session to be over before
     // it reads busy.
@@ -1110,9 +1128,10 @@ private:
         // The tray's Disconnect was pressed: should_end ends the session as
         // host_disconnect, so the Viewer reads it and does not reconnect.
         bool disconnect{};
-        // The same device connected again: should_end ends the session as
-        // busy and the new connection takes its place.
-        bool replaced{};
+        // Another connection takes its place: should_end ends the session,
+        // as busy when it is the same device's and as idle when it is not.
+        detail::EarlierSession when_another_connects{detail::EarlierSession::stays};
+        Clock::time_point last_input{};
     };
     struct Connection {
         std::jthread thread;
@@ -1477,11 +1496,15 @@ private:
                 reason = serve_windows_lan_connection(
                     channels,
                     [&](const transport::PairingTag& selected) { return admit(selected, session_stop, admitted); },
-                    session_stop.token(), std::chrono::seconds{1}, [this] { policy_->on_activity(); },
+                    session_stop.token(), std::chrono::seconds{1},
+                    [this] {
+                        note_input();
+                        policy_->on_activity();
+                    },
                     [this, tag]() -> std::optional<host::EndReason> {
                         // The person at this computer pressed Disconnect.
                         if (disconnect_requested()) return host::EndReason::host_disconnect;
-                        if (replaced()) return host::EndReason::busy;
+                        if (const auto reason = making_room()) return reason;
                         // Removed from the trust list while connected; a
                         // registry that cannot be read is not a removal.
                         if (!served_device(tag)) return revoked_or_drop(tag);
@@ -1591,7 +1614,7 @@ private:
             }
             admitted = *device;
             std::lock_guard lock(state_mutex_);
-            active_ = ActiveSession{.tag = tag, .number = ++sessions_started_};
+            active_ = ActiveSession{.tag = tag, .number = ++sessions_started_, .last_input = Clock::now()};
         }
         // Another device's prompt still open answers nothing now.
         if (broker_) broker_->cancel_prompts();
@@ -1662,26 +1685,43 @@ private:
     // still lives (a second window) reads busy, which it does not follow with
     // a reconnect. One that does not end in time leaves the new one busy.
     //
-    // Another device's session is left alone, but it may be over already and
-    // only be closing its devices here (some 300 ms): the policy says busy
-    // only when it is still there after a moment.
+    // Another device's session ends only when it is unattended and this
+    // device may come in unasked (earlier_session). Otherwise it is left
+    // alone, but it may be over already and only be closing its devices here
+    // (some 300 ms): the policy says busy only when it is still there after a
+    // moment.
     void wait_for_earlier_session(const host::TrustedDevice& device, const core::CancellationToken stop) {
+        using detail::EarlierSession;
         std::unique_lock lock(state_mutex_);
         if (!active_) return;
         const auto number = active_->number;
-        const bool own = active_->tag == device.tag;
-        if (own) {
-            active_->replaced = true;
-            platform::windows::debug_log(device.name + " connected again: its session here ends first");
+        const auto becomes = detail::earlier_session(active_->tag, Clock::now() - active_->last_input, device,
+                                                     settings_.unattended_after);
+        if (becomes != EarlierSession::stays) {
+            active_->when_another_connects = becomes;
+            platform::windows::debug_log(
+                device.name + (becomes == EarlierSession::replaced
+                                   ? " connected again: its session here ends first"
+                                   : " connected: the session here has had no input for a while and ends first"));
         }
-        const auto until = Clock::now() + (own ? replaced_session_wait : closing_session_wait);
+        const auto until =
+            Clock::now() + (becomes == EarlierSession::stays ? closing_session_wait : replaced_session_wait);
         while (active_ && active_->number == number && !stop.stop_requested() && Clock::now() < until)
             session_over_.wait_for(lock, std::chrono::milliseconds{100});
     }
 
-    [[nodiscard]] bool replaced() {
+    [[nodiscard]] std::optional<host::EndReason> making_room() {
+        using detail::EarlierSession;
         std::lock_guard lock(state_mutex_);
-        return active_ && active_->replaced;
+        if (!active_ || active_->when_another_connects == EarlierSession::stays) return std::nullopt;
+        return active_->when_another_connects == EarlierSession::replaced ? host::EndReason::busy
+                                                                          : host::EndReason::idle;
+    }
+
+    // Input reached the session here: somebody uses it.
+    void note_input() {
+        std::lock_guard lock(state_mutex_);
+        if (active_) active_->last_input = Clock::now();
     }
 
     [[nodiscard]] bool session_active() {

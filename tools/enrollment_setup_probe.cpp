@@ -976,6 +976,18 @@ int host_session_loopback(const bool capture) {
         }
         std::filesystem::remove_all(policy_root);
         ++disconnect_survives_throw;
+        // Who takes the place of a running session: the same device at any
+        // time, and one that may come in unasked once nobody has used the
+        // session for the idle time. A device that has to ask never does.
+        using rwn::preview::detail::earlier_session;
+        using rwn::preview::detail::EarlierSession;
+        auto other = device;
+        other.tag[0] = std::byte{8};
+        check(earlier_session(device.tag, 0s, device, 15min) == EarlierSession::replaced);
+        check(earlier_session(device.tag, 14min + 59s, other, 15min) == EarlierSession::stays);
+        check(earlier_session(device.tag, 15min, other, 15min) == EarlierSession::unattended);
+        other.always_accept = false;
+        check(earlier_session(device.tag, 48h, other, 15min) == EarlierSession::stays);
     }
     std::size_t bar_replayed{};
     // Final review C2: a tray that connects while a session is already
@@ -1077,6 +1089,11 @@ int host_session_loopback(const bool capture) {
     check(rwn::preview::HostSessionSettings{}.consent_prompt_timeout == rwn::host::consent_prompt_timeout &&
           rwn::preview::HostSessionSettings{}.pairing_prompt_timeout == rwn::host::pairing_prompt_timeout &&
           rwn::host::consent_prompt_timeout == 30s && rwn::host::pairing_prompt_timeout == 120s);
+    // How long a session has had no input when another device may take its
+    // place: the idle time of a device that has to ask, also shortened.
+    constexpr auto unattended_after = 3s;
+    check(rwn::preview::HostSessionSettings{}.unattended_after == rwn::host::session_idle_timeout);
+    settings.unattended_after = unattended_after;
     settings.consent_prompt_timeout = 4s;
     settings.pairing_prompt_timeout = 10s;
     std::promise<std::pair<std::uint16_t, std::uint16_t>> ready;
@@ -1469,6 +1486,35 @@ int host_session_loopback(const bool capture) {
                 send_windows_control(*next, next_wire, ReverseControlType::session_close);
                 reject([&] { static_cast<void>(pump_windows_stream(*next, next_wire, false)); });
                 ++own_session_replaced;
+            }
+            // A window that was left open and has had no input for the idle
+            // time gives way to another device that may come in unasked; one
+            // that is being used does not, and a device that has to ask never
+            // ends another's session.
+            {
+                const auto before = scripted.count();
+                auto left = connect(*a, true);
+                ProbeStream left_wire;
+                check(!pump_windows_stream(*left, left_wire, true));
+                std::this_thread::sleep_for(unattended_after);
+                expect_end(*b, visual_session_end_busy);
+                set_always_accept(*b, true);
+                send_windows_control(*left, left_wire, ReverseControlType::release_all_input);
+                std::this_thread::sleep_for(500ms);
+                expect_end(*b, visual_session_end_busy);
+                std::this_thread::sleep_for(unattended_after);
+                auto told = std::async(std::launch::async,
+                                       [&] { return pump_windows_stream(*left, left_wire, false); });
+                auto next = connect(*b, true);
+                ProbeStream next_wire;
+                check(!pump_windows_stream(*next, next_wire, true));
+                check(told.get() == visual_session_end_idle);
+                snapshots += 2;
+                check(scripted.count() == before);
+                send_windows_control(*next, next_wire, ReverseControlType::session_close);
+                reject([&] { static_cast<void>(pump_windows_stream(*next, next_wire, false)); });
+                set_always_accept(*b, false);
+                ++unattended_session_ended;
             }
             // Final review m1: a session that starts while another device's
             // prompt is open cancels that prompt: the other device gets busy

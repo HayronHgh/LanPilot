@@ -46,6 +46,9 @@ The host, for the same connection:
 | `pairing from <address> did not complete: …` | it began, and what ended it |
 | `<address> connected to pair or to ask for its status, but said nothing for … s` | a very slow computer, or something else that tries the port |
 | `admission for <name>: …` | let in, asking the user, or refused and why |
+| `<name> connected again: its session here ends first` | the same computer takes its own session's place |
+| `<name> connected: the session here has had no input for a while and ends first` | a window that was left open on another computer gives way |
+| `desktop connection from pairing <id> dropped: the Viewer gave this connection up` | the network broke while the session's channels were being made; the next attempt starts from the beginning |
 | `Windows video encoder ready after … ms` | until then the picture went as exact blocks |
 | `sent in 10 s: video_frames=… kbps=… whole=… unfinished=… link_kbps=…` | what the picture was made of; `unfinished` pictures gave way to a newer one |
 | `picture channel: round trip … ms, …` | how the connection fared in those 10 s |

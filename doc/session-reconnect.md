@@ -84,14 +84,19 @@ computer does the same; the older window then says that it was replaced and
 does not reconnect, so that two windows never take the session from each
 other in turn.
 
-Another device never ends a session; it reads "busy". A session that is over
-may still be closing its devices for some 300 ms, so the host looks again for
-a second before it says so.
+Another device reads "busy" and ends nothing, with one exception: a session
+that has had no input for 15 minutes gives way to a device that is always
+accepted, and its window says that it was idle too long. Nothing else ends the
+session of a window that was left open on another computer of yours, and that
+window would lock you out. A device that has to ask never ends another's
+session. One that is over may still be closing its devices for some 300 ms, so
+the host looks again for a second before it says busy.
 
 ## What no longer ends a session on the host
 
 - **15 minutes without input** end only the session of a device that has to
-  ask. One that is always accepted could come back at any time anyway.
+  ask. One that is always accepted could come back at any time anyway; its
+  session goes on until another always accepted device wants to come in.
 - **A changing display.** A mode change, a full-screen app, another desktop
   (UAC, the lock screen), a display driver that restarts, a monitor that is
   plugged in, unplugged or switched off: GDI shows the screen until the
