@@ -708,6 +708,8 @@ struct PatchedScreen {
     std::uint64_t whole{};
     std::uint64_t unfinished{};
     std::uint64_t video{};
+    // Where a click in the middle of the window goes.
+    std::optional<std::pair<std::uint16_t, std::uint16_t>> pointer;
 };
 
 class PatchedStream {
@@ -833,7 +835,8 @@ PatchedScreen shown_after(const std::uint32_t offer, const bool late, const Writ
     state.compositor.join();
     if (writer_error) std::rethrow_exception(writer_error);
     PatchedScreen screen{.bgra = state.renderer->committed_framebuffer_bgra(), .whole = state.pictures_whole.load(),
-                         .unfinished = state.pictures_unfinished.load(), .video = state.rendered_frames.load()};
+                         .unfinished = state.pictures_unfinished.load(), .video = state.rendered_frames.load(),
+                         .pointer = map_client_pointer_to_surface(state, window.handle, 160, 90)};
     std::size_t recovery_requests{};
     for (const auto& control : state.reliable_control)
         if (control.type == rwn::desktop::ReverseControlType::request_full_snapshot) ++recovery_requests;
@@ -897,6 +900,25 @@ int run_whole_pictures_case() {
         });
         check(screen.bgra == mixed(second, first) && screen.unfinished == 1U,
               "a picture that takes long was not shown as far as it got");
+        // A click goes by what is on the screen, also when no picture was ever
+        // committed: while a film runs in a session without video none is.
+        const std::pair<std::uint16_t, std::uint16_t> middle{32'818, 32'853};
+        const auto parts = [&](const std::uint32_t offer, const bool late, const std::uint32_t to, const auto& then) {
+            return shown_after(offer, late, [&](PatchedStream& stream) {
+                stream.reset();
+                stream.blocks(first, 0, to, false);
+                then(stream);
+            });
+        };
+        screen = parts(marks, false, one_row, [&](PatchedStream&) { std::this_thread::sleep_for(500ms); });
+        check(screen.unfinished == 1U && screen.pointer == middle, "a click had no place on a picture never whole");
+        screen = parts(marks, false, one_row, [&](PatchedStream& stream) { stream.blocks(first, one_row, all, true); });
+        check(screen.whole == 1U && screen.pointer == middle, "a click had no place on a picture not committed");
+        screen = parts(older, true, all, [&](PatchedStream& stream) { stream.reset(); });
+        check(screen.bgra == first.bgra && screen.unfinished == 1U && screen.pointer == middle,
+              "a click had no place on a picture that was started over");
+        screen = parts(marks, true, one_row, [](PatchedStream&) {});
+        check(screen.unfinished == 0U && !screen.pointer, "a click went to a picture that is not shown");
         // A host from before the mark commits; without a commit its parts
         // wait only briefly.
         screen = shown_after(older, false, [&](PatchedStream& stream) {

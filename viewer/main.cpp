@@ -1386,6 +1386,14 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
     std::optional<rwn::viewer::PictureHold> hold;
     std::uint64_t held_epoch{};
     std::uint64_t held_frame_id{};
+    std::uint32_t held_width{}, held_height{};
+    // The pointer goes by the size of what is on the screen. That cannot wait
+    // for a commit: while a film runs in a session without video none comes.
+    const auto show_held = [&] {
+        static_cast<void>(state.renderer->present_progress(state.window, held_frame_id));
+        state.exact_surface_width.store(held_width, std::memory_order_release);
+        state.exact_surface_height.store(held_height, std::memory_order_release);
+    };
     const auto note_shown = [&] {
         const auto counts = hold->take_counts();
         state.pictures_whole.fetch_add(counts.whole, std::memory_order_relaxed);
@@ -1849,6 +1857,8 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                         if (!hold) hold.emplace(state.whole_pictures.load(std::memory_order_acquire));
                         for (const auto& step : snapshot_command->progressive) {
                             const bool fresh = state.renderer->ensure_exact(step.surface_width, step.surface_height);
+                            held_width = step.surface_width;
+                            held_height = step.surface_height;
                             if (step.copy) {
                                 if (fresh) throw std::runtime_error("retained exact picture lost; recovery requested");
                                 state.renderer->copy_exact(step.surface_copy);
@@ -1873,7 +1883,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                         // Its parts wait for the rest: shown as they come they
                         // are half the new picture and half the old (torn).
                         if (snapshot_command->whole || hold->due(steady_timestamp_us())) {
-                            static_cast<void>(state.renderer->present_progress(state.window, held_frame_id));
+                            show_held();
                             if (snapshot_command->whole) hold->shown(steady_timestamp_us());
                             else hold->given_up(steady_timestamp_us());
                             note_shown();
@@ -1881,7 +1891,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                         break;
                     }
                     case SnapshotCommandKind::progressive_show: {
-                        static_cast<void>(state.renderer->present_progress(state.window, held_frame_id));
+                        show_held();
                         hold->given_up(steady_timestamp_us());
                         note_shown();
                         break;
@@ -1919,7 +1929,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                     }
                     case SnapshotCommandKind::cancel:
                         if (hold && !snapshot_command->stream_over && hold->shown_on_reset()) {
-                            static_cast<void>(state.renderer->present_progress(state.window, held_frame_id));
+                            show_held();
                             hold->given_up(steady_timestamp_us());
                             note_shown();
                         }
