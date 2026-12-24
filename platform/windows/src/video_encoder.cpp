@@ -1,5 +1,7 @@
 #include "rwn/platform/windows/video_encoder.hpp"
 
+#include "rwn/platform/windows/desktop_runtime.hpp"
+
 #include <Windows.h>
 #include <codecapi.h>
 #include <mfapi.h>
@@ -70,6 +72,8 @@ void validate_settings(const desktop::VideoSettings& settings) {
 class MediaFoundationScope {
 public:
     MediaFoundationScope() {
+        if (!media_foundation_available())
+            throw std::runtime_error("this Windows has no Media Foundation (Media Feature Pack)");
         APTTYPE type{};
         APTTYPEQUALIFIER qualifier{};
         if (SUCCEEDED(CoGetApartmentType(&type, &qualifier)) && (type == APTTYPE_STA || type == APTTYPE_MAINSTA))
@@ -630,6 +634,7 @@ bool hevc_annex_b_has_nal(const std::span<const std::byte> stream, const unsigne
 }
 
 bool windows_hardware_video_encoder_available(const desktop::VideoCodec codec) noexcept {
+    if (!media_foundation_available()) return false;
     // Any COM apartment will do for an enumeration: a thread that already
     // joined a single-threaded one keeps it.
     const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);

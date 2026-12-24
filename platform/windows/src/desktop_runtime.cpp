@@ -641,6 +641,8 @@ public:
         require_hresult(com, "CoInitializeEx");
         com_initialized_ = true;
         try {
+            if (!media_foundation_available())
+                throw std::runtime_error("this Windows has no Media Foundation (Media Feature Pack)");
             require_hresult(
                 MFStartup(MF_VERSION, MFSTARTUP_LITE), "MFStartup");
             media_foundation_started_ = true;
@@ -1514,7 +1516,16 @@ desktop::DesktopPermissionStatus WindowsDesktopPermissionBackend::status() const
 void WindowsDesktopPermissionBackend::request_capture() {}
 void WindowsDesktopPermissionBackend::request_input() {}
 
+bool media_foundation_available() noexcept {
+    // The programs load mfplat.dll late (System32Only.cmake). A call into it
+    // where it is missing ends them, past every catch: whoever is about to
+    // make the first one asks here before. It stays loaded.
+    static const bool available = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) != nullptr;
+    return available;
+}
+
 WindowsH264Capabilities probe_h264_capabilities() {
+    if (!media_foundation_available()) return {};
     require_hresult(MFStartup(MF_VERSION, MFSTARTUP_LITE), "MFStartup");
     const WindowsH264Capabilities result{
         .hardware_encoder = has_hardware_transform(MFT_CATEGORY_VIDEO_ENCODER),
@@ -1526,7 +1537,8 @@ WindowsH264Capabilities probe_h264_capabilities() {
 
 
 bool windows_video_decoder_available(const desktop::VideoCodec codec) noexcept {
-    if (codec == desktop::VideoCodec::h264) return true;  // part of Windows
+    if (!media_foundation_available()) return false;
+    if (codec == desktop::VideoCodec::h264) return true;  // part of it
     const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool uninitialize = SUCCEEDED(com);
     MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_HEVC};

@@ -535,6 +535,13 @@ if(WIN32)
   endif()
   add_test(NAME windows-debug-log COMMAND rwn_windows_debug_log_tests)
   set_tests_properties(windows-debug-log PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "windows_debug_log=PASS")
+  # Loads mfplat.dll late, like the programs, and takes it away.
+  add_executable(rwn_windows_without_media_tests windows_without_media_tests.cpp)
+  target_link_libraries(rwn_windows_without_media_tests PRIVATE rwn::platform_windows rwn::desktop rwn_project_options)
+  lanpilot_system32_only(rwn_windows_without_media_tests)
+  add_test(NAME windows-without-media COMMAND rwn_windows_without_media_tests)
+  set_tests_properties(windows-without-media PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "windows_without_media=PASS")
   # 77: no Media Foundation H.264 here (some Windows Server images); the
   # encoder tests were skipped, so CTest reports a skip, not a pass.
   set_tests_properties(windows-h264 PROPERTIES LABELS "unit" TIMEOUT 120 SKIP_RETURN_CODE 77)

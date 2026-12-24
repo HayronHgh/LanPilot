@@ -404,6 +404,11 @@ public:
     void request_input() override;
 };
 
+// Whether this Windows has Media Foundation: the N and KN editions only with
+// their Media Feature Pack, a Windows Server only with the feature of that
+// name. Without it there is no video, and the picture goes as exact pixels.
+[[nodiscard]] bool media_foundation_available() noexcept;
+
 struct WindowsH264Capabilities {
     bool hardware_encoder{};
     bool hardware_decoder{};
