@@ -237,22 +237,20 @@ private:
 
 // How an admitted session's end reaches the policy. `reason` is empty when
 // the session threw; `by_user` is the tray's Disconnect; `stopping` is this
-// helper stopping. The Disconnect is final however the session then ends:
-// a throw after it (an ACK timeout, a transport error before should_end
-// was polled again) is still host_disconnect, which cancels the grace and
-// sets the 10 s cooldown, never a drop that keeps the grace.
+// helper stopping. The Disconnect is final however the session then ends: a
+// throw after it (an ACK timeout, a transport error before should_end was
+// polled again), or the same device taking the session over at that moment,
+// is still host_disconnect, which cancels the grace and sets the 10 s
+// cooldown, never an end that keeps the grace.
 inline void record_session_end(HostPolicyChannel& policy, const std::optional<host::EndReason> reason,
                                const bool by_user, const bool stopping) {
-    if (!reason) {
-        // An admitted session that ended without a reason is an
-        // unexpected drop: the device keeps its grace.
-        if (by_user)
-            policy.on_session_end(host::EndReason::host_disconnect);
-        else
-            policy.on_session_lost();
+    if (by_user) {
+        policy.on_session_end(host::EndReason::host_disconnect);
         return;
     }
-    if (*reason == host::EndReason::host_disconnect && stopping && !by_user)
+    // An admitted session that ended without a reason is an unexpected drop,
+    // and so is one this helper ended by stopping: the device keeps its grace.
+    if (!reason || (*reason == host::EndReason::host_disconnect && stopping))
         policy.on_session_lost();
     else
         policy.on_session_end(*reason);

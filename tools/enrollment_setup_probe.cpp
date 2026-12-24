@@ -938,6 +938,10 @@ int host_session_loopback(const bool capture) {
             check(policy.calls.size() == 1U);
             return policy.calls.front();
         };
+        // Disconnect while the same device was taking its session over.
+        check(recorded(EndReason::busy, true, false) == "end 5");
+        check(recorded(EndReason::idle, true, false) == "end 5");
+        check(recorded(EndReason::busy, false, false) == "end 3");
         // The session threw (no reason) after the tray's Disconnect.
         check(recorded(std::nullopt, true, false) == "end 5");
         check(recorded(std::nullopt, true, true) == "end 5");
