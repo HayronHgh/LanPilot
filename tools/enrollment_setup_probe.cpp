@@ -1110,7 +1110,7 @@ int host_session_loopback(const bool capture) {
     std::atomic_bool stop{};
     std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
     std::size_t forgotten{}, tray_disconnect_final{}, prompt_cancelled_by_session{}, unreadable_registry_dropped{};
-    std::size_t own_session_replaced{};
+    std::size_t own_session_replaced{}, half_attempt_dropped{}, unattended_session_ended{};
     std::size_t locked_refused{}, pairing_port_gated{};
     try {
         check(ports_ready.wait_for(15s) == std::future_status::ready);
@@ -1245,7 +1245,7 @@ int host_session_loopback(const bool capture) {
             std::this_thread::sleep_until(sessions_opened.front() + 10100ms);
             sessions_opened.pop_front();
         };
-        const auto connect = [&](HostSessionController& controller, const bool request_input) {
+        const auto credentials = [&](HostSessionController& controller) {
             pace();
             {
                 std::lock_guard lock(pace_mutex);
@@ -1257,8 +1257,11 @@ int host_session_loopback(const bool capture) {
             auto active = win::refresh_native_credentials(connection.options, connection.endpoint, *controller.file,
                 *controller.keys, *controller.ids, *controller.verifier, pairing_port, session.token());
             active.pairing_tag = controller.tag();
-            return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, connection.endpoint, request_input,
-                                                                       nullptr, true);
+            return std::pair{active, connection.endpoint};
+        };
+        const auto connect = [&](HostSessionController& controller, const bool request_input) {
+            const auto [active, endpoint] = credentials(controller);
+            return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, endpoint, request_input, nullptr, true);
         };
         const auto expect_end = [&](HostSessionController& controller, const std::uint8_t reason) {
             auto viewer = connect(controller, true);
@@ -1320,6 +1323,30 @@ int host_session_loopback(const bool capture) {
             ++pairing_port_gated;
         }
 
+        // An attempt of which only the first channel arrived (the network
+        // broke in between) is over as soon as the Viewer gives it up. The
+        // host does not take the next attempt's first channel for its second.
+        {
+            const auto [active, endpoint] = credentials(*b);
+            auto alone = win::connect_dedicated_tls_channel(active, endpoint);
+            std::this_thread::sleep_for(300ms);
+            alone->cancel();
+            alone.reset();
+            std::this_thread::sleep_for(1s);  // the shortest wait of a window that reconnects
+            expect_end(*b, visual_session_end_rejected);
+            ++half_attempt_dropped;
+        }
+        // One whose second channel is only slow is waited for.
+        {
+            const auto [active, endpoint] = credentials(*b);
+            const auto first = win::connect_dedicated_tls_channel(active, endpoint);
+            std::this_thread::sleep_for(700ms);
+            const auto second = win::connect_dedicated_tls_channel(active, endpoint);
+            std::array<std::byte, rwn::transport::channel_hello_bytes> hello{};
+            rwn::transport::TlsStreamIo(*first).read_exact(hello, 2s);
+            check(rwn::transport::decode_channel_hello(hello).channel == rwn::transport::TcpChannel::visual);
+        }
+        std::this_thread::sleep_for(1s);
         // No tray: a device that is not always-accept is rejected unasked.
         expect_end(*b, visual_session_end_rejected);
         ScriptedTray scripted;
@@ -1898,6 +1925,8 @@ int host_session_loopback(const bool capture) {
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots
                   << " tray_disconnect_final=" << tray_disconnect_final
                   << " own_session_replaced=" << own_session_replaced
+                  << " unattended_session_ended=" << unattended_session_ended
+                  << " half_attempt_dropped=" << half_attempt_dropped
                   << " bar_replayed_to_late_tray=" << bar_replayed
                   << " disconnect_survives_throw=" << disconnect_survives_throw
                   << " prompt_cancelled_by_session=" << prompt_cancelled_by_session

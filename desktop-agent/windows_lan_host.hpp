@@ -120,18 +120,25 @@ public:
     virtual ~DesktopChannelSource() = default;
     // The connection's next channel. Throws TlsTransportInterrupted (timeout
     // or cancelled) when none arrives in time, like the listener's accept.
+    // `still_there` (may be empty) is asked some ten times a second while it
+    // waits and throws when the connection is over: a channel that comes then
+    // belongs to the next one.
     [[nodiscard]] virtual std::unique_ptr<platform::windows::SchannelDesktopChannel> next(
-        std::chrono::milliseconds timeout, core::CancellationToken stop) = 0;
+        std::chrono::milliseconds timeout, core::CancellationToken stop,
+        const std::function<void()>& still_there) = 0;
     // Called once no further channel will be taken for this connection.
     virtual void complete() noexcept {}
 };
 
-// Every channel straight from one listener (the single-pairing paths).
+// Every channel straight from one listener (the single-pairing paths). It
+// waits in the listener's accept, where nobody asks whether the connection is
+// still there.
 class ListenerChannelSource final : public DesktopChannelSource {
 public:
     explicit ListenerChannelSource(platform::windows::SchannelDesktopListener& listener) : listener_(listener) {}
     [[nodiscard]] std::unique_ptr<platform::windows::SchannelDesktopChannel> next(
-        const std::chrono::milliseconds timeout, const core::CancellationToken stop) override {
+        const std::chrono::milliseconds timeout, const core::CancellationToken stop,
+        const std::function<void()>&) override {
         return listener_.accept(timeout, stop);
     }
 
@@ -215,14 +222,24 @@ inline host::EndReason serve_windows_lan_connection(
     if (!decide || !on_activity || !should_end)
         throw std::invalid_argument("Windows desktop session needs admission and idle hooks");
     EncoderThreads own_threads;
-    auto visual = channel_source.next(accept_timeout, host_stop);
+    auto visual = channel_source.next(accept_timeout, host_stop, {});
     core::CancellationCallback stop_visual(host_stop, [&]() noexcept { visual->cancel(); });
-    auto control = channel_source.next(10s, host_stop);
+    transport::TlsStreamIo visual_io(*visual);
+    // The Viewer writes nothing here but its hello, after this host's: what
+    // there is to read while a channel is awaited is the end of this one. The
+    // Viewer gave the attempt up (its other channel did not get through) and
+    // makes a new one, whose channels must not be taken for this one's: every
+    // later attempt would be one channel out of step.
+    const std::function<void()> still_there = [&] {
+        if (visual_io.wait_message_start(1ms))
+            throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::closed,
+                                                     "the Viewer gave this connection up");
+    };
+    auto control = channel_source.next(10s, host_stop, still_there);
     core::CancellationCallback stop_control(host_stop, [&]() noexcept { control->cancel(); });
     const auto tag = visual->pairing_tag();
     if (control->pairing_tag() != tag)
         throw std::runtime_error("Windows desktop channels belong to different pairings");
-    transport::TlsStreamIo visual_io(*visual);
     transport::TlsStreamIo control_io(*control);
     transport::ChannelSessionId id{};
     if (BCryptGenRandom(nullptr, id.data(), static_cast<ULONG>(id.size()),
@@ -327,7 +344,7 @@ inline host::EndReason serve_windows_lan_connection(
     if (allow_audio) {
         bool foreign_audio = false;
         try {
-            audio_channel = channel_source.next(3s, host_stop);
+            audio_channel = channel_source.next(3s, host_stop, still_there);
             channel_source.complete();
             core::CancellationCallback stop_audio(host_stop, [&] { audio_channel->cancel(); });
             if (audio_channel->pairing_tag() != tag) {

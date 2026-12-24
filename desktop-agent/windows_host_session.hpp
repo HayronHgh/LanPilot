@@ -892,20 +892,24 @@ public:
     }
 
     [[nodiscard]] Channel next(const transport::PairingTag& tag, const std::chrono::milliseconds timeout,
-                               const core::CancellationToken stop) {
+                               const core::CancellationToken stop, const std::function<void()>& still_there) {
         using Interrupted = transport::TlsTransportInterrupted;
         const auto deadline = std::chrono::steady_clock::now() + timeout;
-        std::unique_lock lock(mutex_);
         for (;;) {
-            if (const auto claim = claims_.find(tag); claim != claims_.end() && !claim->second.empty()) {
-                auto channel = std::move(claim->second.front());
-                claim->second.pop_front();
-                return channel;
+            {
+                std::unique_lock lock(mutex_);
+                if (const auto claim = claims_.find(tag); claim != claims_.end() && !claim->second.empty()) {
+                    auto channel = std::move(claim->second.front());
+                    claim->second.pop_front();
+                    return channel;
+                }
+                if (stop.stop_requested())
+                    throw Interrupted(Interrupted::Reason::cancelled, "desktop channel cancelled");
+                if (std::chrono::steady_clock::now() >= deadline)
+                    throw Interrupted(Interrupted::Reason::timeout, "desktop channel timed out");
+                if (changed_.wait_for(lock, std::chrono::milliseconds{100}) == std::cv_status::no_timeout) continue;
             }
-            if (stop.stop_requested()) throw Interrupted(Interrupted::Reason::cancelled, "desktop channel cancelled");
-            if (std::chrono::steady_clock::now() >= deadline)
-                throw Interrupted(Interrupted::Reason::timeout, "desktop channel timed out");
-            changed_.wait_for(lock, std::chrono::milliseconds{100});
+            if (still_there) still_there();
         }
     }
 
@@ -944,10 +948,11 @@ public:
     RoutedChannelSource& operator=(const RoutedChannelSource&) = delete;
 
     [[nodiscard]] ChannelRouter::Channel next(const std::chrono::milliseconds timeout,
-                                              const core::CancellationToken stop) override {
+                                              const core::CancellationToken stop,
+                                              const std::function<void()>& still_there) override {
         if (first_) return std::move(first_);
         if (completed_) throw std::logic_error("desktop connection already complete");
-        return router_.next(tag_, timeout, stop);
+        return router_.next(tag_, timeout, stop, still_there);
     }
     void complete() noexcept override {
         if (!std::exchange(completed_, true)) router_.release(tag_);
