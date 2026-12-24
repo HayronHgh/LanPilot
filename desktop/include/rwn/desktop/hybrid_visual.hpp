@@ -221,7 +221,8 @@ struct HybridVisualPolicy {
     // Objects (the Viewer negotiated visual_capability_objects; needs
     // progressive): a block that moved is copied (surface_copy) instead of
     // turning the change into video, a slow link gets coarse patches while
-    // things move, and commits do not wait for the previous ACK.
+    // things move (not without video, see without_video), and commits do not
+    // wait for the previous ACK.
     bool objects{};
     // Coded batches (the Viewer negotiated visual_capability_coded; needs
     // progressive): patches go as pixel_batch, and a large change goes as

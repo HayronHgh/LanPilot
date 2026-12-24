@@ -1387,8 +1387,9 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
     std::uint64_t held_epoch{};
     std::uint64_t held_frame_id{};
     std::uint32_t held_width{}, held_height{};
-    // The pointer goes by the size of what is on the screen. That cannot wait
-    // for a commit: while a film runs in a session without video none comes.
+    // Without a video picture the pointer goes by the size of the exact one on
+    // the screen. That cannot wait for a commit: while a film runs in a session
+    // without video none comes.
     const auto show_held = [&] {
         static_cast<void>(state.renderer->present_progress(state.window, held_frame_id));
         state.exact_surface_width.store(held_width, std::memory_order_release);

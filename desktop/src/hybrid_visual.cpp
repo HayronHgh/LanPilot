@@ -835,8 +835,9 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
                     }
                     // New pixels the link needs over 100 ms for are shown as their
                     // 1/4 picture first (a jump); exact once things are quiet.
-                    // Not without video: a film is patched too, and beside it
-                    // things never are. The blocks take turns instead.
+                    // Not without video (to a Viewer that shows whole pictures):
+                    // a film is patched too, and beside it things never are. The
+                    // blocks take turns instead.
                     if (!no_video && rate != 0 && fresh_bytes * 10U > rate) patcher_->defer_urgent();
                 }
                 if (mode_ == HybridVisualMode::exact || mode_ == HybridVisualMode::awaiting_patch_ack) {

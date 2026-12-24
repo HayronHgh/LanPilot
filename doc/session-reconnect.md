@@ -38,9 +38,11 @@ with a healthy host for ever. After such an attempt the Viewer therefore waits
 failed, so it cannot stay out of step.
 
 The attempts begin at the address that worked last and go on to the others only
-when nobody lets the Viewer in there. What an address of the second kind answers,
-whatever it is, does not count as the paired computer's answer: that one may be
-asleep, and another computer may have its old address by now.
+when nobody lets the Viewer in there. What an address of the second kind answers
+does not count as the paired computer's answer: that one may be asleep, and
+another computer may have its old address by now. Only one that completes the
+handshake with another certificate than the paired one ends the attempts from
+any address.
 
 ## How a dead connection is noticed
 
@@ -78,9 +80,9 @@ revocation list is missing or too old is refused as before.
 
 The window stays where it is, keeps its size, and shows the attempt over the
 last picture. Closing it stops the attempts. Each attempt tries the address
-that worked last, then the recorded ones, and searches the LAN (1.5 s) only
-when none of them answers: a computer whose address changed is found again,
-and one that did not move is not kept waiting.
+that worked last. Only when nobody lets it in there does it search the LAN
+(1.5 s) and try what it found and the recorded addresses: a computer whose
+address changed is found again, and one that did not move is not kept waiting.
 
 A new session has new sockets, session identity, decoder, framebuffer and
 input state. Nothing of the old one is replayed. Control resumes with a click
@@ -121,8 +123,9 @@ session that came back so counts as used from its last input before the loss,
 not from its return: a forgotten window whose connection breaks every now and
 then still gives way at once. A Viewer up to 0.4.2 does not say so and counts
 as somebody who connects. A Viewer stops saying so to a host that closes the
-connection over it, as one before 0.4.3 does; a network that breaks in that
-moment changes nothing.
+connection over it, as one before 0.4.3 does. A network that breaks in that
+moment changes nothing, unless it stands still for the 5 s after which the host
+closes the connection itself.
 
 ## What no longer ends a session on the host
 

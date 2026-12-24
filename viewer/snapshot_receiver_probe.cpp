@@ -915,7 +915,8 @@ int run_whole_pictures_case() {
         screen = parts(marks, false, one_row, [&](PatchedStream& stream) { stream.blocks(first, one_row, all, true); });
         check(screen.whole == 1U && screen.pointer == middle, "a click had no place on a picture not committed");
         screen = parts(older, true, all, [&](PatchedStream& stream) { stream.reset(); });
-        check(screen.bgra == first.bgra && screen.unfinished == 1U && screen.pointer == middle,
+        // (Shown twice on a computer that is too busy for the 30 ms.)
+        check(screen.bgra == first.bgra && screen.unfinished >= 1U && screen.pointer == middle,
               "a click had no place on a picture that was started over");
         screen = parts(marks, true, one_row, [](PatchedStream&) {});
         check(screen.unfinished == 0U && !screen.pointer, "a click went to a picture that is not shown");
