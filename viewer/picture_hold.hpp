@@ -23,7 +23,8 @@ public:
     // wait for more.
     static constexpr std::uint64_t unmarked_limit_us = 30'000U;
 
-    explicit PictureHold(const bool marked) noexcept : limit_us_(marked ? marked_limit_us : unmarked_limit_us) {}
+    explicit PictureHold(const bool marked) noexcept
+        : marked_(marked), limit_us_(marked ? marked_limit_us : unmarked_limit_us) {}
 
     // Parts were applied that are not shown yet.
     void applied(const std::uint64_t now_us) noexcept {
@@ -44,6 +45,12 @@ public:
         ++counts_.unfinished;
         end(now_us);
     }
+    // The host starts the picture over while parts of it wait. Are they shown
+    // first? One that marks its pictures finishes each before the next. An
+    // older one without video may start over again and again, sooner than the
+    // limit, for as long as more changes than the connection carries: waiting
+    // on, the picture stood still until the motion ended.
+    [[nodiscard]] bool shown_on_reset() const noexcept { return !marked_ && holding(); }
     // Another picture takes over; the parts are never shown.
     void dropped() noexcept { since_us_.reset(); }
 
@@ -61,6 +68,7 @@ private:
         since_us_.reset();
     }
 
+    bool marked_;
     std::uint64_t limit_us_;
     std::optional<std::uint64_t> since_us_;
     Counts counts_;

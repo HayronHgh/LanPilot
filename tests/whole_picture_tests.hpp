@@ -417,4 +417,40 @@ inline void parts_of_an_older_host_wait_briefly() {
     RWN_CHECK(!hold.due(30'999) && hold.due(31'000));
 }
 
+// How often a film is seen from a host that starts its picture over every
+// 16 ms, with some parts in between: 0.4.1 and 0.4.2 do while more changes
+// than the link carries and they have no video. The Viewer's compositor, on
+// one clock.
+inline std::pair<unsigned, std::uint64_t> shown_while_the_host_starts_over(const bool marked) {
+    rwn::viewer::PictureHold hold(marked);
+    unsigned shown{};
+    std::uint64_t last{}, longest{};
+    const auto show = [&](const std::uint64_t now) {
+        ++shown;
+        longest = std::max(longest, now - last);
+        last = now;
+        hold.given_up(now);
+    };
+    for (std::uint64_t now = 0; now < 3'000'000U; now += 4'000U) {
+        if (now % 16'000U == 0U) {
+            if (hold.shown_on_reset()) show(now);
+            hold.dropped();
+        } else {
+            hold.applied(now);
+            if (hold.due(now)) show(now);
+        }
+    }
+    return {shown, std::max(longest, 3'000'000U - last)};
+}
+
+inline void an_older_host_that_starts_over_keeps_the_picture_moving() {
+    const auto [shown, longest] = shown_while_the_host_starts_over(false);
+    RWN_CHECK(shown > 90U && longest <= 35'000U);
+    // A host that marks its pictures finishes one before it starts the next:
+    // what it takes back is never shown.
+    RWN_CHECK(shown_while_the_host_starts_over(true).first == 0U);
+    // Nothing waits: nothing to show.
+    RWN_CHECK(!rwn::viewer::PictureHold(false).shown_on_reset());
+}
+
 }  // namespace whole_picture_tests

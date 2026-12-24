@@ -8838,6 +8838,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("whole: only with progressive patches", whole_picture_tests::whole_pictures_need_progressive);
     runner.run("whole: parts wait for the rest", whole_picture_tests::parts_wait_for_the_rest_of_the_picture);
     runner.run("whole: parts of an older host wait briefly", whole_picture_tests::parts_of_an_older_host_wait_briefly);
+    runner.run("whole: an older host starts over", whole_picture_tests::an_older_host_that_starts_over_keeps_the_picture_moving);
     runner.run("cost: flat is free", coding_cost_tests::flat_is_free);
     runner.run("cost: text is cheap, photographs are not", coding_cost_tests::text_is_cheap_and_photographs_are_not);
     runner.run("cost: vector and scalar agree", coding_cost_tests::vector_and_scalar_agree);

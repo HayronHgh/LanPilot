@@ -1911,6 +1911,11 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                         break;
                     }
                     case SnapshotCommandKind::cancel:
+                        if (hold && hold->shown_on_reset()) {
+                            static_cast<void>(state.renderer->present_progress(state.window, held_frame_id));
+                            hold->given_up(steady_timestamp_us());
+                            note_shown();
+                        }
                         state.renderer->cancel_full_snapshot();
                         state.renderer->cancel_framebuffer_update();
                         if (hold) hold->dropped();
