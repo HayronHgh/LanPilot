@@ -329,8 +329,10 @@ wait.
 
 | Step | Action | Pass when | Result | Time |
 | --- | --- | --- | --- | --- |
-| 1 | Connect from the controller. Do not touch the Viewer, its keyboard or its mouse for 15 min (the host desktop may change) | after 15 min (record the minute it ends), the Viewer ends with `Disconnected after 15 minutes without activity.` and does not reconnect; the event log shows 111 with `no activity for 15 minutes` | | |
-| 2 | Connect again within 2 min | the session starts without a grace: for an always-accept device at once; set `always_accept 0` first to see the prompt (record which) | | |
+| 1 | `always_accept 0` for the controller, then connect from it and accept. Do not touch the Viewer, its keyboard or its mouse for 15 min (the host desktop may change) | after 15 min (record the minute it ends), the Viewer ends with `Disconnected after 15 minutes without activity.` and does not reconnect; the event log shows 111 with `no activity for 15 minutes` | | |
+| 2 | Connect again within 2 min | the session starts without a grace: the prompt appears again | | |
+| 3 | `always_accept 1` for the controller and connect. Do not touch it for 15 min | the session goes on | | |
+| 4 | Leave that window open and connect from a second trusted device: first with `always_accept 0`, then with `always_accept 1` | first the second Viewer shows `The remote computer is being controlled by another device.`; then the second device is let in without a prompt, and the first window says `Disconnected after 15 minutes without activity.` and does not reconnect | | |
 
 ## 15. Networks: Tailscale, other VPNs, LAN discovery, Public
 

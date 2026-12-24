@@ -294,8 +294,9 @@ logged.
 service's `SessionPolicy` decides, in this order:
 
 1. another device's session is active → refused as busy ("another device is
-   in control"); its own old session, which the host has not yet seen drop,
-   ends first;
+   in control"). Two sessions make room first: its own old one, which the
+   host has not yet seen drop, and one without input for 15 minutes when this
+   device is always accepted;
 2. this device was refused less than 10 s ago → refused;
 3. `always_accept` is set, or the device's own session dropped less than
    2 min ago → admitted without a prompt;
@@ -322,6 +323,8 @@ reconnect, when:
   read is not a removal);
 - the Viewer closes;
 - the same device connects again: the new session takes the old one's place;
+- an always accepted device connects after 15 minutes without input, so that a
+  window left open elsewhere does not lock its owner out;
 - the person at the host presses **Disconnect**.
 
 **Disconnect** is final. The device gets no grace and is refused for 10 s,
