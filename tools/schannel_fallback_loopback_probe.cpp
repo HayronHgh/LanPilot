@@ -578,6 +578,72 @@ private:
     std::jthread worker_;
 };
 
+// Between a Viewer and the listener, until the network breaks: every connection
+// through it is reset, as when a VPN goes away under them.
+class BreakingNetwork final {
+public:
+    explicit BreakingNetwork(const std::uint16_t upstream_port) : upstream_port_(upstream_port) {
+        listener_ = RawSocket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        auto address = loopback(0);
+        int length = sizeof(address);
+        if (listener_.get() == INVALID_SOCKET ||
+            ::bind(listener_.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+            ::listen(listener_.get(), 2) != 0 ||
+            getsockname(listener_.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0)
+            throw std::runtime_error("the breaking network cannot listen");
+        port_ = ntohs(address.sin_port);
+        worker_ = std::jthread([this](const std::stop_token stop) { run(stop); });
+    }
+    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+    // Back once the connections are gone.
+    void break_now() {
+        worker_.request_stop();
+        worker_.join();
+    }
+
+private:
+    void run(const std::stop_token stop) {
+        std::vector<std::pair<RawSocket, RawSocket>> links;
+        std::array<char, 16U * 1024U> buffer{};
+        try {
+            while (!stop.stop_requested()) {
+                fd_set reads;
+                FD_ZERO(&reads);
+                FD_SET(listener_.get(), &reads);
+                for (const auto& [client, upstream] : links) {
+                    FD_SET(client.get(), &reads);
+                    FD_SET(upstream.get(), &reads);
+                }
+                timeval interval{0, 10'000};
+                if (select(0, &reads, nullptr, nullptr, &interval) == SOCKET_ERROR) break;
+                for (const auto& [client, upstream] : links)
+                    for (const auto& [from, to] : {std::pair{client.get(), upstream.get()},
+                                                   std::pair{upstream.get(), client.get()}}) {
+                        if (!FD_ISSET(from, &reads)) continue;
+                        const auto amount = ::recv(from, buffer.data(), static_cast<int>(buffer.size()), 0);
+                        if (amount <= 0) throw std::runtime_error("one side ended");
+                        send_raw(to, std::as_bytes(std::span(buffer.data(), static_cast<std::size_t>(amount))));
+                    }
+                if (FD_ISSET(listener_.get(), &reads)) {
+                    RawSocket client(::accept(listener_.get(), nullptr, nullptr));
+                    links.emplace_back(std::move(client), connect_loopback(upstream_port_));
+                }
+            }
+        } catch (const std::exception&) {
+        }
+        const linger abortive{1, 0};
+        for (const auto& [client, upstream] : links)
+            for (const auto end : {client.get(), upstream.get()})
+                static_cast<void>(setsockopt(end, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&abortive),
+                                             sizeof(abortive)));
+    }
+
+    std::uint16_t upstream_port_{};
+    std::uint16_t port_{};
+    RawSocket listener_;
+    std::jthread worker_;
+};
+
 // One listener serves two pairings. The 16-byte selector alone picks the
 // credential set; pins still decide trust, and every selector failure closes
 // only that socket while the same accept call goes on to the next client.
@@ -1013,20 +1079,18 @@ int returning_window_probe() {
             .root_der = pairing.root,
             .crl_der = pairing.crl,
         }}, "127.0.0.1", 0);
-        const transport::TransportEndpoint endpoint{
-            "127.0.0.1", listener.listen_port(), transport::NetworkPath::lan};
         const auto check = [](const bool value, const char* what) {
             if (!value) throw std::runtime_error(what);
         };
         // What the Viewer reads first: session_end, unless the attempt fails.
-        const auto attempt = [&](viewer::ReturningWindow& window) {
+        const auto attempt = [&](viewer::ReturningWindow& window, const std::uint16_t through) {
             viewer::TlsPreviewConnection client(SchannelFallbackClientOptions{
                 .client_certificate_sha1 = pairing.client_sha1,
                 .allowed_server_certificate_sha256 = {pairing.server_sha256},
                 .exclusive_root_der = pairing.root,
                 .exclusive_crl_der = pairing.crl,
                 .pairing_tag = transport::pairing_tag(pairing.root),
-            }, endpoint, true, nullptr, true, &window);
+            }, {"127.0.0.1", through, transport::NetworkPath::lan}, true, nullptr, true, &window);
             std::array<std::byte, desktop::visual_message_header_size> raw{};
             client.read(raw, true);
             return desktop::decode_visual_message_header(raw).type;
@@ -1043,7 +1107,8 @@ int returning_window_probe() {
                     {}, 10s, [] {}, []() -> std::optional<host::EndReason> { return std::nullopt; });
             });
             viewer::ReturningWindow window{.by_itself = marked, .host_reads_it = true};
-            check(attempt(window) == desktop::VisualMessageType::session_end, "the refusal did not arrive");
+            check(attempt(window, listener.listen_port()) == desktop::VisualMessageType::session_end,
+                  "the refusal did not arrive");
             check(host.get() == host::EndReason::busy, "the host did not refuse");
             check(told == marked, "the host does not know whether the window came back by itself");
             check(window.host_reads_it, "a refusal made the window forget that its host reads the mark");
@@ -1069,7 +1134,7 @@ int returning_window_probe() {
             auto host = earlier_host();
             bool lost = false;
             try {
-                static_cast<void>(attempt(window));
+                static_cast<void>(attempt(window, listener.listen_port()));
             } catch (const transport::TlsTransportInterrupted&) {
                 lost = true;  // refused, or this stand-in's end after the hellos
             }
@@ -1077,7 +1142,32 @@ int returning_window_probe() {
             check(host.get() == taken, "the mark was not left out after an earlier host refused it");
             check(!window.host_reads_it, "the window would send the mark to an earlier host again");
         }
-        std::cout << "returning_window=PASS told=1 earlier_host_refused=1 next_attempt_without_mark=1\n";
+        // The network breaks before the hello is answered. That says nothing
+        // about the host: the next attempt tells it again that nobody asked.
+        BreakingNetwork network(listener.listen_port());
+        auto host = std::async(std::launch::async, [&] {
+            const auto visual = listener.accept(10s, {});
+            const auto control = listener.accept(10s, {});
+            transport::TlsStreamIo visual_io(*visual), control_io(*control);
+            std::array<std::byte, transport::channel_hello_bytes> wire{};
+            visual_io.write_all(transport::encode_channel_hello({transport::TcpChannel::visual, {1}, 1}), 5s);
+            visual_io.read_exact(wire, 5s);
+            visual_io.write_all(wire, 5s);
+            control_io.read_exact(wire, 5s);
+            network.break_now();
+        });
+        viewer::ReturningWindow cut_off{.by_itself = true, .host_reads_it = true};
+        std::optional<transport::TlsTransportInterrupted::Reason> reason;
+        try {
+            static_cast<void>(attempt(cut_off, network.port()));
+        } catch (const transport::TlsTransportInterrupted& error) {
+            reason = error.reason();
+        }
+        host.get();
+        check(reason == transport::TlsTransportInterrupted::Reason::unavailable, "a broken network was not told as one");
+        check(cut_off.host_reads_it, "a broken network made the window forget that its host reads the mark");
+        std::cout << "returning_window=PASS told=1 earlier_host_refused=1 next_attempt_without_mark=1 "
+                     "broken_network_forgets_nothing=1\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "returning_window=FAIL " << error.what() << '\n';

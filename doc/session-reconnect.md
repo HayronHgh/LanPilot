@@ -38,9 +38,9 @@ with a healthy host for ever. After such an attempt the Viewer therefore waits
 failed, so it cannot stay out of step.
 
 The attempts begin at the address that worked last and go on to the others only
-when nobody lets the Viewer in there. What an address of the second kind refuses
-does not count as the paired computer's answer: that one may be asleep, and
-another computer with LanPilot may have its old address by now.
+when nobody lets the Viewer in there. What an address of the second kind answers,
+whatever it is, does not count as the paired computer's answer: that one may be
+asleep, and another computer may have its old address by now.
 
 ## How a dead connection is noticed
 
@@ -120,7 +120,9 @@ decision again and takes the place of a session without input as above. A
 session that came back so counts as used from its last input before the loss,
 not from its return: a forgotten window whose connection breaks every now and
 then still gives way at once. A Viewer up to 0.4.2 does not say so and counts
-as somebody who connects.
+as somebody who connects. A Viewer stops saying so to a host that closes the
+connection over it, as one before 0.4.3 does; a network that breaks in that
+moment changes nothing.
 
 ## What no longer ends a session on the host
 

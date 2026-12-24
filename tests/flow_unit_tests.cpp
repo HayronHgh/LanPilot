@@ -3517,6 +3517,28 @@ void connect_first_route_prefers_what_a_host_answered() {
     RWN_CHECK(after_a_drop("10.0.0.1", "10.0.0.3") == Interrupted::Reason::timeout);
     // The first connection knows none: whoever answers is the best guess.
     RWN_CHECK(after_a_drop({}, "10.0.0.2") == Interrupted::Reason::not_secured);
+    // Nor does anything else it answers (a Mac that has the address by now
+    // ends the handshake with an alert): it would end the window for good.
+    const auto answer_after_a_drop = [&](const std::string& known, const std::string& answering) {
+        try {
+            static_cast<void>(rwn::viewer::connect_first_route(
+                known.empty() ? std::vector<std::string>{} : std::vector<std::string>{known},
+                [&] { return routes; }, [] { return false; },
+                [&](const std::string& route, bool&) -> std::string {
+                    if (route == answering) throw std::runtime_error("handshake failed");
+                    throw Interrupted(Interrupted::Reason::timeout, "unreachable " + route);
+                }));
+        } catch (const Interrupted& error) {
+            return std::string("network: ") + error.what();
+        } catch (const std::exception& error) {
+            return std::string(error.what());
+        }
+        return std::string("connected");
+    };
+    RWN_CHECK(answer_after_a_drop("10.0.0.1", "10.0.0.1") == "handshake failed");
+    RWN_CHECK(answer_after_a_drop("10.0.0.1", "10.0.0.2") == "network: unreachable 10.0.0.3");
+    RWN_CHECK(answer_after_a_drop("10.0.0.1", "10.0.0.3") == "network: unreachable 10.0.0.2");
+    RWN_CHECK(answer_after_a_drop({}, "10.0.0.2") == "handshake failed");
 }
 
 // Fix r1 M5: the routes come from hosts.json as it is at each connect.

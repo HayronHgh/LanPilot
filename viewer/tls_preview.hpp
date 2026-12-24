@@ -25,9 +25,10 @@ namespace rwn::viewer {
 struct ReturningWindow {
     // This connection is the window's own idea, nobody asked for it.
     bool by_itself{};
-    // The host's last offer said that it reads the mark. False once it did not
-    // take it: an earlier LanPilot was installed there since, which refuses
-    // it, and the next attempt goes without.
+    // The host's last offer said that it reads the mark. False once it closed
+    // the channel on it: an earlier LanPilot was installed there since, which
+    // refuses it, and the next attempt goes without. A network that breaks
+    // there says nothing about the host.
     bool host_reads_it{};
 };
 
@@ -97,18 +98,23 @@ public:
             const auto role = i == 0 ? transport::TcpChannel::visual : transport::TcpChannel::control;
             const auto hello = transport::encode_channel_hello({role,issued.session_id,issued.generation});
             const bool marked = role == transport::TcpChannel::control && window && window->by_itself &&
-                                std::exchange(window->host_reads_it,false);
-            if (marked) {
-                const auto mark = transport::encode_channel_return();
-                std::array<std::byte,transport::channel_hello_bytes+transport::channel_return_bytes> both{};
-                std::ranges::copy(mark,std::ranges::copy(hello,both.begin()).out);
-                io_[i]->write_all(both,10s);
-            } else io_[i]->write_all(hello,10s);
-            io_[i]->read_exact(wire,10s);
+                                window->host_reads_it;
+            try {
+                if (marked) {
+                    const auto mark = transport::encode_channel_return();
+                    std::array<std::byte,transport::channel_hello_bytes+transport::channel_return_bytes> both{};
+                    std::ranges::copy(mark,std::ranges::copy(hello,both.begin()).out);
+                    io_[i]->write_all(both,10s);
+                } else io_[i]->write_all(hello,10s);
+                io_[i]->read_exact(wire,10s);
+            } catch (const transport::TlsTransportInterrupted& error) {
+                if (marked && error.reason() == transport::TlsTransportInterrupted::Reason::closed)
+                    window->host_reads_it = false;
+                throw;
+            }
             if (wire != hello || !session.attach(transport::decode_channel_hello(wire),
                     channels_[i]->peer(),i+1,transport::TcpChannelSession::Clock::now()))
                 throw std::runtime_error("TLS desktop admission rejected");
-            if (marked) window->host_reads_it = true;
         }
         std::array<std::byte,transport::channel_admission_bytes> admission{};
         // A Windows host chosen by selector sends the admission after its

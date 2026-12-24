@@ -143,9 +143,10 @@ private:
 // address that was not reached (transport::TlsTransportInterrupted), which
 // says nothing about the pairing and is the only one worth another try. Of
 // those, a computer that took the connection and closed it (not_secured) wins
-// over one that was never there, but not when only a route from more() did
-// that: the host was known to be elsewhere, and another computer may have that
-// address by now. Among equals the last.
+// over one that was never there. Neither counts when only a route from more()
+// answered while the host was known to be elsewhere (`routes`): it may only be
+// asleep, and another computer may have that address by now. Among equals the
+// last.
 // more() is asked, once, for further routes when none of `routes` reached the
 // host: finding them takes a moment, which a dropped session whose host still
 // has its address need not wait for. A route is never tried twice.
@@ -173,7 +174,7 @@ auto connect_first_route(std::vector<std::string> routes, More&& more, Stopped&&
                     not_secured = std::current_exception();
             } catch (const std::exception&) {
                 if (verified || stopped()) throw;
-                answered = std::current_exception();
+                if (known == 0 || index < known) answered = std::current_exception();
             }
         }
         if (all_known) break;
