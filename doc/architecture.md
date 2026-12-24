@@ -277,8 +277,9 @@ pairing. The tray shows the comparison to the signed-in user, and the Viewer
 side is `--pair-windows-host <host-ip>`. One pairing runs at a time on the
 whole host. A source IPv4 whose pairing was rejected or timed out (120 s)
 is refused for 60 s. An approved pairing adds a trusted device (at most 64)
-with `allow_input` on and `always_accept` and `allow_audio` off. Anything else on
-45444 is a status request, answered only for the pairing it matches.
+with input, sound and the text clipboard on (`allow_input`, `allow_audio`,
+`allow_clipboard`) and `always_accept` off. Anything else on 45444 is a status
+request, answered only for the pairing it matches.
 
 **Selector and pins.** The desktop listener holds the credentials of every
 trusted device. Before TLS the Viewer sends a 16-byte selector, `LPH1`
@@ -582,13 +583,14 @@ achieve this cleanup.
   Without video that next one is planned in the same epoch however much
   changed, and a block counts as half as expensive for every plan that was
   replaced before its turn: a film the link cannot carry goes on everywhere, a
-  few pictures a second, and what is typed beside it still goes first. The
-  Viewer (`viewer/picture_hold.hpp`) applies the parts at once and presents at
-  that message, at a commit or at a video picture. Parts still without their
-  end after 250 ms are shown as far as they got; from an older host, which
-  marks nothing, after 30 ms. Without this, `rwn_visual_bench` had parts of two
-  pictures on the screen together for half of the time while a window was
-  dragged over a relay.
+  few pictures a second, and what is typed beside it still goes first. Nothing
+  is shown as a coarse picture first then: the exact one waits for quiet, which
+  never comes beside a film. The Viewer (`viewer/picture_hold.hpp`) applies the
+  parts at once and presents at that message, at a commit or at a video picture.
+  Parts still without their end after 250 ms are shown as far as they got; from
+  an older host, which marks nothing, after 30 ms. Without this,
+  `rwn_visual_bench` had parts of two pictures on the screen together for half of
+  the time while a window was dragged over a relay.
 - Latest wins during motion; the final valid state must drain without another
   input or capture event. Compressed reference-dependent frames cannot be dropped
   as if they were independent cursor positions.
