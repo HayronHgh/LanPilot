@@ -8,6 +8,8 @@
 #include "progressive_patcher_tests.hpp"
 #include "test_support.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -519,6 +521,69 @@ inline void a_film_without_video_goes_on() {
     RWN_CHECK(photo_waited != 0U && photo_waited <= 1'200'000U);
     for (int i = 0; i < 3'000 && rig->mode() != HybridVisualMode::exact; ++i) pass();
     RWN_CHECK(rig->mode() == HybridVisualMode::exact && slow.model.shows(film_picture(number, letters, true)));
+}
+
+// ---- A jump beside something that never rests --------------------------------
+
+// Whether the Viewer shows `frame` exactly in this rectangle.
+[[nodiscard]] inline bool shows_there(const ProgressiveModel& model, const RawFrame& frame, const DirtyTileRect& rect) {
+    for (auto y = rect.y; y < rect.y + rect.height; ++y) {
+        const auto offset = static_cast<std::ptrdiff_t>((static_cast<std::size_t>(y) * model.width + rect.x) * 4U);
+        if (!std::equal(model.shown.begin() + offset, model.shown.begin() + offset + rect.width * 4U,
+                        frame.bgra.begin() + offset))
+            return false;
+    }
+    return true;
+}
+
+// Without video, a page scrolled beside a film the link cannot carry: its new
+// rows get their turn among the film's squares. Shown at a quarter of their
+// size until the whole screen rests, they (and the film) stayed that way for as
+// long as the film ran.
+inline void a_jump_beside_a_film_without_video_gets_sharp() {
+    // A page of four shades on the left (`top` scrolls it), the film beside it.
+    const auto desktop = [](const std::uint32_t top, const std::uint32_t number) {
+        static const auto wide = noise_frame(1920, 960, 3);
+        auto frame = wide;
+        const auto film = film_picture(number, 0);
+        for (std::uint32_t row = 0; row < 960U; ++row) {
+            const auto to = frame.bgra.begin() + static_cast<std::ptrdiff_t>(row * frame.row_stride);
+            for (std::uint32_t x = 0; x < 640U; ++x) {
+                const auto dot = ((top + row) * 640U + x / 2U) * 2'654'435'761U;
+                const auto shade = (dot ^ (dot >> 15U)) * 2'246'822'519U >> 30U;
+                std::fill_n(to + static_cast<std::ptrdiff_t>(x * 4U), 4U, static_cast<std::byte>(0x20U + shade * 0x40U));
+            }
+            std::copy_n(film.bgra.begin() + static_cast<std::ptrdiff_t>(row * film.row_stride), 1280U * 4U, to + 640U * 4U);
+        }
+        return frame;
+    };
+    auto policy = HybridVisualPolicy::defaults(true, true);
+    policy.progressive = policy.objects = policy.coded = policy.whole_pictures = true;
+    SlowLinkRig slow(desktop(0, 0), policy, 2'500U);
+    auto& rig = slow.rig;
+    std::uint32_t number{}, top{};
+    const auto run = [&](const std::uint64_t until, const auto& each_pass) {
+        while (rig.clock < until) {
+            if (rig.clock % 33'000U < 1'000U) rig.source.update(desktop(top, ++number));
+            slow.pass();
+            rig->video_idle();
+            if (!each_pass()) return;
+        }
+    };
+    run(rig.clock + 1'000'000U, [] { return true; });
+    top = 100;
+    const auto jumped = rig.clock;
+    std::uint64_t sharp_after{};
+    const auto after = desktop(top, 0);
+    run(jumped + 3'000'000U, [&] {
+        if (shows_there(slow.model, after, {0, 0, 640, 960})) sharp_after = rig.clock - jumped;
+        return sharp_after == 0U;
+    });
+    std::cout << "  the jump is sharp after " << sharp_after / 1'000U << " ms, "
+              << rig->metrics().coarse_blocks << " blocks at a quarter of their size\n";
+    RWN_CHECK(rig->metrics().surface_copies >= 1U);
+    RWN_CHECK(sharp_after != 0U && sharp_after <= 1'000'000U);
+    RWN_CHECK(rig->metrics().coarse_blocks == 0U);
 }
 
 // ---- Negotiation -------------------------------------------------------------
