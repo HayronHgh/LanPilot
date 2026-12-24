@@ -2,6 +2,11 @@
 // Foundation decoder on this machine. Needs no particular GPU: the software
 // encoder must always work, and the hardware part is skipped cleanly where
 // no hardware encoder exists or it cannot be configured.
+//
+// winsock2.h comes first: the Media Foundation headers bring windows.h, and
+// with it the old winsock.h, which clashes with winsock2.h when that follows.
+#include <winsock2.h>
+
 #include "rwn/desktop/desktop.hpp"
 #include "rwn/platform/windows/desktop_runtime.hpp"
 #include "rwn/platform/windows/video_encoder.hpp"

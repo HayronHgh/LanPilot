@@ -113,6 +113,11 @@ target_compile_definitions(rwn_security_tests PRIVATE
 )
 target_link_libraries(rwn_security_tests PRIVATE rwn::audio rwn::client_service rwn::core rwn::desktop rwn::node_service rwn::protocol rwn_project_options)
 add_dependencies(rwn_security_tests rwn_process_fixture)
+if(MSVC)
+  # One source file each, with more sections than the usual object file counts.
+  target_compile_options(rwn_flow_unit_tests PRIVATE /bigobj)
+  target_compile_options(rwn_security_tests PRIVATE /bigobj)
+endif()
 if(WIN32)
   find_program(RWN_GIT_EXECUTABLE git REQUIRED)
   target_compile_definitions(rwn_flow_unit_tests PRIVATE
@@ -507,6 +512,9 @@ if(WIN32)
   # skips itself where no hardware encoder can be configured.
   add_executable(rwn_windows_h264_tests windows_h264_tests.cpp)
   target_link_libraries(rwn_windows_h264_tests PRIVATE rwn::platform_windows rwn::desktop rwn_project_options)
+  if(MSVC)
+    target_compile_options(rwn_windows_h264_tests PRIVATE /bigobj)
+  endif()
   # Local two-end benchmark (not a CTest): the host stream with real encoders
   # over a simulated link to a model Viewer with real decoders.
   add_executable(rwn_visual_bench visual_bench.cpp)
