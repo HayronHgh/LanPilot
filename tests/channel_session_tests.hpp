@@ -95,6 +95,17 @@ inline void workflow() {
         validate_channel_admission(decoded,{TcpChannel::visual,id(),9},false);
         if (input) validate_channel_admission(decoded,{TcpChannel::visual,id(),9},true);
     }
+    // The mark of a window that comes back by itself is exactly that.
+    const auto returns = encode_channel_return();
+    check(is_channel_return(returns));
+    for (std::size_t size = 0; size < returns.size(); ++size)
+        check(!is_channel_return(std::span(returns).first(size)));
+    for (std::size_t offset = 0; offset < returns.size(); ++offset) {
+        auto other = returns; other[offset] ^= std::byte{1};
+        check(!is_channel_return(other));
+    }
+    check(!is_channel_return(std::array<std::byte, channel_return_bytes + 1>{returns[0], returns[1], returns[2],
+                                                                             returns[3], std::byte{}}));
     const auto now = TcpChannelSession::Clock::now();
     const auto expires = now + std::chrono::seconds(30);
     TcpChannelSession session(id(), 9, peer().certificate_sha256, {true, true}, expires);

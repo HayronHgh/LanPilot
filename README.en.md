@@ -89,7 +89,9 @@ waiting for the video encoder; click it to go on. A computer
 does not go to sleep while it is controlled. While another program keeps every
 processor of a Windows PC busy, the connection and the picture go ahead of it.
 A device set to *Always accept* is not disconnected after 15 minutes without
-input. See
+input. Only when another such device wants to connect does a session without
+input for that long make room, so a window left open elsewhere does not lock
+you out, and a window that comes back by itself pushes nobody out. See
 [when a connection drops](doc/session-reconnect.md).
 
 **When it does not connect, read the logs.** Both computers record how far each

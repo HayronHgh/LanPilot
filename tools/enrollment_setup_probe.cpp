@@ -226,6 +226,23 @@ std::optional<std::uint8_t> pump_windows_stream(rwn::viewer::TlsPreviewConnectio
     throw std::runtime_error("Windows stream sent no session end");
 }
 
+// Reads a session to its end on another thread. A check that fails meanwhile
+// ends the connection; it does not wait for an end that never comes.
+class SessionReader {
+public:
+    SessionReader(rwn::viewer::TlsPreviewConnection& client, ProbeStream& stream)
+        : client_(client),
+          end_(std::async(std::launch::async, [&] { return pump_windows_stream(client, stream, false); })) {}
+    ~SessionReader() { client_.cancel(); }
+    SessionReader(const SessionReader&) = delete;
+    SessionReader& operator=(const SessionReader&) = delete;
+    [[nodiscard]] std::optional<std::uint8_t> end() { return end_.get(); }
+
+private:
+    rwn::viewer::TlsPreviewConnection& client_;
+    std::future<std::optional<std::uint8_t>> end_;
+};
+
 // Host side of the session-end probe: the decision per cycle, the activity
 // hook, and how each served connection ended.
 struct SessionEndProbe {
@@ -420,7 +437,7 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                     using rwn::host::EndReason;
                     try {
                         const auto reason = rwn::preview::serve_windows_lan_connection(desktop_listener,
-                            [&](const rwn::transport::PairingTag&) -> rwn::preview::WindowsLanAdmission {
+                            [&](const rwn::transport::PairingTag&, bool) -> rwn::preview::WindowsLanAdmission {
                                 switch (probe.cycle.load()) {
                                 case 0: return rwn::preview::SessionGrants{.input = true, .audio = false};
                                 case 1: return EndReason::busy;
@@ -534,7 +551,7 @@ int windows_pairing_test(bool stream, const std::array<std::byte,4>& ip) {
                     bool started = false;
                     try {
                         const auto reason = rwn::preview::serve_windows_lan_connection(desktop_listener,
-                            [&](const rwn::transport::PairingTag& tag) -> rwn::preview::WindowsLanAdmission {
+                            [&](const rwn::transport::PairingTag& tag, bool) -> rwn::preview::WindowsLanAdmission {
                                 const rwn::host::TrustedDevice device{.tag = tag, .name = "Probe controller"};
                                 const auto now = Clock::now();
                                 auto admission = policy.decide(device, false, now);
@@ -978,16 +995,27 @@ int host_session_loopback(const bool capture) {
         ++disconnect_survives_throw;
         // Who takes the place of a running session: the same device at any
         // time, and one that may come in unasked once nobody has used the
-        // session for the idle time. A device that has to ask never does.
+        // session for the idle time. A device that has to ask never does, and
+        // neither does a window that comes back by itself.
         using rwn::preview::detail::earlier_session;
         using rwn::preview::detail::EarlierSession;
         auto other = device;
         other.tag[0] = std::byte{8};
-        check(earlier_session(device.tag, 0s, device, 15min) == EarlierSession::replaced);
-        check(earlier_session(device.tag, 14min + 59s, other, 15min) == EarlierSession::stays);
-        check(earlier_session(device.tag, 15min, other, 15min) == EarlierSession::unattended);
+        for (const bool returning : {false, true})
+            check(earlier_session(device.tag, 0s, device, returning, 15min) == EarlierSession::replaced);
+        check(earlier_session(device.tag, 14min + 59s, other, false, 15min) == EarlierSession::stays);
+        check(earlier_session(device.tag, 15min, other, false, 15min) == EarlierSession::unattended);
+        check(earlier_session(device.tag, 48h, other, true, 15min) == EarlierSession::stays);
         other.always_accept = false;
-        check(earlier_session(device.tag, 48h, other, 15min) == EarlierSession::stays);
+        check(earlier_session(device.tag, 48h, other, false, 15min) == EarlierSession::stays);
+        // A session that somebody starts is in use; one whose window is back
+        // by itself was used when its device's last one was, if ever.
+        using rwn::preview::detail::last_used_at_start;
+        const auto now = std::chrono::steady_clock::now();
+        check(last_used_at_start(false, now - 1h, now, 15min) == now);
+        check(last_used_at_start(true, now - 1min, now, 15min) == now - 1min);
+        check(last_used_at_start(true, now - 1h, now, 15min) == now - 1h);
+        check(last_used_at_start(true, std::nullopt, now, 15min) == now - 15min);
     }
     std::size_t bar_replayed{};
     // Final review C2: a tray that connects while a session is already
@@ -1128,6 +1156,7 @@ int host_session_loopback(const bool capture) {
     std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
     std::size_t forgotten{}, tray_disconnect_final{}, prompt_cancelled_by_session{}, unreadable_registry_dropped{};
     std::size_t own_session_replaced{}, half_attempt_dropped{}, unattended_session_ended{};
+    std::size_t returned_window_harmless{};
     std::size_t locked_refused{}, pairing_port_gated{};
     try {
         check(ports_ready.wait_for(15s) == std::future_status::ready);
@@ -1276,9 +1305,11 @@ int host_session_loopback(const bool capture) {
             active.pairing_tag = controller.tag();
             return std::pair{active, connection.endpoint};
         };
-        const auto connect = [&](HostSessionController& controller, const bool request_input) {
+        const auto connect = [&](HostSessionController& controller, const bool request_input,
+                                 rwn::viewer::ReturningWindow* const window = nullptr) {
             const auto [active, endpoint] = credentials(controller);
-            return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, endpoint, request_input, nullptr, true);
+            return std::make_unique<rwn::viewer::TlsPreviewConnection>(active, endpoint, request_input, nullptr, true,
+                                                                       window);
         };
         const auto expect_end = [&](HostSessionController& controller, const std::uint8_t reason) {
             auto viewer = connect(controller, true);
@@ -1469,17 +1500,15 @@ int host_session_loopback(const bool capture) {
                 ProbeStream held_wire;
                 check(!pump_windows_stream(*held, held_wire, true));
                 pace();
-                std::future<std::optional<std::uint8_t>> told;
-                if (still_there)
-                    told = std::async(std::launch::async,
-                                      [&] { return pump_windows_stream(*held, held_wire, false); });
+                std::optional<SessionReader> told;
+                if (still_there) told.emplace(*held, held_wire);
                 const auto began = std::chrono::steady_clock::now();
                 auto next = connect(*a, true);
                 ProbeStream next_wire;
                 check(!pump_windows_stream(*next, next_wire, true));
                 check(std::chrono::steady_clock::now() - began < 5s);
                 snapshots += 2;
-                if (still_there) check(told.get() == visual_session_end_busy);
+                if (still_there) check(told->end() == visual_session_end_busy);
                 check(scripted.count() == before);
                 // Another device still finds the host busy.
                 if (still_there) expect_end(*b, visual_session_end_busy);
@@ -1503,18 +1532,60 @@ int host_session_loopback(const bool capture) {
                 std::this_thread::sleep_for(500ms);
                 expect_end(*b, visual_session_end_busy);
                 std::this_thread::sleep_for(unattended_after);
-                auto told = std::async(std::launch::async,
-                                       [&] { return pump_windows_stream(*left, left_wire, false); });
+                SessionReader told(*left, left_wire);
                 auto next = connect(*b, true);
                 ProbeStream next_wire;
                 check(!pump_windows_stream(*next, next_wire, true));
-                check(told.get() == visual_session_end_idle);
+                check(told.end() == visual_session_end_idle);
                 snapshots += 2;
                 check(scripted.count() == before);
                 send_windows_control(*next, next_wire, ReverseControlType::session_close);
                 reject([&] { static_cast<void>(pump_windows_stream(*next, next_wire, false)); });
-                set_always_accept(*b, false);
                 ++unattended_session_ended;
+            }
+            // A window whose connection was lost comes back by itself, maybe
+            // with nobody in front of it. It ends nobody's session, also not
+            // that of somebody who only watches, and its own was last used
+            // before the connection was lost: who comes for the computer gets
+            // in at once.
+            {
+                const auto before = scripted.count();
+                rwn::viewer::ReturningWindow window;
+                auto left = connect(*a, true, &window);
+                ProbeStream left_wire;
+                check(!pump_windows_stream(*left, left_wire, true));
+                check(window.host_reads_it);
+                left.reset();
+                window.by_itself = true;
+                auto watched = connect(*b, true);
+                ProbeStream watched_wire;
+                check(!pump_windows_stream(*watched, watched_wire, true));
+                std::this_thread::sleep_for(unattended_after);
+                // Refused, it tries again for a while.
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    auto back = connect(*a, true, &window);
+                    ProbeStream wire;
+                    check(pump_windows_stream(*back, wire, false) == visual_session_end_busy);
+                }
+                send_windows_control(*watched, watched_wire, ReverseControlType::request_full_snapshot);
+                check(!pump_windows_stream(*watched, watched_wire, true));
+                send_windows_control(*watched, watched_wire, ReverseControlType::session_close);
+                reject([&] { static_cast<void>(pump_windows_stream(*watched, watched_wire, false)); });
+                watched.reset();
+                auto back = connect(*a, true, &window);
+                ProbeStream back_wire;
+                check(!pump_windows_stream(*back, back_wire, true));
+                SessionReader told(*back, back_wire);
+                auto next = connect(*b, true);
+                ProbeStream next_wire;
+                check(!pump_windows_stream(*next, next_wire, true));
+                check(told.end() == visual_session_end_idle);
+                snapshots += 4;
+                check(scripted.count() == before);
+                send_windows_control(*next, next_wire, ReverseControlType::session_close);
+                reject([&] { static_cast<void>(pump_windows_stream(*next, next_wire, false)); });
+                set_always_accept(*b, false);
+                ++returned_window_harmless;
             }
             // Final review m1: a session that starts while another device's
             // prompt is open cancels that prompt: the other device gets busy
@@ -1972,6 +2043,7 @@ int host_session_loopback(const bool capture) {
                   << " tray_disconnect_final=" << tray_disconnect_final
                   << " own_session_replaced=" << own_session_replaced
                   << " unattended_session_ended=" << unattended_session_ended
+                  << " returned_window_harmless=" << returned_window_harmless
                   << " half_attempt_dropped=" << half_attempt_dropped
                   << " bar_replayed_to_late_tray=" << bar_replayed
                   << " disconnect_survives_throw=" << disconnect_survives_throw

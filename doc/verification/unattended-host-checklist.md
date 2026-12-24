@@ -333,6 +333,7 @@ wait.
 | 2 | Connect again within 2 min | the session starts without a grace: the prompt appears again | | |
 | 3 | `always_accept 1` for the controller and connect. Do not touch it for 15 min | the session goes on | | |
 | 4 | Leave that window open and connect from a second trusted device: first with `always_accept 0`, then with `always_accept 1` | first the second Viewer shows `The remote computer is being controlled by another device.`; then the second device is let in without a prompt, and the first window says `Disconnected after 15 minutes without activity.` and does not reconnect | | |
+| 5 | Both devices `always_accept 1`. Connect from the first and unplug its network cable (or switch its Wi-Fi off). Connect from the second and only watch for 15 min, without touching its window. Then give the first its network back | the first window says `The remote computer is being controlled by another device.` and stops; the second session goes on undisturbed. Connecting anew from the first then ends the second one (idle) and starts at once | | |
 
 ## 15. Networks: Tailscale, other VPNs, LAN discovery, Public
 

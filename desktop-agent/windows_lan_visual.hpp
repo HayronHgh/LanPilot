@@ -65,7 +65,7 @@ class EncoderThreads;
     return desktop::visual_capability_h264 | (hevc_encoder ? desktop::visual_capability_h265 : 0U) |
            desktop::visual_capability_progressive | desktop::visual_capability_objects |
            desktop::visual_capability_coded | desktop::visual_capability_whole_pictures |
-           (clipboard ? desktop::visual_capability_clipboard : 0U);
+           desktop::visual_capability_return | (clipboard ? desktop::visual_capability_clipboard : 0U);
 }
 
 // A visual_receipt from the Viewer: only once it answered the offer with

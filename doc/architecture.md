@@ -197,7 +197,12 @@ privileges.
 
 A Windows host offers H.264. The 16-byte offer (`RWVO`,
 `VisualCapabilityOffer`) follows the 32-byte channel admission in the same
-TLS record; an older Viewer reads only the admission. A Viewer that reads
+TLS record; an older Viewer reads only the admission. Two of its flags are no
+picture formats and never part of the answer: the host shares the text
+clipboard, and it reads the mark of a window that comes back by itself (`LPW1`,
+4 bytes after the control hello in the same TLS record). A Viewer sends the
+mark only to a host whose last offer had the flag, because an earlier one
+refuses it. A Viewer that reads
 the offer answers once with the `visual_capabilities` reverse-control message
 (an older Windows host never receives it, because it never offered): H.264
 when its Media Foundation decoder starts, zero otherwise. The first picture
@@ -324,7 +329,10 @@ reconnect, when:
 - the Viewer closes;
 - the same device connects again: the new session takes the old one's place;
 - an always accepted device connects after 15 minutes without input, so that a
-  window left open elsewhere does not lock its owner out;
+  window left open elsewhere does not lock its owner out. A window that comes
+  back by itself is not such a device: it reads "busy", and its own session
+  counts as used from its last input before the loss
+  ([details](session-reconnect.md));
 - the person at the host presses **Disconnect**.
 
 **Disconnect** is final. The device gets no grace and is refused for 10 s,

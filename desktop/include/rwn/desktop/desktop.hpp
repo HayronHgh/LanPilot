@@ -501,10 +501,14 @@ inline constexpr std::uint32_t visual_capability_clipboard = 1U << 6U;
 // Viewer shows patched pictures then, and holds what comes before. Only with
 // visual_capability_progressive.
 inline constexpr std::uint32_t visual_capability_whole_pictures = 1U << 7U;
+// Not a picture capability either (0.4.3): the host reads the mark of a window
+// that comes back by itself (transport::encode_channel_return). Only offered;
+// the Viewer takes it in the same window's next connection.
+inline constexpr std::uint32_t visual_capability_return = 1U << 8U;
 inline constexpr std::uint32_t visual_capabilities_known =
     visual_capability_h264 | visual_capability_exact_restore | visual_capability_h265 |
     visual_capability_progressive | visual_capability_objects | visual_capability_coded |
-    visual_capability_clipboard | visual_capability_whole_pictures;
+    visual_capability_clipboard | visual_capability_whole_pictures | visual_capability_return;
 
 // VisualMessageType::lz4_rect: one block of at most 64x64 BGRA8 pixels as an
 // LZ4 block (packed rows, width * 4 bytes each).

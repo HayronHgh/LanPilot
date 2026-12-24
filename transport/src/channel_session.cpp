@@ -47,6 +47,13 @@ ChannelHello decode_channel_hello(std::span<const std::byte> bytes) {
     return hello;
 }
 
+std::array<std::byte, channel_return_bytes> encode_channel_return() noexcept {
+    return {std::byte{'L'}, std::byte{'P'}, std::byte{'W'}, std::byte{'1'}};
+}
+bool is_channel_return(const std::span<const std::byte> bytes) noexcept {
+    return std::ranges::equal(bytes, encode_channel_return());
+}
+
 std::array<std::byte, channel_admission_bytes> encode_channel_admission(const ChannelAdmission& admission) {
     validate({TcpChannel::visual, admission.session_id, admission.generation});
     if (!admission.grants.visual || !admission.grants.control)

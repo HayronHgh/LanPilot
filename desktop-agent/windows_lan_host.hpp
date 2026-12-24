@@ -65,6 +65,9 @@ struct SessionGrants {
 // Admission of one connection: the grants to serve it with, or busy, rejected
 // or revoked to refuse it.
 using WindowsLanAdmission = std::variant<SessionGrants, host::EndReason>;
+// Asked once for each connection. `returning`: its window lost the connection
+// it had and is back by itself, so nobody may be there.
+using DecideAdmission = std::function<WindowsLanAdmission(const transport::PairingTag& tag, bool returning)>;
 
 // After a session_end the host keeps the channels open at most this long, so
 // the Viewer reads the message before it sees the close. The Viewer closes as
@@ -210,8 +213,7 @@ private:
 // Viewer; a missing or wrong ACK costs a resync (a new snapshot), never the
 // session.
 inline host::EndReason serve_windows_lan_connection(
-    DesktopChannelSource& channel_source,
-    const std::function<WindowsLanAdmission(const transport::PairingTag&)>& decide,
+    DesktopChannelSource& channel_source, const DecideAdmission& decide,
     core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
     const std::function<void()>& on_activity,
     const std::function<std::optional<host::EndReason>()>& should_end,
@@ -246,12 +248,20 @@ inline host::EndReason serve_windows_lan_connection(
                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         throw std::runtime_error("desktop session random generation failed");
     constexpr std::uint64_t generation = 1;
+    // The Viewer's window lost its connection and is back by itself.
+    bool returning = false;
     const auto admit = [&](transport::TcpChannelSession& session, transport::TlsStreamIo& io,
                            transport::TlsByteChannel& channel, const transport::TcpChannel role,
                            const std::uint64_t socket_id, const std::chrono::milliseconds timeout) {
         std::array<std::byte, transport::channel_hello_bytes> wire{};
         io.read_exact(wire, timeout);
         const auto hello = transport::decode_channel_hello(wire);
+        if (role == transport::TcpChannel::control && io.buffered_bytes() == transport::channel_return_bytes) {
+            std::array<std::byte, transport::channel_return_bytes> mark{};
+            io.read_exact(mark, timeout);
+            returning = transport::is_channel_return(mark);
+            if (!returning) throw std::runtime_error("Windows desktop channel admission failed");
+        }
         if (hello.channel != role || io.buffered_bytes() != 0 ||
             !session.attach(hello, channel.peer(), socket_id, Clock::now()))
             throw std::runtime_error("Windows desktop channel admission failed");
@@ -273,7 +283,7 @@ inline host::EndReason serve_windows_lan_connection(
         desktop_hellos[0] = admit(channels, visual_io, *visual, transport::TcpChannel::visual, 1, 5s);
         desktop_hellos[1] = admit(channels, control_io, *control, transport::TcpChannel::control, 2, 5s);
     }
-    const auto decision = decide(tag);
+    const auto decision = decide(tag, returning);
     std::optional<host::EndReason> refused;
     SessionGrants session{};
     if (const auto* granted = std::get_if<SessionGrants>(&decision)) {
@@ -828,8 +838,7 @@ inline host::EndReason serve_windows_lan_connection(
 
 // serve_windows_lan_connection with every channel accepted from `listener`.
 inline host::EndReason serve_windows_lan_connection(
-    platform::windows::SchannelDesktopListener& listener,
-    const std::function<WindowsLanAdmission(const transport::PairingTag&)>& decide,
+    platform::windows::SchannelDesktopListener& listener, const DecideAdmission& decide,
     core::CancellationToken host_stop, const std::chrono::milliseconds accept_timeout,
     const std::function<void()>& on_activity,
     const std::function<std::optional<host::EndReason>()>& should_end,
@@ -846,7 +855,7 @@ inline host::EndReason serve_windows_lan_session(
     const std::function<void()>& on_activity,
     const std::function<std::optional<host::EndReason>()>& should_end) {
     return serve_windows_lan_connection(
-        listener, [grants](const transport::PairingTag&) -> WindowsLanAdmission { return grants; },
+        listener, [grants](const transport::PairingTag&, bool) -> WindowsLanAdmission { return grants; },
         host_stop, accept_timeout, on_activity, should_end);
 }
 
@@ -862,7 +871,7 @@ inline host::EndReason serve_paired_windows_lan_session(
     try {
         const auto reason = serve_windows_lan_connection(
             listener,
-            [&](const transport::PairingTag& tag) -> WindowsLanAdmission {
+            [&](const transport::PairingTag& tag, bool) -> WindowsLanAdmission {
                 policy.on_session_start(tag, Clock::now());
                 started = true;
                 return grants;

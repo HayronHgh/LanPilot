@@ -952,17 +952,17 @@ inline void model_viewer_rejects_batches_without_coded() {
 
 inline void host_without_hevc_offers_h264() {
     using namespace rwn::desktop;
-    RWN_CHECK(rwn::preview::windows_host_visual_offer(false) ==
-              (visual_capability_h264 | visual_capability_progressive | visual_capability_objects |
-               visual_capability_coded | visual_capability_whole_pictures));
-    // The clipboard is offered beside the picture and never negotiated with it.
+    constexpr auto picture = visual_capability_h264 | visual_capability_progressive | visual_capability_objects |
+                             visual_capability_coded | visual_capability_whole_pictures;
+    RWN_CHECK(rwn::preview::windows_host_visual_offer(false) == (picture | visual_capability_return));
+    // The clipboard and the mark of a returning window are offered beside the
+    // picture and never negotiated with it.
     RWN_CHECK(rwn::preview::windows_host_visual_offer(false, true) ==
-              (rwn::preview::windows_host_visual_offer(false) | visual_capability_clipboard));
+              (picture | visual_capability_return | visual_capability_clipboard));
     RWN_CHECK(negotiate_visual_capabilities(VisualCapabilityOffer{rwn::preview::windows_host_visual_offer(false, true)},
-                                            visual_capabilities_known) == rwn::preview::windows_host_visual_offer(false));
+                                            visual_capabilities_known) == picture);
     RWN_CHECK(rwn::preview::windows_host_visual_offer(true) ==
-              (visual_capability_h264 | visual_capability_h265 | visual_capability_progressive | visual_capability_objects |
-               visual_capability_coded | visual_capability_whole_pictures));
+              (picture | visual_capability_h265 | visual_capability_return));
 }
 
 // With H.265 negotiated every video message is an H.265 access unit, the

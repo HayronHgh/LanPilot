@@ -100,7 +100,7 @@ inline void viewer_answer_round_trips() {
     empty.payload_size = 0;
     rwn::test::require_throws<std::invalid_argument>(
         [&] { validate_reverse_control_payload(empty, {}); }, "answer without payload");
-    const std::array<std::byte, 4> unknown{std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0}};
+    const std::array<std::byte, 4> unknown{std::byte{0x80}, std::byte{0}, std::byte{0}, std::byte{0}};
     rwn::test::require_throws<std::invalid_argument>(
         [&] { static_cast<void>(decode_visual_capabilities(unknown)); }, "unknown answer bit");
     // Neither the offer answer nor anything else about the picture extends

@@ -319,6 +319,11 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --selector)
   set_tests_properties(lanpilot-schannel-pairing-selector PROPERTIES
     LABELS "workflow;security" TIMEOUT 90 PASS_REGULAR_EXPRESSION "schannel_pairing_selector=PASS")
+  # A window that comes back by itself says so, unless its host is too old.
+  add_test(NAME lanpilot-schannel-returning-window
+    COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --returning-window)
+  set_tests_properties(lanpilot-schannel-returning-window PROPERTIES
+    LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "returning_window=PASS")
   # A host's key that Windows will not use, and what those who connect learn.
   add_test(NAME lanpilot-schannel-server-key
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --server-key)

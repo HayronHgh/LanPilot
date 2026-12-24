@@ -950,7 +950,7 @@ int admission_delay_probe() {
         auto host = std::async(std::launch::async, [&] {
             return preview::serve_windows_lan_connection(
                 listener,
-                [&](const transport::PairingTag& selected) -> preview::WindowsLanAdmission {
+                [&](const transport::PairingTag& selected, bool) -> preview::WindowsLanAdmission {
                     ++decisions;
                     if (selected != tag) return host::EndReason::rejected;
                     std::this_thread::sleep_for(decision_delay);
@@ -996,6 +996,95 @@ int admission_delay_probe() {
     }
 }
 
+// A window whose connection was lost comes back by itself and says so after its
+// control hello, to a host that reads it. An earlier LanPilot that was
+// installed there since refuses whatever follows the hello: that attempt fails
+// and the next one goes without. Nobody is let in, so nothing is captured.
+int returning_window_probe() {
+    using namespace rwn;
+    using namespace rwn::platform::windows;
+    using namespace std::chrono_literals;
+    try {
+        const WinsockSession winsock;
+        const LoopbackPairing pairing;
+        SchannelDesktopListener listener(std::vector{SchannelDesktopServerOptions{
+            .server_certificate_sha1 = pairing.server_sha1,
+            .paired_client_sha256 = pairing.client_sha256,
+            .root_der = pairing.root,
+            .crl_der = pairing.crl,
+        }}, "127.0.0.1", 0);
+        const transport::TransportEndpoint endpoint{
+            "127.0.0.1", listener.listen_port(), transport::NetworkPath::lan};
+        const auto check = [](const bool value, const char* what) {
+            if (!value) throw std::runtime_error(what);
+        };
+        // What the Viewer reads first: session_end, unless the attempt fails.
+        const auto attempt = [&](viewer::ReturningWindow& window) {
+            viewer::TlsPreviewConnection client(SchannelFallbackClientOptions{
+                .client_certificate_sha1 = pairing.client_sha1,
+                .allowed_server_certificate_sha256 = {pairing.server_sha256},
+                .exclusive_root_der = pairing.root,
+                .exclusive_crl_der = pairing.crl,
+                .pairing_tag = transport::pairing_tag(pairing.root),
+            }, endpoint, true, nullptr, true, &window);
+            std::array<std::byte, desktop::visual_message_header_size> raw{};
+            client.read(raw, true);
+            return desktop::decode_visual_message_header(raw).type;
+        };
+        for (const bool marked : {false, true}) {
+            std::optional<bool> told;
+            auto host = std::async(std::launch::async, [&] {
+                return preview::serve_windows_lan_connection(
+                    listener,
+                    [&](const transport::PairingTag&, const bool returning) -> preview::WindowsLanAdmission {
+                        told = returning;
+                        return host::EndReason::busy;
+                    },
+                    {}, 10s, [] {}, []() -> std::optional<host::EndReason> { return std::nullopt; });
+            });
+            viewer::ReturningWindow window{.by_itself = marked, .host_reads_it = true};
+            check(attempt(window) == desktop::VisualMessageType::session_end, "the refusal did not arrive");
+            check(host.get() == host::EndReason::busy, "the host did not refuse");
+            check(told == marked, "the host does not know whether the window came back by itself");
+            check(window.host_reads_it, "a refusal made the window forget that its host reads the mark");
+        }
+        // As a host up to 0.4.2 reads the hellos; false when it refused them.
+        const auto earlier_host = [&] {
+            return std::async(std::launch::async, [&] {
+                const auto visual = listener.accept(10s, {});
+                const auto control = listener.accept(10s, {});
+                transport::TlsStreamIo visual_io(*visual), control_io(*control);
+                visual_io.write_all(transport::encode_channel_hello({transport::TcpChannel::visual, {1}, 1}), 5s);
+                for (auto* const io : {&visual_io, &control_io}) {
+                    std::array<std::byte, transport::channel_hello_bytes> wire{};
+                    io->read_exact(wire, 5s);
+                    if (io->buffered_bytes() != 0) return false;
+                    io->write_all(wire, 5s);
+                }
+                return true;
+            });
+        };
+        viewer::ReturningWindow window{.by_itself = true, .host_reads_it = true};
+        for (const bool taken : {false, true}) {
+            auto host = earlier_host();
+            bool lost = false;
+            try {
+                static_cast<void>(attempt(window));
+            } catch (const transport::TlsTransportInterrupted&) {
+                lost = true;  // refused, or this stand-in's end after the hellos
+            }
+            check(lost, "an earlier host's end was not told as a lost connection");
+            check(host.get() == taken, "the mark was not left out after an earlier host refused it");
+            check(!window.host_reads_it, "the window would send the mark to an earlier host again");
+        }
+        std::cout << "returning_window=PASS told=1 earlier_host_refused=1 next_attempt_without_mark=1\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "returning_window=FAIL " << error.what() << '\n';
+        return 1;
+    }
+}
+
 // The clipboard offer over a real session: a host that shares it says so, the
 // Viewer turns it on and off, and a host that does not share it is not asked
 // and ends a session that tries. No text is sent: this runs beside the user's
@@ -1025,7 +1114,7 @@ int clipboard_session_probe() {
             auto host = std::async(std::launch::async, [&] {
                 return preview::serve_windows_lan_connection(
                     listener,
-                    [&](const transport::PairingTag&) -> preview::WindowsLanAdmission {
+                    [&](const transport::PairingTag&, bool) -> preview::WindowsLanAdmission {
                         return preview::SessionGrants{.input = true, .audio = true, .clipboard = shared};
                     },
                     stop.token(), 10s, [] {}, []() -> std::optional<host::EndReason> { return std::nullopt; });
@@ -1135,7 +1224,9 @@ int first_picture_probe() {
             auto host = std::async(std::launch::async, [&] {
                 return preview::serve_windows_lan_connection(
                     listener,
-                    [](const transport::PairingTag&) -> preview::WindowsLanAdmission { return preview::SessionGrants{}; },
+                    [](const transport::PairingTag&, bool) -> preview::WindowsLanAdmission {
+                        return preview::SessionGrants{};
+                    },
                     stop.token(), 10s, [] {}, []() -> std::optional<host::EndReason> { return std::nullopt; });
             });
             Seen seen;
@@ -1506,6 +1597,8 @@ int main(const int argc, const char* const argv[]) {
         return offline_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--server-key")
         return server_key_probe();
+    if (argc == 2 && std::string_view(argv[1]) == "--returning-window")
+        return returning_window_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--clipboard-session")
         return clipboard_session_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--first-picture")

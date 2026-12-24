@@ -13,11 +13,24 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "rwn/audio/pcm_stream.hpp"
 #include "rwn/platform/windows/audio_runtime.hpp"
 
 namespace rwn::viewer {
+// One window over its connections. When it tries again by itself after its
+// connection was lost, a host that reads it is told so
+// (transport::encode_channel_return).
+struct ReturningWindow {
+    // This connection is the window's own idea, nobody asked for it.
+    bool by_itself{};
+    // The host's last offer said that it reads the mark. False once it did not
+    // take it: an earlier LanPilot was installed there since, which refuses
+    // it, and the next attempt goes without.
+    bool host_reads_it{};
+};
+
 class TlsPreviewConnection {
     std::array<std::unique_ptr<transport::TlsByteChannel>,3> channels_;
     std::array<std::unique_ptr<transport::TlsStreamIo>,3> io_;
@@ -50,7 +63,8 @@ public:
     }
     TlsPreviewConnection(const platform::windows::SchannelFallbackClientOptions& options,
                          const transport::TransportEndpoint& endpoint, bool request_input = false,
-                         bool* verified = nullptr, bool accept_visual_offer = false) {
+                         bool* verified = nullptr, bool accept_visual_offer = false,
+                         ReturningWindow* window = nullptr) {
         using namespace std::chrono_literals;
         auto check_stop=[&]{if(options.establishment_stop.stop_requested())throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::cancelled,"TLS admission cancelled");};
         check_stop();channels_[0]=platform::windows::connect_dedicated_tls_channel(options,endpoint);
@@ -81,11 +95,19 @@ public:
         for (std::size_t i=0;i<2;++i) {
             const auto role = i == 0 ? transport::TcpChannel::visual : transport::TcpChannel::control;
             const auto hello = transport::encode_channel_hello({role,issued.session_id,issued.generation});
-            io_[i]->write_all(hello,10s);
+            const bool marked = role == transport::TcpChannel::control && window && window->by_itself &&
+                                std::exchange(window->host_reads_it,false);
+            if (marked) {
+                const auto mark = transport::encode_channel_return();
+                std::array<std::byte,transport::channel_hello_bytes+transport::channel_return_bytes> both{};
+                std::ranges::copy(mark,std::ranges::copy(hello,both.begin()).out);
+                io_[i]->write_all(both,10s);
+            } else io_[i]->write_all(hello,10s);
             io_[i]->read_exact(wire,10s);
             if (wire != hello || !session.attach(transport::decode_channel_hello(wire),
                     channels_[i]->peer(),i+1,transport::TcpChannelSession::Clock::now()))
                 throw std::runtime_error("TLS desktop admission rejected");
+            if (marked) window->host_reads_it = true;
         }
         std::array<std::byte,transport::channel_admission_bytes> admission{};
         // A Windows host chosen by selector sends the admission after its
@@ -116,6 +138,9 @@ public:
             visual_offer_ = desktop::read_visual_capability_offer(offer);
             if (!visual_offer_) std::cerr << "LanPilot: unreadable visual offer ignored; exact pixels\n";
         }
+        // A refusal comes without an offer and says nothing about it.
+        if (window && visual_offer_)
+            window->host_reads_it = (visual_offer_->capabilities & desktop::visual_capability_return) != 0;
         // A Mac host grants it in the admission, a Windows host offers it.
         clipboard_parts_ = visual_offer_ && (visual_offer_->capabilities & desktop::visual_capability_clipboard) != 0;
         clipboard_allowed_ = request_input && (admitted.grants.text_clipboard || clipboard_parts_);
@@ -240,7 +265,7 @@ template <typename More, typename Refresh>
 RoutedConnection connect_paired_windows_host(const platform::windows::SchannelFallbackClientOptions& pinned,
                                              const transport::TransportEndpoint& paired,
                                              std::vector<std::string> candidates, More&& more, const bool request_input,
-                                             Refresh&& refresh) {
+                                             Refresh&& refresh, ReturningWindow* const window = nullptr) {
     if (pinned.expected_server_name.empty() || pinned.allowed_server_certificate_sha256.size() != 1 ||
         pinned.exclusive_root_der.empty())
         throw std::invalid_argument("a paired Windows host needs its label and pins");
@@ -274,7 +299,8 @@ RoutedConnection connect_paired_windows_host(const platform::windows::SchannelFa
                 active.connect_timeout = std::min(pinned.connect_timeout, route_connect_timeout);
                 // Every paired Windows host may offer H.264.
                 RoutedConnection connected{
-                    std::make_unique<TlsPreviewConnection>(active, route, request_input, &verified, true), address};
+                    std::make_unique<TlsPreviewConnection>(active, route, request_input, &verified, true, window),
+                    address};
                 platform::windows::debug_log("connect " + address + ": admitted after " + took());
                 return connected;
             } catch (const std::exception& error) {

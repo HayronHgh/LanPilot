@@ -102,6 +102,18 @@ window would lock you out. A device that has to ask never ends another's
 session. One that is over may still be closing its devices for some 300 ms, so
 the host looks again for a second before it says busy.
 
+A window that comes back by itself is nobody's decision, and perhaps nobody
+sits in front of it. It says so after its control hello
+(`transport::encode_channel_return`), and the host lets it in only when no
+other device is there: it never ends another's session, not even that of
+somebody who has only watched for an hour. Told "busy" later than a minute
+after the loss, it gives up like any other; connecting anew from there is a
+decision again and takes the place of a session without input as above. A
+session that came back so counts as used from its last input before the loss,
+not from its return: a forgotten window whose connection breaks every now and
+then still gives way at once. A Viewer up to 0.4.2 does not say so and counts
+as somebody who connects.
+
 ## What no longer ends a session on the host
 
 - **15 minutes without input** end only the session of a device that has to
@@ -130,11 +142,14 @@ the host looks again for a second before it says busy.
 - `rwn-enrollment-setup-probe --host-session-loopback --capture` (by hand; it
   captures the screen): a host and Viewers with real TLS on this computer:
   the grace, the same device taking its session's place, a window that was
-  left open giving way, Disconnect. Without `--capture` it is part of the test
+  left open giving way, one that comes back by itself pushing nobody out,
+  Disconnect. Without `--capture` it is part of the test
   suite: an attempt whose second connection never came, and one whose second
   is slow.
 - `rwn-schannel-fallback-loopback-probe --offline`: a connection between
   certificates that name a web address nobody answers at.
+  `--returning-window`: what a window that comes back by itself says to this
+  host and to an earlier one, which would refuse it.
 - `tests/windows_first_picture_tests.hpp`: the picture while an encoder is
   made, replaced or not to be had, and a session that ends meanwhile.
   `rwn-schannel-fallback-loopback-probe --first-picture` (by hand; it captures

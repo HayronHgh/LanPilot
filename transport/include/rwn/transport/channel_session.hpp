@@ -25,6 +25,15 @@ inline constexpr std::size_t channel_hello_bytes = 32;
     const ChannelHello& hello);
 [[nodiscard]] ChannelHello decode_channel_hello(std::span<const std::byte> bytes);
 
+// What a window whose connection was lost sends right after its control hello,
+// in the same TLS record, when it tries again by itself: nobody asked for this
+// connection, and nobody may be there. Only a host that said it reads it
+// (desktop::visual_capability_return, in the window's last session) is sent
+// it; an earlier one refuses whatever follows the hello.
+inline constexpr std::size_t channel_return_bytes = 4;
+[[nodiscard]] std::array<std::byte, channel_return_bytes> encode_channel_return() noexcept;
+[[nodiscard]] bool is_channel_return(std::span<const std::byte> bytes) noexcept;
+
 struct ChannelGrants {
     bool visual{};
     bool control{};

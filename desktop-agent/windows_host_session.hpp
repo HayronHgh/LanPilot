@@ -240,14 +240,26 @@ private:
 // `unattended_after` makes room for a device that may come in unasked: a
 // window left open on the owner's other computer, whose session no idle time
 // ends, would lock the owner out otherwise. A device that has to ask never
-// ends another's session.
+// ends another's session, and neither does a window that comes back by itself
+// (`returning`): it may be the one left open, and who is there now may only
+// be watching.
 enum class EarlierSession { stays, replaced, unattended };
 [[nodiscard]] inline EarlierSession earlier_session(const transport::PairingTag& running,
                                                     const std::chrono::steady_clock::duration since_input,
-                                                    const host::TrustedDevice& device,
+                                                    const host::TrustedDevice& device, const bool returning,
                                                     const std::chrono::seconds unattended_after) noexcept {
     if (running == device.tag) return EarlierSession::replaced;
-    return device.always_accept && since_input >= unattended_after ? EarlierSession::unattended : EarlierSession::stays;
+    return device.always_accept && !returning && since_input >= unattended_after ? EarlierSession::unattended
+                                                                                 : EarlierSession::stays;
+}
+
+// When a session that starts now was last used. Somebody has just started it,
+// unless its window is back by itself: then it was in the device's earlier
+// session (`before`), or nobody knows when, and nobody holds the computer.
+[[nodiscard]] inline std::chrono::steady_clock::time_point last_used_at_start(
+    const bool returning, const std::optional<std::chrono::steady_clock::time_point> before,
+    const std::chrono::steady_clock::time_point now, const std::chrono::seconds unattended_after) noexcept {
+    return returning ? before.value_or(now - unattended_after) : now;
 }
 
 // How an admitted session's end reaches the policy. `reason` is empty when
@@ -1495,7 +1507,9 @@ private:
             try {
                 reason = serve_windows_lan_connection(
                     channels,
-                    [&](const transport::PairingTag& selected) { return admit(selected, session_stop, admitted); },
+                    [&](const transport::PairingTag& selected, const bool returning) {
+                        return admit(selected, returning, session_stop, admitted);
+                    },
                     session_stop.token(), std::chrono::seconds{1},
                     [this] {
                         note_input();
@@ -1547,7 +1561,8 @@ private:
     // The policy decision for one connection, after TLS, the selector lookup
     // and the channel hellos, before any session data. May wait up to 30 s
     // on the tray.
-    [[nodiscard]] WindowsLanAdmission admit(const transport::PairingTag& tag, core::CancellationSource& session_stop,
+    [[nodiscard]] WindowsLanAdmission admit(const transport::PairingTag& tag, const bool returning,
+                                            core::CancellationSource& session_stop,
                                             std::optional<host::TrustedDevice>& admitted) {
         auto device = served_device(tag);
         if (!device) return revoked_or_drop(tag);
@@ -1556,11 +1571,11 @@ private:
         // a controller's input can never reach the pairing comparison.
         wait_for_closing_pairing();
         if (pairing_running_) return host::EndReason::busy;
-        wait_for_earlier_session(*device, session_stop.token());
+        wait_for_earlier_session(*device, returning, session_stop.token());
         const bool tray = tray_available();
         auto admission = policy_->decide(*device, tray);
-        platform::windows::debug_log("admission for " + device->name + ": " + std::string(admission_text(admission)) +
-                                     (tray ? "" : ", no tray to ask on"));
+        platform::windows::debug_log("admission for " + device->name + (returning ? ", back by itself: " : ": ") +
+                                     std::string(admission_text(admission)) + (tray ? "" : ", no tray to ask on"));
         bool remember_always = false;
         if (admission == host::Admission::ask) {
             const auto answer = broker_
@@ -1614,7 +1629,12 @@ private:
             }
             admitted = *device;
             std::lock_guard lock(state_mutex_);
-            active_ = ActiveSession{.tag = tag, .number = ++sessions_started_, .last_input = Clock::now()};
+            const auto before = last_inputs_.find(tag);
+            active_ = ActiveSession{.tag = tag, .number = ++sessions_started_,
+                                    .last_input = detail::last_used_at_start(
+                                        returning,
+                                        before != last_inputs_.end() ? std::optional(before->second) : std::nullopt,
+                                        Clock::now(), settings_.unattended_after)};
         }
         // Another device's prompt still open answers nothing now.
         if (broker_) broker_->cancel_prompts();
@@ -1672,6 +1692,13 @@ private:
     void end_active(const host::TrustedDevice& device) noexcept {
         {
             std::lock_guard lock(state_mutex_);
+            if (active_) {
+                try {
+                    last_inputs_.insert_or_assign(active_->tag, active_->last_input);
+                } catch (...) {
+                    // Then nobody knows (last_used_at_start).
+                }
+            }
             active_.reset();
         }
         session_over_.notify_all();
@@ -1686,17 +1713,18 @@ private:
     // a reconnect. One that does not end in time leaves the new one busy.
     //
     // Another device's session ends only when it is unattended and this
-    // device may come in unasked (earlier_session). Otherwise it is left
-    // alone, but it may be over already and only be closing its devices here
-    // (some 300 ms): the policy says busy only when it is still there after a
-    // moment.
-    void wait_for_earlier_session(const host::TrustedDevice& device, const core::CancellationToken stop) {
+    // device may come in unasked, somebody being there (earlier_session).
+    // Otherwise it is left alone, but it may be over already and only be
+    // closing its devices here (some 300 ms): the policy says busy only when
+    // it is still there after a moment.
+    void wait_for_earlier_session(const host::TrustedDevice& device, const bool returning,
+                                  const core::CancellationToken stop) {
         using detail::EarlierSession;
         std::unique_lock lock(state_mutex_);
         if (!active_) return;
         const auto number = active_->number;
         const auto becomes = detail::earlier_session(active_->tag, Clock::now() - active_->last_input, device,
-                                                     settings_.unattended_after);
+                                                     returning, settings_.unattended_after);
         if (becomes != EarlierSession::stays) {
             active_->when_another_connects = becomes;
             platform::windows::debug_log(
@@ -2100,6 +2128,9 @@ private:
     std::vector<ServedPairing> served_;
     std::optional<ActiveSession> active_;
     std::uint64_t sessions_started_{};
+    // When each device's last session was used, for a window that comes back
+    // by itself.
+    std::map<transport::PairingTag, Clock::time_point> last_inputs_;
     std::condition_variable session_over_;  // active_ was cleared
 
     // A session starts, or a pairing begins, never both (ruling 3).

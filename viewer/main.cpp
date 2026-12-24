@@ -3891,6 +3891,7 @@ struct ViewerWindow {
     std::optional<bool> clipboard_choice;
     // Where the paired Windows host answered last.
     std::string route;
+    rwn::viewer::ReturningWindow returning;
     rwn::viewer::SessionNotice notice;
 
     ViewerWindow()=default;
@@ -4048,8 +4049,10 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
         if (options.tls) {
             state.connection_usable=false;
             debug_log(resumed?"session: connecting again":"session: connecting");
+            kept.returning.by_itself=resumed;
             rwn::viewer::ConnectionStartup<rwn::viewer::RoutedConnection> startup(
-                [options,last_route=kept.route](rwn::core::CancellationToken stop)mutable{
+                // `kept` outlives the startup, whose thread alone uses it meanwhile.
+                [options,last_route=kept.route,returning=&kept.returning](rwn::core::CancellationToken stop)mutable{
                     options.tls_options.establishment_stop=stop;
                     if(options.paired_host){
                         namespace win=rwn::platform::windows;
@@ -4081,7 +4084,7 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                                         auto verifier=win::enrollment_pairing_verifier();
                                         return win::refresh_native_credentials(attempt,options.tls_endpoint,*file,*keys,*ids,
                                             *verifier,rwn::platform::enrollment::pairing_port,stop,status);
-                                    });
+                                    },returning);
                             }catch(const rwn::transport::TlsPeerNotPinned&){
                                 // Final review m7: another identity answered for
                                 // this selector pairing. Not retried; the user is
@@ -4104,7 +4107,8 @@ int run_viewer_session(HINSTANCE instance,ViewerLaunchOptions options,int show_c
                             options.windows_lan?Slot::windows_client:Slot::mac_client);
                     }
                     return rwn::viewer::RoutedConnection{std::make_unique<rwn::viewer::TlsPreviewConnection>(
-                        options.tls_options,options.tls_endpoint,options.interactive,nullptr,options.windows_lan),{}};
+                        options.tls_options,options.tls_endpoint,options.interactive,nullptr,options.windows_lan,
+                        returning),{}};
                 });
             if(!rwn::viewer::wait_for_connection(window,startup,
                     [&]{return !state.stopping && !state.retry_forbidden && !state.picture_lost;})){
