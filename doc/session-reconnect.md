@@ -30,11 +30,17 @@ window.
 An attempt can lose the network between its first connection and its second.
 The host notices within a tenth of a second that the Viewer gave it up and is
 ready for the next one. Up to 0.4.2 a Windows host waited 10 s for the second
-connection and took the next attempt's first one for it, and that attempt's
-second for the start of another: a window that tried every 5 s could stay one
-connection out of step with a healthy host for ever. After such an attempt the
-Viewer therefore waits 11 s. A Mac host starts over after an attempt that
+connection (the interactive preview, `--host-windows`, still does) and took the
+next attempt's first one for it, and that attempt's second for the start of
+another: a window that tried every 5 s could stay one connection out of step
+with a healthy host for ever. After such an attempt the Viewer therefore waits
+11 s, whichever Windows host it is. A Mac host starts over after an attempt that
 failed, so it cannot stay out of step.
+
+The attempts begin at the address that worked last and go on to the others only
+when nobody lets the Viewer in there. What an address of the second kind refuses
+does not count as the paired computer's answer: that one may be asleep, and
+another computer with LanPilot may have its old address by now.
 
 ## How a dead connection is noticed
 
@@ -100,7 +106,9 @@ accepted, and its window says that it was idle too long. Nothing else ends the
 session of a window that was left open on another computer of yours, and that
 window would lock you out. A device that has to ask never ends another's
 session. One that is over may still be closing its devices for some 300 ms, so
-the host looks again for a second before it says busy.
+the host looks again for a second before it says busy. A pointer that rests on
+the window is no input: Windows reports a move also when a notification comes or
+goes under it, and the Viewer sends the position only when it changed.
 
 A window that comes back by itself is nobody's decision, and perhaps nobody
 sits in front of it. It says so after its control hello

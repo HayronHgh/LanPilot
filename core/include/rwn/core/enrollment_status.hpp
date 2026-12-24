@@ -1,6 +1,8 @@
 #pragma once
 #include "rwn/core/enrollment_setup.hpp"
 
+#include <stdexcept>
+
 namespace rwn::core::enrollment {
 struct StatusSnapshot {Bytes wire;PublicIdentityBundle bundle;Time issued,expires;};
 // LPS1 renews revocation evidence;LPS2 may renew certificates for exactly the
@@ -33,5 +35,11 @@ void serve_status(EnrollmentChannel&,std::span<const std::byte> expected_request
     const std::function<Bytes()>& installed_status,const std::atomic_bool&);
 StatusSnapshot fetch_status(EnrollmentChannel&,FileEnrollmentJournal&,IdentityStore&,
     const PairProofVerifier&,Time,const std::atomic_bool&);
+// The other computer took the question and closed without a byte: it has no
+// such pairing, or cannot serve it.
+class StatusRefused final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 Bytes exchange_status(EnrollmentChannel&,std::span<const std::byte> request,const std::atomic_bool&);
 } // namespace rwn::core::enrollment

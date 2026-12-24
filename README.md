@@ -122,8 +122,8 @@ Windows 安裝程式在 [Releases](https://github.com/HayronHgh/LanPilot/release
 憑證、設定或私鑰當成一般使用者的安裝素材。
 
 需要 **Windows 11 或 Windows Server 2022 以上**。連線只用 TLS 1.3，Windows 10 沒有；安裝程式會先檢查並提醒。
-沒有媒體元件的 Windows（N、KN 版未安裝 Media Feature Pack，或 Server 沒有 Media Foundation 功能）沒有影片編解碼器，
-畫面會改用精確像素傳送。
+沒有媒體元件的 Windows（N、KN 版未安裝 Media Feature Pack，或 Server 沒有 Media Foundation 功能）沒有影片編解碼器：
+兩台 Windows 之間會改用精確像素傳送畫面；要連到 Mac，則必須先安裝 Media Feature Pack（Server 要啟用 Media Foundation 功能）。
 
 - **兩台 Windows 電腦**：兩台都執行安裝程式，被控制的那台開啟「允許遠端控制」，
   再到控制端的「連到其他電腦」配對。已配對的電腦直接執行新版安裝程式即可更新，

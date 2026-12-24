@@ -40,6 +40,11 @@ SchannelFallbackClientOptions refresh_native_credentials(const SchannelFallbackC
             try{
                 auto channel=tcp::connect(reach,status_port,std::chrono::seconds{1},cancelled);
                 return e::exchange_status(*channel,e::status_request(*saved),cancelled);
+            }catch(const e::StatusRefused& error){
+                // It is there: the pairing was removed, or it cannot serve
+                // it. The same as when it closes the secure channel.
+                check_stop();
+                throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::not_secured,error.what());
             }catch(const std::exception&){
                 check_stop();
                 throw transport::TlsTransportInterrupted(transport::TlsTransportInterrupted::Reason::unavailable,

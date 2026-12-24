@@ -157,6 +157,10 @@ as another user's setup material.
 
 **Windows 11 or Windows Server 2022, or later**, is needed: connections use TLS 1.3
 only, which Windows 10 does not have. The installer checks this first and says so.
+A Windows without the media features (N and KN editions without the Media Feature
+Pack, a Server without the Media Foundation feature) has no video codec: between
+two Windows computers the picture then goes as exact pixels, and connecting to a
+Mac needs the Media Feature Pack (on a Server, the feature).
 
 - **Two Windows computers:** run the installer on both, turn on *Allow remote
   control* on the one to be controlled, then pair from *Connect to other

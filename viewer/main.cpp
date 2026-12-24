@@ -578,6 +578,8 @@ struct SnapshotCommand {
     // cancel: the last video picture before a STATE_RESET, if it was not
     // shown yet. The patches that follow build on it.
     std::shared_ptr<const DisplayFrame> last_video{};
+    // cancel: the connection ended, no other picture follows.
+    bool stream_over{};
 };
 
 std::wstring quote_windows_argument(const std::wstring_view value) {
@@ -742,6 +744,8 @@ struct ViewerState {
     std::atomic_bool resume_control_required{};
     bool consume_resume_button_up{};
     unsigned forwarded_pointer_buttons{};
+    // Where the remote pointer was sent last.
+    std::optional<std::pair<std::uint16_t, std::uint16_t>> forwarded_pointer_position;
     // A worker cannot go on (`stage` names it). The window's thread then ends
     // the session, and its caller decides what follows (run_sessions): after
     // a network failure, or one of this computer's own graphics (`picture`),
@@ -1067,6 +1071,9 @@ struct ViewerState {
             .input_trace_class = input_class,
         }, pointer_latest);
         last_sequence = event.sequence;
+        if (pointer_latest)
+            forwarded_pointer_position.emplace(static_cast<std::uint16_t>(event.value_a),
+                                               static_cast<std::uint16_t>(event.value_b));
     }
 
     void enqueue_release_all() {
@@ -1911,7 +1918,7 @@ void compositor_loop(ViewerState& state, const std::stop_token stop) {
                         break;
                     }
                     case SnapshotCommandKind::cancel:
-                        if (hold && hold->shown_on_reset()) {
+                        if (hold && !snapshot_command->stream_over && hold->shown_on_reset()) {
                             static_cast<void>(state.renderer->present_progress(state.window, held_frame_id));
                             hold->given_up(steady_timestamp_us());
                             note_shown();
@@ -3082,6 +3089,7 @@ void frame_reader_loop(
                 .kind = SnapshotCommandKind::cancel,
                 .rectangles = {},
                 .bytes = {},
+                .stream_over = true,
             });
         }
         // A final session_end already set the status and asked the window to
@@ -3100,6 +3108,7 @@ void frame_reader_loop(
             .kind = SnapshotCommandKind::cancel,
             .rectangles = {},
             .bytes = {},
+            .stream_over = true,
         });
         state.set_status(utf8_to_utf16(error.what()));
         if (state.tls) state.tls->cancel();
@@ -3633,9 +3642,14 @@ LRESULT CALLBACK window_procedure(
             break;
         case WM_MOUSEMOVE:
             if (state != nullptr && state->interactive) {
+                // Windows also sends it when something came or went under a
+                // pointer that rests. Sent on, it would be input at the host:
+                // a window that was left open would stay in use, and the
+                // pointer would leave the place somebody there moved it to.
                 if (const auto mapped = map_client_pointer_to_surface(
                         *state, window, GET_X_LPARAM(lparam),
-                        GET_Y_LPARAM(lparam), state->forwarded_pointer_buttons != 0))
+                        GET_Y_LPARAM(lparam), state->forwarded_pointer_buttons != 0);
+                    mapped && mapped != state->forwarded_pointer_position)
                     enqueue_pointer_position(*state, *mapped);
                 return 0;
             }

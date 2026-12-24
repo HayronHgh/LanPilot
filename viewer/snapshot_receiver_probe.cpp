@@ -910,6 +910,16 @@ int run_whole_pictures_case() {
         });
         check(screen.bgra == mixed(second, first) && screen.unfinished >= 1U,
               "parts from an older host waited too long");
+        // Its connection ends right after some of them: what stays on the
+        // screen while the Viewer connects again is the last whole picture.
+        screen = shown_after(older, true, [&](PatchedStream& stream) {
+            stream.reset();
+            stream.blocks(first, 0, all, false);
+            stream.commit();
+            stream.next_picture();
+            stream.blocks(second, 0, one_row, false);
+        });
+        check(screen.bgra == first.bgra && screen.unfinished == 0U, "half a picture stayed when the connection ended");
         // Video, its last picture right before the patches: they build on it
         // also when the Viewer had not shown it yet.
         const auto after_video = [&](const bool wait) {

@@ -324,6 +324,11 @@ if(WIN32)
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --returning-window)
   set_tests_properties(lanpilot-schannel-returning-window PROPERTIES
     LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "returning_window=PASS")
+  # What the Viewer makes of a connection that ended between its channels.
+  add_test(NAME lanpilot-schannel-half-attempt
+    COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --half-attempt)
+  set_tests_properties(lanpilot-schannel-half-attempt PROPERTIES
+    LABELS "workflow;security" TIMEOUT 60 PASS_REGULAR_EXPRESSION "half_attempt=PASS")
   # A host's key that Windows will not use, and what those who connect learn.
   add_test(NAME lanpilot-schannel-server-key
     COMMAND "$<TARGET_FILE:rwn-schannel-fallback-loopback-probe>" --server-key)

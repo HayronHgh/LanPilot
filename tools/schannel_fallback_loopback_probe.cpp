@@ -1085,6 +1085,66 @@ int returning_window_probe() {
     }
 }
 
+// An attempt whose first channel stands and which gets no further. A Windows
+// host may be waiting for the second one, so the Viewer must know to stay away
+// until that is over (SessionReconnectPolicy::unanswered_wait), whether it
+// chose the host by a selector or not. A Mac starts over by itself.
+int half_attempt_probe() {
+    using namespace rwn;
+    using namespace rwn::platform::windows;
+    using namespace std::chrono_literals;
+    using Reason = transport::TlsTransportInterrupted::Reason;
+    try {
+        const WinsockSession winsock;
+        const LoopbackPairing pairing;
+        struct Case {
+            const char* name;
+            bool selector, windows;
+            Reason expected;
+        };
+        for (const auto& [name, selector, windows, expected] :
+             {Case{"paired", true, true, Reason::unanswered}, Case{"preview", false, true, Reason::unanswered},
+              Case{"mac", false, false, Reason::closed}}) {
+            SchannelDesktopServerOptions options{
+                .server_certificate_sha1 = pairing.server_sha1,
+                .paired_client_sha256 = pairing.client_sha256,
+                .root_der = pairing.root,
+                .crl_der = pairing.crl,
+            };
+            options.legacy_no_selector = !selector;
+            SchannelDesktopListener listener(std::vector{options}, "127.0.0.1", 0);
+            // Takes both channels and closes them without a hello.
+            auto host = std::async(std::launch::async, [&] {
+                const auto visual = listener.accept(10s, {});
+                const auto control = listener.accept(10s, {});
+            });
+            SchannelFallbackClientOptions client{
+                .client_certificate_sha1 = pairing.client_sha1,
+                .allowed_server_certificate_sha256 = {pairing.server_sha256},
+                .exclusive_root_der = pairing.root,
+                .exclusive_crl_der = pairing.crl,
+            };
+            if (selector) client.pairing_tag = transport::pairing_tag(pairing.root);
+            std::optional<Reason> reason;
+            try {
+                viewer::TlsPreviewConnection(client, {"127.0.0.1", listener.listen_port(), transport::NetworkPath::lan},
+                                             true, nullptr, windows);
+            } catch (const transport::TlsTransportInterrupted& error) {
+                reason = error.reason();
+            }
+            host.get();
+            if (reason != expected)
+                throw std::runtime_error(std::string(name) + ": reason " +
+                                         (reason ? std::to_string(static_cast<int>(*reason)) : "none"));
+        }
+        std::cout << "half_attempt=PASS paired=1 preview=1 mac=1\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "half_attempt=FAIL " << error.what() << '\n';
+        return 1;
+    }
+}
+
 // The clipboard offer over a real session: a host that shares it says so, the
 // Viewer turns it on and off, and a host that does not share it is not asked
 // and ends a session that tries. No text is sent: this runs beside the user's
@@ -1599,6 +1659,8 @@ int main(const int argc, const char* const argv[]) {
         return server_key_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--returning-window")
         return returning_window_probe();
+    if (argc == 2 && std::string_view(argv[1]) == "--half-attempt")
+        return half_attempt_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--clipboard-session")
         return clipboard_session_probe();
     if (argc == 2 && std::string_view(argv[1]) == "--first-picture")

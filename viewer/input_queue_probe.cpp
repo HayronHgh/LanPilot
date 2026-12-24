@@ -269,7 +269,22 @@ static int pointer_routing_workflow() {
     SendMessageW(window, WM_ACTIVATEAPP, FALSE, 0);
     SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(250, 210));
     require(state.reliable_control.size() == focus_release, "focus loss queued input twice");
-    std::cout << "viewer_pointer_routing=PASS letterbox_ignored=1 drag_edge_release=1 capture_loss_release=1 focus_loss_release=1 input_injected=0\n";
+    // Windows also sends WM_MOUSEMOVE when something else than the pointer
+    // moved: a window or a notification that comes or goes under it. The host
+    // counts what it gets as input, so a window that was left open would stay
+    // in use for ever.
+    const auto sent_again = [&](const int x, const int y) {
+        state.pointer_control.reset();
+        SendMessageW(window, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+        return state.pointer_control.has_value();
+    };
+    require(sent_again(300, 200), "a pointer that moved was not sent");
+    require(!sent_again(300, 200), "a pointer that rests was sent again");
+    require(sent_again(301, 200) && sent_again(300, 200), "the next movement was not sent");
+    SendMessageW(window, WM_LBUTTONDOWN, 0, MAKELPARAM(320, 240));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(320, 240));
+    require(!sent_again(320, 240) && sent_again(300, 200), "a click's position was not remembered");
+    std::cout << "viewer_pointer_routing=PASS letterbox_ignored=1 drag_edge_release=1 capture_loss_release=1 focus_loss_release=1 resting_pointer_silent=1 input_injected=0\n";
     return 0;
 }
 

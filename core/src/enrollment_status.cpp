@@ -62,9 +62,11 @@ Bytes issue_wire(const EnrollmentCommitRecord& r,const PublicIdentityBundle& bun
 }
 Serial renewal_serial(const Bytes& previous,Time now,unsigned role){Bytes m;append(m,sha256(previous));number(m,static_cast<std::uint64_t>(now.time_since_epoch().count()),8);number(m,role,1);
     const auto digest=sha256(m);Serial id{};std::copy_n(digest.begin(),id.size(),id.begin());if(std::ranges::all_of(id,[](auto b){return b==std::byte{};}))id[0]=std::byte{1};return id;}
-void read(EnrollmentChannel& c,Bytes& b,std::size_t size,const std::atomic_bool& stop,PairingConsent::Clock::time_point until){
+// False when the other side closed before the first byte.
+bool read(EnrollmentChannel& c,Bytes& b,std::size_t size,const std::atomic_bool& stop,PairingConsent::Clock::time_point until){
     require(size<=status_wire_cap && b.size()<=size);while(b.size()<size){require(!stop && PairingConsent::Clock::now()<until);const auto old=b.size(),n=std::min<std::size_t>(size-old,4096);b.resize(old+n);
-        const auto result=c.read(std::span(b).subspan(old),std::chrono::milliseconds{20});require(!result.eof && result.bytes<=n);b.resize(old+result.bytes);}
+        const auto result=c.read(std::span(b).subspan(old),std::chrono::milliseconds{20});if(result.eof && old==0 && result.bytes==0)return false;require(!result.eof && result.bytes<=n);b.resize(old+result.bytes);}
+    return true;
 }
 }
 std::optional<StatusSnapshot> EnrollmentStatus::cached(FileEnrollmentJournal& f,IdentityStore& ids,const PairProofVerifier& v,Time now){
@@ -124,7 +126,7 @@ void serve_status_response(EnrollmentChannel& c, Request expected_request, Statu
     const auto until=PairingConsent::Clock::now()+std::chrono::seconds{3};
     const auto expected=expected_request();
     Bytes request;
-    read(c,request,expected.size(),stop,until);
+    require(read(c,request,expected.size(),stop,until));
     require(std::ranges::equal(request,expected));
     c.write(installed_status(),until,stop);
 }
@@ -141,8 +143,10 @@ StatusSnapshot fetch_status(EnrollmentChannel& c,FileEnrollmentJournal& f,Identi
     return EnrollmentStatus::accept(f,ids,v,exchange_status(c,status_request(committed(f,v)),stop),now);
 }
 Bytes exchange_status(EnrollmentChannel& c,std::span<const std::byte> request,const std::atomic_bool& stop){
-    struct Close{EnrollmentChannel& c;~Close(){c.close();}} close{c};require(request.size()==164);const auto until=PairingConsent::Clock::now()+std::chrono::seconds{3};c.write(request,until,stop);Bytes b;read(c,b,8,stop,until);require(std::memcmp(b.data(),"LPS1",4)==0 || std::memcmp(b.data(),"LPS2",4)==0);
-    Reader header{b};header.take(4);const auto n=header.number(4);require(n>=298 && n<=status_wire_cap-8);read(c,b,8+static_cast<std::size_t>(n),stop,until);return b;
+    struct Close{EnrollmentChannel& c;~Close(){c.close();}} close{c};require(request.size()==164);const auto until=PairingConsent::Clock::now()+std::chrono::seconds{3};c.write(request,until,stop);Bytes b;
+    if(!read(c,b,8,stop,until))throw StatusRefused("the paired computer closed the question for its status without an answer");
+    require(std::memcmp(b.data(),"LPS1",4)==0 || std::memcmp(b.data(),"LPS2",4)==0);
+    Reader header{b};header.take(4);const auto n=header.number(4);require(n>=298 && n<=status_wire_cap-8);require(read(c,b,8+static_cast<std::size_t>(n),stop,until));return b;
 }
 Bytes EnrollmentStatus::connection_crl(FileEnrollmentJournal& f,IdentityStore& ids,const PairProofVerifier& v,std::span<const std::byte> root,
     std::span<const std::byte> server,std::span<const std::byte> local,Time now,std::function<Bytes()> fetch){

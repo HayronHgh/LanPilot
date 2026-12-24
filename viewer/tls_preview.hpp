@@ -77,7 +77,8 @@ public:
             using Interrupted=transport::TlsTransportInterrupted;
             try{return step();}
             catch(const Interrupted& error){
-                if(!options.pairing_tag || error.reason()==Interrupted::Reason::cancelled)throw;
+                const bool windows_host=options.pairing_tag || accept_visual_offer;
+                if(!windows_host || error.reason()==Interrupted::Reason::cancelled)throw;
                 throw Interrupted(Interrupted::Reason::unanswered,error.what());
             }
         };

@@ -1518,7 +1518,7 @@ private:
                     [this, tag]() -> std::optional<host::EndReason> {
                         // The person at this computer pressed Disconnect.
                         if (disconnect_requested()) return host::EndReason::host_disconnect;
-                        if (const auto reason = making_room()) return reason;
+                        if (const auto room = making_room()) return room;
                         // Removed from the trust list while connected; a
                         // registry that cannot be read is not a removal.
                         if (!served_device(tag)) return revoked_or_drop(tag);

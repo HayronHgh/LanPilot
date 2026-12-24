@@ -1153,7 +1153,7 @@ int host_session_loopback(const bool capture) {
     });
     std::optional<HostSessionController> a, b, c, retry, d, g;
     std::atomic_bool stop{};
-    std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, connected_by_device{};
+    std::size_t unknown_status_closed{}, pairing_rejected{}, removed_closed{}, removed_told{}, connected_by_device{};
     std::size_t forgotten{}, tray_disconnect_final{}, prompt_cancelled_by_session{}, unreadable_registry_dropped{};
     std::size_t own_session_replaced{}, half_attempt_dropped{}, unattended_session_ended{};
     std::size_t returned_window_harmless{};
@@ -2019,6 +2019,25 @@ int host_session_loopback(const bool capture) {
                 CertCloseStore(store, 0);
                 return count;
             };
+            // Once the status b's computer saved has run out, a new one is all
+            // it asks for. The host closes that question without a byte: a
+            // computer that is there, not one that is off.
+            {
+                const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+                b->file.reset();
+                rwn::fixture::status_write(b->directory.root / "revocation.current",
+                                           rwn::fixture::expired_status(*record, *keys, now).wire);
+                b->file = b->directory.open();
+                using Interrupted = rwn::transport::TlsTransportInterrupted;
+                std::optional<Interrupted::Reason> reason;
+                try {
+                    static_cast<void>(credentials(*b));
+                } catch (const Interrupted& error) {
+                    reason = error.reason();
+                }
+                check(reason == Interrupted::Reason::not_secured);
+                ++removed_told;
+            }
             check(certificates() >= 1U);
             for (const auto& key : record->staged.keys) check(keys->open(key.reference) != nullptr);
             check(win::detail::forget_host_pairing(
@@ -2037,6 +2056,7 @@ int host_session_loopback(const bool capture) {
         std::cout << "host_session_loopback=PASS paired=2 pairing_comparison_via_tray=1"
                   << " pairing_refused=" << pairing_rejected << " unknown_status_closed=" << unknown_status_closed
                   << " consent_reject_cooldown=1 no_tray_rejected=1 removed_closed_without_prompt=" << removed_closed
+                  << " removed_told_after_expiry=" << removed_told
                   << " connect_by_device_label=" << connected_by_device
                   << " removed_pairing_forgotten=" << forgotten
                   << " capture=" << (capture ? 1 : 0) << " snapshots=" << snapshots

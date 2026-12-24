@@ -16,7 +16,10 @@ end-user launchers. Maintainer CLI tools are staged only when explicitly selecti
 
 LanPilot needs Windows 11 or Windows Server 2022, or later: its connections use
 TLS 1.3 only, which Windows 10 does not have. Setup says so before it changes
-anything.
+anything. An N or KN edition without the Media Feature Pack, or a Server without
+the Media Foundation feature, has no video codec: between Windows computers the
+picture then goes as exact pixels, and a connection to a Mac needs the pack (on
+a Server, the feature).
 
 Double-click **LanPilot-Setup.exe** to install or update for your Windows account.
 The offline setup embeds its complete payload, shows progress and a retryable

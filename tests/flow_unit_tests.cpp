@@ -3495,6 +3495,28 @@ void connect_first_route_prefers_what_a_host_answered() {
     };
     for (const auto& route : routes) RWN_CHECK(reason_of(route) == Interrupted::Reason::not_secured);
     RWN_CHECK(reason_of("none") == Interrupted::Reason::timeout);
+    // After a drop the host's address is known and the others are looked up.
+    // One of those may be another computer's by now: its refusal says nothing
+    // about the paired one, which may only be asleep.
+    const auto after_a_drop = [&](const std::string& known, const std::string& closing) {
+        try {
+            static_cast<void>(rwn::viewer::connect_first_route(
+                known.empty() ? std::vector<std::string>{} : std::vector<std::string>{known},
+                [&] { return routes; }, [] { return false; },
+                [&](const std::string& route, bool&) -> std::string {
+                    throw Interrupted(route == closing ? Interrupted::Reason::not_secured : Interrupted::Reason::timeout,
+                                      route);
+                }));
+        } catch (const Interrupted& error) {
+            return error.reason();
+        }
+        return Interrupted::Reason::cancelled;
+    };
+    RWN_CHECK(after_a_drop("10.0.0.1", "10.0.0.1") == Interrupted::Reason::not_secured);
+    RWN_CHECK(after_a_drop("10.0.0.1", "10.0.0.2") == Interrupted::Reason::timeout);
+    RWN_CHECK(after_a_drop("10.0.0.1", "10.0.0.3") == Interrupted::Reason::timeout);
+    // The first connection knows none: whoever answers is the best guess.
+    RWN_CHECK(after_a_drop({}, "10.0.0.2") == Interrupted::Reason::not_secured);
 }
 
 // Fix r1 M5: the routes come from hosts.json as it is at each connect.

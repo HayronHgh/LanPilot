@@ -195,6 +195,10 @@ void status_fixture(core::enrollment::FileEnrollmentJournal& host,
         if(kind==3){wire.resize(8);for(unsigned i=4;i<8;++i)wire[i]=std::byte{255};}
         StatusChannel bad(std::move(wire));reject([&]{e::exchange_status(bad,request,stop);});check(bad.closed);
     }
+    // Closed without a byte is an answer of its own; one that breaks off is not.
+    const auto refused=[&](e::Bytes wire){StatusChannel other(std::move(wire));
+        try{e::exchange_status(other,request,stop);}catch(const e::StatusRefused&){return true;}catch(const std::exception&){}return false;};
+    check(refused({}) && !refused(e::Bytes(next.wire.begin(),next.wire.begin()+4)) && !refused(e::Bytes(next.wire.begin(),next.wire.begin()+8)));
     stop=true;StatusChannel cancelled(next.wire);reject([&]{e::exchange_status(cancelled,request,stop);});check(cancelled.closed);stop=false;
     auto other_round=request;other_round[4]^=std::byte{1};StatusChannel foreign(other_round);
     reject([&]{e::serve_status(foreign,host,keys,ids,verifier,future+hours{13},stop);});
