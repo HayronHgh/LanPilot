@@ -50,6 +50,12 @@ public:
     // Patches will go as batches: blocks are ordered and counted by their
     // estimated cost and not packed as LZ4 while planning.
     void set_coded(bool coded) noexcept { coded_ = coded; }
+    // No video ever covers the picture: a block whose turn did not come before
+    // the next plan is ordered with what changed since, and counts as half as
+    // expensive for every plan it missed. By cost alone the most expensive
+    // ones would stand still for as long as the rest changes; small changes (a
+    // letter) stay ahead.
+    void set_takes_turns(bool on) noexcept { takes_turns_ = on; }
     // What `latest` changes against the last planned frame, as exact pixels
     // (estimated bytes), and the part of it in expensive blocks. No plan or
     // another size: everything.
@@ -124,6 +130,8 @@ private:
         // Waits for release_deferred(); its 1/4 picture was sent.
         bool deferred{};
         bool coarse_sent{};
+        // Plans in a row replaced before its turn (set_takes_turns).
+        std::uint32_t missed{};
     };
 
     // The block's patch rectangle and its LZ4 against the mirror now.
@@ -144,6 +152,7 @@ private:
     std::vector<std::size_t> order_;
     std::size_t next_{};
     bool coded_{};
+    bool takes_turns_{};
 };
 
 }  // namespace rwn::desktop

@@ -46,10 +46,11 @@ public:
         end(now_us);
     }
     // The host starts the picture over while parts of it wait. Are they shown
-    // first? One that marks its pictures finishes each before the next. An
-    // older one without video may start over again and again, sooner than the
-    // limit, for as long as more changes than the connection carries: waiting
-    // on, the picture stood still until the motion ended.
+    // first? One that marks its pictures does it to go to video, and the
+    // video's picture comes next. An older one without video may start over
+    // again and again, sooner than the limit, for as long as more changes than
+    // the connection carries: waiting on, the picture stood still until the
+    // motion ended.
     [[nodiscard]] bool shown_on_reset() const noexcept { return !marked_ && holding(); }
     // Another picture takes over; the parts are never shown.
     void dropped() noexcept { since_us_.reset(); }

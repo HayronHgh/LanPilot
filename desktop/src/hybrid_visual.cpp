@@ -46,14 +46,13 @@ void HybridVisualController::set_policy(const HybridVisualPolicy& policy) {
 
 void HybridVisualController::ensure_progressive() {
     if (!policy_.progressive) return;
-    if (patcher_) {
-        patcher_->set_coded(policy_.coded);
-        return;
+    if (!patcher_) {
+        if (!ports_.bytes_written) throw std::invalid_argument("progressive patches need the bytes_written port");
+        patcher_ = std::make_unique<ProgressivePatcher>();
+        flow_ = std::make_unique<VisualFlowWindow>();
     }
-    if (!ports_.bytes_written) throw std::invalid_argument("progressive patches need the bytes_written port");
-    patcher_ = std::make_unique<ProgressivePatcher>();
     patcher_->set_coded(policy_.coded);
-    flow_ = std::make_unique<VisualFlowWindow>();
+    patcher_->set_takes_turns(without_video());
 }
 
 void HybridVisualController::receipt(const std::uint64_t total_bytes_received) {
@@ -781,13 +780,19 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
                                decision == HybridRectDecision::byte_limit_exceeded;
         std::optional<VisualSurfaceCopy> moved;
         bool exact_change{};
+        // Without video there is nothing to go to: a large change is planned
+        // like any other. Started over in a new epoch instead, again and again
+        // while more changes than the link carries, no picture was ever shown.
+        // (A Viewer without whole pictures shows every part as it comes.)
+        const bool no_video = without_video();
         // Objects with every commit still waiting: the next pass judges again
         // once ACKs make room (a move may be found then), rather than video.
         const bool wait = too_large && !may_plan && (policy_.objects || finishing) && object_detection_;
         if (too_large && !wait) {
             if (may_plan) moved = copy_moved_block(*latest);
             // Coded: a new page of text is cheaper exact than as a key frame.
-            exact_change = !moved && may_plan && policy_.coded && object_detection_ && affordable(*latest);
+            exact_change = !moved && may_plan &&
+                           (no_video || (policy_.coded && object_detection_ && affordable(*latest)));
             if (!moved && !exact_change) {
                 ++metrics_.rect_cancels;
                 resync(VisualStateResetReason::representation_transition, fallback_for_decision(decision));
@@ -820,7 +825,8 @@ bool HybridVisualController::step_progressive(const std::optional<HybridSourceSt
                         policy_.coded ? static_cast<std::uint64_t>(fresh.bytes) : moved_new_pixels_ * 4U;
                     const bool large = moved_new_pixels_ * 10U > surface_pixels ||
                                        (rate == 0 && fresh_bytes > policy_.rect_bytes);
-                    const bool too_much = large && (!policy_.coded || fresh.expensive > photograph_budget());
+                    const bool too_much =
+                        large && !no_video && (!policy_.coded || fresh.expensive > photograph_budget());
                     if (too_much) {
                         ++metrics_.rect_cancels;
                         resync(VisualStateResetReason::representation_transition,

@@ -1628,10 +1628,13 @@ inline void a_photo_page_still_goes_to_video() {
 struct SlowLinkRig {
     Rig rig;
     ProgressiveModel model;
+    std::uint64_t bytes_per_ms;
     std::uint64_t carried{}, held_at{};
     std::optional<FrameCommitAck> held;
 
-    explicit SlowLinkRig(const RawFrame& frame, const HybridVisualPolicy& policy = coded_policy()) : rig(policy) {
+    explicit SlowLinkRig(const RawFrame& frame, const HybridVisualPolicy& policy = coded_policy(),
+                         const std::uint64_t link_bytes_per_ms = 250U)
+        : rig(policy), bytes_per_ms(link_bytes_per_ms) {
         // Where a drag starts, if one follows.
         rig->hint_pointer(250, 110, false);
         rig.source.update(frame);
@@ -1646,7 +1649,7 @@ struct SlowLinkRig {
     void pass() {
         if (const auto ack = model.apply(rig.wire)) held = ack, held_at = model.received;
         // What it does not carry now is lost: an idle link saves nothing up.
-        carried = std::min<std::uint64_t>(model.received, carried + 250U);
+        carried = std::min<std::uint64_t>(model.received, carried + bytes_per_ms);
         rig->receipt(carried);
         const auto due = held && carried >= held_at ? std::exchange(held, std::nullopt) : std::nullopt;
         rig.clock += 1'000;

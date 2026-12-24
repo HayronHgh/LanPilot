@@ -396,6 +396,8 @@ private:
     [[nodiscard]] bool link_too_slow_for(std::uint64_t bytes, std::uint64_t now_us) const noexcept;
     // Progressive patches.
     void ensure_progressive();
+    // No video in this session, and a Viewer that shows whole pictures.
+    [[nodiscard]] bool without_video() const noexcept { return policy_.exact_only && policy_.whole_pictures; }
     void begin_patching();
     [[nodiscard]] bool step_progressive(const std::optional<HybridSourceState>& exact_state);
     void pump_patches();

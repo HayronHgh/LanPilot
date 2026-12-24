@@ -570,7 +570,11 @@ achieve this cleanup.
   coarse picture and exact blocks, in many messages; when both sides speak
   `visual_capability_whole_pictures`, the message that completes the picture
   carries `visual_flag_frame_final`, and the host finishes a picture before it
-  starts the next one (for at most 250 ms: then the newest one goes first). The
+  starts the next one (for at most 250 ms: then the newest one goes first).
+  Without video that next one is planned in the same epoch however much
+  changed, and a block counts as half as expensive for every plan that was
+  replaced before its turn: a film the link cannot carry goes on everywhere, a
+  few pictures a second, and what is typed beside it still goes first. The
   Viewer (`viewer/picture_hold.hpp`) applies the parts at once and presents at
   that message, at a commit or at a video picture. Parts still without their
   end after 250 ms are shown as far as they got; from an older host, which

@@ -106,6 +106,7 @@ void ProgressivePatcher::plan(std::shared_ptr<const RawFrame> latest, const std:
         const bool changed = !previous || !block_equal(previous->bgra.data(), previous->row_stride,
                                                        frame.bgra.data(), frame.row_stride, block.rect);
         const bool was_pending = block.differs;
+        block.missed = takes_turns_ && was_pending && block.stale ? block.missed + 1U : 0U;
         block.differs = !block.known ||
                         !block_equal(mirror_.data(), mirror_stride, frame.bgra.data(), frame.row_stride, block.rect);
         block.urgent = previous && changed;
@@ -123,11 +124,13 @@ void ProgressivePatcher::plan(std::shared_ptr<const RawFrame> latest, const std:
         if (changed) block.coarse_sent = false;
         order_.push_back(index);
     }
+    const auto later = [](const Block& block) { return !block.urgent && block.missed == 0U; };
+    const auto rank = [](const Block& block) { return block.cost >> std::min(block.missed, 31U); };
     std::ranges::sort(order_, [&](const std::size_t a, const std::size_t b) {
         const auto& left = blocks_[a];
         const auto& right = blocks_[b];
-        return std::tuple{!left.urgent, !left.stale, left.cost, left.rect.y, left.rect.x} <
-               std::tuple{!right.urgent, !right.stale, right.cost, right.rect.y, right.rect.x};
+        return std::tuple{later(left), !left.stale, rank(left), left.rect.y, left.rect.x} <
+               std::tuple{later(right), !right.stale, rank(right), right.rect.y, right.rect.x};
     });
 }
 

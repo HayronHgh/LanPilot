@@ -363,6 +363,164 @@ inline void nothing_is_marked_for_an_older_viewer() {
         RWN_CHECK(marked(message) == (message.type == VisualMessageType::frame_commit));
 }
 
+// ---- A host without video ----------------------------------------------------
+
+// The Viewer's reader and compositor: a message is there once the link carried
+// it, parts are handed on together while more is coming (64 rectangles at most,
+// viewer/main.cpp), and PictureHold says when they are shown.
+class HoldingViewer {
+public:
+    HoldingViewer(const RecordingWire& wire, const std::uint64_t now)
+        : wire_(wire), next_(wire.messages.size()), arrived_(wire.bytes), last_shown_(now) {}
+
+    // The link has carried `bytes` of the wire.
+    void carried(const std::uint64_t bytes, const std::uint64_t now) {
+        for (; next_ < wire_.messages.size(); ++next_) {
+            const auto& message = wire_.messages[next_];
+            const auto size = visual_message_header_size + message.payload.size();
+            if (arrived_ + size > bytes) break;
+            arrived_ += size;
+            switch (message.type) {
+                case VisualMessageType::pixel_batch:
+                    rectangles_ += decode_visual_pixel_batch(message.payload).rects.size();
+                    break;
+                case VisualMessageType::exact_restore:
+                case VisualMessageType::surface_copy:
+                case VisualMessageType::lz4_coarse_rect:
+                    ++rectangles_;
+                    break;
+                case VisualMessageType::state_reset:
+                    hand_on(now, false);
+                    ++resets;
+                    if (hold_.shown_on_reset()) show(now);
+                    hold_.dropped();
+                    continue;
+                default:
+                    hand_on(now, true);
+                    continue;
+            }
+            if (marked(message)) hand_on(now, true);
+            else if (rectangles_ >= 64U) hand_on(now, false);
+        }
+        if (arrived_ == bytes) hand_on(now, false);
+        if (hold_.due(now)) show(now);
+    }
+    [[nodiscard]] std::uint64_t longest_wait(const std::uint64_t now) const {
+        return std::max(longest_, now - last_shown_);
+    }
+
+    std::size_t resets{};
+    unsigned shown{};
+
+private:
+    void hand_on(const std::uint64_t now, const bool whole) {
+        if (std::exchange(rectangles_, 0U) == 0U) return;
+        hold_.applied(now);
+        if (whole || hold_.due(now)) show(now);
+    }
+    void show(const std::uint64_t now) {
+        ++shown;
+        longest_ = std::max(longest_, now - last_shown_);
+        last_shown_ = now;
+        hold_.given_up(now);
+    }
+
+    const RecordingWire& wire_;
+    std::size_t next_;
+    std::uint64_t arrived_;
+    std::uint64_t last_shown_;
+    std::uint64_t longest_{};
+    std::size_t rectangles_{};
+    rwn::viewer::PictureHold hold_{true};
+};
+
+// A picture of a film, 280 separate squares of noise (1.1 MB), under a line of
+// `letters` typed ones and a photo that may have appeared beside them.
+constexpr std::uint32_t film_squares = 280;
+inline RawFrame film_picture(const std::uint32_t number, const std::uint32_t letters, const bool photo = false) {
+    static const auto page = large_page(0);
+    auto frame = page;
+    const auto noise = noise_frame(640, 480, 1'000U + number);
+    for (std::uint32_t square = 0; square < film_squares; ++square)
+        for (std::uint32_t row = 0; row < 32U; ++row)
+            std::copy_n(noise.bgra.begin() + static_cast<std::ptrdiff_t>((square / 20U * 32U + row) * noise.row_stride +
+                                                                         square % 20U * 32U * 4U),
+                        32U * 4U,
+                        frame.bgra.begin() + static_cast<std::ptrdiff_t>((square / 20U * 64U + 80U + row) * frame.row_stride +
+                                                                         (square % 20U * 64U + 16U) * 4U));
+    for (std::uint32_t letter = 0; letter < letters; ++letter) fill(frame, 40U + letter * 9U, 24, 6, 12, std::byte{0x30});
+    if (photo) {
+        static const auto grain = noise_frame(48, 48, 9);
+        for (std::uint32_t row = 0; row < 48U; ++row)
+            std::copy_n(grain.bgra.begin() + static_cast<std::ptrdiff_t>(row * grain.row_stride), grain.row_stride,
+                        frame.bgra.begin() + static_cast<std::ptrdiff_t>((8U + row) * frame.row_stride + 648U * 4U));
+    }
+    return frame;
+}
+
+// No video in this session (no encoder takes the desktop, or this Windows has
+// no media parts): a film of which one picture needs half a second of the link
+// has to go on. The host gave a picture up after a quarter of a second and
+// started over in a new epoch, sooner than the Viewer shows what it has of a
+// picture: it never showed one until the film ended.
+inline void a_film_without_video_goes_on() {
+    auto policy = HybridVisualPolicy::defaults(true, true);
+    policy.progressive = policy.objects = policy.coded = policy.whole_pictures = true;
+    SlowLinkRig slow(film_picture(0, 0), policy, 2'500U);
+    auto& rig = slow.rig;
+    const auto started = rig.clock;
+    HoldingViewer viewer(rig.wire, started);
+    // Every square gets its turn: half a picture at a time, always the same
+    // half would leave the other one standing until the film ends. So does the
+    // photo, which costs more than they do and does not change again. Letters
+    // do not wait for that.
+    std::vector<std::uint64_t> renewed(film_squares, started);
+    std::uint64_t longest_square{}, longest_letter{}, photo_waited{};
+    std::optional<std::uint64_t> typed, appeared;
+    slow.model.applied = [&](const WrittenMessage& message) {
+        if (message.type != VisualMessageType::pixel_batch) return;
+        for (const auto& rect : decode_visual_pixel_batch(message.payload).rects) {
+            if (rect.y < 64U && rect.x >= 640U) {
+                if (appeared && photo_waited == 0U) photo_waited = rig.clock - *appeared;
+                continue;
+            }
+            if (rect.y < 64U) {
+                if (typed) longest_letter = std::max(longest_letter, rig.clock - *typed);
+                typed.reset();
+                continue;
+            }
+            auto& last = renewed.at((rect.y / 64U - 1U) * 20U + rect.x / 64U);
+            longest_square = std::max(longest_square, rig.clock - last);
+            last = rig.clock;
+        }
+    };
+    std::uint32_t number{}, letters{};
+    const auto pass = [&] {
+        slow.pass();
+        rig->video_idle();
+        viewer.carried(slow.carried, rig.clock);
+    };
+    while (rig.clock - started < 3'000'000U) {
+        if ((rig.clock - started) % 33'000U == 0U) {
+            if (++number % 10U == 0U && !typed) ++letters, typed = rig.clock;
+            if (number == 30U) appeared = rig.clock;
+            rig.source.update(film_picture(number, letters, appeared.has_value()));
+        }
+        pass();
+    }
+    for (const auto last : renewed) longest_square = std::max(longest_square, rig.clock - last);
+    std::cout << "  shown " << viewer.shown << ", longest wait " << viewer.longest_wait(rig.clock) / 1'000U
+              << " ms, of one square " << longest_square / 1'000U << " ms, of a letter " << longest_letter / 1'000U
+              << " ms, of the photo " << photo_waited / 1'000U << " ms, started over " << viewer.resets << '\n';
+    RWN_CHECK(viewer.shown >= 8U && viewer.longest_wait(rig.clock) <= 400'000U);
+    RWN_CHECK(viewer.resets == 0U);
+    RWN_CHECK(longest_square <= 1'000'000U);
+    RWN_CHECK(letters >= 6U && longest_letter <= 300'000U);
+    RWN_CHECK(photo_waited != 0U && photo_waited <= 1'200'000U);
+    for (int i = 0; i < 3'000 && rig->mode() != HybridVisualMode::exact; ++i) pass();
+    RWN_CHECK(rig->mode() == HybridVisualMode::exact && slow.model.shows(film_picture(number, letters, true)));
+}
+
 // ---- Negotiation -------------------------------------------------------------
 
 inline void whole_pictures_need_progressive() {
@@ -446,8 +604,8 @@ inline std::pair<unsigned, std::uint64_t> shown_while_the_host_starts_over(const
 inline void an_older_host_that_starts_over_keeps_the_picture_moving() {
     const auto [shown, longest] = shown_while_the_host_starts_over(false);
     RWN_CHECK(shown > 90U && longest <= 35'000U);
-    // A host that marks its pictures finishes one before it starts the next:
-    // what it takes back is never shown.
+    // A host that marks its pictures starts over for video: what it takes back
+    // is never shown.
     RWN_CHECK(shown_while_the_host_starts_over(true).first == 0U);
     // Nothing waits: nothing to show.
     RWN_CHECK(!rwn::viewer::PictureHold(false).shown_on_reset());
