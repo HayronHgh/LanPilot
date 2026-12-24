@@ -10,6 +10,7 @@ the paired TLS connections (Windows and Mac hosts); `--trace` and
 | What happened | The window |
 | --- | --- |
 | The connection broke, timed out or cannot be made | tries again without end |
+| The other computer is there, but closes every connection before it is secure: the pairing was removed there, or it cannot serve it | tries again without end; after a minute of nothing else it also says what helps |
 | This computer lost its graphics device (driver restart, sleep) | tries again, at most 3 times in a row |
 | The host still holds the session that was lost ("busy") | tries again for 60 s, then it is another device's |
 | The host ended the session: Disconnect, revoked, idle, busy, rejected | says so and stops |
@@ -25,6 +26,15 @@ The waits are 1, 2, 4 and then 5 s. A session that held for 30 s starts again
 at 1 s; one that dropped sooner does not. The rules are in
 `desktop/session_reconnect.hpp` and `viewer/session_loop.hpp`, apart from the
 window.
+
+An attempt can lose the network between its first connection and its second.
+The host notices within a tenth of a second that the Viewer gave it up and is
+ready for the next one. Up to 0.4.2 a Windows host waited 10 s for the second
+connection and took the next attempt's first one for it, and that attempt's
+second for the start of another: a window that tried every 5 s could stay one
+connection out of step with a healthy host for ever. After such an attempt the
+Viewer therefore waits 11 s. A Mac host starts over after an attempt that
+failed, so it cannot stay out of step.
 
 ## How a dead connection is noticed
 
@@ -119,7 +129,10 @@ the host looks again for a second before it says busy.
   that stands still while input goes on.
 - `rwn-enrollment-setup-probe --host-session-loopback --capture` (by hand; it
   captures the screen): a host and Viewers with real TLS on this computer:
-  the grace, the same device taking its session's place, Disconnect.
+  the grace, the same device taking its session's place, a window that was
+  left open giving way, Disconnect. Without `--capture` it is part of the test
+  suite: an attempt whose second connection never came, and one whose second
+  is slow.
 - `rwn-schannel-fallback-loopback-probe --offline`: a connection between
   certificates that name a web address nobody answers at.
 - `tests/windows_first_picture_tests.hpp`: the picture while an encoder is

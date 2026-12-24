@@ -57,11 +57,21 @@ public:
         // The handshake with the pins succeeded: this is the paired host.
         if(verified)*verified=true;
         core::CancellationCallback first(options.establishment_stop,[channel=channels_[0].get()]()noexcept{channel->cancel();});
-        check_stop();channels_[1]=platform::windows::connect_dedicated_tls_channel(options,endpoint);
+        // A Windows host that has the first channel waits for the second:
+        // what ends the attempt from here to its hello is told apart.
+        const auto before_its_hello=[&](auto&& step){
+            using Interrupted=transport::TlsTransportInterrupted;
+            try{return step();}
+            catch(const Interrupted& error){
+                if(!options.pairing_tag || error.reason()==Interrupted::Reason::cancelled)throw;
+                throw Interrupted(Interrupted::Reason::unanswered,error.what());
+            }
+        };
+        check_stop();channels_[1]=before_its_hello([&]{return platform::windows::connect_dedicated_tls_channel(options,endpoint);});
         core::CancellationCallback second(options.establishment_stop,[channel=channels_[1].get()]()noexcept{channel->cancel();});
         for(std::size_t i=0;i<2;++i)io_[i]=std::make_unique<transport::TlsStreamIo>(*channels_[i]);
         std::array<std::byte,transport::channel_hello_bytes> wire{};
-        io_[0]->read_exact(wire,10s);
+        before_its_hello([&]{io_[0]->read_exact(wire,10s);});
         const auto issued = transport::decode_channel_hello(wire);
         if (issued.channel != transport::TcpChannel::visual)
             throw std::runtime_error("unexpected TLS issue role");

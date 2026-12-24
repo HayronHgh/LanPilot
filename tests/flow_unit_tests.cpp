@@ -8942,6 +8942,9 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("a Windows without TLS 1.3 is told apart", a_windows_without_tls13_is_told_apart);
     runner.run("a failed attempt is followed by the next",
                session_loop_tests::a_failed_attempt_is_followed_by_the_next);
+    runner.run("an older host is not kept out of step", session_loop_tests::an_older_host_is_not_kept_out_of_step);
+    runner.run("a computer that refuses for a minute is told",
+               session_loop_tests::a_computer_that_refuses_for_a_minute_is_told);
     runner.run("a first connection that fails is final", session_loop_tests::a_first_connection_that_fails_is_final);
     runner.run("final ends stay final while reconnecting",
                session_loop_tests::final_ends_stay_final_while_reconnecting);

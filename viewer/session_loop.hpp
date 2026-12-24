@@ -45,8 +45,10 @@ public:
 
 // run(resumed, connected_at) runs one session and returns its exit code, or
 // reconnect_session_exit; it sets connected_at once the host admitted it.
-// wait(delay, attempt) waits before the next one and returns false when the
-// user closed the window, which ends the loop with 0. Only a broken or
+// wait(delay, attempt, refused) waits before the next one and returns false
+// when the user closed the window, which ends the loop with 0; `refused`: the
+// other computer is there, but has let no attempt in for a minute, so the
+// user has to do something about it. Only a broken or
 // unreachable connection, and a few times a lost picture, is followed by
 // another attempt, and only once the window had a session
 // (SessionReconnectPolicy); every other error is rethrown, as is every one
@@ -65,7 +67,11 @@ int run_sessions(Run&& run, Wait&& wait, const bool retry, Now&& now) {
             if (result != reconnect_session_exit) return result;
             end = SessionEnd::interrupted;
         } catch (const transport::TlsTransportInterrupted& error) {
-            if (error.reason() != transport::TlsTransportInterrupted::Reason::cancelled) end = SessionEnd::interrupted;
+            using Reason = transport::TlsTransportInterrupted::Reason;
+            end = error.reason() == Reason::cancelled     ? SessionEnd::final
+                  : error.reason() == Reason::unanswered  ? SessionEnd::unanswered
+                  : error.reason() == Reason::not_secured ? SessionEnd::not_secured
+                                                          : SessionEnd::interrupted;
             why = std::current_exception();
         } catch (const ViewerPictureLost&) {
             end = SessionEnd::picture;
@@ -80,7 +86,7 @@ int run_sessions(Run&& run, Wait&& wait, const bool retry, Now&& now) {
             if (why) std::rethrow_exception(why);
             throw std::runtime_error("The connection to the paired computer was lost.");
         }
-        if (!wait(*delay, policy.attempts())) return 0;
+        if (!wait(*delay, policy.attempts(), policy.refused(now()))) return 0;
     }
 }
 

@@ -47,6 +47,11 @@ void paint_session_notice(const HDC dc, const RECT& card, const std::wstring_vie
     SelectObject(dc, old_font);
 }
 
+std::wstring reconnecting_notice(const unsigned attempt, const bool refused) {
+    auto text = ui::format(ui::Str::session_reconnecting, std::to_wstring(attempt));
+    return refused ? std::wstring(ui::text(ui::Str::session_not_secured)) + L"\n\n" + text : text;
+}
+
 LRESULT CALLBACK SessionNotice::procedure(const HWND window, const UINT message, const WPARAM wparam,
                                           const LPARAM lparam) {
     if (message == WM_NCCREATE)

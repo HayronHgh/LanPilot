@@ -4638,7 +4638,7 @@ int render_screens(const std::wstring& directory) {
                                                   variant.dpi, variant.dark));
         // They look the same in both themes.
         save(L"session-notices",
-             render_notice_picture({rwn::ui::format(Str::session_reconnecting, L"3"),
+             render_notice_picture({rwn::viewer::reconnecting_notice(3, false), rwn::viewer::reconnecting_notice(14, true),
                                     std::wstring(rwn::ui::text(Str::session_network_silent)),
                                     std::wstring(rwn::ui::text(Str::session_reconnected_click))},
                                    variant.dpi));

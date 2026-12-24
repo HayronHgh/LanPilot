@@ -31,7 +31,7 @@ The Viewer, in the order of a connection:
 | `network: nothing sent has been acknowledged for … ms` | the network stands still |
 | `picture channel: round trip … ms, sent …, sent again …` | once a minute, for each channel |
 | `pictures shown whole=… unfinished=… longest_wait_ms=…` | in that minute; `unfinished` were shown before all of them had arrived |
-| `tls_reconnect attempt=… delay_ms=…` | waits, then connects again |
+| `tls_reconnect attempt=… delay_ms=…` | waits, then connects again. `refused=1`: for a minute the other computer has closed every connection before it was secure |
 | `clipboard: this computer's cannot be used, trying on: …` | the screen is locked, or which program has the clipboard open; what waits is shared once it `can be used again` |
 
 The host, for the same connection:

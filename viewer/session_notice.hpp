@@ -14,6 +14,9 @@ namespace rwn::viewer {
 // The card a message takes at this scale: it wraps within `maximum_width` px.
 [[nodiscard]] SIZE session_notice_size(std::wstring_view text, ui::Scale scale, int maximum_width);
 void paint_session_notice(HDC dc, const RECT& card, std::wstring_view text, ui::Scale scale);
+// Over the last picture until the next attempt. `refused`: the other computer
+// is there but has let none in for a while, so what helps comes first.
+[[nodiscard]] std::wstring reconnecting_notice(unsigned attempt, bool refused);
 
 // One message over the remote picture: the connection is being made again, a
 // click resumes control. It is a window of its own, owned by the viewer's,

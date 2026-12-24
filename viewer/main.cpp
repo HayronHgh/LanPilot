@@ -4703,12 +4703,12 @@ int WINAPI wWinMain(
             [&](const bool resumed,std::optional<rwn::desktop::SessionReconnectPolicy::Clock::time_point>& connected_at){
                 return run_viewer_session(instance,options,show_command,kept,resumed,connected_at);
             },
-            [&](const std::chrono::milliseconds delay,const unsigned attempt){
+            [&](const std::chrono::milliseconds delay,const unsigned attempt,const bool refused){
                 std::cerr<<("tls_reconnect attempt="+std::to_string(attempt)+" delay_ms="+std::to_string(delay.count())+
-                            " fresh_session=1 input_replay=0\n");
-                const auto text=rwn::ui::format(rwn::ui::Str::session_reconnecting,std::to_wstring(attempt));
-                kept.notice.show(kept.window,text);
-                SetWindowTextW(kept.window,(L"LanPilot - "+text.substr(0,text.find(L'\n'))).c_str());
+                            " fresh_session=1 input_replay=0"+(refused?" refused=1\n":"\n"));
+                kept.notice.show(kept.window,rwn::viewer::reconnecting_notice(attempt,refused));
+                const auto title=rwn::viewer::reconnecting_notice(attempt,false);
+                SetWindowTextW(kept.window,(L"LanPilot - "+title.substr(0,title.find(L'\n'))).c_str());
                 return wait_for_reconnect(kept.window,delay);
             },
             may_reconnect(options),[]{return rwn::desktop::SessionReconnectPolicy::Clock::now();});

@@ -34,6 +34,8 @@ struct Script {
     std::vector<std::function<int(Connected&)>> sessions;
     std::vector<bool> resumed;
     std::vector<std::chrono::milliseconds> waits;
+    // Whether the window says that the other computer refuses, per wait.
+    std::vector<bool> refusals;
     std::optional<std::size_t> closed_in_wait;
 
     int run(const bool retry = true) {
@@ -44,8 +46,9 @@ struct Script {
                 if (index >= sessions.size()) throw std::logic_error("one session too many");
                 return sessions[index](connected_at);
             },
-            [&](const std::chrono::milliseconds delay, unsigned) {
+            [&](const std::chrono::milliseconds delay, unsigned, const bool refused) {
                 waits.push_back(delay);
+                refusals.push_back(refused);
                 now += delay;
                 return closed_in_wait != waits.size();
             },
@@ -108,6 +111,63 @@ inline void a_failed_attempt_is_followed_by_the_next() {
     RWN_CHECK(script.waits.size() == 21U);
     RWN_CHECK(script.waits[0] == 1s && script.waits[1] == 2s && script.waits[2] == 4s);
     for (std::size_t index = 3; index < script.waits.size(); ++index) RWN_CHECK(script.waits[index] == 5s);
+}
+
+// A Windows host up to 0.4.2 that has the first channel of an attempt waits
+// 10 s for the second and does not notice that the first was closed. The next
+// attempt's first channel is then taken for it, that attempt fails, and its
+// second one starts such a wait anew: a window that tries every 5 s is one
+// channel out of step with a healthy host for ever.
+inline void an_older_host_is_not_kept_out_of_step() {
+    Script script;
+    std::optional<TimePoint> held_until;
+    const auto attempt = [&](const bool second_arrives) {
+        return [&, second_arrives](Connected& connected_at) -> int {
+            const bool in_step = !held_until || script.now >= *held_until;
+            held_until.reset();
+            if (in_step && second_arrives) {
+                connected_at = script.now;
+                return 0;
+            }
+            held_until = script.now + 10s;
+            script.now += 1s;
+            throw Interrupted(Interrupted::Reason::unanswered, "fixture host");
+        };
+    };
+    script.sessions = {script.dropped(120s), attempt(false)};
+    for (int more = 0; more < 50; ++more) script.sessions.push_back(attempt(true));
+    RWN_CHECK(script.run() == 0 && script.resumed.size() <= 4U);
+    // An attempt that never reached the host waits no longer than before.
+    Script network;
+    network.sessions = {network.dropped(120s), network.unreachable(Interrupted::Reason::unanswered), network.unreachable(),
+                        Script::closed_by_user()};
+    RWN_CHECK(network.run() == 0 && network.waits.size() == 3U && network.waits[0] == 1s && network.waits[1] == 11s &&
+              network.waits[2] == 4s);
+}
+
+// The pairing was removed on the other computer while this window tried to
+// come back: it closes every connection before it is secure. It is still
+// tried, but after a minute the window says what helps.
+inline void a_computer_that_refuses_for_a_minute_is_told() {
+    Script script;
+    script.sessions.push_back(script.dropped(120s));
+    for (int attempt = 0; attempt < 4; ++attempt) script.sessions.push_back(script.unreachable());
+    for (int attempt = 0; attempt < 20; ++attempt)
+        script.sessions.push_back(script.unreachable(Interrupted::Reason::not_secured));
+    script.sessions.push_back(Script::closed_by_user());
+    RWN_CHECK(script.run() == 0 && script.refusals.size() == 25U);
+    // 3 s an attempt and 5 s between them: 60 s are over with the ninth.
+    for (std::size_t index = 0; index < script.refusals.size(); ++index)
+        RWN_CHECK(script.refusals[index] == (index >= 13U));
+    // Anything else in between, and the minute starts again.
+    Script mixed;
+    mixed.sessions.push_back(mixed.dropped(120s));
+    for (int attempt = 0; attempt < 30; ++attempt)
+        mixed.sessions.push_back(mixed.unreachable(attempt % 6 == 5 ? Interrupted::Reason::timeout
+                                                                    : Interrupted::Reason::not_secured));
+    mixed.sessions.push_back(Script::closed_by_user());
+    RWN_CHECK(mixed.run() == 0);
+    for (const bool refused : mixed.refusals) RWN_CHECK(!refused);
 }
 
 // A first connection that fails is the caller's to explain, at once.

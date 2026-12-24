@@ -31,7 +31,9 @@ public:
     // not_secured: the other computer took the connection, then closed it
     // before it was secure. It is on and reachable: what is wrong is there or
     // in the pairing, not in the network.
-    enum class Reason { closed, timeout, unavailable, cancelled, not_secured };
+    // unanswered: the paired computer proved that it is the one, and the
+    // connection ended before its first message.
+    enum class Reason { closed, timeout, unavailable, cancelled, not_secured, unanswered };
     TlsTransportInterrupted(Reason reason,std::string message)
         :std::runtime_error(std::move(message)),reason_(reason){}
     Reason reason()const noexcept{return reason_;}
