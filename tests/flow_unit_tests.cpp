@@ -8881,6 +8881,7 @@ int main([[maybe_unused]] const int argc, [[maybe_unused]] char** argv) {
     runner.run("whole: nothing is marked for an older Viewer", whole_picture_tests::nothing_is_marked_for_an_older_viewer);
     runner.run("whole: a film without video goes on", whole_picture_tests::a_film_without_video_goes_on);
     runner.run("whole: a jump beside a film without video", whole_picture_tests::a_jump_beside_a_film_without_video_gets_sharp);
+    runner.run("whole: a lost encoder after a jump", whole_picture_tests::a_lost_encoder_leaves_nothing_put_off);
     runner.run("whole: only with progressive patches", whole_picture_tests::whole_pictures_need_progressive);
     runner.run("whole: parts wait for the rest", whole_picture_tests::parts_wait_for_the_rest_of_the_picture);
     runner.run("whole: parts of an older host wait briefly", whole_picture_tests::parts_of_an_older_host_wait_briefly);

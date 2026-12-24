@@ -246,9 +246,12 @@ ProgressivePatcher::ChangeCost ProgressivePatcher::change_cost(const RawFrame& l
 
 void ProgressivePatcher::video_shown(std::shared_ptr<const RawFrame> frame) noexcept {
     // A patch worked out against the last plan holds no more: the next plan
-    // counts changes from the video's picture.
+    // counts changes from the video's picture. Nor does what was shown as a
+    // 1/4 picture: nothing of it is on the screen now, and without video it
+    // would wait for quiet that may never come.
     for (auto& block : blocks_) {
         block.shown = block.ready = false;
+        block.deferred = block.coarse_sent = false;
         block.stale = !frame;
     }
     video_ = std::move(frame);

@@ -586,6 +586,39 @@ inline void a_jump_beside_a_film_without_video_gets_sharp() {
     RWN_CHECK(rig->metrics().coarse_blocks == 0U);
 }
 
+// The encoder fails right after a jump: what the jump put off until the screen
+// rests does not wait for that any more, or it would stay at a quarter of its
+// size for as long as anything moves.
+inline void a_lost_encoder_leaves_nothing_put_off() {
+    const auto desktop = [](const std::uint32_t top, const std::uint32_t number) {
+        auto frame = scroll_frame(top);
+        fill(frame, 580, 420, 24, 24, static_cast<std::byte>(number));
+        return frame;
+    };
+    SlowLinkRig slow(desktop(0, 0), whole_policy(), 350U);
+    auto& rig = slow.rig;
+    std::uint32_t number = 1;
+    rig.source.update(desktop(70, number));
+    slow.pass();
+    RWN_CHECK(rig->metrics().surface_copies == 1U && rig->metrics().coarse_blocks > 0U);
+    // As a Windows host does (windows_lan_visual.hpp, fall_back).
+    auto policy = HybridVisualPolicy::defaults(true, true);
+    policy.progressive = policy.objects = policy.coded = policy.whole_pictures = true;
+    rig->set_policy(policy);
+    rig->resync(VisualStateResetReason::snapshot_required, VisualFallbackReason::feature_disabled);
+    const auto lost = rig.clock;
+    const auto after = desktop(70, 0);
+    std::uint64_t sharp_after{};
+    while (sharp_after == 0U && rig.clock - lost < 3'000'000U) {
+        if ((rig.clock - lost) % 33'000U == 0U) rig.source.update(desktop(70, ++number));
+        slow.pass();
+        rig->video_idle();
+        if (shows_there(slow.model, after, {100, 60, 400, 300})) sharp_after = rig.clock - lost;
+    }
+    std::cout << "  without its encoder the jump is sharp after " << sharp_after / 1'000U << " ms\n";
+    RWN_CHECK(sharp_after != 0U && sharp_after <= 1'000'000U);
+}
+
 // ---- Negotiation -------------------------------------------------------------
 
 inline void whole_pictures_need_progressive() {
